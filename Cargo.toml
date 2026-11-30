@@ -31,9 +31,9 @@ base64 = "0.22"
 # protocol-compatible commonware family unified in this executable workspace.
 [workspace.dependencies.cowchat-client]
 git = "https://github.com/cowboyinc/cowchat-core.git"
-rev = "431f16add36da5784fedadbf950275420cc481a8"
+rev = "5ca71d94aaf56b9493977e16ffc0c7ef04baee01"
 
 
 [workspace.dependencies.cowchat-core]
 git = "https://github.com/cowboyinc/cowchat-core.git"
-rev = "431f16add36da5784fedadbf950275420cc481a8"
+rev = "5ca71d94aaf56b9493977e16ffc0c7ef04baee01"
