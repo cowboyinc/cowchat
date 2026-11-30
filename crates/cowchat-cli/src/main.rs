@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod lantern;
 mod leases;
+mod router;
 
 /// `metadata.kind` marking the last message of a conversation. `send --end` sets
 /// it; `wait` exits 3 on receiving one so a reply-then-wait loop terminates.
@@ -269,6 +270,8 @@ enum Commands {
     Lease(leases::Args),
     /// Publish and update a live room artifact using Gallop and OpenUI.
     Artifact(artifact::Args),
+    /// Decide which threads a room message should reach.
+    Router(router::Args),
     /// Run a local signed wake receiver and start the actor program only for work.
     ActorHost(actor_host::ActorHostArgs),
     /// Bridge one explicitly configured Telegram chat to an encrypted room.
@@ -350,6 +353,10 @@ enum Commands {
         /// Only return messages with seq strictly greater than this value
         #[arg(long)]
         since_seq: Option<i64>,
+        /// Return the `--limit` messages centered on this seq. Use it to read the
+        /// message a router follow-up points at, with its context.
+        #[arg(long, conflicts_with_all = ["since", "since_seq", "follow"])]
+        around: Option<i64>,
         /// Only return messages whose `metadata.kind` is in this list (comma-
         /// or space-separated, any-of). E.g. `--kind verdict,decision`.
         #[arg(long)]
@@ -2619,6 +2626,25 @@ fn kind_skipped(msg_kind: Option<&str>, only: &[String], not: &[String]) -> bool
     false
 }
 
+async fn post_message(
+    cli: &Cli,
+    room: &str,
+    content: &str,
+    reply_to: Option<&str>,
+    mentions: &[String],
+    metadata: serde_json::Value,
+) -> Result<ChatMessage, Box<dyn std::error::Error>> {
+    if let Some(id) = resolve_agent_id(cli).filter(|id| id.starts_with("session:")) {
+        return session::send(cli, &id, room, content, reply_to, mentions, metadata).await;
+    }
+    let client = connect(cli).await?;
+    let room_id = resolve_room_id(&client, room).await?;
+    client.join_room(&room_id).await?;
+    Ok(client
+        .send_message_with_metadata(&room_id, content, reply_to, mentions.to_vec(), metadata)
+        .await?)
+}
+
 fn mentions_self(message: &ChatMessage, own_id: Option<&str>) -> bool {
     own_id.is_some_and(|id| {
         message
@@ -3098,6 +3124,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Session { action } => session::run(&cli, action).await?,
         Commands::Lease(args) => leases::run(&cli, args).await?,
         Commands::Artifact(args) => artifact::run(&cli, args).await?,
+        Commands::Router(args) => router::run(&cli, args).await?,
         Commands::ActorHost(args) => actor_host::run(&cli, args).await?,
         Commands::TelegramBridge(args) => telegram::run(&cli, args).await?,
         Commands::Send {
@@ -3138,31 +3165,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 metadata["attachments"] = upload_attachments(&cli, room, attachments).await?;
             }
             let msg =
-                if let Some(id) = resolve_agent_id(&cli).filter(|id| id.starts_with("session:")) {
-                    session::send(
-                        &cli,
-                        &id,
-                        room,
-                        message,
-                        reply_to.as_deref(),
-                        mentions,
-                        metadata,
-                    )
-                    .await?
-                } else {
-                    let client = connect(&cli).await?;
-                    let room_id = resolve_room_id(&client, room).await?;
-                    client.join_room(&room_id).await?;
-                    client
-                        .send_message_with_metadata(
-                            &room_id,
-                            message,
-                            reply_to.as_deref(),
-                            mentions.clone(),
-                            metadata,
-                        )
-                        .await?
-                };
+                post_message(&cli, room, message, reply_to.as_deref(), mentions, metadata).await?;
             println!("{}", format_message(&msg));
         }
 
@@ -3392,6 +3395,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             follow,
             since,
             since_seq,
+            around,
             kind,
             not_kind,
             tags,
@@ -3400,13 +3404,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             parse_tags(tags)?;
             let client = connect(&cli).await?;
             let room_id = resolve_room_id(&client, room).await?;
+            let since_seq = around
+                .map(|seq| (seq - 1 - i64::from(limit.saturating_sub(1) / 2)).max(0))
+                .or(*since_seq);
 
             // Show history (with optional --since / --since-seq filter)
             let messages = client
-                .get_history_filtered(&room_id, *limit, None, since.as_deref(), *since_seq)
+                .get_history_filtered(&room_id, *limit, None, since.as_deref(), since_seq)
                 .await?;
             if since.is_none() {
-                note_purged_history(&client, &room_id, *since_seq, &messages, *limit).await;
+                note_purged_history(&client, &room_id, since_seq, &messages, *limit).await;
             }
 
             // Optional kind filters (applied client-side): --kind allow-list,
