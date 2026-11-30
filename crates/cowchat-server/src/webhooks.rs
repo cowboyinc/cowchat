@@ -505,6 +505,7 @@ mod tests {
             room_id: "r".into(),
             webhook_url: "http://x".into(),
             kinds: vec![],
+            tags: vec![],
             only_from: None,
             not_from: None,
             exclude_thinking: false,
