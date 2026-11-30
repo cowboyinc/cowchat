@@ -21,13 +21,10 @@ async fn start_test_server() -> (
     tempfile::TempDir,
 ) {
     let tmp_dir = tempfile::TempDir::new().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let tcp_addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
 
     let config = ServerConfig {
         socket_path: tmp_dir.path().join("test.sock"),
-        tcp_addr: Some(tcp_addr.clone()),
+        tcp_addr: Some("127.0.0.1:0".into()),
         http_addr: None,
         db_path: tmp_dir.path().join("test.db"),
         auth_key_path: tmp_dir.path().join("auth.key"),
@@ -42,6 +39,7 @@ async fn start_test_server() -> (
         max_rooms: None,
     };
     let server = CowchatServer::new(config).unwrap();
+    let tcp_addr = server.tcp_addr().unwrap().to_owned();
     let api_key = server.api_key().to_string();
     let handle = tokio::spawn(async move {
         let _ = server.run().await;
@@ -1056,11 +1054,20 @@ async fn export_and_history_name_the_purged_range() {
         .unwrap();
     assert_eq!(deleted, 2);
 
+    // A key file, because `--key` adds a warning to stderr.
+    let key_file = tmp.path().join("api.key");
+    std::fs::write(&key_file, &key).unwrap();
+    std::fs::set_permissions(
+        &key_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     let expected =
         "note: messages 1..2 were purged by the server's retention window; room tip is 3\n";
     for command in ["export", "history"] {
         let out = Command::new(env!("CARGO_BIN_EXE_cowchat"))
-            .args(["--tcp", &addr, "--key", &key, command, "lobby"])
+            .args(["--tcp", &addr, "--key-file", key_file.to_str().unwrap()])
+            .args([command, "lobby"])
             .output()
             .await
             .unwrap();
