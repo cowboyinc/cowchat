@@ -129,6 +129,8 @@ class SessionHookTest(unittest.TestCase):
             context = json.loads(started.stdout)["hookSpecificOutput"]["additionalContext"]
             # The listener hook listens; Claude is not asked to run a wait.
             self.assertIn("A Cowchat hook listens for this session", context)
+            self.assertIn("`cowchat session read <room> --since-seq <n>`", context)
+            self.assertNotIn("50 messages", context)
             self.assertNotIn("run_in_background", context)
             self.assertNotIn(" wait ", context)
             self.assertNotIn(str(home.session_file), context)
@@ -265,6 +267,15 @@ class SessionHookTest(unittest.TestCase):
             self.assertEqual(ids[8:], [ids[7], ids[7]])
             mappings = list((home / ".cowchat" / "claude-sessions").glob("*.json"))
             self.assertEqual(json.loads(mappings[0].read_text())["id"], ids[7])
+
+    def test_an_older_cli_is_named_by_its_own_commands(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            records = Path(temporary)
+            with patch.object(hook, "session_commands", return_value=False):
+                text = hook.context({"room_name": "work", "room_id": "room-1"}, "cowchat", records,
+                                    str(uuid.uuid4()))
+            self.assertIn("send, history and presence commands", text)
+            self.assertNotIn("session read", text)
 
     def test_listener_switch_restores_the_background_wait_instruction(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -82,6 +82,8 @@ class HookTests(unittest.TestCase):
             self.assertEqual(record["id"], calls[0][0][calls[0][0].index("--id") + 1])
             self.assertNotIn(record["id"], context)
             self.assertNotIn(record["session_file"], context)
+            self.assertIn("`cowchat session reply <room> \"...\"`", context)
+            self.assertNotIn("50 messages", context)
             self.assertNotIn(identifier, mappings[0].name)
             self.assertEqual(os.stat(mappings[0]).st_mode & 0o077, 0)
             Path(record["session_file"]).parent.mkdir()
