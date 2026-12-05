@@ -434,12 +434,14 @@ async fn action(
         Err(e) => fail(e),
     }
 }
-/// `POST /social/v1/sessions/:id/messages`, under its own body limit.
+/// `POST /social/v1/sessions/:id/messages`, under its own body limit. The key
+/// is checked before the body is read, so a request without one never makes
+/// the server read or parse up to 1 MiB.
 async fn session_messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<Value>>,
+    request: axum::extract::Request,
 ) -> Response {
     if configuration(&state).is_none() {
         return disabled();
@@ -447,7 +449,13 @@ async fn session_messages(
     let Some(key) = crate::web::authenticated_key(&state, &headers) else {
         return fail(anyhow::anyhow!("unauthorized"));
     };
-    let data = body.map(|b| b.0).unwrap_or(json!({}));
+    let data =
+        match <Option<Json<Value>> as axum::extract::FromRequest<_>>::from_request(request, &state)
+            .await
+        {
+            Ok(body) => body.map(|b| b.0).unwrap_or(json!({})),
+            Err(rejection) => return rejection.into_response(),
+        };
     match send_session_message(&state, &key, &id, &data).await {
         Ok(value) => Json(value).into_response(),
         Err(error) => fail(error),

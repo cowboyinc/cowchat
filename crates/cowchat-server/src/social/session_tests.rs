@@ -403,3 +403,35 @@ async fn the_same_large_chart_goes_over_websocket_and_session_http() {
         task.abort();
     }
 }
+
+#[tokio::test]
+async fn the_session_message_route_checks_the_key_before_reading_the_body() {
+    let (_state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8811", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let (token, _) = start(&base, &mint, &id).await;
+    let post = |key: Option<&str>| {
+        let mut request = reqwest::Client::new()
+            .post(format!("{base}/social/v1/sessions/{id}/messages"))
+            .header("content-type", "application/json")
+            .body("{not json");
+        if let Some(key) = key {
+            request = request.header("x-cowchat-key", key);
+        }
+        request.send()
+    };
+    // Without a key the body is never parsed, so its broken JSON goes unseen.
+    assert_eq!(post(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post(Some("csoc_unknown")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(Some(&token)).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
