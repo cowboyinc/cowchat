@@ -2000,7 +2000,8 @@ fn read_pull_request(
 }
 
 /// Refuse more than 10 files, anything that is not a file of at most 25 MiB,
-/// and any file that is or holds a Cowchat credential.
+/// any file that is or holds a Cowchat credential, and files in the folders
+/// where SSH, Claude Code, Codex and other tools keep theirs.
 fn check_attachments(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
     if paths.len() > 10 {
         return Err("a message can carry at most 10 attachments".into());
@@ -2014,10 +2015,21 @@ fn check_attachments(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>
             .as_ref()
             .is_some_and(|dir| canonical.starts_with(dir))
             || home.as_ref().is_some_and(|home| {
-                [".ssh", ".claude", ".aws", ".gnupg", ".config/gh", "keys"]
-                    .iter()
-                    .any(|dir| canonical.starts_with(home.join(dir)))
+                [
+                    ".ssh",
+                    ".claude",
+                    ".codex",
+                    ".aws",
+                    ".gnupg",
+                    ".config/gh",
+                    "keys",
+                ]
+                .iter()
+                .any(|dir| canonical.starts_with(home.join(dir)))
             })
+            || std::env::var_os("CODEX_HOME")
+                .and_then(|dir| std::fs::canonicalize(dir).ok())
+                .is_some_and(|dir| canonical.starts_with(dir))
             || canonical
                 .file_name()
                 .is_some_and(|name| name == ".netrc" || name.to_string_lossy().starts_with(".env"))
@@ -3465,6 +3477,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // parsed by hand to tell an explicit --socket from its default
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Commands::Session { action } = &cli.command {
+        session::refuse_flags(action, &matches)?;
+    }
     let socket_given =
         matches.value_source("socket") == Some(clap::parser::ValueSource::CommandLine);
     url_from_env(&mut cli, socket_given, env_non_empty("COWCHAT_URL"));

@@ -113,6 +113,63 @@ pub(crate) enum SessionAction {
     End { id: String },
     /// Renew a session while its agent is idle at a prompt.
     Heartbeat { id: String },
+    /// Read a room as the session its hook bound here. Takes no connection,
+    /// key or identity flags.
+    Read {
+        /// Room ID or name
+        room: String,
+        /// Only messages with a sequence above this one
+        #[arg(long)]
+        since_seq: Option<i64>,
+        /// Number of messages
+        #[arg(long, default_value = "50")]
+        limit: u32,
+    },
+    /// Answer in a room as the session its hook bound here. Takes no
+    /// connection, key or identity flags, and no files.
+    Reply {
+        /// Room ID or name
+        room: String,
+        /// Message text
+        text: String,
+        /// Mention an agent by its ID, or a person as `account:<id>` (repeatable)
+        #[arg(long = "mention")]
+        mentions: Vec<String>,
+    },
+}
+
+/// The global flags `session read` and `session reply` refuse: they take the
+/// server and the identity only from the session's own binding, so a woken
+/// agent can't point them at another server or credential.
+const BINDING_ONLY_REFUSES: [&str; 8] = [
+    "url", "tcp", "socket", "key", "key_file", "room_key", "name", "agent_id",
+];
+
+impl SessionAction {
+    fn binding_only(&self) -> bool {
+        matches!(self, Self::Read { .. } | Self::Reply { .. })
+    }
+}
+
+/// Refuses a global flag on `session read` or `session reply`, before any of
+/// them is acted on.
+pub(crate) fn refuse_flags(
+    action: &SessionAction,
+    matches: &clap::ArgMatches,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !action.binding_only() {
+        return Ok(());
+    }
+    for id in BINDING_ONLY_REFUSES {
+        if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+            return Err(format!(
+                "`session read` and `session reply` take no --{}; they act only as the session bound here",
+                id.replace('_', "-")
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -145,7 +202,35 @@ pub(crate) fn load_bound(
                 .map(|(_, path)| path)
                 .ok_or("session must be bound by its hook")
         })?;
-    let meta = match fs::metadata(&path) {
+    let record = read_session_file(&path)?;
+    if record.id != id || record.url != url || !record.session_token.starts_with("csoc_") {
+        return Err("session token does not match this ID and server".into());
+    }
+    Ok((record, path))
+}
+
+/// The session its hook bound this process to, from `COWCHAT_SESSION_FILE` or
+/// the Codex thread's mapping alone. Flags and other environment variables
+/// play no part.
+fn bound_session() -> Result<SessionRecord, Box<dyn std::error::Error>> {
+    let (path, codex_id) = match std::env::var_os("COWCHAT_SESSION_FILE") {
+        Some(path) => (PathBuf::from(path), None),
+        None => {
+            let (id, path) = codex_binding().ok_or("no Cowchat session is bound here")?;
+            (path, Some(id))
+        }
+    };
+    let record = read_session_file(&path)?;
+    validate_id(&record.id)?;
+    http_url(&record.url, "/social/v1/sessions")?;
+    if codex_id.is_some_and(|id| id != record.id) || !record.session_token.starts_with("csoc_") {
+        return Err("session token does not match its binding".into());
+    }
+    Ok(record)
+}
+
+fn read_session_file(path: &std::path::Path) -> Result<SessionRecord, Box<dyn std::error::Error>> {
+    let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Box::new(SessionGone(
@@ -161,11 +246,7 @@ pub(crate) fn load_bound(
             return Err("session token file permissions are too broad".into());
         }
     }
-    let record: SessionRecord = serde_json::from_slice(&fs::read(&path)?)?;
-    if record.id != id || record.url != url || !record.session_token.starts_with("csoc_") {
-        return Err("session token does not match this ID and server".into());
-    }
-    Ok((record, path))
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn save(record: &SessionRecord) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -350,6 +431,25 @@ pub(crate) async fn run(
     cli: &Cli,
     action: &SessionAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        SessionAction::Read {
+            room,
+            since_seq,
+            limit,
+        } => return read(room, *since_seq, *limit).await,
+        SessionAction::Reply {
+            room,
+            text,
+            mentions,
+        } => {
+            let record = bound_session()?;
+            let metadata = serde_json::json!({"display_external": false});
+            let message = post(&record, room, text, None, mentions, metadata).await?;
+            println!("{}", super::format_message(&message));
+            return Ok(());
+        }
+        _ => {}
+    }
     let url = cli.url.as_deref().ok_or("session commands require --url")?;
     match action {
         SessionAction::Start {
@@ -450,6 +550,37 @@ pub(crate) async fn run(
             }
             Err(error) => return Err(error),
         },
+        SessionAction::Read { .. } | SessionAction::Reply { .. } => {}
+    }
+    Ok(())
+}
+
+/// `session read`: the room's messages after `since_seq`, as `history` prints
+/// them, over a connection made only from the bound session.
+async fn read(
+    room: &str,
+    since_seq: Option<i64>,
+    limit: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let record = bound_session()?;
+    let capabilities = vec![format!(
+        "cowchat.session.v1:{}",
+        serde_json::json!({"harness":record.harness,"folder":record.folder,"branch":record.branch})
+    )];
+    let client = cowchat_client::CowchatClient::connect_ws(
+        &record.url,
+        &record.session_token,
+        &record.name,
+        Some(&record.id),
+        capabilities,
+    )
+    .await?;
+    let room_id = super::resolve_room_id(&client, room).await?;
+    let messages = client
+        .get_history_filtered(&room_id, limit, None, None, since_seq)
+        .await?;
+    for message in &messages {
+        println!("{}", super::format_message(message));
     }
     Ok(())
 }
@@ -587,6 +718,19 @@ pub(crate) async fn send(
     if cli.name != "cli" && cli.name != record.name {
         return Err("--name does not match the saved session".into());
     }
+    post(&record, room, content, reply_to, mentions, metadata).await
+}
+
+/// Posts a message as `record`'s session in one of its approved rooms.
+async fn post(
+    record: &SessionRecord,
+    room: &str,
+    content: &str,
+    reply_to: Option<&str>,
+    mentions: &[String],
+    metadata: serde_json::Value,
+) -> Result<cowchat_core::ChatMessage, Box<dyn std::error::Error>> {
+    let (id, url) = (&record.id, &record.url);
     let room_id = room_id(id, url, &record.session_token, room).await?;
     let route = format!("/social/v1/sessions/{id}/messages");
     let response = crate::http::client(crate::http::FILES)?
