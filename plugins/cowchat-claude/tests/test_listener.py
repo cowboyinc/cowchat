@@ -1,13 +1,17 @@
 import fcntl
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from unittest.mock import patch
 import uuid
 
@@ -26,15 +30,17 @@ session = listener.session
 
 # A stand-in for the cowchat CLI. Each `wait` call plays the next step from
 # $WAITS: sleep, print, exit. `session heartbeat` fails with $HEARTBEAT_ERROR
-# when it is set.
+# and exit code $HEARTBEAT_CODE when it is set. `--help` exits $HELP_CODE, so
+# 2 stands for a 0.9.16 CLI without `session read`.
 FAKE_CLI = (
     "#!/usr/bin/env python3\n"
     "import json,os,sys,time\n"
+    "if '--help' in sys.argv: sys.exit(int(os.getenv('HELP_CODE','0')))\n"
     "calls=os.environ['CALLS']\n"
-    "with open(calls,'a') as out: out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE')})+'\\n')\n"
+    "with open(calls,'a') as out: out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'pid':os.getpid(),'listener':os.getppid(),'at':time.time()})+'\\n')\n"
     "if 'heartbeat' in sys.argv:\n"
     "  error=os.getenv('HEARTBEAT_ERROR')\n"
-    "  if error: print(error,file=sys.stderr); sys.exit(1)\n"
+    "  if error: print(error,file=sys.stderr); sys.exit(int(os.getenv('HEARTBEAT_CODE','1')))\n"
     "  sys.exit(0)\n"
     "steps=json.load(open(os.environ['WAITS']))\n"
     "n=sum(1 for line in open(calls) if '\"wait\"' in line)-1\n"
@@ -102,6 +108,37 @@ class Fixture:
         return [json.loads(line) for line in self.calls.read_text().splitlines()
                 if '"wait"' in line]
 
+    def await_waits(self, count):
+        deadline = time.time() + 10
+        while len(self.waits_run()) < count and time.time() < deadline:
+            time.sleep(0.05)
+        return self.waits_run()
+
+    def main(self, event="Stop", **constants):
+        """Run the listener in this process, with its constants overridden.
+        Returns its exit code and what it wrote to stderr."""
+        with patch.object(session.Path, "home", return_value=self.home), \
+                patch.dict(os.environ, self.env), patch.object(listener.signal, "signal"), \
+                patch.multiple(listener, POLL=listener.POLL, **constants), \
+                patch("sys.stderr", new_callable=io.StringIO) as err:
+            code = listener.main({"session_id": self.identifier, "hook_event_name": event})
+            return code, err.getvalue()
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def until_gone(pid, seconds=15):
+    deadline = time.time() + seconds
+    while running(pid) and time.time() < deadline:
+        time.sleep(0.1)
+    return not running(pid)
+
 
 def message(**fields):
     body = {"message_id": "m", "room_id": ROOM, "agent_id": "peer", "agent_name": "peer",
@@ -122,8 +159,8 @@ class ListenerTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(out, "")
             self.assertEqual(err, listener.wake_line(ROOM, 42))
+            self.assertIn(f"`cowchat session read {ROOM} --since-seq 41`", err)
             self.assertNotIn(HOSTILE, err)
-            self.assertIn(f"--since-seq 41", err)
             (wait,) = fixture.waits_run()
             args = wait["args"]
             self.assertEqual(args[args.index("wait") + 1], ROOM)
@@ -135,20 +172,65 @@ class ListenerTest(unittest.TestCase):
             self.assertEqual(args[args.index("--since-seq") + 1], "tip")
             self.assertEqual(wait["file"], str(fixture.session_file))
 
-    def test_an_idle_timeout_loops_and_an_ended_session_exits_quietly(self):
+    def test_an_older_cli_is_told_to_read_with_history(self):
         with tempfile.TemporaryDirectory() as root:
-            fixture = Fixture(root, [
-                {"code": 2, "stderr": "No message for 3600s\n"},
-                {"code": 1, "stderr": "wait --loop: transient\n"},
-                {"code": 1, "stderr": "Error: session ended or revoked: session heartbeat failed: 401 Unauthorized\n"},
-            ])
+            fixture = Fixture(root, [{"stdout": message()}])
+            fixture.env["HELP_CODE"] = "2"
+            fixture.write_mapping()
+            code, _, err = fixture.run()
+            self.assertEqual(code, 2)
+            self.assertEqual(err, listener.wake_line(ROOM, 42, "history"))
+            self.assertIn(f"`cowchat history {ROOM} --since-seq 41`", err)
+
+    def test_an_idle_timeout_loops_at_once_and_a_fast_exit_2_backs_off(self):
+        with tempfile.TemporaryDirectory() as root:
+            # `wait` ran for its whole idle timeout, so the next one starts at once.
+            fixture = Fixture(root, [{"code": 2, "sleep": 1.2}, {"stdout": message()}])
             fixture.write_mapping()
             started = time.time()
-            code, out, err = fixture.run(timeout=30)
-            self.assertEqual((code, out, err), (0, "", ""))
-            self.assertEqual(len(fixture.waits_run()), 3)
-            # The transient failure backed off before the third wait.
-            self.assertGreaterEqual(time.time() - started, 5)
+            self.assertEqual(fixture.main(WAIT_IDLE=1), (2, listener.wake_line(ROOM, 42)))
+            self.assertLess(time.time() - started, 5)
+            self.assertEqual(len(fixture.waits_run()), 2)
+        with tempfile.TemporaryDirectory() as root:
+            # A usage error also exits 2, at once; it must not spin.
+            fixture = Fixture(root, [{"code": 2, "stderr": "error: unexpected argument\n"},
+                                     {"stdout": message()}])
+            fixture.write_mapping()
+            code, _, err = fixture.run()
+            self.assertEqual(code, 2)
+            self.assertEqual(err, listener.wake_line(ROOM, 42))
+            first, second = fixture.waits_run()
+            self.assertGreaterEqual(second["at"] - first["at"], 5)
+
+    def test_only_exit_4_or_an_exact_older_message_means_the_session_is_over(self):
+        # A transient failure whose URL holds 401 or 404 in its port or
+        # session ID is retried.
+        transient = ("Error: error sending request for url (http://127.0.0.1:40404/social/v1/"
+                     "sessions/session:401a2b3c-0000-4000-8000-000000000404/rooms)\n")
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"code": 1, "stderr": transient}, {"stdout": message()}])
+            fixture.write_mapping()
+            code, _, _ = fixture.run()
+            self.assertEqual(code, 2)
+            self.assertEqual(len(fixture.waits_run()), 2)
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"code": 4, "stderr": "Error: session ended or revoked\n"},
+                                     {"stdout": message()}])
+            fixture.write_mapping()
+            self.assertEqual(fixture.run(), (0, "", ""))
+            self.assertEqual(len(fixture.waits_run()), 1)
+        # The heartbeat: exit 4, or the 0.9.16 CLI's own refusal, stops the
+        # listener before it waits; a transient failure doesn't.
+        for error, code, over in (("Error: session ended or revoked", "4", True),
+                                  ("Error: session heartbeat failed: 401 Unauthorized", "1", True),
+                                  ("Error: session heartbeat failed: 404 Not Found", "1", True),
+                                  (transient, "1", False)):
+            with tempfile.TemporaryDirectory() as root:
+                fixture = Fixture(root, [{"stdout": message()}])
+                fixture.env.update(HEARTBEAT_ERROR=error, HEARTBEAT_CODE=code)
+                fixture.write_mapping()
+                self.assertEqual(fixture.main(HEARTBEAT=0)[0], 0 if over else 2, error)
+                self.assertEqual(len(fixture.waits_run()), 0 if over else 1, error)
 
     def test_the_listener_stops_when_the_session_ends_while_it_waits(self):
         with tempfile.TemporaryDirectory() as root:
@@ -195,19 +277,80 @@ class ListenerTest(unittest.TestCase):
                 time.sleep(0.1)
             self.assertFalse(running())
 
-    def test_one_listener_per_session(self):
+    def test_the_listener_watches_claude_code_through_a_forking_shell(self):
         with tempfile.TemporaryDirectory() as root:
             fixture = Fixture(root, [{"sleep": 60}])
             fixture.write_mapping()
+            payload = fixture.home / "Stop.json"
+            payload.write_text(json.dumps({"session_id": fixture.identifier, "hook_event_name": "Stop"}))
+            # A stand-in for Claude Code runs the hook through `sh -c`; `; true`
+            # keeps the shell from replacing itself with python. The shell
+            # outlives Claude Code, so only the walk past it notices the exit.
+            command = f"{shlex.quote(sys.executable)} {shlex.quote(str(LISTENER))} < {shlex.quote(str(payload))}; true"
+            subprocess.run([sys.executable, "-c", (
+                "import os,subprocess,sys,time\n"
+                "subprocess.Popen(['sh','-c',sys.argv[1]],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                "end=time.time()+10\n"
+                "while time.time()<end and not (os.path.exists(os.environ['CALLS']) and "
+                "'\"wait\"' in open(os.environ['CALLS']).read()): time.sleep(0.05)\n"), command],
+                env=fixture.env, capture_output=True, text=True, timeout=20)
+            (wait,) = fixture.waits_run()
+            try:
+                self.assertTrue(until_gone(wait["listener"]))
+            finally:
+                if running(wait["listener"]):
+                    os.kill(wait["listener"], signal.SIGKILL)
+
+    def test_a_listener_whose_claude_code_already_exited_does_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            fixture.write_mapping()
+            with patch("os.getppid", return_value=1):
+                self.assertEqual(fixture.main(), (0, ""))
+            self.assertEqual(fixture.waits_run(), [])
+
+    def test_the_newest_listener_takes_over(self):
+        with tempfile.TemporaryDirectory() as root:
+            # The first listener's wait would run for a minute; the second's
+            # gets a message.
+            fixture = Fixture(root, [{"sleep": 60}, {"stdout": message()}])
+            fixture.write_mapping()
             first = fixture.spawn()
-            deadline = time.time() + 10
-            while not fixture.waits_run() and time.time() < deadline:
-                time.sleep(0.05)
-            code, out, err = fixture.run(timeout=10)
-            self.assertEqual((code, out, err), (0, "", ""))
-            self.assertEqual(len(fixture.waits_run()), 1)
-            first.kill()
-            first.communicate()
+            (old_wait,) = fixture.await_waits(1)
+            started = time.time()
+            code, out, err = fixture.run(timeout=40)
+            self.assertEqual((code, out), (2, ""))
+            self.assertEqual(err, listener.wake_line(ROOM, 42))
+            first_out, first_err = first.communicate(timeout=10)
+            self.assertEqual((first.returncode, first_out, first_err), (0, "", ""))
+            self.assertLess(time.time() - started, 20)
+            self.assertEqual(len(fixture.waits_run()), 2)
+            self.assertFalse(running(old_wait["pid"]))
+            self.assertFalse(session.takeover_request(fixture.mapping).exists())
+
+    def test_stop_never_reads_the_waits_pipes(self):
+        # SIGTERM can arrive while the listener is inside communicate(); the
+        # handler's stop() must not enter it again.
+        child = unittest.mock.Mock()
+        child.poll.return_value = None
+        child.communicate.side_effect = AssertionError("communicate() from stop()")
+        waiter = listener.Listener.__new__(listener.Listener)
+        waiter.child = child
+        waiter.stop()
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once_with(timeout=5)
+
+    def test_sigterm_stops_the_listener_and_its_wait(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"sleep": 60}])
+            fixture.write_mapping()
+            process = fixture.spawn()
+            (wait,) = fixture.await_waits(1)
+            time.sleep(0.5)
+            process.send_signal(signal.SIGTERM)
+            out, err = process.communicate(timeout=10)
+            self.assertEqual((process.returncode, out, err), (0, "", ""))
+            self.assertTrue(until_gone(wait["pid"], 1))
 
     def test_session_start_waits_for_this_starts_mapping(self):
         with tempfile.TemporaryDirectory() as root:

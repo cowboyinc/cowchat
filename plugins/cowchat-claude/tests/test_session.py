@@ -22,10 +22,12 @@ hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
 
 # A stand-in for the cowchat CLI that records each call, with the session file
-# it was given, and answers `session start` with a room.
+# it was given, and answers `session start` with a room. `--help` succeeds
+# unrecorded, as the CLI with `session read` does.
 FAKE_CLI = (
     "#!/usr/bin/env python3\n"
     "import json,os,sys\n"
+    "if '--help' in sys.argv: sys.exit(0)\n"
     "with open(os.environ['CALLS'], 'a') as out:\n"
     "  out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE')})+'\\n')\n"
     "error = os.getenv('START_ERROR')\n"
@@ -216,6 +218,7 @@ class SessionHookTest(unittest.TestCase):
             binary.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json,os,sys\n"
+                "if '--help' in sys.argv: sys.exit(0)\n"
                 "with open(os.environ['CALLS'],'a') as out: out.write(json.dumps(sys.argv[1:])+'\\n')\n"
                 "if os.getenv('RESTART_ERROR') and not os.getenv('COWCHAT_SESSION_FILE') and sys.argv[sys.argv.index('--id')+1] in open(os.environ['CALLS']).read().rsplit('\\n',2)[0]: print(os.environ['RESTART_ERROR'],file=sys.stderr); sys.exit(1)\n"
                 "if os.getenv('COWCHAT_SESSION_FILE'): print('session heartbeat failed: 401 Unauthorized',file=sys.stderr); sys.exit(1)\n"
