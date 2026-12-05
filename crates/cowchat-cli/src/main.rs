@@ -2736,8 +2736,11 @@ async fn run_wait_multiple(
                 }
                 Err(error) => return Err(error.into()),
             };
-            let old_cursors = cursors.clone();
-            cursors.insert(room_id, message.seq);
+            // Advances are staged and replace `cursors` only once the batch
+            // is printed. A failure mid-drain reconnects from the old cursors,
+            // so nothing it read but didn't print is skipped.
+            let mut next_cursors = cursors.clone();
+            next_cursors.insert(room_id, message.seq);
             let matches = |msg: &ChatMessage| {
                 !client.is_self_message(msg)
                     && only_from.is_none_or(|want| msg.agent_name == want || msg.agent_id == want)
@@ -2754,7 +2757,7 @@ async fn run_wait_multiple(
             let mut batch = Vec::new();
             if drain {
                 for id in &wait.room_ids {
-                    let mut after = old_cursors.get(id).copied().unwrap_or(0);
+                    let mut after = cursors.get(id).copied().unwrap_or(0);
                     let tip = match client.room_tip(id).await {
                         Ok(tip) => tip,
                         Err(error) => {
@@ -2780,12 +2783,13 @@ async fn run_wait_multiple(
                             break;
                         }
                     }
-                    cursors.insert(id.clone(), after.max(*cursors.get(id).unwrap_or(&0)));
+                    next_cursors.insert(id.clone(), after.max(*next_cursors.get(id).unwrap_or(&0)));
                 }
             } else if matches(&message) {
                 batch.push(message);
             }
             if batch.is_empty() {
+                cursors = next_cursors;
                 write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
                 continue;
             }
@@ -2815,6 +2819,7 @@ async fn run_wait_multiple(
                 writeln!(stdout, "{rendered}")?;
                 stdout.flush()?;
             }
+            cursors = next_cursors;
             write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
             if batch.iter().any(|m| {
                 m.metadata.get("kind").and_then(|v| v.as_str()) == Some(KIND_CONVERSATION_END)
