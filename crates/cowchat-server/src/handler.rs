@@ -283,6 +283,14 @@ pub async fn handle_frame(
             .as_deref()
             .is_some_and(|id| store.social_room_access(id, agent_api_key) != Some(true))
         {
+            // As `authorize_room` answers an unknown room. The CLI then looks the
+            // name up in `list_rooms`.
+            if frame.frame_type == FrameType::RoomInfo {
+                return Frame::error(
+                    req_id,
+                    ErrorPayload::new(ErrorCode::RoomNotFound, "Room not found"),
+                );
+            }
             return Frame::error(
                 req_id,
                 ErrorPayload::new(ErrorCode::Unauthorized, "Room approval required"),
@@ -1283,7 +1291,8 @@ pub(crate) async fn handle_send_message(
         }
         metadata["mentions"] = serde_json::json!(p.mentions);
     }
-    if let Some(principal) = store.social_principal(agent_api_key) {
+    let social_principal = store.social_principal(agent_api_key);
+    if let Some(principal) = &social_principal {
         if principal.session_id.is_some() && metadata.get("display_external").is_none() {
             if !metadata.is_object() {
                 metadata = serde_json::json!({});
@@ -1316,6 +1325,9 @@ pub(crate) async fn handle_send_message(
         reply_to: p.reply_to.as_deref(),
         metadata: &metadata,
         mentions: &p.mentions,
+        sender_account_id: social_principal
+            .as_ref()
+            .map(|principal| principal.account_id.as_str()),
     };
     // Authorization above is required even for retries. Read-only preflight lets
     // a previously accepted retry succeed after the message quota is exhausted.

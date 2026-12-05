@@ -242,6 +242,9 @@ async fn action(
         Vec::new()
     };
     let result = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["inbox"]) => state
+            .store
+            .social_inbox(&key, query.get("cursor").map(String::as_str)),
         ("GET", ["team"]) => state
             .store
             .social_team(&key, query.get("team_id").map(String::as_str)),
@@ -370,19 +373,30 @@ async fn action(
                     value["url"] = json!(format!("{}/friends/{}", config.origin, slug));
                 }
             }
+            // Each session the request admitted hears of its new room, with the
+            // room's tip at admission so its listener starts there.
             let approved_room = match (method.as_str(), parts.as_slice()) {
                 ("POST", ["rooms", room, "agents"]) => Some(*room),
-                ("POST", ["room-invitations", _, "accept"]) => value["room_id"].as_str(),
+                ("POST", ["room-invitations", _, "accept"]) | ("POST", ["rooms"]) => {
+                    value["room_id"].as_str()
+                }
                 _ => None,
             };
             if let Some(room) = approved_room {
+                let admitted: Vec<&str> = data["agent_ids"]
+                    .as_array()
+                    .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
                 if let Ok(sessions) = state.store.social_live_sessions_in_room(room) {
-                    for session in sessions {
+                    for (session, admitted_seq) in sessions {
+                        if !admitted.contains(&session.as_str()) {
+                            continue;
+                        }
                         state.broker.send_to_agent(
                             &session,
                             Frame::event(
                                 FrameType::RoomApproved,
-                                json!({"room_id":room,"agent_id":session}),
+                                json!({"room_id":room,"agent_id":session,"admitted_seq":admitted_seq}),
                             ),
                         );
                     }
@@ -626,6 +640,8 @@ async fn complete(
 }
 
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -639,7 +655,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{collections::HashMap, sync::Arc};
 
-    async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    pub(super) async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -675,7 +691,7 @@ mod tests {
             session_auth: None,
         }
     }
-    async fn fixture() -> (AppState, String, Vec<tokio::task::JoinHandle<()>>) {
+    pub(super) async fn fixture() -> (AppState, String, Vec<tokio::task::JoinHandle<()>>) {
         let mock=Router::new().route("/token",post(|axum::extract::Form(form):axum::extract::Form<HashMap<String,String>>|async move {Json(json!({"access_token":form["code"]}))})).route("/user",get(|headers:HeaderMap|async move {
             let token=headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
             Json(json!({"id":token.parse::<u64>().unwrap(),"login":format!("user-{token}"),"sub":token}))
@@ -793,7 +809,13 @@ mod tests {
             task.abort();
         }
     }
-    async fn call(base: &str, key: &str, method: &str, path: &str, body: Value) -> Value {
+    pub(super) async fn call(
+        base: &str,
+        key: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Value {
         let response = reqwest::Client::new()
             .request(method.parse().unwrap(), format!("{base}/social/v1/{path}"))
             .header("x-cowchat-key", key)
@@ -1162,7 +1184,7 @@ mod tests {
             task.abort();
         }
     }
-    async fn login(base: &str, provider: &str, code: &str, link: Option<&str>) -> Value {
+    pub(super) async fn login(base: &str, provider: &str, code: &str, link: Option<&str>) -> Value {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
@@ -1236,10 +1258,10 @@ mod tests {
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
         result
     }
-    type Socket = tokio_tungstenite::WebSocketStream<
+    pub(super) type Socket = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
-    async fn frame(socket: &mut Socket, kind: FrameType, payload: Value) -> Frame {
+    pub(super) async fn frame(socket: &mut Socket, kind: FrameType, payload: Value) -> Frame {
         let id = uuid::Uuid::new_v4().to_string();
         let request = Frame {
             id: Some(id.clone()),
@@ -1267,7 +1289,7 @@ mod tests {
             }
         }
     }
-    async fn assert_no_marker(socket: &mut Socket, marker: &str) {
+    pub(super) async fn assert_no_marker(socket: &mut Socket, marker: &str) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
         loop {
             match tokio::time::timeout_at(deadline, socket.next()).await {
@@ -1282,7 +1304,7 @@ mod tests {
             }
         }
     }
-    async fn connect(base: &str, key: &str, id: &str) -> (Socket, Frame) {
+    pub(super) async fn connect(base: &str, key: &str, id: &str) -> (Socket, Frame) {
         let (mut socket, _) =
             tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
                 .await
@@ -2488,7 +2510,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|room| room["room_id"] == first_room && room["session"]["ended_at"].is_number()));
+            .any(|room| room["room_id"] == first_room
+                && room["session"]["ended_at"]
+                    .as_str()
+                    .is_some_and(|ended| chrono::DateTime::parse_from_rfc3339(ended).is_ok())));
 
         for task in tasks {
             task.abort();

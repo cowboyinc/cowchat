@@ -1,0 +1,963 @@
+//! The wire contract the apps and hooks build against
+//! (`docs/plans/cowchat-wire-contract.md`), checked over HTTP and WebSocket.
+use super::tests::{call, connect, fixture, frame, login, Socket};
+use super::*;
+use futures::SinkExt;
+
+fn key(login: &Value) -> &str {
+    login["device_key"].as_str().unwrap()
+}
+
+fn id(login: &Value) -> &str {
+    login["account"]["id"].as_str().unwrap()
+}
+
+async fn status(base: &str, key: &str, method: &str, path: &str, body: Value) -> StatusCode {
+    reqwest::Client::new()
+        .request(method.parse().unwrap(), format!("{base}/social/v1/{path}"))
+        .header("x-cowchat-key", key)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn befriend(base: &str, a: &Value, b: &Value) {
+    let request = call(
+        base,
+        key(a),
+        "POST",
+        "friend-requests",
+        json!({"handle":b["account"]["handle"]}),
+    )
+    .await;
+    call(
+        base,
+        key(b),
+        "POST",
+        &format!(
+            "friend-requests/{}/accept",
+            request["request"]["id"].as_str().unwrap()
+        ),
+        json!({}),
+    )
+    .await;
+}
+
+/// A bot with a mint-only key, as the Mac sets one up for the hooks.
+async fn mint_bot(base: &str, owner_key: &str, name: &str) -> (String, String) {
+    let bot = call(
+        base,
+        owner_key,
+        "POST",
+        "agents",
+        json!({"name":name,"mint_only":true}),
+    )
+    .await;
+    (
+        bot["agent"]["id"].as_str().unwrap().to_owned(),
+        bot["api_key"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn start(base: &str, mint_key: &str, branch: &str) -> (String, Value) {
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let session = call(
+        base,
+        mint_key,
+        "POST",
+        "sessions",
+        json!({"id":id,"name":"worker","harness":"claude","folder":"repo","branch":branch}),
+    )
+    .await;
+    (id, session)
+}
+
+fn token(session: &Value) -> &str {
+    session["session_token"].as_str().unwrap()
+}
+
+fn room(session: &Value) -> &str {
+    session["room_id"].as_str().unwrap()
+}
+
+/// Registers a session over WebSocket with its token, as `cowchat wait` does.
+async fn session_socket(base: &str, token: &str, id: &str) -> (Socket, Frame) {
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
+            .await
+            .unwrap();
+    let reply = frame(
+        &mut socket,
+        FrameType::Register,
+        json!({
+            "name":"worker","agent_id":id,"key":token,"reconnect":true,
+            "protocol_version":cowchat_core::PROTOCOL_VERSION,
+            "capabilities":[format!("cowchat.session.v1:{}", json!({"harness":"claude","folder":"repo","branch":"main"}))],
+        }),
+    )
+    .await;
+    (socket, reply)
+}
+
+async fn say(base: &str, session_token: &str, id: &str, body: Value) -> Value {
+    call(
+        base,
+        session_token,
+        "POST",
+        &format!("sessions/{id}/messages"),
+        body,
+    )
+    .await
+}
+
+async fn inbox(base: &str, key: &str, cursor: &str) -> Value {
+    call(
+        base,
+        key,
+        "GET",
+        &format!("inbox?cursor={cursor}"),
+        json!({}),
+    )
+    .await
+}
+
+fn messages(page: &Value) -> Vec<&Value> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] != "invitation")
+        .collect()
+}
+
+fn names(listed: &Value) -> Vec<(String, String)> {
+    listed["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|room| {
+            (
+                room["room_id"].as_str().unwrap().to_owned(),
+                room["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn is_rfc3339(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| chrono::DateTime::parse_from_rfc3339(text).is_ok())
+}
+
+/// Invites `friend` into `room` and accepts with `agent_ids`.
+async fn add_person(base: &str, owner: &Value, room: &str, friend: &Value, agent_ids: Value) {
+    let invitation = call(
+        base,
+        key(owner),
+        "POST",
+        &format!("rooms/{room}/invitations"),
+        json!({"friend_id":id(friend)}),
+    )
+    .await;
+    call(
+        base,
+        key(friend),
+        "POST",
+        &format!(
+            "room-invitations/{}/accept",
+            invitation["id"].as_str().unwrap()
+        ),
+        json!({"agent_ids":agent_ids}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_rooms_use_their_display_name_in_every_reply() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7101", None).await;
+    let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "pmandia/fix-auth").await;
+    assert_eq!(session["room_name"], "fix-auth");
+    let room_id = room(&session).to_owned();
+    let expected = (room_id.clone(), "fix-auth".to_owned());
+
+    let (mut human, ok) = connect(&base, key(&owner), "owner-device").await;
+    assert_eq!(ok.frame_type, FrameType::Ok);
+    let listed = frame(&mut human, FrameType::ListRooms, json!({})).await;
+    assert!(names(&listed.payload).contains(&expected), "{listed:?}");
+    assert!(!listed.payload.to_string().contains("session-"));
+    let info = frame(&mut human, FrameType::RoomInfo, json!({"room_id":room_id})).await;
+    assert_eq!(info.payload["room"]["name"], "fix-auth");
+
+    // A room name is not an ID. The CLI looks a name up in `list_rooms` when
+    // `room_info` answers RoomNotFound, for people, sessions and guests alike.
+    let by_name = frame(
+        &mut human,
+        FrameType::RoomInfo,
+        json!({"room_id":"fix-auth"}),
+    )
+    .await;
+    assert_eq!(by_name.payload["code"], "room_not_found", "{by_name:?}");
+    let (mut agent, ok) = session_socket(&base, token(&session), &session_id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    assert_eq!(ok.payload["session_room"]["name"], "fix-auth");
+    let listed = frame(&mut agent, FrameType::ListRooms, json!({})).await;
+    assert!(names(&listed.payload).contains(&expected));
+    let by_name = frame(
+        &mut agent,
+        FrameType::RoomInfo,
+        json!({"room_id":"fix-auth"}),
+    )
+    .await;
+    assert_eq!(by_name.payload["code"], "room_not_found");
+
+    let api: Value = reqwest::Client::new()
+        .get(format!("{base}/api/rooms"))
+        .header("x-cowchat-key", key(&owner))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(names(&api).contains(&expected), "{api}");
+    let participants = call(
+        &base,
+        key(&owner),
+        "GET",
+        &format!("rooms/{room_id}/participants"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(participants["name"], "fix-auth");
+
+    // Renaming the room renames it for the session too.
+    let renamed = frame(
+        &mut human,
+        FrameType::RenameRoom,
+        json!({"room_id":room_id,"name":"auth-review"}),
+    )
+    .await;
+    assert_eq!(renamed.frame_type, FrameType::Ok, "{renamed:?}");
+    assert_eq!(renamed.payload["name"], "auth-review");
+    let rooms = call(&base, key(&owner), "GET", "rooms", json!({})).await;
+    assert!(names(&rooms).contains(&(room_id.clone(), "auth-review".to_owned())));
+    let listed = frame(&mut agent, FrameType::ListRooms, json!({})).await;
+    assert!(names(&listed.payload).contains(&(room_id.clone(), "auth-review".to_owned())));
+    assert_eq!(
+        state.store.get_room(&room_id).unwrap().unwrap().name,
+        "auth-review"
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7201", None).await;
+    let bob = login(&base, "github", "7202", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (alice_bot, alice_mint) = mint_bot(&base, key(&alice), "Alice bot").await;
+    let (_, bob_mint) = mint_bot(&base, key(&bob), "Bob bot").await;
+    let (alice_session, alice_room) = start(&base, &alice_mint, "feature/alpha").await;
+    let (bob_session, bob_room) = start(&base, &bob_mint, "beta").await;
+    let room_id = room(&alice_room);
+
+    let invitation = call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{room_id}/invitations"),
+        json!({"friend_id":id(&bob)}),
+    )
+    .await;
+    assert_eq!(invitation["ok"], true);
+    assert_eq!(invitation["room_name"], "alpha");
+    assert!(invitation["agents"].as_array().unwrap().contains(
+        &json!({"id":alice_session,"owner_id":id(&alice),"name":"alpha","discoverable":false})
+    ));
+    call(
+        &base,
+        key(&bob),
+        "POST",
+        &format!(
+            "room-invitations/{}/accept",
+            invitation["id"].as_str().unwrap()
+        ),
+        json!({"agent_ids":[bob_session]}),
+    )
+    .await;
+
+    for viewer in [&alice, &bob] {
+        let participants = call(
+            &base,
+            key(viewer),
+            "GET",
+            &format!("rooms/{room_id}/participants"),
+            json!({}),
+        )
+        .await;
+        let agents = participants["agents"].as_array().unwrap();
+        assert!(agents.contains(&json!({"id":alice_session,"owner_id":id(&alice),"name":"alpha","discoverable":false})), "{participants}");
+        assert!(
+            agents.contains(
+                &json!({"id":bob_session,"owner_id":id(&bob),"name":"beta","discoverable":false})
+            ),
+            "{participants}"
+        );
+    }
+    // The bot lists stay bot-only.
+    let agents = call(&base, key(&alice), "GET", "agents", json!({})).await;
+    assert_eq!(agents["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(agents["agents"][0]["id"], alice_bot);
+    let friends = call(&base, key(&bob), "GET", "friends", json!({})).await;
+    assert!(!friends.to_string().contains("session:"), "{friends}");
+
+    // An ended session leaves the list.
+    call(
+        &base,
+        token(&bob_room),
+        "POST",
+        &format!("sessions/{bob_session}/end"),
+        json!({}),
+    )
+    .await;
+    let participants = call(
+        &base,
+        key(&alice),
+        "GET",
+        &format!("rooms/{room_id}/participants"),
+        json!({}),
+    )
+    .await;
+    assert!(!participants.to_string().contains(&bob_session));
+    assert!(participants.to_string().contains(&alice_session));
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn rooms_send_rfc3339_session_times_and_state_only_to_the_owner() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7301", None).await;
+    let bob = login(&base, "github", "7302", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    let room_id = room(&session);
+    call(
+        &base,
+        token(&session),
+        "POST",
+        &format!("sessions/{session_id}/presence"),
+        json!({"status":"working","status_detail":"building"}),
+    )
+    .await;
+    add_person(&base, &alice, room_id, &bob, json!([])).await;
+
+    let find = |rooms: &Value| {
+        rooms["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|room| room["room_id"] == room_id)
+            .unwrap()["session"]
+            .clone()
+    };
+    let own = find(&call(&base, key(&alice), "GET", "rooms", json!({})).await);
+    assert!(is_rfc3339(&own["started_at"]), "{own}");
+    assert!(is_rfc3339(&own["last_seen"]), "{own}");
+    assert!(own["ended_at"].is_null());
+    assert_eq!(own["harness"], "claude-code");
+    assert_eq!(own["state"], "working");
+    let theirs = find(&call(&base, key(&bob), "GET", "rooms", json!({})).await);
+    assert_eq!(theirs["harness"], "claude-code");
+    assert!(theirs.get("state").is_none(), "{theirs}");
+
+    call(
+        &base,
+        token(&session),
+        "POST",
+        &format!("sessions/{session_id}/end"),
+        json!({}),
+    )
+    .await;
+    let ended = find(&call(&base, key(&alice), "GET", "rooms", json!({})).await);
+    assert!(is_rfc3339(&ended["ended_at"]), "{ended}");
+    assert_eq!(ended["state"], "ended");
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_mint_key_moves_its_sessions_without_ending_them() {
+    let (state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7401", None).await;
+    let (bot, first_key) = mint_bot(&base, key(&alice), "Worker").await;
+    let (live_id, live) = start(&base, &first_key, "live").await;
+    let (ended_id, ended) = start(&base, &first_key, "ended").await;
+    call(
+        &base,
+        token(&ended),
+        "POST",
+        &format!("sessions/{ended_id}/end"),
+        json!({}),
+    )
+    .await;
+    let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
+    let client = cowchat_client::CowchatClient::connect_ws(
+        &ws_url,
+        token(&live),
+        "worker",
+        Some(&live_id),
+        vec![format!(
+            "cowchat.session.v1:{}",
+            json!({"harness":"claude","folder":"repo","branch":"live"})
+        )],
+    )
+    .await
+    .unwrap();
+
+    let endpoint = format!("agents/{bot}/credentials");
+    let replaced = call(
+        &base,
+        key(&alice),
+        "POST",
+        &endpoint,
+        json!({"mint_only":true,"replaces":first_key}),
+    )
+    .await;
+    assert!(is_rfc3339(&replaced["expires_at"]), "{replaced}");
+    let expires =
+        chrono::DateTime::parse_from_rfc3339(replaced["expires_at"].as_str().unwrap()).unwrap();
+    assert!(expires > chrono::Utc::now() + chrono::Duration::days(29));
+    let second_key = replaced["api_key"].as_str().unwrap().to_owned();
+
+    // The live session keeps running on its own token.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(state.broker.agents.contains_key(&live_id));
+    client
+        .send_message(room(&live), "still here", None, vec![])
+        .await
+        .unwrap();
+    call(
+        &base,
+        token(&live),
+        "POST",
+        &format!("sessions/{live_id}/heartbeat"),
+        json!({}),
+    )
+    .await;
+    // The ended session restarts into its room with the new key, not the old.
+    let body =
+        json!({"id":ended_id,"name":"worker","harness":"claude","folder":"repo","branch":"ended"});
+    assert_ne!(
+        status(&base, &first_key, "POST", "sessions", body.clone()).await,
+        StatusCode::OK
+    );
+    let restarted = call(&base, &second_key, "POST", "sessions", body).await;
+    assert_eq!(restarted["room_id"], room(&ended));
+
+    // Only an unrevoked mint-only key of this bot can be replaced, and the new
+    // key must be mint-only.
+    assert_eq!(
+        status(
+            &base,
+            key(&alice),
+            "POST",
+            &endpoint,
+            json!({"mint_only":true,"replaces":first_key})
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(
+            &base,
+            key(&alice),
+            "POST",
+            &endpoint,
+            json!({"replaces":second_key})
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // An expired key can be replaced, and the key it replaces is not counted
+    // against the 20-key limit.
+    state.store.social_expire_credential_for_test(&second_key);
+    let third = call(
+        &base,
+        key(&alice),
+        "POST",
+        &endpoint,
+        json!({"mint_only":true,"replaces":second_key}),
+    )
+    .await;
+    let third_key = third["api_key"].as_str().unwrap().to_owned();
+    for _ in 0..19 {
+        call(
+            &base,
+            key(&alice),
+            "POST",
+            &endpoint,
+            json!({"mint_only":true}),
+        )
+        .await;
+    }
+    assert_eq!(
+        status(
+            &base,
+            key(&alice),
+            "POST",
+            &endpoint,
+            json!({"mint_only":true})
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    let fourth = call(
+        &base,
+        key(&alice),
+        "POST",
+        &endpoint,
+        json!({"mint_only":true,"replaces":third_key}),
+    )
+    .await;
+    // Both sessions now belong to the newest key.
+    call(
+        &base,
+        token(&live),
+        "POST",
+        &format!("sessions/{live_id}/end"),
+        json!({}),
+    )
+    .await;
+    let again = call(
+        &base,
+        fourth["api_key"].as_str().unwrap(),
+        "POST",
+        "sessions",
+        json!({"id":live_id,"name":"worker","harness":"claude","folder":"repo","branch":"live"}),
+    )
+    .await;
+    assert_eq!(again["room_id"], room(&live));
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn approvals_record_the_room_tip_and_room_approved_carries_it() {
+    let (state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7501", None).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
+    let client = cowchat_client::CowchatClient::connect_ws(
+        &ws_url,
+        token(&session),
+        "worker",
+        Some(&session_id),
+        vec![format!(
+            "cowchat.session.v1:{}",
+            json!({"harness":"claude","folder":"repo","branch":"main"})
+        )],
+    )
+    .await
+    .unwrap();
+    let mut events = client.subscribe();
+    async fn approved(
+        events: &mut tokio::sync::broadcast::Receiver<cowchat_client::Event>,
+    ) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let frame = events.recv().await.unwrap().frame;
+                if frame.frame_type == FrameType::RoomApproved {
+                    break frame.payload;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap();
+    for index in 0..3 {
+        state
+            .store
+            .insert_message(
+                &uuid::Uuid::new_v4().to_string(),
+                shared_id,
+                "alice-device",
+                "Alice",
+                &format!("before {index}"),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+    }
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/agents"),
+        json!({"agent_ids":[session_id]}),
+    )
+    .await;
+    let event = approved(&mut events).await;
+    assert_eq!(
+        event,
+        json!({"room_id":shared_id,"agent_id":session_id,"admitted_seq":3})
+    );
+    let rooms = call(
+        &base,
+        token(&session),
+        "GET",
+        &format!("sessions/{session_id}/rooms"),
+        json!({}),
+    )
+    .await;
+    let seq = |rooms: &Value, room_id: &str| {
+        rooms["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|room| room["room_id"] == room_id)
+            .unwrap()["admitted_seq"]
+            .clone()
+    };
+    assert_eq!(seq(&rooms, shared_id), 3);
+    assert_eq!(seq(&rooms, room(&session)), 0);
+
+    // Admitting a session while creating a room tells it too.
+    let created = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"created with session","agent_ids":[session_id]}),
+    )
+    .await;
+    let event = approved(&mut events).await;
+    assert_eq!(event["room_id"], created["room_id"]);
+    assert_eq!(event["admitted_seq"], 0);
+
+    // An admission from before the upgrade has no tip: the listener starts at
+    // the room's current tip.
+    state.store.social_clear_admitted_seq_for_test(shared_id);
+    let rooms = call(
+        &base,
+        token(&session),
+        "GET",
+        &format!("sessions/{session_id}/rooms"),
+        json!({}),
+    )
+    .await;
+    assert!(seq(&rooms, shared_id).is_null());
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn inbox_lists_invitations_mentions_and_marked_session_messages() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7601", None).await;
+    let bob = login(&base, "github", "7602", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "pmandia/inbox").await;
+    let own_room = room(&session);
+
+    // An open invitation leads the first page, with an RFC 3339 time.
+    let invited = call(
+        &base,
+        key(&bob),
+        "POST",
+        "rooms",
+        json!({"name":"bob-room","friend_id":id(&alice)}),
+    )
+    .await;
+    let invitation_id = invited["invitation"]["id"].as_str().unwrap();
+
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap();
+    add_person(&base, &alice, shared_id, &bob, json!([])).await;
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/agents"),
+        json!({"agent_ids":[session_id]}),
+    )
+    .await;
+
+    // Bob mentions Alice: a mention from a person.
+    let (mut bob_socket, _) = connect(&base, key(&bob), "bob-device").await;
+    frame(
+        &mut bob_socket,
+        FrameType::JoinRoom,
+        json!({"room_id":shared_id}),
+    )
+    .await;
+    let sent = frame(
+        &mut bob_socket,
+        FrameType::SendMessage,
+        json!({"room_id":shared_id,"content":"@alice look","mentions":[format!("account:{}", id(&alice))]}),
+    )
+    .await;
+    assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    // Alice mentioning herself gives her nothing.
+    let (mut alice_socket, _) = connect(&base, key(&alice), "alice-device").await;
+    frame(
+        &mut alice_socket,
+        FrameType::JoinRoom,
+        json!({"room_id":shared_id}),
+    )
+    .await;
+    let sent = frame(
+        &mut alice_socket,
+        FrameType::SendMessage,
+        json!({"room_id":shared_id,"content":"note to self","mentions":[format!("account:{}", id(&alice))]}),
+    )
+    .await;
+    assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    // Her session marks a message for her in its own room.
+    say(
+        &base,
+        token(&session),
+        &session_id,
+        json!({"room_id":own_room,"content":"marked","metadata":{"display_external":true}}),
+    )
+    .await;
+    // Marked and mentioning her is one item, a mention.
+    say(
+        &base,
+        token(&session),
+        &session_id,
+        json!({"room_id":own_room,"content":"both","metadata":{"display_external":true},"mentions":[format!("account:{}", id(&alice))]}),
+    )
+    .await;
+    // A message it does not mark is not an item.
+    say(
+        &base,
+        token(&session),
+        &session_id,
+        json!({"room_id":own_room,"content":"working notes"}),
+    )
+    .await;
+    // Her own session mentioning her in a shared room counts, once even when
+    // the send is retried.
+    let retried = json!({"room_id":shared_id,"content":"done","message_id":"retry-1","mentions":[format!("account:{}", id(&alice))]});
+    say(&base, token(&session), &session_id, retried.clone()).await;
+    say(&base, token(&session), &session_id, retried).await;
+
+    let page = inbox(&base, key(&alice), "").await;
+    assert!(page["next_cursor"].is_null(), "{page}");
+    let first = &page["items"][0];
+    assert_eq!(first["id"], format!("invitation.{invitation_id}"));
+    assert_eq!(first["kind"], "invitation");
+    assert_eq!(first["room_name"], "bob-room");
+    assert!(is_rfc3339(&first["at"]), "{first}");
+    assert_eq!(first["invitation"]["status"], "pending");
+    let items = messages(&page);
+    let summary: Vec<(&str, &str)> = items
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap(),
+                item["content"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("mention", "done"),
+            ("mention", "both"),
+            ("marked", "marked"),
+            ("mention", "@alice look"),
+        ]
+    );
+    for item in &items {
+        assert!(is_rfc3339(&item["at"]), "{item}");
+        assert!(item["id"].as_str().unwrap().starts_with("message."));
+    }
+    let own_session = items[0];
+    assert_eq!(own_session["room_id"], shared_id);
+    assert_eq!(own_session["room_name"], "shared");
+    assert_eq!(own_session["sender"]["kind"], "agent");
+    assert_eq!(own_session["sender"]["agent_id"], session_id);
+    assert_eq!(own_session["sender"]["name"], "inbox");
+    assert_eq!(own_session["sender"]["account"]["id"], id(&alice));
+    assert_eq!(items[2]["room_name"], "inbox");
+    let person = items[3];
+    assert_eq!(person["sender"]["kind"], "person");
+    assert_eq!(person["sender"]["account"]["id"], id(&bob));
+    assert_eq!(
+        person["sender"]["name"],
+        bob["account"]["display_name"].as_str().unwrap()
+    );
+    assert!(person["sender"]["agent_id"].is_null());
+
+    // Bob's Inbox has none of Alice's items.
+    assert!(inbox(&base, key(&bob), "").await["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // Sessions and bots have no Inbox.
+    assert_eq!(
+        status(&base, token(&session), "GET", "inbox", json!({})).await,
+        StatusCode::FORBIDDEN
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn inbox_pages_by_cursor_and_drops_rooms_the_person_no_longer_reaches() {
+    let (state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7701", None).await;
+    let bob = login(&base, "github", "7702", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    let mention_bob = format!("account:{}", id(&bob));
+
+    // A room Bob is in, where Alice's session mentions him `count` times.
+    let fill = |name: &'static str, count: usize| {
+        let (base, alice, bob, session, session_id, mention_bob) = (
+            base.clone(),
+            alice.clone(),
+            bob.clone(),
+            session.clone(),
+            session_id.clone(),
+            mention_bob.clone(),
+        );
+        async move {
+            let made = call(&base, key(&alice), "POST", "rooms", json!({"name":name})).await;
+            let room_id = made["room_id"].as_str().unwrap().to_owned();
+            add_person(&base, &alice, &room_id, &bob, json!([])).await;
+            call(
+                &base,
+                key(&alice),
+                "POST",
+                &format!("rooms/{room_id}/agents"),
+                json!({"agent_ids":[session_id]}),
+            )
+            .await;
+            for index in 0..count {
+                say(
+                    &base,
+                    token(&session),
+                    &session_id,
+                    json!({"room_id":room_id,"content":format!("{name} {index}"),"mentions":[mention_bob]}),
+                )
+                .await;
+            }
+            room_id
+        }
+    };
+
+    let removed = fill("removed", 55).await;
+    let page = inbox(&base, key(&bob), "").await;
+    assert_eq!(messages(&page).len(), 50);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(page["items"][0]["content"], "removed 54");
+    let second = inbox(&base, key(&bob), &cursor).await;
+    assert_eq!(messages(&second).len(), 5);
+    assert_eq!(second["items"][4]["content"], "removed 0");
+    assert!(second["next_cursor"].is_null());
+    // Removed between the two pages: neither page shows the room again.
+    call(
+        &base,
+        key(&alice),
+        "DELETE",
+        &format!("rooms/{removed}/members/{}", id(&bob)),
+        json!({}),
+    )
+    .await;
+    assert!(messages(&inbox(&base, key(&bob), &cursor).await).is_empty());
+    assert!(messages(&inbox(&base, key(&bob), "").await).is_empty());
+    assert_eq!(state.store.social_inbox_rows_for_test(&removed), 0);
+
+    // Leaving, between two pages.
+    let left = fill("left", 51).await;
+    let page = inbox(&base, key(&bob), "").await;
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    call(
+        &base,
+        key(&bob),
+        "DELETE",
+        &format!("rooms/{left}/membership"),
+        json!({}),
+    )
+    .await;
+    assert!(messages(&inbox(&base, key(&bob), &cursor).await).is_empty());
+    assert!(messages(&inbox(&base, key(&bob), "").await).is_empty());
+    assert_eq!(state.store.social_inbox_rows_for_test(&left), 0);
+
+    // The room destroyed, between two pages.
+    let destroyed = fill("destroyed", 51).await;
+    let page = inbox(&base, key(&bob), "").await;
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    let (mut owner, _) = connect(&base, key(&alice), "alice-device").await;
+    let destroy = Frame {
+        id: Some("destroy".into()),
+        reply_to: None,
+        frame_type: FrameType::DestroyRoom,
+        payload: json!({"room_id":destroyed}),
+    };
+    owner
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            destroy.to_line().unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while state.store.get_room(&destroyed).unwrap().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(messages(&inbox(&base, key(&bob), &cursor).await).is_empty());
+    assert!(messages(&inbox(&base, key(&bob), "").await).is_empty());
+    assert_eq!(state.store.social_inbox_rows_for_test(&destroyed), 0);
+
+    // The read itself checks membership and the message: rows whose
+    // membership or message went another way stay hidden.
+    let kept = fill("kept", 2).await;
+    assert_eq!(messages(&inbox(&base, key(&bob), "").await).len(), 2);
+    state.store.social_drop_member_for_test(&kept, id(&bob));
+    assert!(messages(&inbox(&base, key(&bob), "").await).is_empty());
+    assert_eq!(state.store.social_inbox_rows_for_test(&kept), 2);
+    for task in tasks {
+        task.abort();
+    }
+}
