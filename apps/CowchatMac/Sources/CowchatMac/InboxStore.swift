@@ -1,37 +1,6 @@
 import Foundation
 import CowchatKit
 
-/// A page of `GET /social/v1/inbox?cursor=` (Chad's plan, task 5): across the account's rooms, open invitations,
-/// messages that mention the person, and messages agents marked for people in a room made for one session. In company
-/// and community rooms only mentions count. `next_cursor` names the next page, or is missing on the last.
-struct InboxReply: Decodable {
-    let items: [InboxWireItem]
-    let nextCursor: String?
-}
-
-/// One item as the server sends it: an invitation with the invitation, or a message with its text and sender.
-struct InboxWireItem: Decodable {
-    struct Sender: Decodable {
-        /// `person` or `agent`, as the message's `sender_kind`.
-        let kind: String
-        /// The person who wrote it, or the person whose session it is.
-        let account: SocialAccount?
-        let agentId: String?
-        /// The person's display name, or the session's name.
-        let name: String
-    }
-
-    let id: String
-    /// `invitation`, `mention` or `marked`.
-    let kind: String
-    let roomId: String
-    let roomName: String
-    let at: String
-    let content: String?
-    let sender: Sender?
-    let invitation: SocialRoomInvitation?
-}
-
 /// One row of the Inbox: who sent it, the room it is in, when, and one line of what it says.
 struct InboxItem: Identifiable, Equatable {
     enum Sender: Equatable {
@@ -184,6 +153,7 @@ final class InboxStore: ObservableObject {
         joining = nil
         invitations = [:]
         communityMentions = [:]
+        invitationSeenAt = [:]
         readIDs = scope.flatMap { defaults.array(forKey: Self.readStateKey(accountScope: $0)) as? [String] }
             .map(Set.init) ?? []
     }
@@ -241,13 +211,15 @@ final class InboxStore: ObservableObject {
 
     /// Asks the server for the account's items, page by page, and reads the community rooms that moved on for mentions
     /// of the person. `people` names the people a community message's sender may be, and `owner` says whose a
-    /// community room's session is. A server without the route leaves the Inbox as it was.
+    /// community room's session is. A server older than the Inbox answers 404: the Inbox then shows the open
+    /// invitations the friends' poll loaded, with the community mentions. Any other failure leaves the Inbox as it was.
     func refresh(social: SocialStore, community: ChatStore?, people: [SocialAccount],
                  owner: @escaping (LiveSession) -> SocialAccount?) async {
         guard let account, social.savedSession?.account.id == account.id else { return }
         let ticket = generation
         var wire: [InboxWireItem] = []
         var cursor = ""
+        var olderServer = false
         do {
             for _ in 0..<50 {
                 let reply: InboxReply = try await social.readingAPI()
@@ -257,13 +229,44 @@ final class InboxStore: ObservableObject {
                 guard let next = reply.nextCursor, !next.isEmpty, next != cursor else { break }
                 cursor = next
             }
+        } catch let error where SocialAPI.httpStatus(of: error) == 404 {
+            guard ticket == generation else { return }
+            olderServer = true
         } catch {
             return
         }
         let mentions = await mentions(in: community, viewer: account, people: people, owner: owner, ticket: ticket)
         guard ticket == generation else { return }
-        receive(wire.compactMap { InboxItem(wire: $0, viewer: account) } + mentions,
-                invitations: wire.compactMap(\.invitation))
+        if olderServer {
+            let open = social.invitations.filter { $0.status == "pending" && $0.to.id == account.id }
+            receive(open.map(invitationItem) + mentions, invitations: open)
+        } else {
+            receive(wire.compactMap { InboxItem(wire: $0, viewer: account) } + mentions,
+                    invitations: wire.compactMap(\.invitation))
+        }
+    }
+
+    /// An open invitation as a server without the Inbox lists it, dated when it was sent, or when this Mac first saw
+    /// it when its time can't be read.
+    private func invitationItem(_ invitation: SocialRoomInvitation) -> InboxItem {
+        let id = "invitation.\(invitation.id)"
+        let at = invitation.createdAt.flatMap(Self.sentAt) ?? invitationSeenAt[id] ?? Date()
+        invitationSeenAt[id] = at
+        return InboxItem(id: id, sender: .person(invitation.from.displayName), roomID: invitation.roomId,
+                         roomName: invitation.roomName, server: .accountGlobal, at: at, message: InboxItem.invitationLine,
+                         invitationID: invitation.id, isOpen: true)
+    }
+
+    private var invitationSeenAt: [String: Date] = [:]
+
+    /// A time as the server writes one: RFC 3339, or SQLite's "2026-12-05 10:00:00" in UTC.
+    nonisolated static func sentAt(_ text: String) -> Date? {
+        if let date = text.cowchatDate { return date }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: text)
     }
 
     /// The person's mentions in the community rooms the API key reaches, which the account's Inbox endpoint can't see
@@ -288,7 +291,7 @@ final class InboxStore: ObservableObject {
             }
             guard ticket == generation else { return [] }
             let mentioning = messages.filter {
-                $0.metadata.mentions.contains(viewer.id) && $0.agentID != store.agentID && !$0.isThinking
+                Self.mentions(viewer, in: $0) && $0.agentID != store.agentID && !$0.isThinking
             }
             var agents: [AgentPresence] = []
             if mentioning.contains(where: { $0.metadata.senderKind == .agent }) {
@@ -308,6 +311,11 @@ final class InboxStore: ObservableObject {
         }
         communityMentions = communityMentions.filter { listed.contains($0.key) }
         return found
+    }
+
+    /// Whether a message's mentions name the person, by account ID or as `account:<id>`, the form account rooms use.
+    nonisolated static func mentions(_ viewer: SocialAccount, in message: ChatMessage) -> Bool {
+        message.metadata.mentions.contains(viewer.id) || message.metadata.mentions.contains("account:\(viewer.id)")
     }
 
     /// Who wrote a community room's message. On the API key's connection a person's messages carry their first name and

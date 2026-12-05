@@ -9,6 +9,15 @@ public struct LiveSession: Identifiable, Equatable {
         case claudeCode = "claude-code"
         case codex
 
+        /// The harness a room's `session` or a hook names. A 0.9.16 server and hook send `claude` for Claude Code.
+        public init?(rawValue: String) {
+            switch rawValue {
+            case "claude-code", "claude": self = .claudeCode
+            case "codex": self = .codex
+            default: return nil
+            }
+        }
+
         // copy:
         public var appName: String {
             switch self {
@@ -100,8 +109,8 @@ public struct SessionStateEvent: Equatable {
 }
 
 /// The person's live sessions, each with its room, read from the account rooms' `session` field and kept current by
-/// `session_state`, and what the cells, the composer and the sheets make of them: the names, the pick of five, and the
-/// @ mentions.
+/// `session_state`, and what the cells, the composer and the sheets make of them: the names and the pick of five.
+/// `MentionResolver` turns @ words into mentions.
 @MainActor
 public final class LiveSessions: ObservableObject {
     /// How many sessions a list shows before its more row.
@@ -165,7 +174,7 @@ public final class LiveSessions: ObservableObject {
     /// before its room's `ended_at` clears.
     public func hasEnded(_ session: SocialRoom.Session) -> Bool {
         if let state = states[session.agentId] { return state == .ended }
-        return session.endedAt != nil
+        return session.endedAt != nil || session.state == "ended"
     }
 
     private func rebuild() {
@@ -174,11 +183,13 @@ public final class LiveSessions: ObservableObject {
         for room in listed {
             guard let session = room.session, !hasEnded(session),
                   let harness = LiveSession.Harness(rawValue: session.harness) else { continue }
+            // A `session_state` heard since the rooms were listed wins; until one arrives, the state the list sent.
             let state: LiveSession.State
             switch states[session.agentId] {
             case .working: state = .working
             case .prompt: state = .prompt
-            default: state = .idle
+            case .idle, .ended: state = .idle
+            case nil: state = LiveSession.State(presence: session.state)
             }
             live.append(LiveSession(id: session.agentId, harness: harness, folder: session.folder,
                                     branch: session.branch, state: state,
@@ -217,49 +228,5 @@ public final class LiveSessions: ObservableObject {
     /// else its place.
     public func line(for session: LiveSession) -> String {
         session.state == .prompt ? "Waiting in \(session.harness.appName)" : session.place
-    }
-
-    // MARK: Mentions
-
-    /// The agent IDs of the live sessions a text mentions by name, in the order it names them.
-    public func mentions(in text: String) -> [String] {
-        var found: [String] = []
-        for token in Self.mentionTokens(in: text) {
-            guard let session = sessions.first(where: { name(of: $0).lowercased() == token.lowercased() }),
-                  !found.contains(session.id) else { continue }
-            found.append(session.id)
-        }
-        return found
-    }
-
-    /// The words after each @ that starts a mention, up to the first character a name cannot hold.
-    public nonisolated static func mentionTokens(in text: String) -> [String] {
-        mentionRanges(in: text).map { String(text[text.index(after: $0.lowerBound)..<$0.upperBound]) }
-    }
-
-    /// Each @ that starts a mention with the name after it, up to the first character a name cannot hold and without
-    /// a full stop at its end.
-    public nonisolated static func mentionRanges(in text: String) -> [Range<String.Index>] {
-        var ranges: [Range<String.Index>] = []
-        var index = text.startIndex
-        while let at = text[index...].firstIndex(of: "@") {
-            let start = text.index(after: at)
-            let end = text[start...].firstIndex { !isNameCharacter($0) } ?? text.endIndex
-            var nameEnd = end
-            while nameEnd > start, text[text.index(before: nameEnd)] == "." { nameEnd = text.index(before: nameEnd) }
-            if nameEnd > start, startsMention(text, at: at) { ranges.append(at..<nameEnd) }
-            index = end
-        }
-        return ranges
-    }
-
-    /// Whether the @ at this index starts a mention: it begins the text or follows a space, as in "@Chad" but not in
-    /// "foo@unread-counts".
-    private nonisolated static func startsMention(_ text: String, at: String.Index) -> Bool {
-        at == text.startIndex || text[text.index(before: at)].isWhitespace
-    }
-
-    private nonisolated static func isNameCharacter(_ character: Character) -> Bool {
-        character.isLetter || character.isNumber || "-_.".contains(character)
     }
 }

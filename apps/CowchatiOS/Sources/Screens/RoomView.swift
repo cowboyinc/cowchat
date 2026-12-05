@@ -45,6 +45,7 @@ struct RoomView: View {
         PresenceLine.summary(members: session.members[roomID] ?? [], myAgentID: session.myAgentID, phase: session.phase)
     }
     private var needsSecret: Bool { (room?.isEncrypted ?? false) && !(room?.hasSecret ?? false) }
+    private var offersInvite: Bool { store.account(for: session.connectionID)?.offersInvite(roomID: roomID) ?? true }
 
     // The screen is built in three steps. As one chain of some twenty modifiers it took the compiler long enough
     // to type-check that a slower build machine gave up on it.
@@ -174,7 +175,9 @@ struct RoomView: View {
                     ))
                     Divider()
                     Button("People") { showsPeople = true }
-                    Button("Share invite") { shareInvite() }
+                    if offersInvite {
+                        Button("Share invite") { shareInvite() }
+                    }
                     Divider()
                     if room?.isEncrypted == true {
                         Button("Change secret") { showSecretSheet = true }

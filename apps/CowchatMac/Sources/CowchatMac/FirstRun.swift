@@ -104,6 +104,8 @@ extension WorkspaceStore {
     /// run's sign-in step.
     func signOut() async {
         await social.signOut()
+        // A sign-out that could not finish keeps the person signed in, and in the app.
+        guard social.phase == .signedOut else { return }
         firstRun.reset()
         firstRun.recordOnboarding(done: false)
     }

@@ -816,4 +816,17 @@ final class ChatSessionTests: XCTestCase {
         XCTAssertEqual(found.map(\.message.id), ["hit"])
         XCTAssertEqual(found.first?.roomName, "General")
     }
+
+    func testAMentionOfTheAccountInAccountRoomFormIsFoundToo() async {
+        connection.serverMessages["r1"] = [
+            makeMessage(id: "account-form", room: "r1", seq: 1, name: "Cal", content: "@ryan look",
+                        extra: ["mentions": ["account:me"]]),
+            makeMessage(id: "someone-else", room: "r1", seq: 2, extra: ["mentions": ["account:someone-else"]]),
+        ]
+        let session = await signedIn()
+
+        let found = await session.mentions(of: "me")
+
+        XCTAssertEqual(found.map(\.message.id), ["account-form"])
+    }
 }

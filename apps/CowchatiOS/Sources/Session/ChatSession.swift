@@ -424,8 +424,10 @@ final class ChatSession: ObservableObject {
             let activity = room.lastActivity ?? room.createdAt
             if mentionCache[room.id]?.activity != activity,
                let page = try? await connection.history(roomID: room.id, limit: pageSize, before: nil) {
+                // A mention names the account by its ID, or as `account:<id>`, the form account rooms use.
                 mentionCache[room.id] = (activity, page.filter {
-                    $0.metadata.mentions.contains(accountID) && $0.agentID != myAgentID && !$0.isThinking
+                    ($0.metadata.mentions.contains(accountID) || $0.metadata.mentions.contains("account:\(accountID)"))
+                        && $0.agentID != myAgentID && !$0.isThinking
                 })
             }
             all += (mentionCache[room.id]?.found ?? []).map { (room.id, room.name, $0) }

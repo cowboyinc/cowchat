@@ -57,7 +57,7 @@ final class WorkspaceStore: ObservableObject {
     let inbox: InboxStore
     let team = TeamStore()
     /// The page the main area shows, or nil while it shows the open room.
-    @Published private(set) var page: Page?
+    @Published private(set) var page: Page? { didSet { showSelectedRooms() } }
     /// Where first run stands, and its wait for the first session to register.
     lazy var firstRun: FirstRun = {
         let firstRun = FirstRun(sessions: liveSessions, defaults: defaults)
@@ -65,7 +65,7 @@ final class WorkspaceStore: ObservableObject {
         return firstRun
     }()
     /// Claude Code's plugin and Codex's hooks, as first run and Settings show them.
-    let agentConnections = AgentConnections()
+    let agentConnections: AgentConnections
     /// The account's teams and the one chosen in the Team page's team field, which picks the team the Team page shows.
     lazy var teams: TeamChoice = {
         let teams = TeamChoice(defaults: defaults)
@@ -87,9 +87,17 @@ final class WorkspaceStore: ObservableObject {
     private var sessionRoomArchiveChecks: Set<String> = []
     private var sessionRoomArchiveScheduled = false
     private var watchingAccount: Set<AnyCancellable> = []
-    @Published private(set) var global: ChatStore?
-    @Published private(set) var accountGlobal: ChatStore?
-    @Published private(set) var activeServer: Server = .local
+    @Published private(set) var global: ChatStore? { didSet { showSelectedRooms() } }
+    @Published private(set) var accountGlobal: ChatStore? { didSet { showSelectedRooms() } }
+    @Published private(set) var activeServer: Server = .local { didSet { showSelectedRooms() } }
+
+    /// Tells each connection whether the window shows its selected room: only the active server's, and only while no
+    /// page covers it. A room selected out of sight stays unread, so the archive rule doesn't take it.
+    private func showSelectedRooms() {
+        for server in Server.allCases {
+            store(for: server)?.isOnScreen = page == nil && activeServer == server
+        }
+    }
     /// Inline error for the global-server settings card. Connection failures
     /// live on the store; this only carries save/enable problems.
     @Published var globalSetupError: String?
@@ -106,16 +114,20 @@ final class WorkspaceStore: ObservableObject {
 
     private let preferences: ConnectionProfilePreferences
     private let socialCredentials: any CowchatCredentialStore
+    private let socialSession: URLSession
+    private let hostedCredentialFile: HostedAgentCredentialFile
     private let defaults: UserDefaults
     private let requestAPIKey: (URL) async throws -> String
     private let makeAccountStore: (ConnectionProfile) -> ChatStore
 
     lazy var social: SocialStore = {
         let endpoint = URL(string: configuredGlobalValues().url) ?? URL(string: ConnectionProfile.defaultGlobalURLString)!
-        let social = SocialStore(endpoint: endpoint, credentials: socialCredentials)
+        let social = SocialStore(endpoint: endpoint, credentials: socialCredentials, session: socialSession,
+                                 hostedCredentialFile: hostedCredentialFile)
         social.onSessionChanged = { [weak self] session in
             self?.notifications.setSession(session)
             self?.useSocialSession(session)
+            if session != nil { Task { await self?.ensureHostedBotKeyIfHooksInstalled() } }
         }
         social.onSnapshot = { [weak self] snapshot in
             self?.notifications.receive(snapshot)
@@ -135,6 +147,16 @@ final class WorkspaceStore: ObservableObject {
     }()
 
     private var watchingSocial: Set<AnyCancellable> = []
+
+    /// The participants of the account rooms the person opens, which mentions and their marks are read from.
+    lazy var participants: RoomParticipants = {
+        let participants = RoomParticipants { [weak self] roomID in
+            guard let self else { throw CancellationError() }
+            return try await self.social.readingAPI().social(["rooms", roomID, "participants"])
+        }
+        participants.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &watchingSocial)
+        return participants
+    }()
     /// The account's teams loading, cancelled when another account signs in.
     private var loadingTeams: Task<Void, Never>?
 
@@ -158,6 +180,7 @@ final class WorkspaceStore: ObservableObject {
         accountGlobal = nil
         watchingAccount = []
         liveSessions.clear()
+        participants.clear()
         inbox.use(account: session?.account, scope: session.map(Self.accountScope))
         team.use(accountID: session?.account.id)
         // The teams load as the account signs in. Waiting for the Team page would load the default team first and then
@@ -180,6 +203,29 @@ final class WorkspaceStore: ObservableObject {
             // Signed out, the window opens on this Mac's lobby, whose chat the sidebar lists. A hosted lobby is hidden.
             activeServer = .local
         }
+    }
+
+    // MARK: Mentions
+
+    /// The mentions a draft in an account room makes, resolved against the room's participants. When the room's list
+    /// hasn't loaded and the draft has an @, it waits for the list.
+    func mentions(in text: String, inAccountRoom roomID: String) async -> [String] {
+        guard text.contains("@") else { return [] }
+        let list = await participants.load(roomID)
+        return mentionResolver(for: roomID, participants: list).mentions(in: text)
+    }
+
+    /// The resolver for an account room: its participants, and the live session the room was made for, which is
+    /// always admitted to it even where a 0.9.16 server leaves sessions out of the list.
+    func mentionResolver(for roomID: String, participants list: SocialParticipants?) -> MentionResolver {
+        MentionResolver(participants: list, viewerID: social.account?.id, roomSession: roomSession(of: roomID))
+    }
+
+    /// The live session an account room was made for, as an agent named by the room.
+    func roomSession(of roomID: String) -> SocialAgent? {
+        guard let room = social.rooms.first(where: { $0.roomId == roomID }), let session = room.session,
+              !liveSessions.hasEnded(session) else { return nil }
+        return SocialAgent(id: session.agentId, ownerId: room.ownerId, name: room.name, discoverable: false)
     }
 
     // MARK: Sessions and their rooms
@@ -209,9 +255,18 @@ final class WorkspaceStore: ObservableObject {
     private func watchSessions(on store: ChatStore) {
         store.onSessionState = { [weak self, weak store] event in
             guard let self, let store, self.accountGlobal === store else { return }
-            if !self.liveSessions.apply(event) { Task { await self.social.refreshRooms() } }
+            let isNew = !self.liveSessions.apply(event)
+            if isNew { Task { await self.social.refreshRooms() } }
+            // A session that starts or ends joins or leaves the open room's participants.
+            if isNew || event.state == .ended, let open = store.selectedRoomID, self.participants[open] != nil {
+                Task { await self.participants.refresh(open) }
+            }
             // An ended session's room may archive, and a resumed one's may come back.
             self.scheduleSessionRoomArchive()
+        }
+        store.onRoomPeopleChanged = { [weak self, weak store] roomID in
+            guard let self, let store, self.accountGlobal === store, self.participants[roomID] != nil else { return }
+            Task { await self.participants.refresh(roomID) }
         }
         store.$rooms.map(\.count).removeDuplicates().sink { [weak self] _ in self?.scheduleSessionRoomArchive() }
             .store(in: &watchingAccount)
@@ -314,9 +369,15 @@ final class WorkspaceStore: ObservableObject {
         accountGlobal: ChatStore? = nil,
         makeAccountStore: ((ConnectionProfile) -> ChatStore)? = nil,
         socialCredentials: any CowchatCredentialStore = KeychainCowchatCredentialStore(),
+        socialSession: URLSession = SocialAPI.secureSession,
+        hostedCredentialFile: HostedAgentCredentialFile = HostedAgentCredentialFile(),
+        agentConnections: AgentConnections? = nil,
         requestAPIKey: @escaping (URL) async throws -> String = WorkspaceStore.requestAPIKeyOverHTTP
     ) {
         self.local = local
+        self.socialSession = socialSession
+        self.hostedCredentialFile = hostedCredentialFile
+        self.agentConnections = agentConnections ?? AgentConnections()
         self.notifications = SocialNotifications(defaults: defaults)
         self.inbox = InboxStore(defaults: defaults)
         self.preferences = preferences
@@ -333,6 +394,9 @@ final class WorkspaceStore: ObservableObject {
             ChatStore(connection: CowchatConnection(profile: profile), defaults: defaults, connectionProfile: profile)
         }
         self.requestAPIKey = requestAPIKey
+        showSelectedRooms()
+        // Connect while signed in gives the hooks the account's key. Signed out, it only installs them.
+        self.agentConnections.onConnected = { [weak self] in _ = try await self?.social.ensureHostedBotKey() }
     }
 
     convenience init() {
@@ -379,7 +443,18 @@ final class WorkspaceStore: ObservableObject {
         notifications.setSession(social.savedSession)
         social.startMonitoring()
         global?.start()
-        if let session = social.savedSession { useSocialSession(session) }
+        if let session = social.savedSession {
+            useSocialSession(session)
+            Task { await ensureHostedBotKeyIfHooksInstalled() }
+        }
+    }
+
+    /// A signed-in launch, or a sign-in, with Claude Code's or Codex's hooks already installed: the hooks get a working
+    /// key for the account's bot, as Connect would give them. Nothing is shown when it fails; Connect says why.
+    func ensureHostedBotKeyIfHooksInstalled() async {
+        await agentConnections.refresh()
+        guard social.savedSession != nil, agentConnections.hasConnected else { return }
+        _ = try? await social.ensureHostedBotKey()
     }
 
     func shutdownForAppTermination() async {
@@ -572,6 +647,14 @@ final class WorkspaceStore: ObservableObject {
     /// Whether Join with invite code can redeem a code: the API-key connection is connected, as Settings checked.
     var canJoinWithCode: Bool { global?.connectionStatus.isConnected == true }
 
+    /// Whether a room offers Copy connect prompt: every room but an account room someone else owns, since only an
+    /// account room's owner can mint the guest invite the prompt carries.
+    func offersConnectPrompt(roomID: String, on server: Server) -> Bool {
+        guard server == .accountGlobal else { return true }
+        guard let viewer = social.account?.id else { return false }
+        return social.rooms.first { $0.roomId == roomID }?.ownerId == viewer
+    }
+
     /// "Add person…" on one of the person's live sessions' rooms.
     func presentAddPerson(to session: LiveSession) {
         starting = .addPerson(session)
@@ -603,10 +686,15 @@ final class WorkspaceStore: ObservableObject {
             var draft = draft
             draft.name = name
             // copy:
-            guard let roomID = await social.createRoom(draft) else {
+            guard let made = await social.createRoom(draft) else {
                 return .failed(social.errorMessage ?? "The room could not be made.")
             }
-            _ = await openCreatedSocialRoom(roomID: roomID)
+            _ = await openCreatedSocialRoom(roomID: made.roomID)
+            if !made.uninvited.isEmpty {
+                let names = made.uninvited.map { id in social.friends.first { $0.id == id }?.account.displayName ?? id }
+                // copy:
+                accountGlobal?.errorMessage = "The room was made, but \(ListFormatter.localizedString(byJoining: names)) could not be invited."
+            }
             return .opened
         }
         // copy:
@@ -639,7 +727,7 @@ final class WorkspaceStore: ObservableObject {
         var failed: [String] = []
         for id in friendIDs {
             do {
-                let _: SocialAcknowledgement = try await api.social(
+                let _: SocialRoomInvitation = try await api.social(
                     ["rooms", session.roomID, "invitations"], method: "POST",
                     body: ["friend_id": id, "proposed_agent_ids": [String]()])
             } catch {

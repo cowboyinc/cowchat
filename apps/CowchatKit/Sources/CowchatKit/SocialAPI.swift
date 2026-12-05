@@ -54,12 +54,53 @@ public struct SocialRoom: Decodable, Identifiable {
     /// the room's life (navigation note, section 4.1; a question for Chad beside his task 4).
     public struct Session: Decodable, Equatable {
         public let agentId: String
+        /// `claude-code` or `codex`. A 0.9.16 server sends `claude` for Claude Code.
         public let harness: String
         public let folder: String
         public let branch: String
+        /// RFC 3339. A 0.9.16 server sends Unix seconds, which decoding turns into RFC 3339.
         public let startedAt: String
         /// When the session ended, or nil while it is live. A resumed session clears it.
         public let endedAt: String?
+        /// What the session is doing (`working`, `idle` or `prompt`). The server sends it only to the session's owner,
+        /// and a 0.9.16 server never sends it.
+        public let state: String?
+
+        public init(agentId: String, harness: String, folder: String, branch: String, startedAt: String,
+                    endedAt: String?, state: String? = nil) {
+            self.agentId = agentId
+            self.harness = harness
+            self.folder = folder
+            self.branch = branch
+            self.startedAt = startedAt
+            self.endedAt = endedAt
+            self.state = state
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case agentId, harness, folder, branch, startedAt, endedAt, state
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            agentId = try container.decode(String.self, forKey: .agentId)
+            harness = try container.decode(String.self, forKey: .harness)
+            folder = try container.decode(String.self, forKey: .folder)
+            branch = try container.decode(String.self, forKey: .branch)
+            startedAt = try Self.time(container, .startedAt) ?? ""
+            endedAt = try Self.time(container, .endedAt)
+            state = try container.decodeIfPresent(String.self, forKey: .state)
+        }
+
+        /// A time sent as an RFC 3339 string, or as Unix seconds by a 0.9.16 server, as RFC 3339.
+        private static func time(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) throws -> String? {
+            guard container.contains(key), try !container.decodeNil(forKey: key) else { return nil }
+            if let text = try? container.decode(String.self, forKey: key) { return text }
+            let seconds = try container.decode(Double.self, forKey: key)
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter.string(from: Date(timeIntervalSince1970: seconds))
+        }
     }
 
     public let roomId: String
@@ -94,8 +135,10 @@ public struct SocialRoomInvitation: Decodable, Identifiable {
     public let encrypted: Bool
     public let slackConnected: Bool
     public let status: String
+    /// When it was sent, as SQLite writes a time ("2026-12-05 10:00:00", UTC). Only an Inbox item's `at` is RFC 3339.
+    public let createdAt: String?
 
-    public init(id: String, roomId: String, roomName: String, from: SocialAccount, to: SocialAccount, proposedAgents: [SocialAgent], members: [SocialAccount], agents: [SocialAgent], historyPolicy: String, encrypted: Bool, slackConnected: Bool, status: String) {
+    public init(id: String, roomId: String, roomName: String, from: SocialAccount, to: SocialAccount, proposedAgents: [SocialAgent], members: [SocialAccount], agents: [SocialAgent], historyPolicy: String, encrypted: Bool, slackConnected: Bool, status: String, createdAt: String? = nil) {
         self.id = id
         self.roomId = roomId
         self.roomName = roomName
@@ -108,6 +151,7 @@ public struct SocialRoomInvitation: Decodable, Identifiable {
         self.encrypted = encrypted
         self.slackConnected = slackConnected
         self.status = status
+        self.createdAt = createdAt
     }
 }
 public struct SocialParticipants: Decodable {
@@ -221,7 +265,18 @@ public struct SocialFriends: Decodable { public let friends: [SocialFriend] }
 public struct SocialRequests: Decodable { public let requests: [SocialFriendRequest] }
 public struct SocialInvitations: Decodable { public let invitations: [SocialRoomInvitation] }
 public struct SocialRooms: Decodable { public let rooms: [SocialRoom] }
-public struct SocialCreatedAgent: Decodable { public let agent: SocialAgent; public let apiKey: String }
+public struct SocialCreatedAgent: Decodable {
+    public let agent: SocialAgent
+    public let apiKey: String
+    /// When the key stops working, RFC 3339. A 0.9.16 server doesn't send it.
+    public let expiresAt: String?
+
+    public init(agent: SocialAgent, apiKey: String, expiresAt: String? = nil) {
+        self.agent = agent
+        self.apiKey = apiKey
+        self.expiresAt = expiresAt
+    }
+}
 public struct SocialOAuthStart: Decodable { public let requestId: String; public let authorizationUrl: URL; public let expiresIn: Int; public init(requestId: String, authorizationUrl: URL, expiresIn: Int) { self.requestId = requestId; self.authorizationUrl = authorizationUrl; self.expiresIn = expiresIn } }
 public struct SocialOAuthExchange: Decodable {
     public let status: String
@@ -298,7 +353,8 @@ public struct SocialAPI {
         }
         guard http.statusCode == 200 else {
             let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
-            throw CowchatConnectionError.server(message: detail ?? "Cowchat account request failed (HTTP \(http.statusCode)).", code: nil)
+            throw CowchatConnectionError.server(message: detail ?? "Cowchat account request failed (HTTP \(http.statusCode)).",
+                                                code: Self.statusCodePrefix + String(http.statusCode))
         }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -308,6 +364,15 @@ public struct SocialAPI {
     public func social<T: Decodable>(_ path: [String], method: String = "GET", body: [String: Any]? = nil,
                               query: [URLQueryItem] = []) async throws -> T {
         try await request(["social", "v1"] + path, method: method, body: body, query: query)
+    }
+
+    private static let statusCodePrefix = "http_"
+
+    /// The HTTP status of a request the server answered with an error, or nil for any other failure, such as no
+    /// network. A 404 from `inbox` means the server is older than the Inbox.
+    public static func httpStatus(of error: Error) -> Int? {
+        guard case let CowchatConnectionError.server(_, code?) = error, code.hasPrefix(statusCodePrefix) else { return nil }
+        return Int(code.dropFirst(statusCodePrefix.count))
     }
 
     public static func normalizedHandle(_ input: String) -> String {
