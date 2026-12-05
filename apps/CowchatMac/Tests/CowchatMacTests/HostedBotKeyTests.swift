@@ -1,0 +1,299 @@
+import Foundation
+import XCTest
+@testable import CowchatMac
+@testable import CowchatKit
+
+/// The hooks' key in `~/.cowchat/hosted-bot.json` (plan task 3): `ensureHostedBotKey` keeps a working key, renews one
+/// without revoking it, and runs on Connect, after setup and on a signed-in launch; sign-out clears it locally first.
+@MainActor
+final class HostedBotKeyTests: XCTestCase {
+    private let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+    private var server: AccountServer!
+    private var folder: URL!
+    private var keyFile: HostedAgentCredentialFile!
+    private var minted = 0
+
+    override func setUp() async throws {
+        server = AccountServer()
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("cowchat-key-\(UUID().uuidString)")
+        keyFile = HostedAgentCredentialFile(directory: folder)
+        minted = 0
+        let bot = #"{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true}"#
+        server.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[\#(bot)]}"#) }
+        server.routes["GET /social/v1/setup"] = { _ in
+            (200, #"{"setup":{"agent_id":"bot","agent_name":"Chad_DePue_bot","agent":\#(bot),"bot_admitted":false}}"#)
+        }
+        server.routes["POST /social/v1/agents/bot/credentials"] = { [unowned self] _ in
+            minted += 1
+            return (200, #"{"agent":\#(bot),"api_key":"csoc_new\#(minted)","expires_at":"2099-01-01T00:00:00+00:00"}"#)
+        }
+        server.routes["DELETE /social/v1/credentials"] = { _ in (200, #"{"ok":true}"#) }
+        server.routes["POST /social/v1/logout"] = { _ in (200, #"{"ok":true}"#) }
+    }
+
+    override func tearDown() async throws {
+        server.close()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func signedInStore(credentials: AccountCredentials? = nil) throws -> SocialStore {
+        SocialStore(endpoint: server.endpoint, credentials: try credentials ?? .signedIn(me, endpoint: server.endpoint),
+                    session: server.session, hostedCredentialFile: keyFile)
+    }
+
+    private func saved() throws -> [String: String] {
+        let data = try Data(contentsOf: folder.appendingPathComponent("hosted-bot.json"))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+    }
+
+    private func save(key: String, account: String = "me", bot: String = "bot", url: String? = nil,
+                      expiresIn days: Double?) throws {
+        try keyFile.save(apiKey: key, endpoint: URL(string: url ?? server.endpoint.absoluteString)!, accountID: account,
+                         agentID: bot, expiresAt: days.map { RFC3339.string(Date().addingTimeInterval($0 * 86_400)) })
+    }
+
+    private var mints: [AccountServer.Call] { server.calls("POST", "/social/v1/agents/bot/credentials") }
+    private var revocations: [AccountServer.Call] { server.calls("DELETE", "/social/v1/credentials") }
+
+    // MARK: Launch, setup and Connect
+
+    func testALaunchWithInstalledHooksAndNoKeyFileWritesTheFile() async throws {
+        let installer = FixtureAgentHookInstaller()
+        installer.installed = [.claudeCode]
+        let workspace = try workspace(installer: installer)
+        await workspace.ensureHostedBotKeyIfHooksInstalled()
+
+        let values = try saved()
+        XCTAssertEqual(values["url"], server.endpoint.absoluteString)
+        XCTAssertEqual(values["api_key"], "csoc_new1")
+        XCTAssertEqual(values["kind"], "mint_only")
+        XCTAssertEqual(values["account_id"], "me")
+        XCTAssertEqual(values["agent_id"], "bot")
+        XCTAssertEqual(values["expires_at"], "2099-01-01T00:00:00+00:00")
+        let attributes = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent("hosted-bot.json").path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600, "The CLI reads only a private file")
+        XCTAssertEqual(mints.first?.body["mint_only"] as? Bool, true)
+        XCTAssertNil(mints.first?.body["replaces"])
+        XCTAssertTrue(revocations.isEmpty)
+        XCTAssertNil(workspace.social.issuedAgent, "No key sheet opens")
+    }
+
+    func testALaunchWithoutInstalledHooksLeavesTheFileAlone() async throws {
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        await workspace.ensureHostedBotKeyIfHooksInstalled()
+        XCTAssertNil(try keyFile.load())
+        XCTAssertTrue(mints.isEmpty)
+    }
+
+    func testConnectWhileSignedInWritesTheKey() async throws {
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        await workspace.agentConnections.connect(.codex)
+        XCTAssertEqual(workspace.agentConnections.state(of: .codex), .connected)
+        XCTAssertNil(workspace.agentConnections.errorMessage)
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+    }
+
+    func testConnectWhileSignedOutStillInstallsTheHooks() async throws {
+        let installer = FixtureAgentHookInstaller()
+        let workspace = try workspace(installer: installer, credentials: AccountCredentials())
+        await workspace.agentConnections.connect(.claudeCode)
+        XCTAssertEqual(workspace.agentConnections.state(of: .claudeCode), .connected)
+        XCTAssertNil(workspace.agentConnections.errorMessage)
+        XCTAssertTrue(installer.installed.contains(.claudeCode))
+        XCTAssertNil(try keyFile.load())
+        XCTAssertTrue(server.calls.isEmpty, "Signed out, nothing is asked of the server")
+    }
+
+    func testSetupWritesTheKey() async throws {
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"],"setup_version":1}"#) }
+        server.routes["POST /social/v1/setup"] = { [unowned self] _ in try server.routes["GET /social/v1/setup"]!([:]) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        server.routes["GET /social/v1/friends"] = { _ in (200, #"{"friends":[]}"#) }
+        server.routes["GET /social/v1/friend-requests"] = { _ in (200, #"{"requests":[]}"#) }
+        server.routes["GET /social/v1/room-invitations"] = { _ in (200, #"{"invitations":[]}"#) }
+        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[]}"#) }
+        let social = try signedInStore()
+        await social.loadSetup()
+        let made = await social.establishSetup(displayName: "Chad DePue")
+        XCTAssertTrue(made)
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+        XCTAssertNil(social.issuedAgent)
+    }
+
+    // MARK: Keeping and renewing
+
+    func testAKeyWithMoreThanSevenDaysLeftIsKept() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        let kept = try await signedInStore().ensureHostedBotKey()
+        XCTAssertTrue(kept)
+        XCTAssertTrue(mints.isEmpty)
+        XCTAssertEqual(try saved()["api_key"], "csoc_saved")
+    }
+
+    func testARenewalReplacesTheKeyAndNeverRevokes() async throws {
+        try save(key: "csoc_saved", expiresIn: 3)
+        let social = try signedInStore()
+        let renewed = try await social.ensureHostedBotKey()
+        XCTAssertTrue(renewed)
+        XCTAssertEqual(mints.count, 1)
+        XCTAssertEqual(mints[0].body["replaces"] as? String, "csoc_saved", "The new key takes over the old key's sessions")
+        XCTAssertEqual(mints[0].body["mint_only"] as? Bool, true)
+        XCTAssertTrue(revocations.isEmpty, "Renewal never calls DELETE /credentials")
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+        XCTAssertNil(social.issuedAgent)
+    }
+
+    func testAFileFrom0916IsDatedByItsTimePlusThirtyDays() async throws {
+        try save(key: "csoc_recent", expiresIn: nil)
+        let path = folder.appendingPathComponent("hosted-bot.json").path
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-2 * 86_400)], ofItemAtPath: path)
+        _ = try await signedInStore().ensureHostedBotKey()
+        XCTAssertTrue(mints.isEmpty, "28 days left")
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-25 * 86_400)], ofItemAtPath: path)
+        _ = try await signedInStore().ensureHostedBotKey()
+        XCTAssertEqual(mints.count, 1, "5 days left")
+        XCTAssertEqual(mints[0].body["replaces"] as? String, "csoc_recent")
+    }
+
+    func testARefusedReplacementMintsWithoutIt() async throws {
+        try save(key: "csoc_unknown", expiresIn: 1)
+        let plain = server.routes["POST /social/v1/agents/bot/credentials"]!
+        server.routes["POST /social/v1/agents/bot/credentials"] = { body in
+            body["replaces"] != nil ? (400, #"{"error":"Request could not be completed"}"#) : try plain(body)
+        }
+        _ = try await signedInStore().ensureHostedBotKey()
+        XCTAssertEqual(mints.map { $0.body["replaces"] as? String }, ["csoc_unknown", nil])
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+        XCTAssertTrue(revocations.isEmpty)
+    }
+
+    func testAnUnreachableServerLeavesTheSavedKey() async throws {
+        try save(key: "csoc_saved", expiresIn: 1)
+        server.routes["POST /social/v1/agents/bot/credentials"] = { _ in throw URLError(.notConnectedToInternet) }
+        do {
+            _ = try await signedInStore().ensureHostedBotKey()
+            XCTFail("An unreachable server is an error")
+        } catch {}
+        XCTAssertEqual(mints.count, 1, "No second try without replaces when the server never answered")
+        XCTAssertEqual(try saved()["api_key"], "csoc_saved")
+    }
+
+    func testAnotherAccountsOrServersKeyIsNeverSentAsTheOneReplaced() async throws {
+        try save(key: "csoc_theirs", account: "someone-else", expiresIn: 20)
+        _ = try await signedInStore().ensureHostedBotKey()
+        try save(key: "csoc_elsewhere", url: "wss://other.example/ws", expiresIn: 20)
+        _ = try await signedInStore().ensureHostedBotKey()
+        XCTAssertEqual(mints.count, 2)
+        XCTAssertTrue(mints.allSatisfy { $0.body["replaces"] == nil })
+        XCTAssertEqual(try saved()["account_id"], "me")
+    }
+
+    func testAKeyOfARevokedBotIsReplacedByOneForTheSetupsBot() async throws {
+        try save(key: "csoc_gone", bot: "revoked-bot", expiresIn: 20)
+        _ = try await signedInStore().ensureHostedBotKey()
+        XCTAssertEqual(mints.count, 1)
+        XCTAssertNil(mints[0].body["replaces"], "A key of another bot can't be replaced")
+        XCTAssertEqual(try saved()["agent_id"], "bot")
+    }
+
+    func testAnOlderServerWithoutExpiryStillWritesAFileTheCLIReads() async throws {
+        let bot = #"{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true}"#
+        server.routes["POST /social/v1/agents/bot/credentials"] = { _ in (200, #"{"agent":\#(bot),"api_key":"csoc_old_server"}"#) }
+        _ = try await signedInStore().ensureHostedBotKey()
+        let values = try saved()
+        XCTAssertEqual(values["api_key"], "csoc_old_server")
+        XCTAssertNil(values["expires_at"], "Without expires_at, the file's own time dates it")
+        XCTAssertEqual(values["kind"], "mint_only")
+    }
+
+    // MARK: Settings
+
+    func testSettingsConnectOnTheSavedBotReplacesItsKey() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        let social = try signedInStore()
+        await social.connectAgent("bot")
+        XCTAssertEqual(mints.first?.body["replaces"] as? String, "csoc_saved")
+        XCTAssertTrue(revocations.isEmpty, "Its sessions keep running")
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1", "The key sheet shows, as before")
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+    }
+
+    func testSettingsConnectOnAnotherBotRevokesTheSavedKeyFirst() async throws {
+        try save(key: "csoc_other", bot: "other-bot", expiresIn: 20)
+        let social = try signedInStore()
+        await social.connectAgent("bot")
+        XCTAssertEqual(revocations.first?.body["api_key"] as? String, "csoc_other")
+        XCTAssertNil(mints.first?.body["replaces"])
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1")
+    }
+
+    func testSettingsConnectGoesOnWhenTheServerNoLongerKnowsTheSavedKey() async throws {
+        try save(key: "csoc_forgotten", bot: "other-bot", expiresIn: 20)
+        server.routes["DELETE /social/v1/credentials"] = { _ in (404, #"{"error":"credential not found"}"#) }
+        let social = try signedInStore()
+        await social.connectAgent("bot")
+        XCTAssertNil(social.errorMessage)
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+    }
+
+    // MARK: Sign-out
+
+    func testSignOutClearsLocalCredentialsFirstWhenTheServerIsUnreachable() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        let sessions = folder.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        server.routes["DELETE /social/v1/credentials"] = { _ in throw URLError(.notConnectedToInternet) }
+        server.routes["POST /social/v1/logout"] = { _ in throw URLError(.notConnectedToInternet) }
+        let credentials = try AccountCredentials.signedIn(me, endpoint: server.endpoint)
+        let social = try signedInStore(credentials: credentials)
+        await social.signOut()
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertNil(credentials.values["cowchat-social-session-v1"])
+        XCTAssertNil(try keyFile.load())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessions.path))
+        XCTAssertEqual(revocations.first?.body["api_key"] as? String, "csoc_saved", "Revocation is still tried")
+        XCTAssertTrue(social.errorMessage?.hasPrefix("Signed out on this Mac.") == true)
+    }
+
+    func testSignOutCountsAnUnknownKeyAsRevoked() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        server.routes["DELETE /social/v1/credentials"] = { _ in (404, #"{"error":"credential not found"}"#) }
+        let social = try signedInStore()
+        await social.signOut()
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertNil(social.errorMessage)
+        XCTAssertTrue(SocialStore.isAlreadyRevoked(CowchatConnectionError.server(message: "credential not found", code: nil)))
+    }
+
+    func testSignOutLeavesAnotherAccountsKey() async throws {
+        try save(key: "csoc_theirs", account: "someone-else", expiresIn: 20)
+        let social = try signedInStore()
+        await social.signOut()
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_theirs")
+        XCTAssertTrue(revocations.isEmpty)
+    }
+
+    func testASignOutTheKeychainRefusesKeepsThePersonSignedInAndInTheApp() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        let credentials = try AccountCredentials.signedIn(me, endpoint: server.endpoint)
+        credentials.failsToForget = true
+        let workspace = try workspace(installer: FixtureAgentHookInstaller(), credentials: credentials)
+        workspace.firstRun.step = .ready
+        await workspace.signOut()
+        XCTAssertEqual(workspace.social.phase, .signedIn)
+        XCTAssertEqual(workspace.firstRun.step, .ready, "First run starts over only once signed out")
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_saved")
+        XCTAssertTrue(server.calls.isEmpty)
+    }
+
+    // MARK: Helpers
+
+    private func workspace(installer: FixtureAgentHookInstaller, credentials: AccountCredentials? = nil) throws -> WorkspaceStore {
+        try AccountWorkspace.make(server: server, keyFile: keyFile, installer: installer,
+                                  credentials: credentials ?? .signedIn(me, endpoint: server.endpoint), test: self)
+    }
+}
+

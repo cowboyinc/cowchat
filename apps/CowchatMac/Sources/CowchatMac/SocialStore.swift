@@ -233,9 +233,11 @@ final class SocialStore: ObservableObject {
                 if case .link(_, let accountID) = flow, account.id != accountID {
                     throw CowchatConnectionError.transport("The linked provider returned a different Cowchat account. Your current sign-in was kept.")
                 }
+                // Another account signing in on this Mac: the old account's key leaves the Mac before the server is
+                // asked to revoke it, so an unreachable server can't keep it here.
+                var oldBotKey: String?
                 if let previousSession, previousSession.account.id != account.id {
-                    try await revokeHostedCredential(using: boundAPI)
-                    try hostedCredentialFile.removeSessions()
+                    oldBotKey = try takeHostedCredential(accountID: previousSession.account.id)
                 }
                 let scopeID = previousSession.flatMap { $0.deviceKey == key ? $0.scopeId : nil } ?? UUID().uuidString.lowercased()
                 let saved = SocialSession(endpoint: endpoint, deviceKey: key, account: account, scopeId: scopeID)
@@ -245,6 +247,7 @@ final class SocialStore: ObservableObject {
                 phase = .signedIn
                 oauthFlow = nil
                 onSessionChanged?(saved)
+                if let oldBotKey { try? await revokeOnServer(oldBotKey, using: boundAPI) }
                 await refresh()
             } catch {
                 guard ticket == generation, !Task.isCancelled else { return }
@@ -285,23 +288,20 @@ final class SocialStore: ObservableObject {
         if phase == .awaitingBrowser { phase = .signedOut }
     }
 
+    /// Sign out. The account's credentials leave this Mac first: the Keychain item, then the hooks' key and session
+    /// files. Only then is the server asked to revoke the hooks' key and the device key, so a server that can't be
+    /// reached, or that no longer knows the key, never keeps the person signed in.
     func signOut() async {
         cancelSignIn()
         busy = false
-        let oldAPI: SocialAPI
-        do {
-            oldAPI = try boundAPI()
-            try await revokeHostedCredential(using: oldAPI)
-        } catch {
-            errorMessage = "Could not revoke the CLI credential: \(error.localizedDescription)"
-            return
-        }
-        do { try hostedCredentialFile.removeSessions() }
-        catch { errorMessage = "Could not remove session credentials: \(error.localizedDescription)"; return }
+        let oldAPI = try? boundAPI()
+        let accountID = savedSession?.account.id ?? account?.id
         do { try credentials.setCredential(nil, for: Self.credentialAccount) }
         catch { errorMessage = error.localizedDescription; return }
-        do { try hostedCredentialFile.remove() }
-        catch { errorMessage = "Signed out, but could not remove the CLI credential: \(error.localizedDescription)" }
+        var botKey: String?
+        var localProblem: String?
+        do { botKey = try accountID.flatMap(takeHostedCredential(accountID:)) }
+        catch { localProblem = "Signed out, but could not remove the CLI credential: \(error.localizedDescription)" }
         savedSession = nil
         account = nil
         identities = []
@@ -309,8 +309,14 @@ final class SocialStore: ObservableObject {
         phase = .signedOut
         let ticket = generation
         onSessionChanged?(nil)
+        errorMessage = localProblem
+        guard let oldAPI else { return }
+        if let botKey {
+            do { try await revokeOnServer(botKey, using: oldAPI) }
+            catch { if ticket == generation, localProblem == nil { errorMessage = "Signed out on this Mac. The server could not confirm that the CLI credential was revoked. \(error.localizedDescription)" } }
+        }
         do { let _: SocialAcknowledgement = try await oldAPI.social(["logout"], method: "POST") }
-        catch { if ticket == generation { errorMessage = "Signed out on this Mac. The server could not confirm session revocation. \(error.localizedDescription)" } }
+        catch { if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm session revocation. \(error.localizedDescription)" } }
     }
 
     func perform(_ operation: (SocialAPI) async throws -> Void) async {
@@ -396,6 +402,8 @@ final class SocialStore: ObservableObject {
             self.setupLoaded = true
             succeeded = reply.setup != nil
         }
+        // The setup made the account's bot: the hooks get its key now, so the first session can register.
+        if succeeded, ticket == generation { _ = try? await ensureHostedBotKey() }
         return succeeded && ticket == generation
     }
 
@@ -504,18 +512,34 @@ final class SocialStore: ObservableObject {
         return saved && ticket == generation
     }
 
+    /// Connect on a bot in Settings: a new mint-only key for the bot goes into `hosted-bot.json` and its sheet shows
+    /// it. When the saved key is already this bot's, the new key replaces it on the server, so the sessions the old
+    /// key started keep running and can still resume. Any other saved key is revoked first, as before, which ends its
+    /// sessions; a key the server no longer knows counts as revoked.
     func connectAgent(_ id: String) async {
         let ticket = generation
         await perform { api in
-            try await self.revokeHostedCredential(using: api)
-            let created: SocialCreatedAgent = try await api.social(["agents", id, "credentials"], method: "POST", body: ["mint_only": true])
-            guard ticket == self.generation else { return }
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
-            try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID, agentID: id)
+            let created: SocialCreatedAgent
+            if let saved = self.savedBotKey(accountID: accountID), saved.agentID == id {
+                do {
+                    created = try await self.mintKey(api, bot: id, replacing: saved.apiKey)
+                } catch let error where SocialAPI.httpStatus(of: error) != nil {
+                    try await self.revokeHostedCredential(using: api)
+                    created = try await self.mintKey(api, bot: id, replacing: nil)
+                }
+            } else {
+                try await self.revokeHostedCredential(using: api)
+                created = try await self.mintKey(api, bot: id, replacing: nil)
+            }
+            guard ticket == self.generation else { return }
+            try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
+                                               agentID: id, expiresAt: created.expiresAt)
             self.issuedAgent = created
         }
     }
 
+    /// New bot in Settings. A new bot can't take over another bot's key, so the saved key is revoked first, as before.
     func createAgent(name: String) async {
         let ticket = generation
         await perform { api in
@@ -523,32 +547,115 @@ final class SocialStore: ObservableObject {
             let created: SocialCreatedAgent = try await api.social(["agents"], method: "POST", body: ["name": name, "mint_only": true])
             guard ticket == self.generation else { return }
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
-            try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID, agentID: created.agent.id)
+            try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
+                                               agentID: created.agent.id, expiresAt: created.expiresAt)
             self.issuedAgent = created
         }
     }
 
+    // MARK: The hooks' key
+
+    /// How long a saved key must still last to be kept.
+    static let hostedKeyRenewal: TimeInterval = 7 * 86_400
+
+    private var hostedKeyTask: Task<Bool, Error>?
+
+    /// Makes sure this Mac has a working mint-only key for the account's bot in `~/.cowchat/hosted-bot.json`, which
+    /// the Claude Code and Codex hooks register sessions with. It runs on Connect, after setup, and on a signed-in
+    /// launch with the hooks installed, and is the one place that writes the file for them.
+    ///
+    /// A saved key for this account, server and an active bot with more than 7 days left stays. Otherwise a key is
+    /// minted for that bot, the setup's bot, or any active bot. When the saved key is the same bot's, the new key
+    /// replaces it on the server, which moves its sessions to the new key; if the server refuses the old key, the key
+    /// is minted again without it. It never revokes a key and never shows one. Returns false when signed out or when
+    /// the account has no active bot.
+    @discardableResult
+    func ensureHostedBotKey() async throws -> Bool {
+        if let running = hostedKeyTask { return try await running.value }
+        let task = Task { try await self.ensureHostedBotKeyOnce(now: Date()) }
+        hostedKeyTask = task
+        defer { hostedKeyTask = nil }
+        return try await task.value
+    }
+
+    private func ensureHostedBotKeyOnce(now: Date) async throws -> Bool {
+        guard phase == .signedIn, let session = savedSession else { return false }
+        let ticket = generation
+        let accountID = session.account.id
+        let api = try boundAPI()
+        let saved = savedBotKey(accountID: accountID)
+        let list: SocialAgents = try await api.social(["agents"])
+        guard ticket == generation else { return false }
+        let active = Set(list.agents.map(\.id))
+        if let saved, let bot = saved.agentID, active.contains(bot),
+           let expiry = hostedCredentialFile.expiry(of: saved), expiry.timeIntervalSince(now) > Self.hostedKeyRenewal {
+            return true
+        }
+        var setupBot = setup?.agentId
+        if !setupLoaded, let reply: SocialSetupReply = try? await api.social(["setup"]) { setupBot = reply.setup?.agentId }
+        guard ticket == generation else { return false }
+        guard let bot = [saved?.agentID, setupBot, list.agents.first?.id].compactMap({ $0 }).first(where: active.contains)
+        else { return false }
+        let replacing = saved?.agentID == bot ? saved?.apiKey : nil
+        let created: SocialCreatedAgent
+        do {
+            created = try await mintKey(api, bot: bot, replacing: replacing)
+        } catch let error where replacing != nil && SocialAPI.httpStatus(of: error) != nil {
+            created = try await mintKey(api, bot: bot, replacing: nil)
+        }
+        guard ticket == generation, savedSession?.account.id == accountID else { return false }
+        try hostedCredentialFile.save(apiKey: created.apiKey, endpoint: endpoint, accountID: accountID, agentID: bot,
+                                      expiresAt: created.expiresAt)
+        return true
+    }
+
+    /// The saved key when it is a mint-only key of this account on this server.
+    private func savedBotKey(accountID: String) -> HostedAgentCredentialFile.Record? {
+        guard let saved = try? hostedCredentialFile.load(), saved.accountID == accountID,
+              saved.url == endpoint.absoluteString, saved.kind == "mint_only" else { return nil }
+        return saved
+    }
+
+    private func mintKey(_ api: SocialAPI, bot: String, replacing old: String?) async throws -> SocialCreatedAgent {
+        var body: [String: Any] = ["mint_only": true]
+        if let old { body["replaces"] = old }
+        return try await api.social(["agents", bot, "credentials"], method: "POST", body: body)
+    }
+
+    /// A room New room made, with the friends after the first whose invitations failed, in the order picked.
+    struct CreatedRoom: Equatable {
+        let roomID: String
+        let uninvited: [String]
+    }
+
     /// Makes an account room from New room's draft and invites the people picked. They are friends, or people of the
     /// company room it is made inside, whom the server lets the person invite (a question for Chad beside his task 4).
-    func createRoom(_ draft: SocialRoomDraft) async -> String? {
+    /// One failed invitation doesn't stop the rest.
+    func createRoom(_ draft: SocialRoomDraft) async -> CreatedRoom? {
         let ticket = generation
-        var roomID: String?
+        var made: CreatedRoom?
         let others = Array(draft.friendIDs.dropFirst())
         let first = friends.first { $0.id == draft.friendID }
         let body = !others.isEmpty ? first.map(draft.requestBody(inviting:)) ?? draft.requestBody : draft.requestBody
         await perform { api in
             struct Reply: Decodable { let roomId: String }
             let reply: Reply = try await api.social(["rooms"], method: "POST", body: body)
-            roomID = ticket == self.generation ? reply.roomId : nil
+            guard ticket == self.generation else { return }
             // Room creation invites one person; the rest go through the room's invitations (Chad's plan, task 4).
+            var uninvited: [String] = []
             for id in others where ticket == self.generation {
                 let invitation = self.friends.first { $0.id == id }.map(draft.invitationBody(for:))
                     ?? ["friend_id": id, "proposed_agent_ids": [String]()]
-                let _: SocialAcknowledgement = try await api.social(["rooms", reply.roomId, "invitations"],
-                                                                     method: "POST", body: invitation)
+                do {
+                    let _: SocialRoomInvitation = try await api.social(["rooms", reply.roomId, "invitations"],
+                                                                       method: "POST", body: invitation)
+                } catch {
+                    uninvited.append(id)
+                }
             }
+            made = CreatedRoom(roomID: reply.roomId, uninvited: uninvited)
         }
-        return roomID
+        return ticket == generation ? made : nil
     }
 
     func dismissAgentCredential() { issuedAgent = nil }
@@ -558,8 +665,31 @@ final class SocialStore: ObservableObject {
         if let accountID = saved.accountID, accountID != account?.id {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
-        let _: SocialAcknowledgement = try await api.social(["credentials"], method: "DELETE", body: ["api_key": saved.apiKey])
+        try await revokeOnServer(saved.apiKey, using: api)
         try hostedCredentialFile.remove()
         try hostedCredentialFile.removeSessions()
+    }
+
+    /// Removes `hosted-bot.json` and the session files when the saved key is this account's, names no account, or
+    /// can't be read, and returns the key so the server can be asked to revoke it afterwards. Another account's file
+    /// stays, since it isn't this account's to remove.
+    private func takeHostedCredential(accountID: String) throws -> String? {
+        let saved = try? hostedCredentialFile.load()
+        if let owner = saved?.accountID, owner != accountID { return nil }
+        try hostedCredentialFile.remove()
+        try hostedCredentialFile.removeSessions()
+        return saved?.apiKey
+    }
+
+    /// Revokes a hooks' key on the server. A key the server no longer knows ("credential not found") is already
+    /// revoked.
+    private func revokeOnServer(_ key: String, using api: SocialAPI) async throws {
+        do {
+            let _: SocialAcknowledgement = try await api.social(["credentials"], method: "DELETE", body: ["api_key": key])
+        } catch let error where Self.isAlreadyRevoked(error) {}
+    }
+
+    nonisolated static func isAlreadyRevoked(_ error: Error) -> Bool {
+        SocialAPI.httpStatus(of: error) == 404 || error.localizedDescription == "credential not found"
     }
 }

@@ -51,6 +51,8 @@ final class AgentConnections: ObservableObject {
     @Published private(set) var errorMessage: String?
     /// Set when the app is made; the prototype puts its own in.
     var installer: any AgentHookInstaller
+    /// Called after Connect installs an agent's hooks, to give them the account's key. It throws what went wrong.
+    var onConnected: (() async throws -> Void)?
 
     init(installer: (any AgentHookInstaller)? = nil) {
         self.installer = installer ?? SystemAgentHookInstaller()
@@ -80,6 +82,11 @@ final class AgentConnections: ObservableObject {
         } catch {
             states[harness] = .notConnected
             errorMessage = error.localizedDescription
+            return
+        }
+        do { try await onConnected?() } catch {
+            // copy:
+            errorMessage = "\(harness.appName) is connected, but its sessions have no Cowchat key yet. \(error.localizedDescription)"
         }
     }
 }

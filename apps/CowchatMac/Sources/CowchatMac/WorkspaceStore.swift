@@ -65,7 +65,7 @@ final class WorkspaceStore: ObservableObject {
         return firstRun
     }()
     /// Claude Code's plugin and Codex's hooks, as first run and Settings show them.
-    let agentConnections = AgentConnections()
+    let agentConnections: AgentConnections
     /// The account's teams and the one chosen in the Team page's team field, which picks the team the Team page shows.
     lazy var teams: TeamChoice = {
         let teams = TeamChoice(defaults: defaults)
@@ -106,16 +106,20 @@ final class WorkspaceStore: ObservableObject {
 
     private let preferences: ConnectionProfilePreferences
     private let socialCredentials: any CowchatCredentialStore
+    private let socialSession: URLSession
+    private let hostedCredentialFile: HostedAgentCredentialFile
     private let defaults: UserDefaults
     private let requestAPIKey: (URL) async throws -> String
     private let makeAccountStore: (ConnectionProfile) -> ChatStore
 
     lazy var social: SocialStore = {
         let endpoint = URL(string: configuredGlobalValues().url) ?? URL(string: ConnectionProfile.defaultGlobalURLString)!
-        let social = SocialStore(endpoint: endpoint, credentials: socialCredentials)
+        let social = SocialStore(endpoint: endpoint, credentials: socialCredentials, session: socialSession,
+                                 hostedCredentialFile: hostedCredentialFile)
         social.onSessionChanged = { [weak self] session in
             self?.notifications.setSession(session)
             self?.useSocialSession(session)
+            if session != nil { Task { await self?.ensureHostedBotKeyIfHooksInstalled() } }
         }
         social.onSnapshot = { [weak self] snapshot in
             self?.notifications.receive(snapshot)
@@ -314,9 +318,15 @@ final class WorkspaceStore: ObservableObject {
         accountGlobal: ChatStore? = nil,
         makeAccountStore: ((ConnectionProfile) -> ChatStore)? = nil,
         socialCredentials: any CowchatCredentialStore = KeychainCowchatCredentialStore(),
+        socialSession: URLSession = SocialAPI.secureSession,
+        hostedCredentialFile: HostedAgentCredentialFile = HostedAgentCredentialFile(),
+        agentConnections: AgentConnections? = nil,
         requestAPIKey: @escaping (URL) async throws -> String = WorkspaceStore.requestAPIKeyOverHTTP
     ) {
         self.local = local
+        self.socialSession = socialSession
+        self.hostedCredentialFile = hostedCredentialFile
+        self.agentConnections = agentConnections ?? AgentConnections()
         self.notifications = SocialNotifications(defaults: defaults)
         self.inbox = InboxStore(defaults: defaults)
         self.preferences = preferences
@@ -333,6 +343,8 @@ final class WorkspaceStore: ObservableObject {
             ChatStore(connection: CowchatConnection(profile: profile), defaults: defaults, connectionProfile: profile)
         }
         self.requestAPIKey = requestAPIKey
+        // Connect while signed in gives the hooks the account's key. Signed out, it only installs them.
+        self.agentConnections.onConnected = { [weak self] in _ = try await self?.social.ensureHostedBotKey() }
     }
 
     convenience init() {
@@ -379,7 +391,18 @@ final class WorkspaceStore: ObservableObject {
         notifications.setSession(social.savedSession)
         social.startMonitoring()
         global?.start()
-        if let session = social.savedSession { useSocialSession(session) }
+        if let session = social.savedSession {
+            useSocialSession(session)
+            Task { await ensureHostedBotKeyIfHooksInstalled() }
+        }
+    }
+
+    /// A signed-in launch, or a sign-in, with Claude Code's or Codex's hooks already installed: the hooks get a working
+    /// key for the account's bot, as Connect would give them. Nothing is shown when it fails; Connect says why.
+    func ensureHostedBotKeyIfHooksInstalled() async {
+        await agentConnections.refresh()
+        guard social.savedSession != nil, agentConnections.hasConnected else { return }
+        _ = try? await social.ensureHostedBotKey()
     }
 
     func shutdownForAppTermination() async {
@@ -603,10 +626,15 @@ final class WorkspaceStore: ObservableObject {
             var draft = draft
             draft.name = name
             // copy:
-            guard let roomID = await social.createRoom(draft) else {
+            guard let made = await social.createRoom(draft) else {
                 return .failed(social.errorMessage ?? "The room could not be made.")
             }
-            _ = await openCreatedSocialRoom(roomID: roomID)
+            _ = await openCreatedSocialRoom(roomID: made.roomID)
+            if !made.uninvited.isEmpty {
+                let names = made.uninvited.map { id in social.friends.first { $0.id == id }?.account.displayName ?? id }
+                // copy:
+                accountGlobal?.errorMessage = "The room was made, but \(ListFormatter.localizedString(byJoining: names)) could not be invited."
+            }
             return .opened
         }
         // copy:
@@ -639,7 +667,7 @@ final class WorkspaceStore: ObservableObject {
         var failed: [String] = []
         for id in friendIDs {
             do {
-                let _: SocialAcknowledgement = try await api.social(
+                let _: SocialRoomInvitation = try await api.social(
                     ["rooms", session.roomID, "invitations"], method: "POST",
                     body: ["friend_id": id, "proposed_agent_ids": [String]()])
             } catch {
