@@ -1,33 +1,6 @@
 import Foundation
 import CowchatKit
 
-/// A page of `GET /social/v1/inbox`: open invitations, messages that mention the person, and messages agents marked
-/// for people in a session's room.
-struct InboxReply: Decodable {
-    let items: [InboxWireItem]
-    let nextCursor: String?
-}
-
-struct InboxWireItem: Decodable {
-    struct Sender: Decodable {
-        /// `person` or `agent`.
-        let kind: String
-        let account: SocialAccount?
-        let agentId: String?
-        let name: String
-    }
-
-    let id: String
-    /// `invitation`, `mention` or `marked`.
-    let kind: String
-    let roomId: String
-    let roomName: String
-    let at: String
-    let content: String?
-    let sender: Sender?
-    let invitation: SocialRoomInvitation?
-}
-
 /// One row of the Inbox.
 struct InboxEntry: Identifiable, Equatable {
     let id: String
@@ -110,32 +83,7 @@ struct InboxEntry: Identifiable, Equatable {
     }
 }
 
-/// `GET /social/v1/team`: each teammate who shares their work, with their live sessions.
-struct TeamReply: Decodable {
-    let sharing: Bool
-    let people: [TeamPerson]
-}
-
-struct TeamPerson: Decodable, Identifiable {
-    let account: SocialAccount
-    let sessions: [TeamSession]
-    var id: String { account.id }
-}
-
-struct TeamSession: Decodable, Identifiable {
-    struct RoomRef: Decodable, Equatable {
-        let roomId: String
-        let name: String
-    }
-
-    let id: String
-    let folder: String
-    let branch: String
-    let state: String?
-    let startedAt: String
-    let room: RoomRef?
-    let pullRequest: MessagePullRequest?
-
+extension TeamSession {
     /// The branch, or the folder when the session has no branch.
     var name: String { branch.isEmpty ? folder : branch }
 

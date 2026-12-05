@@ -1,37 +1,6 @@
 import Foundation
 import CowchatKit
 
-/// A page of `GET /social/v1/inbox?cursor=` (Chad's plan, task 5): across the account's rooms, open invitations,
-/// messages that mention the person, and messages agents marked for people in a room made for one session. In company
-/// and community rooms only mentions count. `next_cursor` names the next page, or is missing on the last.
-struct InboxReply: Decodable {
-    let items: [InboxWireItem]
-    let nextCursor: String?
-}
-
-/// One item as the server sends it: an invitation with the invitation, or a message with its text and sender.
-struct InboxWireItem: Decodable {
-    struct Sender: Decodable {
-        /// `person` or `agent`, as the message's `sender_kind`.
-        let kind: String
-        /// The person who wrote it, or the person whose session it is.
-        let account: SocialAccount?
-        let agentId: String?
-        /// The person's display name, or the session's name.
-        let name: String
-    }
-
-    let id: String
-    /// `invitation`, `mention` or `marked`.
-    let kind: String
-    let roomId: String
-    let roomName: String
-    let at: String
-    let content: String?
-    let sender: Sender?
-    let invitation: SocialRoomInvitation?
-}
-
 /// One row of the Inbox: who sent it, the room it is in, when, and one line of what it says.
 struct InboxItem: Identifiable, Equatable {
     enum Sender: Equatable {

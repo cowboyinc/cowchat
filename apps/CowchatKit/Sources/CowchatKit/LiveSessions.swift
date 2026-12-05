@@ -9,6 +9,15 @@ public struct LiveSession: Identifiable, Equatable {
         case claudeCode = "claude-code"
         case codex
 
+        /// The harness a room's `session` or a hook names. A 0.9.16 server and hook send `claude` for Claude Code.
+        public init?(rawValue: String) {
+            switch rawValue {
+            case "claude-code", "claude": self = .claudeCode
+            case "codex": self = .codex
+            default: return nil
+            }
+        }
+
         // copy:
         public var appName: String {
             switch self {
@@ -174,11 +183,13 @@ public final class LiveSessions: ObservableObject {
         for room in listed {
             guard let session = room.session, !hasEnded(session),
                   let harness = LiveSession.Harness(rawValue: session.harness) else { continue }
+            // A `session_state` heard since the rooms were listed wins; until one arrives, the state the list sent.
             let state: LiveSession.State
             switch states[session.agentId] {
             case .working: state = .working
             case .prompt: state = .prompt
-            default: state = .idle
+            case .idle, .ended: state = .idle
+            case nil: state = LiveSession.State(presence: session.state)
             }
             live.append(LiveSession(id: session.agentId, harness: harness, folder: session.folder,
                                     branch: session.branch, state: state,
