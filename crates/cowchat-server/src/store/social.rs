@@ -1703,44 +1703,16 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     .into_iter()
                     .find(|g| g["id"] == *id)
                     .ok_or_else(|| anyhow::anyhow!("not found"))?;
-                let mint_only = body.get("mint_only") == Some(&Value::Bool(true));
-                // `replaces` names this Mac's earlier mint-only key, live or
-                // expired. Its sessions move to the new key, so they can still
-                // restart, and it is revoked without ending them.
-                let replaced = match body.get("replaces") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(old)) if mint_only => {
-                        let digest = hash(old);
-                        let replaceable: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM social_credentials WHERE digest=?1 AND account_id=?2 AND agent_id=?3 AND kind='mint_only' AND revoked=0)",
-                            params![digest, a, id],
-                            |row| row.get(0),
-                        )?;
-                        anyhow::ensure!(replaceable, "credential not found");
-                        Some(digest)
-                    }
-                    _ => anyhow::bail!("invalid replaces"),
-                };
                 let active: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM social_credentials WHERE agent_id=?1 AND revoked=0 AND expires>=unixepoch() AND digest IS NOT ?2",
-                    params![id, replaced], |row| row.get(0),
+                    "SELECT COUNT(*) FROM social_credentials WHERE agent_id=?1 AND revoked=0 AND expires>=unixepoch()",
+                    [id], |row| row.get(0),
                 )?;
                 anyhow::ensure!(active < 20, "credential limit reached");
-                let key = if mint_only {
+                let key = if body.get("mint_only") == Some(&Value::Bool(true)) {
                     credential_mint_only(&tx, a, id)?
                 } else {
                     credential(&tx, a, Some(id))?
                 };
-                if let Some(old) = &replaced {
-                    tx.execute(
-                        "UPDATE social_sessions SET minted_by=?2 WHERE minted_by=?1",
-                        params![old, hash(&key)],
-                    )?;
-                    tx.execute(
-                        "UPDATE social_credentials SET revoked=1 WHERE digest=?1",
-                        [old],
-                    )?;
-                }
                 let expires: i64 = tx.query_row(
                     "SELECT expires FROM social_credentials WHERE digest=?1",
                     [hash(&key)],
@@ -1756,7 +1728,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     params![digest, a],
                     |row| row.get(0),
                 )?;
-                anyhow::ensure!(known, "credential not found");
+                anyhow::ensure!(known, "not found");
                 tx.execute(
                     "UPDATE social_credentials SET revoked=1 WHERE digest=?1",
                     [&digest],
@@ -1764,6 +1736,57 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 tx.execute("DELETE FROM social_admissions WHERE agent_id IN (SELECT id FROM social_sessions WHERE minted_by=?1)", [&digest])?;
                 tx.execute("DELETE FROM presence WHERE agent_id IN (SELECT id FROM social_sessions WHERE minted_by=?1 AND ended_at IS NULL)", [&digest])?;
                 tx.execute("UPDATE social_sessions SET ended_at=unixepoch(),token_digest=NULL WHERE minted_by=?1 AND ended_at IS NULL", [&digest])?;
+                json!({"ok":true})
+            }
+            // A renewed hooks' key takes over the sessions the old key minted,
+            // live and ended, so they can still restart. The old key is revoked
+            // without ending them. A retry after a lost reply finds the old key
+            // revoked with no sessions left, and succeeds again.
+            ("POST", ["credentials", "handover"]) => {
+                let from = hash(string(body, "from")?);
+                let to = hash(string(body, "to")?);
+                let lookup = |digest: &str| {
+                    tx.query_row(
+                        "SELECT agent_id,kind='mint_only',revoked,expires<unixepoch() FROM social_credentials WHERE digest=?1 AND account_id=?2",
+                        params![digest, a],
+                        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+                    )
+                    .optional()
+                };
+                let (
+                    Some((old_bot, old_mint, old_revoked, _)),
+                    Some((new_bot, new_mint, new_revoked, new_expired)),
+                ) = (lookup(&from)?, lookup(&to)?)
+                else {
+                    anyhow::bail!("not found");
+                };
+                anyhow::ensure!(
+                    from != to
+                        && old_mint
+                        && new_mint
+                        && old_bot.is_some()
+                        && old_bot == new_bot
+                        && !new_revoked
+                        && !new_expired,
+                    "invalid handover"
+                );
+                if old_revoked {
+                    let left: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM social_sessions WHERE minted_by=?1)",
+                        [&from],
+                        |r| r.get(0),
+                    )?;
+                    anyhow::ensure!(!left, "invalid handover");
+                } else {
+                    tx.execute(
+                        "UPDATE social_sessions SET minted_by=?2 WHERE minted_by=?1",
+                        params![from, to],
+                    )?;
+                    tx.execute(
+                        "UPDATE social_credentials SET revoked=1 WHERE digest=?1",
+                        [&from],
+                    )?;
+                }
                 json!({"ok":true})
             }
             ("DELETE", ["agents", id]) => {

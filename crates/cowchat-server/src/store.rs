@@ -742,7 +742,16 @@ impl Store {
 
         if room.name != name {
             // A session room's display name is its session's `room_name`; its
-            // `rooms.name` stays the internal `session-<uuid>`.
+            // `rooms.name` stays the internal `session-<uuid>`. Like a new
+            // session's, it must differ from the owner's other live sessions'.
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM social_sessions s JOIN social_sessions o ON o.owner_id=s.owner_id AND o.id<>s.id AND o.ended_at IS NULL WHERE s.room_id=?1 AND o.room_name=?2)",
+                params![room_id, &name],
+                |row| row.get(0),
+            )?;
+            if taken {
+                return Err(RenameRoomError::NameTaken(name));
+            }
             let session_room = tx.execute(
                 "UPDATE social_sessions SET room_name = ?1 WHERE room_id = ?2",
                 params![&name, room_id],

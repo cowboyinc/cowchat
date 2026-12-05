@@ -116,6 +116,25 @@ final class LiveSessionsTests: XCTestCase {
         XCTAssertFalse(live.hasEnded(room("r", agent: "s", ended: true).session!), "The event is newer")
     }
 
+    func testAListShowingASessionResumedSinceItsEndWinsOverTheEnd() {
+        let live = sessions([room("r", agent: "s", minute: 0)])
+        live.apply(event("s", "r", .ended))
+        live.update(from: [room("r", agent: "s", minute: 0)], viewerID: "patrick")
+        XCTAssertTrue(live.sessions.isEmpty, "A list from before the end still shows the run that ended")
+        // The session resumed while the app wasn't listening, so no event said so.
+        live.update(from: [room("r", agent: "s", minute: 45)], viewerID: "patrick")
+        XCTAssertEqual(live.sessions.map(\.id), ["s"])
+        XCTAssertFalse(live.hasEnded(room("r", agent: "s", minute: 45).session!))
+
+        // An end heard before the list showed the session is dated by when the app heard it.
+        let unlisted = sessions([])
+        unlisted.apply(event("t", "r-t", .ended), at: start.addingTimeInterval(10 * 60))
+        unlisted.update(from: [room("r-t", agent: "t", minute: 5)], viewerID: "patrick")
+        XCTAssertTrue(unlisted.sessions.isEmpty)
+        unlisted.update(from: [room("r-t", agent: "t", minute: 20)], viewerID: "patrick")
+        XCTAssertEqual(unlisted.sessions.map(\.id), ["t"])
+    }
+
     func testSigningOutClearsEverySession() {
         let live = sessions([room("r", agent: "s")])
         live.apply(event("s", "r", .working))

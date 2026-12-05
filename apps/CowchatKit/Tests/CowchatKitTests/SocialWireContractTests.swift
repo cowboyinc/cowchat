@@ -259,5 +259,6 @@ final class SocialWireContractTests: XCTestCase {
         _ = try fixture("setup.json", as: SocialSetupReply.self)
         let credential = try fixture("credential-create.json", as: SocialCreatedAgent.self)
         XCTAssertNotNil(credential.expiresAt?.cowchatDate)
+        XCTAssertTrue(try fixture("credential-handover.json", as: SocialAcknowledgement.self).ok)
     }
 }
