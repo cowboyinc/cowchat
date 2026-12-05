@@ -1,8 +1,8 @@
-use super::{connect, load_key, resolve_room_id, Cli};
+use super::{connect, load_key, resolve_agent_id, resolve_room_id, session, Cli};
 use clap::{Args as ClapArgs, Subcommand};
 use reqwest::{Method, Url};
 use serde_json::{json, Value};
-use std::{io::Read, path::PathBuf, time::Duration};
+use std::{io::Read, path::PathBuf};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -110,10 +110,7 @@ fn data_object(text: &str) -> Result<Value> {
 }
 
 async fn request(method: Method, url: Url, key: &str, body: Option<Value>) -> Result<Value> {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let http = crate::http::client(crate::http::FILES)?;
     let mut request = http.request(method, url).header("x-cowchat-key", key);
     if let Some(body) = body {
         request = request
@@ -183,8 +180,22 @@ pub async fn run(cli: &Cli, args: &Args) -> Result<()> {
         ),
         Action::Unpublish { room } => (room, Method::DELETE, None, None),
     };
-    let client = connect(cli).await?;
-    let room_id = resolve_room_id(&client, room).await?;
+    // A session finds the room and authenticates over HTTP with its own token,
+    // so publishing neither takes over its `wait` connection nor sends the
+    // mint-only bot key.
+    let (room_id, key) = match resolve_agent_id(cli).filter(|id| id.starts_with("session:")) {
+        Some(id) => {
+            let (record, room_id) = session::bound_room(cli, &id, room).await?;
+            (room_id, record.session_token)
+        }
+        None => {
+            let client = connect(cli).await?;
+            (
+                resolve_room_id(&client, room).await?,
+                load_key(&cli.key, cli.url.as_deref(), cli.tcp.as_deref()),
+            )
+        }
+    };
     let mut segments = vec!["api", "rooms", &room_id, "artifact"];
     if let Some(suffix) = suffix {
         segments.push(suffix);
@@ -193,21 +204,18 @@ pub async fn run(cli: &Cli, args: &Args) -> Result<()> {
         .as_ref()
         .and_then(|body| body.get("request_id"))
         .is_some();
-    let mut result = request(
-        method,
-        endpoint(&base, &segments)?,
-        &load_key(&cli.key, cli.url.as_deref(), cli.tcp.as_deref()),
-        body,
-    )
-    .await
-    .map_err(|error| -> Box<dyn std::error::Error> {
-        if retry_identity {
-            format!("{error}; request_id={request_id} (reuse --request-id for the same operation)")
+    let mut result = request(method, endpoint(&base, &segments)?, &key, body)
+        .await
+        .map_err(|error| -> Box<dyn std::error::Error> {
+            if retry_identity {
+                format!(
+                    "{error}; request_id={request_id} (reuse --request-id for the same operation)"
+                )
                 .into()
-        } else {
-            error
-        }
-    })?;
+            } else {
+                error
+            }
+        })?;
     if let Some(id) = result.get("public_id").and_then(Value::as_str) {
         let id = Uuid::parse_str(id)?.to_string();
         let url = endpoint(&base, &["a", &id])?;

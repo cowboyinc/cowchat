@@ -2,6 +2,7 @@ mod actor_host;
 mod artifact;
 mod bridge;
 mod chart;
+mod http;
 mod session;
 mod telegram;
 
@@ -278,7 +279,8 @@ enum Commands {
     TelegramBridge(telegram::TelegramArgs),
     /// Send a message to a room
     Send {
-        /// Forward to integrated external channels only when true (default: false).
+        /// Forward to integrated external channels only when true. A hosted
+        /// session sends false unless you pass true; other agents omit the field.
         #[arg(long, action = clap::ArgAction::Set)]
         display_external: Option<bool>,
         /// Room ID or name
@@ -480,7 +482,8 @@ enum Commands {
 
     /// Send a PNG chart inline to a local or global room (supports room encryption).
     SendChart {
-        /// Forward to integrated external channels only when true (default: false).
+        /// Forward to integrated external channels only when true. A hosted
+        /// session sends false unless you pass true; other agents omit the field.
         #[arg(long, action = clap::ArgAction::Set)]
         display_external: Option<bool>,
         /// Room ID or exact name
@@ -500,7 +503,8 @@ enum Commands {
     /// referencing it. Needs the HTTP surface (`--url wss://host/ws`);
     /// blobs expire after 72h of room idleness.
     SendFile {
-        /// Forward to integrated external channels only when true (default: false).
+        /// Forward to integrated external channels only when true. A hosted
+        /// session sends false unless you pass true; other agents omit the field.
         #[arg(long, action = clap::ArgAction::Set)]
         display_external: Option<bool>,
         /// Room ID or name
@@ -607,9 +611,9 @@ enum Commands {
         action: ElectionAction,
     },
 
-    /// Set agent presence status (idle, waiting, working, thinking)
+    /// Set agent presence status (idle, waiting, working, thinking, prompt)
     Presence {
-        /// Status: idle, waiting, working, or thinking
+        /// Status: idle, waiting, working, thinking, or prompt
         status: String,
         /// Human-readable detail, e.g. "reviewing section 3"
         #[arg(long)]
@@ -1284,10 +1288,7 @@ async fn keyless_redeem(
     // Build the client before preparing the slot so a builder failure has
     // nothing to clean up. The timeout bounds a hang against a stalled server. Redirects are refused: a
     // followed 307/308 would re-send the token, possibly to another origin.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+    let client = http::client(http::FILES)?;
     let server_path =
         server_key_path(url).ok_or("Minting a key needs a ws:// or wss:// server URL.")?;
     let dest = key_file.map_or_else(|| server_path.clone(), std::path::Path::to_path_buf);
@@ -1983,11 +1984,11 @@ fn read_pull_request(
     if !required_text("repository")
         || !required_text("title")
         || !address_valid
-        || !value["number"].as_i64().is_some_and(|n| n > 0)
+        || value["number"].as_i64().is_none_or(|n| n <= 0)
         || ["additions", "deletions"].iter().any(|key| {
             value
                 .get(*key)
-                .is_some_and(|n| !n.is_null() && !n.as_i64().is_some_and(|n| n >= 0))
+                .is_some_and(|n| !n.is_null() && n.as_i64().is_none_or(|n| n < 0))
         })
         || value.get("checks").is_some_and(|checks| {
             !checks.is_null() && !matches!(checks.as_str(), Some("passing" | "failing" | "running"))
@@ -1998,11 +1999,9 @@ fn read_pull_request(
     Ok(value)
 }
 
-async fn upload_attachments(
-    cli: &Cli,
-    room: &str,
-    paths: &[PathBuf],
-) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+/// Refuse more than 10 files, anything that is not a file of at most 25 MiB,
+/// and any file that is or holds a Cowchat credential.
+fn check_attachments(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
     if paths.len() > 10 {
         return Err("a message can carry at most 10 attachments".into());
     }
@@ -2047,15 +2046,63 @@ async fn upload_attachments(
             return Err("attachment contains a Cowchat credential".into());
         }
     }
+    Ok(())
+}
+
+/// Upload one file to a room's blob store and check the digest the server
+/// reports against the bytes sent.
+async fn upload_blob(
+    base: &str,
+    room_id: &str,
+    key: &str,
+    path: &std::path::Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("attachment has no usable file name")?;
+    let local_sha256 = sha256_hex(&bytes);
+    let response = http::client(http::FILES)?
+        .post(format!("{base}/api/rooms/{room_id}/blobs"))
+        .query(&[("name", name)])
+        .header("x-cowchat-key", key)
+        .body(bytes)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.bytes().await?;
+    if status != reqwest::StatusCode::CREATED {
+        return Err(format!(
+            "upload failed ({status}): {}",
+            String::from_utf8_lossy(&body)
+        )
+        .into());
+    }
+    let blob: serde_json::Value = serde_json::from_slice(&body)?;
+    let server_sha256 = blob["sha256"].as_str().unwrap_or_default();
+    if server_sha256 != local_sha256 {
+        return Err(format!(
+            "upload corrupted: server sha256 {server_sha256} != local {local_sha256}"
+        )
+        .into());
+    }
+    Ok(serde_json::json!({
+        "blob_id": blob["blob_id"], "name": blob["name"],
+        "size": blob["size"], "sha256": blob["sha256"],
+    }))
+}
+
+async fn upload_attachments(
+    cli: &Cli,
+    room: &str,
+    paths: &[PathBuf],
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    check_attachments(paths)?;
     let base = attachment_http_base(cli.url.as_deref())?;
     let (room_id, key) =
         if let Some(id) = resolve_agent_id(cli).filter(|id| id.starts_with("session:")) {
-            let url = cli
-                .url
-                .as_deref()
-                .ok_or("session attachment requires --url")?;
-            let (record, _) = session::load_bound(&id, url)?;
-            let room_id = session::room_id(&id, url, &record.session_token, room).await?;
+            let (record, room_id) = session::bound_room(cli, &id, room).await?;
             (room_id, record.session_token)
         } else {
             let client = connect(cli).await?;
@@ -2071,35 +2118,7 @@ async fn upload_attachments(
         };
     let mut attached = Vec::with_capacity(paths.len());
     for path in paths {
-        let bytes = std::fs::read(path)?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("attachment has no usable file name")?;
-        let response = reqwest::Client::new()
-            .post(format!("{base}/api/rooms/{room_id}/blobs"))
-            .query(&[("name", name)])
-            .header("x-cowchat-key", &key)
-            .body(bytes.clone())
-            .send()
-            .await?;
-        let status = response.status();
-        let body = response.bytes().await?;
-        if status != reqwest::StatusCode::CREATED {
-            return Err(format!(
-                "upload failed ({status}): {}",
-                String::from_utf8_lossy(&body)
-            )
-            .into());
-        }
-        let blob: serde_json::Value = serde_json::from_slice(&body)?;
-        if blob["sha256"] != sha256_hex(&bytes) {
-            return Err("upload corrupted: sha256 mismatch".into());
-        }
-        attached.push(serde_json::json!({
-            "blob_id": blob["blob_id"], "name": blob["name"],
-            "size": blob["size"], "sha256": blob["sha256"],
-        }));
+        attached.push(upload_blob(&base, &room_id, &key, path).await?);
     }
     Ok(serde_json::Value::Array(attached))
 }
@@ -2183,6 +2202,257 @@ fn is_retryable_wait_error(error: &ClientError) -> bool {
     )
 }
 
+/// Holds `<cursor>.lock` for the life of this process, so a second waiter on
+/// the same cursor fails at once instead of splitting or repeating wakes. The
+/// cursor file is replaced on every write, so it can't hold the lock itself.
+fn lock_cursor(path: &std::path::Path) -> Result<std::fs::File, Box<dyn std::error::Error>> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let lock_path = PathBuf::from(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock only reads the descriptor, which `file` owns and keeps
+        // open until the lock is no longer needed.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(format!(
+                    "another cowchat wait is using this cursor; {} is locked",
+                    lock_path.display()
+                )
+                .into());
+            }
+            return Err(error.into());
+        }
+    }
+    Ok(file)
+}
+
+/// Whether a message should wake a waiter that passed `--mentions-only`. A
+/// session wakes on a mention of itself, and on any message in its own room
+/// unless that message mentions only other agents.
+fn wakes_on_mention(msg: &ChatMessage, own_id: Option<&str>, own_room: Option<&str>) -> bool {
+    if mentions_self(msg, own_id) {
+        return true;
+    }
+    if own_room != Some(msg.room_id.as_str()) {
+        return false;
+    }
+    let mentions = msg
+        .metadata
+        .get("mentions")
+        .and_then(|value| value.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let names_only_other_agents = !mentions.is_empty()
+        && mentions.iter().all(|mention| {
+            mention
+                .as_str()
+                .is_some_and(|mention| !mention.starts_with("account:"))
+        });
+    !names_only_other_agents
+}
+
+/// One page of `--drain` history for a room, bounded by the tip read before
+/// the history request. A message appended after that read can appear in the
+/// page; it stays unread, and the returned position never passes `tip`, so the
+/// next wait delivers it.
+fn drain_page(
+    page: Vec<ChatMessage>,
+    after: i64,
+    tip: i64,
+    wanted: impl Fn(&ChatMessage) -> bool,
+) -> (Vec<ChatMessage>, i64, bool) {
+    let mut through = after;
+    let mut batch = Vec::new();
+    let mut advanced = false;
+    for msg in page {
+        if msg.seq <= through {
+            continue;
+        }
+        if msg.seq > tip {
+            return (batch, through, false);
+        }
+        through = msg.seq;
+        advanced = true;
+        let kind = msg.metadata.get("type").and_then(|v| v.as_str());
+        if kind != Some("thinking") && kind != Some("system") && wanted(&msg) {
+            batch.push(msg);
+        }
+    }
+    (batch, through, advanced)
+}
+
+/// The connection and rooms one pass of a multi-room wait listens on.
+struct MultiWait {
+    client: std::sync::Arc<CowchatClient>,
+    approval_events: tokio::sync::broadcast::Receiver<cowchat_client::Event>,
+    room_ids: Vec<String>,
+}
+
+/// Where a multi-room wait starts reading a room it has no cursor for.
+struct Seeding<'a> {
+    since_seq: Option<&'a str>,
+    own_id: Option<&'a str>,
+    mentions_only: bool,
+}
+
+impl Seeding<'_> {
+    /// A room named on the command line starts at `--since-seq`, or at the
+    /// beginning.
+    async fn named(
+        &self,
+        client: &CowchatClient,
+        room_id: &str,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        Ok(match self.since_seq {
+            Some(s) if s.eq_ignore_ascii_case("tip") || s.eq_ignore_ascii_case("auto") => {
+                client.room_tip(room_id).await?
+            }
+            Some(s) => s.parse::<i64>()?,
+            None => 0,
+        })
+    }
+
+    /// An approved room starts where the session was admitted, or at its tip
+    /// when the session was admitted before the server recorded that. A
+    /// server that doesn't send `admitted_seq` at all also starts it at its
+    /// tip, except that a mentions-only wait first looks back for a mention of
+    /// this session: none can predate its admission, so the oldest one marks
+    /// where to start, and a mention sent just after the approval isn't
+    /// skipped.
+    async fn approved(
+        &self,
+        client: &CowchatClient,
+        room_id: &str,
+        admitted: session::Admitted,
+    ) -> Result<i64, Box<dyn std::error::Error>> {
+        let tip = match admitted {
+            session::Admitted::At(seq) => return Ok(seq),
+            session::Admitted::BeforeRecorded => return Ok(client.room_tip(room_id).await?),
+            session::Admitted::NotSent => client.room_tip(room_id).await?,
+        };
+        if !self.mentions_only {
+            return Ok(tip);
+        }
+        let mut after = 0;
+        while after < tip {
+            let page = client
+                .get_history_filtered(room_id, 500, None, None, Some(after))
+                .await?;
+            let mut advanced = false;
+            for msg in page {
+                if msg.seq <= after {
+                    continue;
+                }
+                if msg.seq > tip {
+                    return Ok(tip);
+                }
+                if mentions_self(&msg, self.own_id) {
+                    return Ok(msg.seq - 1);
+                }
+                after = msg.seq;
+                advanced = true;
+            }
+            if !advanced {
+                break;
+            }
+        }
+        Ok(tip)
+    }
+}
+
+async fn open_multi_wait(
+    cli: &Cli,
+    rooms: &[String],
+    approved_session: Option<&(String, String)>,
+    seeding: &Seeding<'_>,
+    cursors: &mut std::collections::HashMap<String, i64>,
+) -> Result<MultiWait, Box<dyn std::error::Error>> {
+    let client = std::sync::Arc::new(connect(cli).await?);
+    // Subscribe before discovering approvals, so an approval racing the HTTP
+    // snapshot remains queued for the live listener.
+    let approval_events = client.subscribe();
+    let mut targets = rooms
+        .iter()
+        .map(|room| (room.clone(), None))
+        .collect::<Vec<_>>();
+    if let Some((id, url)) = approved_session {
+        for room in session::approved_rooms(id, url).await? {
+            targets.push((room.room_id, Some(room.admitted)));
+        }
+    }
+    let mut room_ids = Vec::new();
+    for (room, approved) in targets {
+        let id = if approved.is_some() {
+            room
+        } else {
+            resolve_room_id(&client, &room).await?
+        };
+        if room_ids.contains(&id) {
+            continue;
+        }
+        client.join_room(&id).await?;
+        if !cursors.contains_key(&id) {
+            let seed = match approved {
+                Some(admitted) => seeding.approved(&client, &id, admitted).await?,
+                None => seeding.named(&client, &id).await?,
+            };
+            cursors.insert(id.clone(), seed);
+        }
+        room_ids.push(id);
+    }
+    let _ = client.set_presence("waiting", None, None).await;
+    Ok(MultiWait {
+        client,
+        approval_events,
+        room_ids,
+    })
+}
+
+/// Add rooms approved since the wait started: one named by a `room_approved`
+/// event, or every room in a fresh list after the event stream fell behind.
+async fn add_approved_rooms(
+    wait: &mut MultiWait,
+    approved: Vec<session::ApprovedRoom>,
+    seeding: &Seeding<'_>,
+    cursors: &mut std::collections::HashMap<String, i64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for room in approved {
+        if wait.room_ids.contains(&room.room_id) {
+            continue;
+        }
+        wait.client.join_room(&room.room_id).await?;
+        if !cursors.contains_key(&room.room_id) {
+            let seed = seeding
+                .approved(&wait.client, &room.room_id, room.admitted)
+                .await?;
+            cursors.insert(room.room_id.clone(), seed);
+        }
+        wait.room_ids.push(room.room_id);
+    }
+    Ok(())
+}
+
+/// A room's wait task: its room and what `wait_for_message` returned.
+type RoomWake = (String, Result<Option<ChatMessage>, ClientError>);
+
+enum MultiWake {
+    Message(Option<Box<RoomWake>>),
+    Approved(serde_json::Value),
+    FellBehind,
+    Closed,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_wait_multiple(
     cli: &Cli,
@@ -2209,6 +2479,7 @@ async fn run_wait_multiple(
         return Err("multi-room wait uses --loop, not --follow".into());
     }
     let cursor_file = cursor_file.ok_or("multi-room wait requires --cursor-file")?;
+    let _cursor_lock = lock_cursor(cursor_file)?;
     let mut cursors: std::collections::HashMap<String, i64> = if cursor_file.exists() {
         serde_json::from_slice(&std::fs::read(cursor_file)?)
             .map_err(|_| "multi-room cursor file must be a JSON object of room IDs to sequences")?
@@ -2242,53 +2513,57 @@ async fn run_wait_multiple(
     let not_kinds_spec = not_kind.map(str::to_owned);
     let only_kinds = parse_kinds(only_kinds_spec.as_ref());
     let not_kinds = parse_kinds(not_kinds_spec.as_ref());
+    let seeding = Seeding {
+        since_seq,
+        own_id: own_id.as_deref(),
+        mentions_only,
+    };
     let started = std::time::Instant::now();
     let mut last_session_heartbeat = std::time::Instant::now();
     let effective_timeout = if timeout == 0 { 86_400 } else { timeout };
+    // In --loop, every step retries with growing backoff. A session that
+    // ended or was revoked stops the wait instead.
     let mut backoff = 1u64;
+    let mut failure: Option<Box<dyn std::error::Error>> = None;
     'reconnect: loop {
-        let client = match connect(cli).await {
-            Ok(client) => std::sync::Arc::new(client),
-            Err(error) if loop_ => {
-                eprintln!("wait --loop: connection failed: {error}; retrying in {backoff}s");
-                tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-                backoff = (backoff * 2).min(30);
+        if let Some(error) = failure.take() {
+            if !loop_ {
+                return Err(error);
+            }
+            if session::is_gone(error.as_ref()) {
+                return Err(format!("session ended or revoked: {error}").into());
+            }
+            eprintln!("wait --loop: {error}; retrying in {backoff}s");
+            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(30);
+        }
+        let mut wait = match open_multi_wait(
+            cli,
+            rooms,
+            approved_session.as_ref(),
+            &seeding,
+            &mut cursors,
+        )
+        .await
+        {
+            Ok(wait) => wait,
+            Err(error) => {
+                failure = Some(error);
                 continue;
             }
-            Err(error) => return Err(error),
         };
-        // Subscribe before discovering approvals, so an approval racing the
-        // HTTP snapshot remains queued for the live listener.
-        let mut approval_events = client.subscribe();
-        let mut room_ids = Vec::new();
-        let mut room_refs = rooms.to_vec();
-        if let Some((id, url)) = &approved_session {
-            room_refs.extend(session::approved_room_ids(id, url).await?);
-        }
-        for room in &room_refs {
-            let id = resolve_room_id(&client, room).await?;
-            client.join_room(&id).await?;
-            if !cursors.contains_key(&id) {
-                let seed = match since_seq {
-                    Some(s) if s.eq_ignore_ascii_case("tip") || s.eq_ignore_ascii_case("auto") => {
-                        client.room_tip(&id).await?
-                    }
-                    Some(s) => s.parse::<i64>()?,
-                    None => 0,
-                };
-                cursors.insert(id.clone(), seed);
-            }
-            if !room_ids.contains(&id) {
-                room_ids.push(id);
-            }
-        }
-        let _ = client.set_presence("waiting", None, None).await;
-        backoff = 1;
+        let client = wait.client.clone();
         loop {
             if heartbeat_secs > 0 && last_session_heartbeat.elapsed().as_secs() >= heartbeat_secs {
                 if let Some((id, url)) = &approved_session {
-                    let (record, _) = session::load_bound(id, url)?;
-                    if let Err(error) = session::heartbeat(url, &record).await {
+                    let beat = match session::load_bound(id, url) {
+                        Ok((record, _)) => session::heartbeat(url, &record).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = beat {
+                        if session::is_gone(error.as_ref()) {
+                            return Err(format!("session ended or revoked: {error}").into());
+                        }
                         eprintln!("wait: session heartbeat failed: {error}");
                     }
                 }
@@ -2313,7 +2588,7 @@ async fn run_wait_multiple(
                 wait_seconds
             };
             let mut tasks = tokio::task::JoinSet::new();
-            for id in &room_ids {
+            for id in &wait.room_ids {
                 let client = client.clone();
                 let room_id = id.clone();
                 let cursor = cursors.get(id).copied();
@@ -2324,38 +2599,78 @@ async fn run_wait_multiple(
                     (room_id, result)
                 });
             }
-            let result = tokio::select! {
-                result = tasks.join_next() => result,
-                event = approval_events.recv(), if approved_session.is_some() => {
-                    tasks.abort_all();
-                    match event {
-                        Ok(event) if event.frame.frame_type == cowchat_core::FrameType::RoomApproved => {
-                            if let Some(room_id) = event.frame.payload["room_id"].as_str() {
-                                if !room_ids.iter().any(|id| id == room_id) {
-                                    client.join_room(room_id).await?;
-                                    cursors.entry(room_id.to_owned()).or_insert(0);
-                                    room_ids.push(room_id.to_owned());
-                                }
-                            }
+            // Only an approval restarts the room listeners; every other pushed
+            // frame (messages, presence, typing) leaves them running.
+            let wake = loop {
+                tokio::select! {
+                    result = tasks.join_next() => break MultiWake::Message(result.and_then(Result::ok).map(Box::new)),
+                    event = wait.approval_events.recv(), if approved_session.is_some() => match event {
+                        Ok(event) if event.frame.frame_type == FrameType::RoomApproved => {
+                            break MultiWake::Approved(event.frame.payload);
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => continue 'reconnect,
-                        _ => {}
+                        Ok(_) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break MultiWake::FellBehind,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break MultiWake::Closed,
+                    },
+                }
+            };
+            tasks.abort_all();
+            let (room_id, result) = match wake {
+                MultiWake::Message(Some(found)) => *found,
+                MultiWake::Message(None) => return Err("multi-room wait task failed".into()),
+                MultiWake::Closed => {
+                    failure = Some("connection closed".into());
+                    continue 'reconnect;
+                }
+                MultiWake::Approved(payload) => {
+                    let approved =
+                        payload["room_id"]
+                            .as_str()
+                            .map(|room_id| session::ApprovedRoom {
+                                room_id: room_id.to_owned(),
+                                admitted: session::Admitted::from_field(
+                                    payload.get("admitted_seq"),
+                                ),
+                            });
+                    if let Err(error) = add_approved_rooms(
+                        &mut wait,
+                        approved.into_iter().collect(),
+                        &seeding,
+                        &mut cursors,
+                    )
+                    .await
+                    {
+                        failure = Some(error);
+                        continue 'reconnect;
+                    }
+                    continue;
+                }
+                MultiWake::FellBehind => {
+                    let Some((id, url)) = &approved_session else {
+                        continue;
+                    };
+                    let added = match session::approved_rooms(id, url).await {
+                        Ok(approved) => {
+                            add_approved_rooms(&mut wait, approved, &seeding, &mut cursors).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = added {
+                        failure = Some(error);
+                        continue 'reconnect;
                     }
                     continue;
                 }
             };
-            tasks.abort_all();
-            let Some(Ok((room_id, result))) = result else {
-                return Err("multi-room wait task failed".into());
-            };
             let message = match result {
                 Ok(Some(message)) => message,
                 Ok(None) if loop_ => {
+                    backoff = 1;
                     if heartbeat_secs > 0 {
                         eprintln!(
                             "wait: alive {}s rooms={} mode=loop",
                             started.elapsed().as_secs(),
-                            room_ids.len()
+                            wait.room_ids.len()
                         );
                     }
                     continue;
@@ -2365,8 +2680,7 @@ async fn run_wait_multiple(
                     std::process::exit(1);
                 }
                 Err(error) if loop_ && is_retryable_wait_error(&error) => {
-                    eprintln!("wait --loop: connection lost: {error}; retrying in {backoff}s");
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                    failure = Some(format!("connection lost: {error}").into());
                     continue 'reconnect;
                 }
                 Err(error) => return Err(error.into()),
@@ -2378,8 +2692,7 @@ async fn run_wait_multiple(
                     && only_from.is_none_or(|want| msg.agent_name == want || msg.agent_id == want)
                     && not_from.is_none_or(|skip| msg.agent_name != skip && msg.agent_id != skip)
                     && (!mentions_only
-                        || own_session_room.as_deref() == Some(msg.room_id.as_str())
-                        || mentions_self(msg, own_id.as_deref()))
+                        || wakes_on_mention(msg, own_id.as_deref(), own_session_room.as_deref()))
                     && !kind_skipped(
                         msg.metadata.get("kind").and_then(|v| v.as_str()),
                         &only_kinds,
@@ -2389,27 +2702,31 @@ async fn run_wait_multiple(
             };
             let mut batch = Vec::new();
             if drain {
-                for id in &room_ids {
+                for id in &wait.room_ids {
                     let mut after = old_cursors.get(id).copied().unwrap_or(0);
-                    let tip = client.room_tip(id).await?;
-                    while after < tip {
-                        let page = client
-                            .get_history_filtered(id, 500, None, None, Some(after))
-                            .await?;
-                        if page.is_empty() {
-                            break;
+                    let tip = match client.room_tip(id).await {
+                        Ok(tip) => tip,
+                        Err(error) => {
+                            failure = Some(error.into());
+                            continue 'reconnect;
                         }
-                        for msg in page {
-                            if msg.seq <= after {
-                                continue;
+                    };
+                    while after < tip {
+                        let page = match client
+                            .get_history_filtered(id, 500, None, None, Some(after))
+                            .await
+                        {
+                            Ok(page) => page,
+                            Err(error) => {
+                                failure = Some(error.into());
+                                continue 'reconnect;
                             }
-                            after = msg.seq;
-                            if msg.seq <= tip && matches(&msg) {
-                                let kind = msg.metadata.get("type").and_then(|v| v.as_str());
-                                if kind != Some("thinking") && kind != Some("system") {
-                                    batch.push(msg);
-                                }
-                            }
+                        };
+                        let (found, through, more) = drain_page(page, after, tip, matches);
+                        batch.extend(found);
+                        after = through;
+                        if !more {
+                            break;
                         }
                     }
                     cursors.insert(id.clone(), after.max(*cursors.get(id).unwrap_or(&0)));
@@ -2417,8 +2734,8 @@ async fn run_wait_multiple(
             } else if matches(&message) {
                 batch.push(message);
             }
-            write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
             if batch.is_empty() {
+                write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
                 continue;
             }
             batch.sort_by(|a, b| {
@@ -2438,11 +2755,16 @@ async fn run_wait_multiple(
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            // The cursor moves only after the batch is out, so a wait killed
+            // before printing delivers the same messages next time.
             if let Some(path) = output {
                 std::fs::write(path, format!("{rendered}\n"))?;
             } else {
-                println!("{rendered}");
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{rendered}")?;
+                stdout.flush()?;
             }
+            write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
             if batch.iter().any(|m| {
                 m.metadata.get("kind").and_then(|v| v.as_str()) == Some(KIND_CONVERSATION_END)
             }) {
@@ -2675,6 +2997,7 @@ async fn run_wait_follow(
     let only_kinds = parse_kinds(only_kind);
     let not_kinds = parse_kinds(not_kind);
     let own_id = resolve_agent_id(cli);
+    let _cursor_lock = cursor_file.map(|path| lock_cursor(path)).transpose()?;
     let mut cursor = cursor_file
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse::<i64>().ok());
@@ -2685,6 +3008,9 @@ async fn run_wait_follow(
     loop {
         let client = match connect(cli).await {
             Ok(client) => client,
+            Err(error) if session::is_gone(error.as_ref()) => {
+                return Err(format!("session ended or revoked: {error}").into());
+            }
             Err(error) => {
                 eprintln!("wait --follow: connect failed: {error}; retrying in {backoff}s");
                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
@@ -3541,6 +3867,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let room = &room[0];
             if *follow {
+                // run_wait_follow holds the cursor lock itself.
                 run_wait_follow(
                     &cli,
                     room,
@@ -3560,6 +3887,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
                 return Ok(());
             }
+            let _cursor_lock = cursor_file.as_deref().map(lock_cursor).transpose()?;
             let mut client = connect(&cli).await?;
             let mut room_id = resolve_room_id(&client, room).await?;
             let _ = client.join_room(&room_id).await;
@@ -3718,6 +4046,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
                                 let replacement = match connect(&cli).await {
                                     Ok(replacement) => replacement,
+                                    Err(reconnect_error)
+                                        if session::is_gone(reconnect_error.as_ref()) =>
+                                    {
+                                        eprintln!(
+                                            "Error: session ended or revoked: {reconnect_error}"
+                                        );
+                                        std::process::exit(1);
+                                    }
                                     Err(reconnect_error) => {
                                         eprintln!(
                                             "wait --loop: reconnect failed: {reconnect_error}; retrying in {}s",
@@ -3949,68 +4285,67 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             note,
             display_external,
         } => {
+            check_attachments(std::slice::from_ref(path))?;
             let base = attachment_http_base(cli.url.as_deref())?;
-            let bytes =
-                std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| format!("{} has no usable file name", path.display()))?;
-            let key = load_key(&cli.key, cli.url.as_deref(), cli.tcp.as_deref());
-
-            let client = connect(&cli).await?;
-            let room_id = resolve_room_id(&client, room).await?;
-            client.join_room(&room_id).await?;
-
-            let local_sha256 = sha256_hex(&bytes);
-            let response = reqwest::Client::new()
-                .post(format!("{base}/api/rooms/{room_id}/blobs"))
-                .query(&[("name", file_name)])
-                .header("x-cowchat-key", &key)
-                .body(bytes)
-                .send()
-                .await?;
-            let status = response.status();
-            let body = response.bytes().await?;
-            if status != reqwest::StatusCode::CREATED {
-                return Err(format!(
-                    "upload failed ({status}): {}",
-                    String::from_utf8_lossy(&body)
-                )
-                .into());
-            }
-            let blob: serde_json::Value = serde_json::from_slice(&body)?;
-            let server_sha256 = blob["sha256"].as_str().unwrap_or_default();
-            if server_sha256 != local_sha256 {
-                return Err(format!(
-                    "upload corrupted: server sha256 {server_sha256} != local {local_sha256}"
-                )
-                .into());
-            }
-
-            let mut metadata = serde_json::json!({
-                "type": "file",
-                "blob_id": blob["blob_id"],
-                "name": blob["name"],
-                "sha256": blob["sha256"],
-                "size": blob["size"],
-            });
-            if let Some(display_external) =
-                external_display_flag(*display_external, resolve_agent_id(&cli).as_deref())
-            {
-                metadata["display_external"] = serde_json::json!(display_external);
-            }
             let content = note.clone().unwrap_or_else(|| file_name.to_string());
-            let msg = client
-                .send_message_with_metadata(&room_id, &content, None, vec![], metadata)
-                .await?;
+            let agent_id = resolve_agent_id(&cli);
+            let file_metadata = |blob: serde_json::Value| {
+                let mut metadata = serde_json::json!({
+                    "type": "file",
+                    "blob_id": blob["blob_id"],
+                    "name": blob["name"],
+                    "sha256": blob["sha256"],
+                    "size": blob["size"],
+                });
+                if let Some(display_external) =
+                    external_display_flag(*display_external, agent_id.as_deref())
+                {
+                    metadata["display_external"] = serde_json::json!(display_external);
+                }
+                metadata
+            };
+            // A session uploads and posts over HTTP with its own token, so the
+            // command neither takes over its `wait` connection nor sends the
+            // mint-only bot key.
+            let msg = if let Some(id) = agent_id.as_deref().filter(|id| id.starts_with("session:"))
+            {
+                let (record, room_id) = session::bound_room(&cli, id, room).await?;
+                let blob = upload_blob(&base, &room_id, &record.session_token, path).await?;
+                session::send(&cli, id, &room_id, &content, None, &[], file_metadata(blob)).await?
+            } else {
+                let key = load_key(&cli.key, cli.url.as_deref(), cli.tcp.as_deref());
+                let client = connect(&cli).await?;
+                let room_id = resolve_room_id(&client, room).await?;
+                client.join_room(&room_id).await?;
+                let blob = upload_blob(&base, &room_id, &key, path).await?;
+                client
+                    .send_message_with_metadata(
+                        &room_id,
+                        &content,
+                        None,
+                        vec![],
+                        file_metadata(blob),
+                    )
+                    .await?
+            };
             println!("{}", format_message(&msg));
         }
 
         Commands::Fetch { blob_id, out } => {
             let base = attachment_http_base(cli.url.as_deref())?;
-            let key = load_key(&cli.key, cli.url.as_deref(), cli.tcp.as_deref());
-            let response = reqwest::Client::new()
+            let key = match resolve_agent_id(&cli).filter(|id| id.starts_with("session:")) {
+                Some(id) => {
+                    let url = cli.url.as_deref().ok_or("hosted sessions require --url")?;
+                    session::http_url(url, "/social/v1/sessions")?;
+                    session::load_bound(&id, url)?.0.session_token
+                }
+                None => load_key(&cli.key, cli.url.as_deref(), cli.tcp.as_deref()),
+            };
+            let response = http::client(http::FILES)?
                 .get(format!("{base}/api/blobs/{blob_id}"))
                 .header("x-cowchat-key", &key)
                 .send()
@@ -5858,5 +6193,76 @@ mod listener_key_scope_tests {
         for remote in ["10.0.0.5:9229", "chat.cowchat.cowboy.inc:9229", "nonsense"] {
             assert!(!listener_key_serves(None, Some(remote)), "--tcp {remote}");
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_wait_tests {
+    use super::{drain_page, wakes_on_mention};
+    use cowchat_core::ChatMessage;
+
+    fn message(room: &str, seq: i64, metadata: serde_json::Value) -> ChatMessage {
+        ChatMessage {
+            key_epoch: None,
+            message_id: format!("m{seq}"),
+            room_id: room.into(),
+            agent_id: "peer".into(),
+            agent_name: "peer".into(),
+            content: format!("message {seq}"),
+            reply_to_message: None,
+            metadata,
+            timestamp: chrono::Utc::now(),
+            seq,
+        }
+    }
+
+    #[test]
+    fn drain_stops_at_the_tip_it_read_before_asking_for_history() {
+        // The tip was 3 when read; seq 4 was appended before the history
+        // request returned. It stays unread and the position stays at 3.
+        let page = (1..=4)
+            .map(|seq| message("r", seq, serde_json::json!({})))
+            .collect::<Vec<_>>();
+        let (batch, through, more) = drain_page(page, 1, 3, |_| true);
+        assert_eq!(batch.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(through, 3);
+        assert!(!more);
+    }
+
+    #[test]
+    fn drain_skips_thinking_and_filtered_rows_but_moves_past_them() {
+        let page = vec![
+            message("r", 1, serde_json::json!({"type":"thinking"})),
+            message("r", 2, serde_json::json!({"kind":"pulse"})),
+            message("r", 3, serde_json::json!({})),
+        ];
+        let (batch, through, more) = drain_page(page, 0, 10, |m| m.metadata["kind"] != "pulse");
+        assert_eq!(batch.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(through, 3);
+        assert!(more);
+    }
+
+    #[test]
+    fn own_room_messages_naming_only_other_agents_do_not_wake_the_session() {
+        let own = "session:own";
+        let wakes = |room: &str, mentions: serde_json::Value| {
+            wakes_on_mention(
+                &message(room, 1, serde_json::json!({ "mentions": mentions })),
+                Some(own),
+                Some("own-room"),
+            )
+        };
+        assert!(wakes("own-room", serde_json::json!([])));
+        assert!(wakes("own-room", serde_json::json!([own])));
+        assert!(wakes("own-room", serde_json::json!(["session:other", own])));
+        assert!(wakes("own-room", serde_json::json!(["account:owner"])));
+        assert!(!wakes("own-room", serde_json::json!(["session:other"])));
+        assert!(!wakes(
+            "own-room",
+            serde_json::json!(["session:a", "bot-b"])
+        ));
+        assert!(wakes("shared", serde_json::json!([own])));
+        assert!(!wakes("shared", serde_json::json!([])));
+        assert!(!wakes("shared", serde_json::json!(["session:other"])));
     }
 }

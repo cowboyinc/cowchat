@@ -6,7 +6,48 @@ use std::{fs, io::Write, path::PathBuf};
 #[derive(Deserialize)]
 struct CodexMapping {
     id: String,
-    session_file: PathBuf,
+    /// None once the session has ended; the hook keeps the mapping so a
+    /// resumed thread restarts the same session ID.
+    session_file: Option<PathBuf>,
+    #[serde(default)]
+    ended: bool,
+}
+
+/// The session ended, was revoked, or its token file is gone. A waiter stops
+/// on this instead of retrying.
+#[derive(Debug)]
+pub(crate) struct SessionGone(pub String);
+
+impl std::fmt::Display for SessionGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SessionGone {}
+
+pub(crate) fn is_gone(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<SessionGone>().is_some()
+}
+
+/// A 401 or 404 from a session route means the server no longer knows this
+/// session's token.
+fn gone_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::NOT_FOUND
+}
+
+fn checked(
+    response: reqwest::Response,
+    what: &str,
+) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
+    let status = response.status();
+    if status.is_success() {
+        Ok(response)
+    } else if gone_status(status) {
+        Err(Box::new(SessionGone(format!("{what} failed: {status}"))))
+    } else {
+        Err(format!("{what} failed: {status}").into())
+    }
 }
 
 pub(crate) fn codex_binding() -> Option<(String, PathBuf)> {
@@ -32,7 +73,10 @@ fn codex_binding_in(directory: &std::path::Path, thread: &str) -> Option<(String
     }
     let record: CodexMapping = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     validate_id(&record.id).ok()?;
-    Some((record.id, record.session_file))
+    if record.ended {
+        return None;
+    }
+    Some((record.id, record.session_file?))
 }
 
 fn private_file(path: &std::path::Path) -> bool {
@@ -101,7 +145,15 @@ pub(crate) fn load_bound(
                 .map(|(_, path)| path)
                 .ok_or("session must be bound by its hook")
         })?;
-    let meta = fs::metadata(&path)?;
+    let meta = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Box::new(SessionGone(
+                "session token file is gone; the session ended".into(),
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -213,7 +265,7 @@ pub(crate) async fn run(
             if key.is_empty() {
                 return Err("hosted bot credential missing".into());
             }
-            let response = reqwest::Client::new().post(http_url(url, "/social/v1/sessions")?)
+            let response = crate::http::client(crate::http::SHORT)?.post(http_url(url, "/social/v1/sessions")?)
                 .header("x-cowchat-key", key)
                 .json(&serde_json::json!({"id":id,"name":cli.name,"harness":harness,"folder":folder,"branch":branch}))
                 .send().await?;
@@ -247,7 +299,7 @@ pub(crate) async fn run(
         SessionAction::End { id } => {
             let (record, bound_path) = load_bound(id, url)?;
             let endpoint = format!("/social/v1/sessions/{id}/end");
-            let response = reqwest::Client::new()
+            let response = crate::http::client(crate::http::SHORT)?
                 .post(http_url(url, &endpoint)?)
                 .header("x-cowchat-key", &record.session_token)
                 .json(&serde_json::json!({}))
@@ -280,31 +332,49 @@ pub(crate) async fn heartbeat(
     record: &SessionRecord,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = format!("/social/v1/sessions/{}/heartbeat", record.id);
-    let response = reqwest::Client::new()
+    let response = crate::http::client(crate::http::SHORT)?
         .post(http_url(url, &endpoint)?)
         .header("x-cowchat-key", &record.session_token)
         .json(&serde_json::json!({}))
         .send()
         .await?;
-    if !response.status().is_success() {
-        return Err(format!("session heartbeat failed: {}", response.status()).into());
-    }
+    checked(response, "session heartbeat")?;
     Ok(())
 }
 
-pub(crate) async fn approved_room_ids(
+/// A room approved for a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovedRoom {
+    pub room_id: String,
+    pub admitted: Admitted,
+}
+
+/// Where a session was admitted to a room, from the server's `admitted_seq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    /// The room's tip at admission.
+    At(i64),
+    /// `null`: admitted before the server recorded it.
+    BeforeRecorded,
+    /// No `admitted_seq` field: a server older than the field.
+    NotSent,
+}
+
+impl Admitted {
+    pub(crate) fn from_field(field: Option<&serde_json::Value>) -> Self {
+        match field {
+            None => Self::NotSent,
+            Some(value) => value.as_i64().map_or(Self::BeforeRecorded, Self::At),
+        }
+    }
+}
+
+pub(crate) async fn approved_rooms(
     id: &str,
     url: &str,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+) -> Result<Vec<ApprovedRoom>, Box<dyn std::error::Error>> {
     let (record, _) = load_bound(id, url)?;
-    let route = format!("/social/v1/sessions/{id}/rooms");
-    let response = reqwest::Client::new()
-        .get(http_url(url, &route)?)
-        .header("x-cowchat-key", &record.session_token)
-        .send()
-        .await?
-        .error_for_status()?;
-    let body: serde_json::Value = response.json().await?;
+    let body = session_rooms(id, url, &record.session_token).await?;
     let rooms = body["rooms"]
         .as_array()
         .ok_or("missing approved rooms")?
@@ -312,11 +382,28 @@ pub(crate) async fn approved_room_ids(
         .map(|room| {
             room["room_id"]
                 .as_str()
-                .map(str::to_owned)
+                .map(|room_id| ApprovedRoom {
+                    room_id: room_id.to_owned(),
+                    admitted: Admitted::from_field(room.get("admitted_seq")),
+                })
                 .ok_or("missing room ID")
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rooms)
+}
+
+async fn session_rooms(
+    id: &str,
+    url: &str,
+    token: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let route = format!("/social/v1/sessions/{id}/rooms");
+    let response = crate::http::client(crate::http::SHORT)?
+        .get(http_url(url, &route)?)
+        .header("x-cowchat-key", token)
+        .send()
+        .await?;
+    Ok(checked(response, "approved rooms")?.json().await?)
 }
 
 pub(crate) async fn room_id(
@@ -325,14 +412,7 @@ pub(crate) async fn room_id(
     token: &str,
     room: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let route = format!("/social/v1/sessions/{id}/rooms");
-    let response = reqwest::Client::new()
-        .get(http_url(url, &route)?)
-        .header("x-cowchat-key", token)
-        .send()
-        .await?
-        .error_for_status()?;
-    let body: serde_json::Value = response.json().await?;
+    let body = session_rooms(id, url, token).await?;
     let matches = body["rooms"]
         .as_array()
         .ok_or("missing approved rooms")?
@@ -345,6 +425,24 @@ pub(crate) async fn room_id(
         [] => Err("room is not approved for this session".into()),
         _ => Err("room name is ambiguous; use its ID".into()),
     }
+}
+
+/// The bound session's record and the ID of one of its approved rooms, for
+/// commands that act for a session over HTTP instead of taking over its
+/// `wait` connection.
+pub(crate) async fn bound_room(
+    cli: &Cli,
+    id: &str,
+    room: &str,
+) -> Result<(SessionRecord, String), Box<dyn std::error::Error>> {
+    let url = cli.url.as_deref().ok_or("hosted sessions require --url")?;
+    http_url(url, "/social/v1/sessions")?;
+    let (record, _) = load_bound(id, url)?;
+    if cli.name != "cli" && cli.name != record.name {
+        return Err("--name does not match the saved session".into());
+    }
+    let room_id = room_id(id, url, &record.session_token, room).await?;
+    Ok((record, room_id))
 }
 
 pub(crate) async fn send(
@@ -364,7 +462,7 @@ pub(crate) async fn send(
     }
     let room_id = room_id(id, url, &record.session_token, room).await?;
     let route = format!("/social/v1/sessions/{id}/messages");
-    let response = reqwest::Client::new()
+    let response = crate::http::client(crate::http::FILES)?
         .post(http_url(url, &route)?)
         .header("x-cowchat-key", &record.session_token)
         .json(&serde_json::json!({"room_id":room_id,"content":content,"reply_to":reply_to,"mentions":mentions,"metadata":metadata}))
@@ -386,7 +484,7 @@ pub(crate) async fn presence(
         return Err("--name does not match the saved session".into());
     }
     let route = format!("/social/v1/sessions/{id}/presence");
-    reqwest::Client::new()
+    crate::http::client(crate::http::SHORT)?
         .post(http_url(url, &route)?)
         .header("x-cowchat-key", &record.session_token)
         .json(&serde_json::json!({"status":status,"status_detail":detail,"progress":progress}))
@@ -398,7 +496,27 @@ pub(crate) async fn presence(
 
 #[cfg(test)]
 mod tests {
-    use super::http_url;
+    use super::{http_url, Admitted};
+
+    #[test]
+    fn admitted_seq_tells_an_older_server_from_an_older_admission() {
+        let field = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+        let room = field(r#"{"room_id":"r","admitted_seq":12}"#);
+        assert_eq!(
+            Admitted::from_field(room.get("admitted_seq")),
+            Admitted::At(12)
+        );
+        let room = field(r#"{"room_id":"r","admitted_seq":null}"#);
+        assert_eq!(
+            Admitted::from_field(room.get("admitted_seq")),
+            Admitted::BeforeRecorded
+        );
+        let room = field(r#"{"room_id":"r"}"#);
+        assert_eq!(
+            Admitted::from_field(room.get("admitted_seq")),
+            Admitted::NotSent
+        );
+    }
 
     #[test]
     fn session_http_never_sends_tokens_to_remote_plaintext() {
@@ -439,8 +557,15 @@ mod codex_binding_tests {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
         }
-        assert_eq!(codex_binding_in(&root, &thread), Some((id, file)));
+        assert_eq!(codex_binding_in(&root, &thread), Some((id.clone(), file)));
         assert!(codex_binding_in(&root, &uuid::Uuid::new_v4().to_string()).is_none());
+        // A hook keeps an ended session's mapping so a resume reuses its ID.
+        std::fs::write(
+            &mapping,
+            serde_json::json!({"id":id,"session_file":null,"ended":true}).to_string(),
+        )
+        .unwrap();
+        assert!(codex_binding_in(&root, &thread).is_none());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
