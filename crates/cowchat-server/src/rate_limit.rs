@@ -160,10 +160,15 @@ impl RateLimiter {
     }
 
     fn get_or_create(&self, api_key: &str) -> dashmap::mapref::one::Ref<'_, String, KeyUsage> {
-        if !self.usage.contains_key(api_key) {
-            self.usage.insert(api_key.to_string(), KeyUsage::new());
+        // One atomic entry: a check then an insert let a second first caller
+        // replace the usage the first had already counted.
+        if let Some(usage) = self.usage.get(api_key) {
+            return usage;
         }
-        self.usage.get(api_key).unwrap()
+        self.usage
+            .entry(api_key.to_string())
+            .or_insert_with(KeyUsage::new)
+            .downgrade()
     }
 
     pub fn check_agent_limit(&self, api_key: &str, limits: &TierLimits) -> bool {
@@ -196,10 +201,13 @@ impl RateLimiter {
 
     pub fn remove_agent(&self, api_key: &str) {
         if let Some(usage) = self.usage.get(api_key) {
-            let current = usage.agent_count.load(Ordering::Relaxed);
-            if current > 0 {
-                usage.agent_count.fetch_sub(1, Ordering::Relaxed);
-            }
+            // Saturate in one atomic step: a load then a subtract let two
+            // removals at one wrap the count to u64::MAX.
+            let _ = usage
+                .agent_count
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    count.checked_sub(1)
+                });
         }
     }
 }
@@ -218,6 +226,63 @@ mod tests {
         assert!(!rl.try_register_signup("1.2.3.4"));
         // A different IP has its own budget.
         assert!(rl.try_register_signup("5.6.7.8"));
+    }
+
+    #[test]
+    fn concurrent_removals_never_wrap_the_connection_count() {
+        let limiter = std::sync::Arc::new(RateLimiter::new(None));
+        let limits = TierLimits::free();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let limiter = limiter.clone();
+                let limits = limits.clone();
+                std::thread::spawn(move || {
+                    let mut wrapped = false;
+                    for _ in 0..20_000 {
+                        limiter.add_agent("key");
+                        limiter.remove_agent("key");
+                        // A second cleanup of the same connection, as racing
+                        // disconnect paths do.
+                        limiter.remove_agent("key");
+                        // At most eight connections are ever open, under the
+                        // limit of 20, unless the count wrapped below zero.
+                        wrapped |= !limiter.check_agent_limit("key", &limits);
+                    }
+                    wrapped
+                })
+            })
+            .collect();
+        let wrapped = threads.into_iter().any(|thread| thread.join().unwrap());
+        assert!(!wrapped, "the connection count wrapped below zero");
+    }
+
+    #[test]
+    fn simultaneous_first_connections_of_a_key_are_all_counted() {
+        let limits = TierLimits {
+            max_agents: 4,
+            ..TierLimits::free()
+        };
+        for round in 0..300 {
+            let limiter = std::sync::Arc::new(RateLimiter::new(None));
+            let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let key = format!("key-{round}");
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let (limiter, start, key) = (limiter.clone(), start.clone(), key.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        limiter.add_agent(&key);
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert!(
+                !limiter.check_agent_limit(&key, &limits),
+                "round {round}: a first connection was not counted"
+            );
+        }
     }
 
     #[test]
