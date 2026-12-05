@@ -26,14 +26,28 @@ import uuid
 # listener.py entries from hooks.json.
 LISTENER = True
 
-# The server answers 409 only when it refuses to restart this session ID, for
-# example one minted by a key the bot has since rotated away from. Any other
-# failure, a 400 included, may be temporary and keeps the saved ID.
-RESTART_REFUSED = ("session creation failed: 409",)
+# `session start` prints this with the server's status when it fails.
+START_FAILED = re.compile(r"session creation failed: (\d{3})")
 # A saved token the server no longer accepts.
 TOKEN_GONE = ("session heartbeat failed: 401", "session heartbeat failed: 404")
 # Mappings, cursors and locks of sessions unused this long are removed.
 UNUSED_SECONDS = 30 * 24 * 3600
+
+
+def restart_refused(stderr, ended):
+    """Whether the server refused to restart a saved session ID, so a new ID
+    should start. This server answers 409 when the owner ended the session or
+    its key was replaced. For an ended session, any other 4xx but 429 is a
+    refusal too: a 0.9.16 server answers 400 and never restarts an ID. For a
+    live one whose token was refused, a 400 such as the active-session limit
+    may clear up. A 429, a 5xx or a network failure keeps the ID."""
+    match = START_FAILED.search(stderr or "")
+    if not match:
+        return False
+    status = int(match.group(1))
+    if ended:
+        return 400 <= status < 500 and status != 429
+    return status == 409
 
 
 def run(args, session_file=None):
@@ -282,7 +296,7 @@ def hook_main(event, payload):
             try:
                 result = start(agent_id)
             except subprocess.CalledProcessError as error:
-                if not saved or not any(refused in error.stderr for refused in RESTART_REFUSED):
+                if not saved or not restart_refused(error.stderr, saved.get("ended")):
                     raise
                 agent_id = f"session:{uuid.uuid4()}"
                 result = start(agent_id)

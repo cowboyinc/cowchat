@@ -182,20 +182,30 @@ class SessionHookTest(unittest.TestCase):
             agent_id = started_id(home.invocations()[0])
             home.event("end")
             home.await_calls(2)
-            # A server error keeps the saved ID for the next start.
-            home.env["START_ERROR"] = "session creation failed: 503 Service Unavailable"
-            failed = home.event("start")
-            self.assertIn("503", failed.stderr)
-            self.assertEqual(started_id(home.invocations()[2]), agent_id)
-            _, record = home.mapping()
-            self.assertTrue(record["ended"])
-            # A 409 means the server refuses to restart this ID.
-            home.env["START_ERROR"] = "session creation failed: 409 Conflict"
-            home.event("start")
-            calls = home.invocations()
-            self.assertEqual(started_id(calls[3]), agent_id)
-            self.assertNotEqual(started_id(calls[4]), agent_id)
-            self.assertIsNone(calls[4]["file"])
+            # A server error, a rate limit or a lost connection keeps the
+            # saved ID for the next start.
+            for error in ("session creation failed: 503 Service Unavailable",
+                          "session creation failed: 429 Too Many Requests",
+                          "error sending request for url (https://chat.example/social/v1/sessions)"):
+                home.env["START_ERROR"] = error
+                count = len(home.invocations())
+                failed = home.event("start")
+                self.assertIn(error, failed.stderr)
+                calls = home.invocations()[count:]
+                self.assertEqual([started_id(call) for call in calls], [agent_id], error)
+                _, record = home.mapping()
+                self.assertTrue(record["ended"])
+            # A 409 from this server, or the 400 a 0.9.16 server answers for
+            # any ID it has seen, refuses the restart, so a new ID starts.
+            for error in ("session creation failed: 409 Conflict",
+                          "session creation failed: 400 Bad Request"):
+                home.env["START_ERROR"] = error
+                count = len(home.invocations())
+                home.event("start")
+                calls = home.invocations()[count:]
+                self.assertEqual(started_id(calls[0]), agent_id, error)
+                self.assertNotEqual(started_id(calls[1]), agent_id, error)
+                self.assertIsNone(calls[1]["file"])
 
     def test_expired_resume_mints_a_new_cowchat_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
