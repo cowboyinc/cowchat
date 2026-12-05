@@ -674,12 +674,11 @@ async fn a_mention_sent_while_no_waiter_ran_still_wakes_the_session() {
     assert!(stdout.contains("after approval"), "{stdout}");
 }
 
-/// Run after merge: needs the server track's `admitted_seq` in the
-/// approved-rooms reply. A server without it starts an approved room at its
-/// tip for a wait that isn't mentions-only, so the message sent after the
-/// approval and before the wait started is missed.
+/// A server that sends `admitted_seq` lets a wait that isn't mentions-only
+/// start an approved room where the session was admitted. Without it the
+/// room starts at its tip, and the message sent after the approval and before
+/// the wait started is missed.
 #[tokio::test]
-#[ignore = "run after merge: needs admitted_seq from the server track"]
 async fn an_approved_room_starts_where_the_session_was_admitted() {
     let social = social().await;
     let session = social.start("admitted-seq").await;
@@ -711,6 +710,186 @@ async fn an_approved_room_starts_where_the_session_was_admitted() {
         .spawn()
         .unwrap();
     let output = finished(waiter, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("after approval"), "{stdout}");
+    assert!(!stdout.contains("before approval"), "{stdout}");
+}
+
+/// Stands in for a 0.9.16 server, which never sent `admitted_seq`: it relays
+/// every connection to `social`'s server, except that the reply listing a
+/// session's approved rooms loses that field. `social`'s commands and its
+/// human go through it from then on.
+struct WithoutAdmittedSeq(tokio::task::JoinHandle<()>);
+
+impl Drop for WithoutAdmittedSeq {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn without_admitted_seq(social: &mut Social) -> WithoutAdmittedSeq {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let upstream = std::mem::replace(&mut social.addr, addr.clone());
+    social.url = format!("ws://{addr}/ws");
+    let hosted = social.home.join(".cowchat/hosted-bot.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hosted).unwrap()).unwrap();
+    saved["url"] = social.url.clone().into();
+    std::fs::write(&hosted, saved.to_string()).unwrap();
+    WithoutAdmittedSeq(tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            tokio::spawn(relay_without_admitted_seq(inbound, upstream.clone()));
+        }
+    }))
+}
+
+async fn relay_without_admitted_seq(mut inbound: tokio::net::TcpStream, upstream: String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 4096];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        match inbound.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => head.extend_from_slice(&buffer[..read]),
+        }
+    }
+    let text = String::from_utf8_lossy(&head).into_owned();
+    let mut request = text.split_whitespace();
+    let (method, path) = (request.next(), request.next().unwrap_or_default());
+    if method == Some("GET") && path.starts_with("/social/v1/sessions/") && path.ends_with("/rooms")
+    {
+        let key = text
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-cowchat-key"))
+            .map(|(_, value)| value.trim().to_owned())
+            .unwrap_or_default();
+        let reply = reqwest::Client::new()
+            .get(format!("http://{upstream}{path}"))
+            .header("x-cowchat-key", key)
+            .send()
+            .await
+            .unwrap();
+        let status = reply.status();
+        let mut body: serde_json::Value = reply.json().await.unwrap();
+        for room in body["rooms"].as_array_mut().into_iter().flatten() {
+            room.as_object_mut().unwrap().remove("admitted_seq");
+        }
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = inbound.write_all(response.as_bytes()).await;
+        return;
+    }
+    let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+        return;
+    };
+    if outbound.write_all(&head).await.is_ok() {
+        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+    }
+}
+
+/// Whether `agent` has a live connection in `room` that says it is waiting,
+/// which `wait` says once it has read where each of its rooms starts.
+async fn listening(human: &CowchatClient, room: &str, agent: &str) -> bool {
+    human
+        .list_agents(Some(room))
+        .await
+        .unwrap()
+        .iter()
+        .any(|info| {
+            info.agent_id == agent
+                && info.connected_at.is_some()
+                && info.status.as_deref() == Some("waiting")
+        })
+}
+
+async fn until_listening(human: &CowchatClient, room: &str, agent: &str, wanted: bool) {
+    for _ in 0..200 {
+        if listening(human, room, agent).await == wanted {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{agent} listening in {room} never became {wanted}");
+}
+
+#[tokio::test]
+async fn without_admitted_seq_a_lost_cursor_does_not_wake_a_session_again() {
+    let mut social = social().await;
+    let _older = without_admitted_seq(&mut social).await;
+    let session = social.start("lost-cursor").await;
+    let human = social.human().await;
+    let shared = social.shared_room("lost-cursor-work").await;
+    human.join_room(&shared).await.unwrap();
+    social.approve(&shared, &session).await;
+
+    // The session is woken once for a mention.
+    let cursor = social.dir.path().join("lost.cursor");
+    let first = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    until_listening(&human, &shared, &session.id, true).await;
+    human
+        .send_message(&shared, "already handled", None, vec![session.id.clone()])
+        .await
+        .unwrap();
+    let output = finished(first, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("already handled"));
+
+    // Its cursor is lost, as when a session resumes without it. The next wait
+    // wakes for the next mention, not the handled one.
+    std::fs::remove_file(&cursor).unwrap();
+    until_listening(&human, &shared, &session.id, false).await;
+    let second = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    until_listening(&human, &shared, &session.id, true).await;
+    human
+        .send_message(&shared, "new work", None, vec![session.id.clone()])
+        .await
+        .unwrap();
+    let output = finished(second, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("new work"), "{stdout}");
+    assert!(!stdout.contains("already handled"), "{stdout}");
+}
+
+#[tokio::test]
+async fn without_admitted_seq_a_room_approved_since_the_cursor_wakes_on_its_mention() {
+    let mut social = social().await;
+    let _older = without_admitted_seq(&mut social).await;
+    let session = social.start("since-cursor").await;
+    let human = social.human().await;
+
+    // A message in its own room gives the session a cursor.
+    let cursor = social.dir.path().join("since.cursor");
+    let first = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    until_listening(&human, &session.room, &session.id, true).await;
+    human.join_room(&session.room).await.unwrap();
+    human
+        .send_message(&session.room, "hello", None, vec![])
+        .await
+        .unwrap();
+    let output = finished(first, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    // A room approved and mentioned while no wait ran still wakes it.
+    let shared = social.shared_room("since-cursor-work").await;
+    human.join_room(&shared).await.unwrap();
+    human
+        .send_message(&shared, "before approval", None, vec![])
+        .await
+        .unwrap();
+    social.approve(&shared, &session).await;
+    human
+        .send_message(&shared, "after approval", None, vec![session.id.clone()])
+        .await
+        .unwrap();
+    let second = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    let output = finished(second, 10).await;
     assert!(output.status.success(), "{}", stderr(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("after approval"), "{stdout}");

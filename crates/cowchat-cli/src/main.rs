@@ -2327,21 +2327,25 @@ impl Seeding<'_> {
     /// when the session was admitted before the server recorded that. A
     /// server that doesn't send `admitted_seq` at all also starts it at its
     /// tip, except that a mentions-only wait first looks back for a mention of
-    /// this session: none can predate its admission, so the oldest one marks
-    /// where to start, and a mention sent just after the approval isn't
-    /// skipped.
+    /// this session in a room approved since the cursor began
+    /// (`newly_approved`): none can predate its admission, so the oldest one
+    /// marks where to start, and a mention sent just after the approval isn't
+    /// skipped. A room approved before the cursor began may hold mentions the
+    /// session already handled under a cursor that is gone, so it starts at
+    /// the tip.
     async fn approved(
         &self,
         client: &CowchatClient,
         room_id: &str,
         admitted: session::Admitted,
+        newly_approved: bool,
     ) -> Result<i64, Box<dyn std::error::Error>> {
         let tip = match admitted {
             session::Admitted::At(seq) => return Ok(seq),
             session::Admitted::BeforeRecorded => return Ok(client.room_tip(room_id).await?),
             session::Admitted::NotSent => client.room_tip(room_id).await?,
         };
-        if !self.mentions_only {
+        if !self.mentions_only || !newly_approved {
             return Ok(tip);
         }
         let mut after = 0;
@@ -2371,12 +2375,15 @@ impl Seeding<'_> {
     }
 }
 
+/// `newly_approved` says whether an approved room missing from `cursors` was
+/// approved after the cursor began (`Seeding::approved`).
 async fn open_multi_wait(
     cli: &Cli,
     rooms: &[String],
     approved_session: Option<&(String, String)>,
     seeding: &Seeding<'_>,
     cursors: &mut std::collections::HashMap<String, i64>,
+    newly_approved: bool,
 ) -> Result<MultiWait, Box<dyn std::error::Error>> {
     let client = std::sync::Arc::new(connect(cli).await?);
     // Subscribe before discovering approvals, so an approval racing the HTTP
@@ -2409,7 +2416,9 @@ async fn open_multi_wait(
         }
         client.join_room(&id).await?;
         if let (Some(admitted), false) = (approved, cursors.contains_key(&id)) {
-            let seed = seeding.approved(&client, &id, admitted).await?;
+            let seed = seeding
+                .approved(&client, &id, admitted, newly_approved)
+                .await?;
             cursors.insert(id.clone(), seed);
         }
         room_ids.push(id);
@@ -2436,8 +2445,9 @@ async fn add_approved_rooms(
         }
         wait.client.join_room(&room.room_id).await?;
         if !cursors.contains_key(&room.room_id) {
+            // Approved while this wait ran, so after its cursor began.
             let seed = seeding
-                .approved(&wait.client, &room.room_id, room.admitted)
+                .approved(&wait.client, &room.room_id, room.admitted, true)
                 .await?;
             cursors.insert(room.room_id.clone(), seed);
         }
@@ -2521,6 +2531,9 @@ async fn run_wait_multiple(
         own_id: own_id.as_deref(),
         mentions_only,
     };
+    // A cursor that names no room has not followed this session before. Once
+    // this wait has read its rooms, any room it hasn't seen is a new approval.
+    let mut newly_approved = !cursors.is_empty();
     let started = std::time::Instant::now();
     let mut last_session_heartbeat = std::time::Instant::now();
     let effective_timeout = if timeout == 0 { 86_400 } else { timeout };
@@ -2546,10 +2559,14 @@ async fn run_wait_multiple(
             approved_session.as_ref(),
             &seeding,
             &mut cursors,
+            newly_approved,
         )
         .await
         {
-            Ok(wait) => wait,
+            Ok(wait) => {
+                newly_approved = true;
+                wait
+            }
             Err(error) => {
                 failure = Some(error);
                 continue;

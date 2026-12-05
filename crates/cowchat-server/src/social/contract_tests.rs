@@ -1023,3 +1023,227 @@ async fn a_person_removes_their_own_session_from_a_room_they_do_not_own() {
         task.abort();
     }
 }
+
+/// The reply of a route the apps call. When `COWCHAT_CONTRACT_FIXTURES_DIR` is
+/// set, the reply's bytes are also written there as `file`, which CowchatKit's
+/// `testServerContractFixturesDecode` reads (`scripts/test-social-contract.sh`).
+async fn recorded(
+    base: &str,
+    key: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+    file: &str,
+) -> Value {
+    let response = reqwest::Client::new()
+        .request(method.parse().unwrap(), format!("{base}/social/v1/{path}"))
+        .header("x-cowchat-key", key)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    if let Some(folder) =
+        std::env::var_os("COWCHAT_CONTRACT_FIXTURES_DIR").filter(|folder| !folder.is_empty())
+    {
+        std::fs::write(std::path::Path::new(&folder).join(file), &bytes).unwrap();
+    }
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7901", None).await;
+    let bob = login(&base, "github", "7902", None).await;
+    befriend(&base, &alice, &bob).await;
+
+    // Setup, then the hooks' key for the setup's bot, as the Mac makes them.
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        "setup",
+        json!({"display_name":"Alice Example"}),
+    )
+    .await;
+    let setup = recorded(&base, key(&alice), "GET", "setup", json!({}), "setup.json").await;
+    let bot = setup["setup"]["agent_id"].as_str().unwrap();
+    let credential = recorded(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("agents/{bot}/credentials"),
+        json!({"mint_only":true}),
+        "credential-create.json",
+    )
+    .await;
+    assert!(is_rfc3339(&credential["expires_at"]), "{credential}");
+    let mint = credential["api_key"].as_str().unwrap();
+
+    // One live session and one that has ended.
+    let (live_id, live) = start(&base, mint, "pmandia/contract").await;
+    let (ended_id, ended) = start(&base, mint, "pmandia/finished").await;
+    call(
+        &base,
+        token(&ended),
+        "POST",
+        &format!("sessions/{ended_id}/end"),
+        json!({}),
+    )
+    .await;
+
+    // A team that shares Alice's sessions, one with a pull request.
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"Cowboy","kind":"team"}),
+    )
+    .await;
+    call(
+        &base,
+        key(&alice),
+        "PUT",
+        "team/sharing",
+        json!({"sharing":true}),
+    )
+    .await;
+    say(
+        &base,
+        token(&live),
+        &live_id,
+        json!({"room_id":room(&live),"content":"ready","metadata":{"pull_request":{
+            "repository":"cowboyinc/cowchat","number":91,"title":"Finished work",
+            "address":"https://github.com/cowboyinc/cowchat/pull/91"}}}),
+    )
+    .await;
+
+    // A shared room with the live session admitted, and Bob invited in.
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap();
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/agents"),
+        json!({"agent_ids":[live_id]}),
+    )
+    .await;
+    let invitation = recorded(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/invitations"),
+        json!({"friend_id":id(&bob)}),
+        "invitation-create.json",
+    )
+    .await;
+    assert_eq!(invitation["ok"], true);
+    call(
+        &base,
+        key(&bob),
+        "POST",
+        &format!(
+            "room-invitations/{}/accept",
+            invitation["id"].as_str().unwrap()
+        ),
+        json!({"agent_ids":[]}),
+    )
+    .await;
+    let participants = recorded(
+        &base,
+        key(&alice),
+        "GET",
+        &format!("rooms/{shared_id}/participants"),
+        json!({}),
+        "participants.json",
+    )
+    .await;
+    assert!(
+        participants["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|agent| agent["id"] == live_id),
+        "{participants}"
+    );
+
+    // Alice's Inbox: Bob's invitation to his room, his mention of her, and a
+    // message her session marked for her.
+    call(
+        &base,
+        key(&bob),
+        "POST",
+        "rooms",
+        json!({"name":"bob-room","friend_id":id(&alice)}),
+    )
+    .await;
+    let (mut bob_socket, _) = connect(&base, key(&bob), "bob-device").await;
+    frame(
+        &mut bob_socket,
+        FrameType::JoinRoom,
+        json!({"room_id":shared_id}),
+    )
+    .await;
+    let sent = frame(
+        &mut bob_socket,
+        FrameType::SendMessage,
+        json!({"room_id":shared_id,"content":"@alice look","mentions":[format!("account:{}", id(&alice))]}),
+    )
+    .await;
+    assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    say(
+        &base,
+        token(&live),
+        &live_id,
+        json!({"room_id":room(&live),"content":"marked","metadata":{"display_external":true}}),
+    )
+    .await;
+    let inbox = recorded(&base, key(&alice), "GET", "inbox", json!({}), "inbox.json").await;
+    let kinds: Vec<&str> = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["invitation", "marked", "mention"], "{inbox}");
+
+    let team = recorded(&base, key(&alice), "GET", "team", json!({}), "team.json").await;
+    assert_eq!(team["people"][0]["sessions"][0]["id"], live_id, "{team}");
+    assert_eq!(
+        team["people"][0]["sessions"][0]["pull_request"]["number"],
+        91
+    );
+
+    let rooms = recorded(&base, key(&alice), "GET", "rooms", json!({}), "rooms.json").await;
+    let session = |id: &str| {
+        rooms["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|room| room["session"]["agent_id"] == id)
+            .unwrap_or_else(|| panic!("{id} is not listed: {rooms}"))["session"]
+            .clone()
+    };
+    assert!(session(&live_id)["ended_at"].is_null());
+    assert!(is_rfc3339(&session(&ended_id)["ended_at"]));
+    for task in tasks {
+        task.abort();
+    }
+}
