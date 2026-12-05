@@ -1313,7 +1313,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         Some(format!("{name} · @{handle}"))
     }
     /// `GET inbox`: on the first page, open invitations to the person (at most
-    /// 50), then the person's Inbox rows newest first, 50 a page. The cursor is
+    /// 50), then the person's Inbox rows newest first, 50 a page. Items are
+    /// `invitation.<invitation id>` and `message.<message id>`. The cursor is
     /// the last row ID of the previous page. A row shows only while the person
     /// is in its room and its message exists.
     pub fn social_inbox(&self, key: &str, cursor: Option<&str>) -> anyhow::Result<Value> {
@@ -1360,12 +1361,13 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             String,
             String,
             String,
+            String,
             Option<String>,
             Option<String>,
         );
         let mut rows: Vec<Row> = conn
             .prepare(
-                "SELECT i.id,i.kind,i.room_id,COALESCE(x.room_name,r.name),m.created_at,m.content,m.agent_id,m.agent_name,m.metadata,i.sender_account_id \
+                "SELECT i.id,i.message_id,i.kind,i.room_id,COALESCE(x.room_name,r.name),m.created_at,m.content,m.agent_id,m.agent_name,m.metadata,i.sender_account_id \
                  FROM social_inbox i \
                  JOIN social_members sm ON sm.room_id=i.room_id AND sm.account_id=i.account_id \
                  JOIN messages m ON m.message_id=i.message_id AND m.room_id=i.room_id \
@@ -1385,6 +1387,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1392,8 +1395,19 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             rows.truncate(PAGE);
             rows[PAGE - 1].0.to_string()
         });
-        for (id, kind, room_id, room_name, at, content, agent_id, agent_name, metadata, sender) in
-            rows
+        for (
+            _,
+            message_id,
+            kind,
+            room_id,
+            room_name,
+            at,
+            content,
+            agent_id,
+            agent_name,
+            metadata,
+            sender,
+        ) in rows
         {
             let metadata: Value = metadata
                 .as_deref()
@@ -1419,7 +1433,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             }
             .unwrap_or(agent_name);
             items.push(json!({
-                "id": format!("message.{id}"),
+                "id": format!("message.{message_id}"),
                 "kind": kind,
                 "room_id": room_id,
                 "room_name": room_name,

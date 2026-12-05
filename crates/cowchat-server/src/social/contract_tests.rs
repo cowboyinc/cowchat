@@ -808,6 +808,7 @@ async fn inbox_lists_invitations_mentions_and_marked_session_messages() {
         assert!(item["id"].as_str().unwrap().starts_with("message."));
     }
     let own_session = items[0];
+    assert_eq!(own_session["id"], "message.retry-1");
     assert_eq!(own_session["room_id"], shared_id);
     assert_eq!(own_session["room_name"], "shared");
     assert_eq!(own_session["sender"]["kind"], "agent");
