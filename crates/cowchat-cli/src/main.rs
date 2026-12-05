@@ -2000,7 +2000,8 @@ fn read_pull_request(
 }
 
 /// Refuse more than 10 files, anything that is not a file of at most 25 MiB,
-/// and any file that is or holds a Cowchat credential.
+/// any file that is or holds a Cowchat credential, and files in the folders
+/// where SSH, Claude Code, Codex and other tools keep theirs.
 fn check_attachments(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>> {
     if paths.len() > 10 {
         return Err("a message can carry at most 10 attachments".into());
@@ -2014,10 +2015,21 @@ fn check_attachments(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>
             .as_ref()
             .is_some_and(|dir| canonical.starts_with(dir))
             || home.as_ref().is_some_and(|home| {
-                [".ssh", ".claude", ".aws", ".gnupg", ".config/gh", "keys"]
-                    .iter()
-                    .any(|dir| canonical.starts_with(home.join(dir)))
+                [
+                    ".ssh",
+                    ".claude",
+                    ".codex",
+                    ".aws",
+                    ".gnupg",
+                    ".config/gh",
+                    "keys",
+                ]
+                .iter()
+                .any(|dir| canonical.starts_with(home.join(dir)))
             })
+            || std::env::var_os("CODEX_HOME")
+                .and_then(|dir| std::fs::canonicalize(dir).ok())
+                .is_some_and(|dir| canonical.starts_with(dir))
             || canonical
                 .file_name()
                 .is_some_and(|name| name == ".netrc" || name.to_string_lossy().starts_with(".env"))
@@ -2565,12 +2577,12 @@ async fn run_wait_multiple(
                 }
                 Ok(false) => {}
                 Err(gone) if session::is_gone(gone.as_ref()) => {
-                    return Err(format!("session ended or revoked: {gone}").into());
+                    return Err(session::over(&gone));
                 }
                 Err(_) => {}
             }
             if session::is_gone(error.as_ref()) {
-                return Err(format!("session ended or revoked: {error}").into());
+                return Err(session::over(&error));
             }
             eprintln!("wait --loop: {error}; retrying in {backoff}s");
             tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
@@ -2588,6 +2600,12 @@ async fn run_wait_multiple(
         {
             Ok(wait) => {
                 newly_approved = true;
+                // A new cursor file starts with the positions this wait read,
+                // so a waiter that replaces this one before any message
+                // arrives resumes from them instead of from the tip.
+                if !cursor_file.exists() {
+                    write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
+                }
                 wait
             }
             Err(error) => {
@@ -2601,7 +2619,7 @@ async fn run_wait_multiple(
                 if let Some((id, url)) = &approved_session {
                     if let Err(error) = session::renew(id, url).await {
                         if session::is_gone(error.as_ref()) {
-                            return Err(format!("session ended or revoked: {error}").into());
+                            return Err(session::over(&error));
                         }
                         eprintln!("wait: session heartbeat failed: {error}");
                     }
@@ -2724,8 +2742,11 @@ async fn run_wait_multiple(
                 }
                 Err(error) => return Err(error.into()),
             };
-            let old_cursors = cursors.clone();
-            cursors.insert(room_id, message.seq);
+            // Advances are staged and replace `cursors` only once the batch
+            // is printed. A failure mid-drain reconnects from the old cursors,
+            // so nothing it read but didn't print is skipped.
+            let mut next_cursors = cursors.clone();
+            next_cursors.insert(room_id, message.seq);
             let matches = |msg: &ChatMessage| {
                 !client.is_self_message(msg)
                     && only_from.is_none_or(|want| msg.agent_name == want || msg.agent_id == want)
@@ -2742,7 +2763,7 @@ async fn run_wait_multiple(
             let mut batch = Vec::new();
             if drain {
                 for id in &wait.room_ids {
-                    let mut after = old_cursors.get(id).copied().unwrap_or(0);
+                    let mut after = cursors.get(id).copied().unwrap_or(0);
                     let tip = match client.room_tip(id).await {
                         Ok(tip) => tip,
                         Err(error) => {
@@ -2768,12 +2789,13 @@ async fn run_wait_multiple(
                             break;
                         }
                     }
-                    cursors.insert(id.clone(), after.max(*cursors.get(id).unwrap_or(&0)));
+                    next_cursors.insert(id.clone(), after.max(*next_cursors.get(id).unwrap_or(&0)));
                 }
             } else if matches(&message) {
                 batch.push(message);
             }
             if batch.is_empty() {
+                cursors = next_cursors;
                 write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
                 continue;
             }
@@ -2803,6 +2825,7 @@ async fn run_wait_multiple(
                 writeln!(stdout, "{rendered}")?;
                 stdout.flush()?;
             }
+            cursors = next_cursors;
             write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
             if batch.iter().any(|m| {
                 m.metadata.get("kind").and_then(|v| v.as_str()) == Some(KIND_CONVERSATION_END)
@@ -3048,7 +3071,7 @@ async fn run_wait_follow(
         let client = match connect(cli).await {
             Ok(client) => client,
             Err(error) if session::is_gone(error.as_ref()) => {
-                return Err(format!("session ended or revoked: {error}").into());
+                return Err(session::over(&error));
             }
             Err(error) => {
                 eprintln!("wait --follow: connect failed: {error}; retrying in {backoff}s");
@@ -3455,6 +3478,9 @@ async fn main() {
             eprintln!("  caused by: {cause}");
             source = cause.source();
         }
+        if e.downcast_ref::<session::SessionOver>().is_some() {
+            std::process::exit(session::OVER_EXIT_CODE);
+        }
         std::process::exit(1);
     }
 }
@@ -3465,6 +3491,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // parsed by hand to tell an explicit --socket from its default
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Commands::Session { action } = &cli.command {
+        session::refuse_flags(action, &matches)?;
+    }
     let socket_given =
         matches.value_source("socket") == Some(clap::parser::ValueSource::CommandLine);
     url_from_env(&mut cli, socket_given, env_non_empty("COWCHAT_URL"));
@@ -3927,7 +3956,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let _cursor_lock = cursor_file.as_deref().map(lock_cursor).transpose()?;
-            let mut client = connect(&cli).await?;
+            let mut client = match connect(&cli).await {
+                Ok(client) => client,
+                // As on a reconnect, a session the server ended for silence
+                // restarts in place, and one that can't come back stops.
+                Err(error) if *loop_ => match revive_session(&cli).await {
+                    Ok(true) => connect(&cli).await?,
+                    Err(gone) if session::is_gone(gone.as_ref()) => {
+                        return Err(session::over(&gone))
+                    }
+                    _ if session::is_gone(error.as_ref()) => return Err(session::over(&error)),
+                    _ => return Err(error),
+                },
+                Err(error) => return Err(error),
+            };
             let mut room_id = resolve_room_id(&client, room).await?;
             let _ = client.join_room(&room_id).await;
 
@@ -4091,7 +4133,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         eprintln!(
                                             "Error: session ended or revoked: {reconnect_error}"
                                         );
-                                        std::process::exit(1);
+                                        std::process::exit(session::OVER_EXIT_CODE);
                                     }
                                     Err(reconnect_error) => {
                                         match revive_session(&cli).await {
@@ -4103,7 +4145,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 eprintln!(
                                                     "Error: session ended or revoked: {gone}"
                                                 );
-                                                std::process::exit(1);
+                                                std::process::exit(session::OVER_EXIT_CODE);
                                             }
                                             _ => {}
                                         }

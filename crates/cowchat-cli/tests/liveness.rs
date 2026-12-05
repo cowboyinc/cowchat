@@ -812,6 +812,121 @@ async fn multi_room_wait_keeps_independent_cursors_after_restart() {
     );
 }
 
+/// Relays NDJSON frames to `upstream`, but drops the connection once: at the
+/// first request about `room` after a `--drain` history read (limit 500) has
+/// begun, which is a failure in the middle of a multi-room drain.
+async fn start_drain_breaking_proxy(
+    upstream: String,
+    room: String,
+) -> (tokio::task::JoinHandle<()>, String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let observed = dropped.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (downstream, _) = listener.accept().await.unwrap();
+            let upstream_stream = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            let (room, dropped) = (room.clone(), observed.clone());
+            tokio::spawn(async move {
+                let (down_read, mut down_write) = downstream.into_split();
+                let (mut up_read, mut up_write) = upstream_stream.into_split();
+                let to_client = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut up_read, &mut down_write).await;
+                });
+                let mut lines = tokio::io::BufReader::new(down_read).lines();
+                let mut draining = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if dropped.load(Ordering::SeqCst) == 0 {
+                        let frame: serde_json::Value =
+                            serde_json::from_str(&line).unwrap_or_default();
+                        if frame["type"] == "get_history" && frame["payload"]["limit"] == 500 {
+                            draining = true;
+                        } else if draining && frame["payload"]["room_id"] == room.as_str() {
+                            dropped.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    if up_write
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                to_client.abort();
+            });
+        }
+    });
+    (handle, addr, dropped)
+}
+
+/// A multi-room `--drain` that fails after reading one room's messages and
+/// before printing them reconnects from the cursors it had, so it still
+/// delivers those messages.
+#[tokio::test]
+async fn multi_room_drain_failure_keeps_unprinted_messages() {
+    let (_handle, addr, key, tmp) = start_test_server().await;
+    let speaker = CowchatClient::connect_tcp(&addr, &key, "speaker", None, vec![])
+        .await
+        .unwrap();
+    let a = speaker.create_room("drain-a", None, None).await.unwrap();
+    let b = speaker.create_room("drain-b", None, None).await.unwrap();
+    speaker.join_room(&a.room_id).await.unwrap();
+    speaker.join_room(&b.room_id).await.unwrap();
+    for (room, content) in [(&a.room_id, "a-one"), (&b.room_id, "b-one")] {
+        speaker
+            .send_message(room, content, None, vec![])
+            .await
+            .unwrap();
+    }
+    let cursor = tmp.path().join("drain-cursor");
+    std::fs::write(
+        &cursor,
+        serde_json::json!({ &a.room_id: 1, &b.room_id: 1 }).to_string(),
+    )
+    .unwrap();
+    let (_proxy, proxy_addr, dropped) =
+        start_drain_breaking_proxy(addr.clone(), b.room_id.clone()).await;
+    let waiter = Command::new(env!("CARGO_BIN_EXE_cowchat"))
+        .args(["--tcp", &proxy_addr, "--key", &key])
+        .args(["--name", "drainer", "--agent-id", "stable-drainer"])
+        .args(["wait", &a.room_id, &b.room_id, "--loop", "--drain"])
+        .args(["--cursor-file", cursor.to_str().unwrap()])
+        .args(["--idle-timeout", "15", "--heartbeat-secs", "0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    speaker
+        .send_message(&a.room_id, "a-two", None, vec![])
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(25), waiter.wait_with_output())
+        .await
+        .expect("the waiter should have exited")
+        .unwrap();
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the drain was never interrupted"
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("a-two"), "{stdout}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cursor).unwrap()).unwrap();
+    assert_eq!(saved[&a.room_id], 2);
+}
+
 /// `--follow` emits more than one message in a single process, persists its
 /// cursor after each row, and terminates cleanly on conversation_end.
 #[tokio::test]

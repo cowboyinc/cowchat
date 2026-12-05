@@ -22,10 +22,12 @@ hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
 
 # A stand-in for the cowchat CLI that records each call, with the session file
-# it was given, and answers `session start` with a room.
+# it was given, and answers `session start` with a room. `--help` succeeds
+# unrecorded, as the CLI with `session read` does.
 FAKE_CLI = (
     "#!/usr/bin/env python3\n"
     "import json,os,sys\n"
+    "if '--help' in sys.argv: sys.exit(0)\n"
     "with open(os.environ['CALLS'], 'a') as out:\n"
     "  out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE')})+'\\n')\n"
     "error = os.getenv('START_ERROR')\n"
@@ -127,6 +129,8 @@ class SessionHookTest(unittest.TestCase):
             context = json.loads(started.stdout)["hookSpecificOutput"]["additionalContext"]
             # The listener hook listens; Claude is not asked to run a wait.
             self.assertIn("A Cowchat hook listens for this session", context)
+            self.assertIn("`cowchat session read <room> --since-seq <n>`", context)
+            self.assertNotIn("50 messages", context)
             self.assertNotIn("run_in_background", context)
             self.assertNotIn(" wait ", context)
             self.assertNotIn(str(home.session_file), context)
@@ -182,20 +186,30 @@ class SessionHookTest(unittest.TestCase):
             agent_id = started_id(home.invocations()[0])
             home.event("end")
             home.await_calls(2)
-            # A server error keeps the saved ID for the next start.
-            home.env["START_ERROR"] = "session creation failed: 503 Service Unavailable"
-            failed = home.event("start")
-            self.assertIn("503", failed.stderr)
-            self.assertEqual(started_id(home.invocations()[2]), agent_id)
-            _, record = home.mapping()
-            self.assertTrue(record["ended"])
-            # A 409 means the server refuses to restart this ID.
-            home.env["START_ERROR"] = "session creation failed: 409 Conflict"
-            home.event("start")
-            calls = home.invocations()
-            self.assertEqual(started_id(calls[3]), agent_id)
-            self.assertNotEqual(started_id(calls[4]), agent_id)
-            self.assertIsNone(calls[4]["file"])
+            # A server error, a rate limit or a lost connection keeps the
+            # saved ID for the next start.
+            for error in ("session creation failed: 503 Service Unavailable",
+                          "session creation failed: 429 Too Many Requests",
+                          "error sending request for url (https://chat.example/social/v1/sessions)"):
+                home.env["START_ERROR"] = error
+                count = len(home.invocations())
+                failed = home.event("start")
+                self.assertIn(error, failed.stderr)
+                calls = home.invocations()[count:]
+                self.assertEqual([started_id(call) for call in calls], [agent_id], error)
+                _, record = home.mapping()
+                self.assertTrue(record["ended"])
+            # A 409 from this server, or the 400 a 0.9.16 server answers for
+            # any ID it has seen, refuses the restart, so a new ID starts.
+            for error in ("session creation failed: 409 Conflict",
+                          "session creation failed: 400 Bad Request"):
+                home.env["START_ERROR"] = error
+                count = len(home.invocations())
+                home.event("start")
+                calls = home.invocations()[count:]
+                self.assertEqual(started_id(calls[0]), agent_id, error)
+                self.assertNotEqual(started_id(calls[1]), agent_id, error)
+                self.assertIsNone(calls[1]["file"])
 
     def test_expired_resume_mints_a_new_cowchat_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -206,6 +220,7 @@ class SessionHookTest(unittest.TestCase):
             binary.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json,os,sys\n"
+                "if '--help' in sys.argv: sys.exit(0)\n"
                 "with open(os.environ['CALLS'],'a') as out: out.write(json.dumps(sys.argv[1:])+'\\n')\n"
                 "if os.getenv('RESTART_ERROR') and not os.getenv('COWCHAT_SESSION_FILE') and sys.argv[sys.argv.index('--id')+1] in open(os.environ['CALLS']).read().rsplit('\\n',2)[0]: print(os.environ['RESTART_ERROR'],file=sys.stderr); sys.exit(1)\n"
                 "if os.getenv('COWCHAT_SESSION_FILE'): print('session heartbeat failed: 401 Unauthorized',file=sys.stderr); sys.exit(1)\n"
@@ -252,6 +267,15 @@ class SessionHookTest(unittest.TestCase):
             self.assertEqual(ids[8:], [ids[7], ids[7]])
             mappings = list((home / ".cowchat" / "claude-sessions").glob("*.json"))
             self.assertEqual(json.loads(mappings[0].read_text())["id"], ids[7])
+
+    def test_an_older_cli_is_named_by_its_own_commands(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            records = Path(temporary)
+            with patch.object(hook, "session_commands", return_value=False):
+                text = hook.context({"room_name": "work", "room_id": "room-1"}, "cowchat", records,
+                                    str(uuid.uuid4()))
+            self.assertIn("send, history and presence commands", text)
+            self.assertNotIn("session read", text)
 
     def test_listener_switch_restores_the_background_wait_instruction(self):
         with tempfile.TemporaryDirectory() as temporary:

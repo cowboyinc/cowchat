@@ -82,6 +82,8 @@ class HookTests(unittest.TestCase):
             self.assertEqual(record["id"], calls[0][0][calls[0][0].index("--id") + 1])
             self.assertNotIn(record["id"], context)
             self.assertNotIn(record["session_file"], context)
+            self.assertIn("`cowchat session reply <room> \"...\"`", context)
+            self.assertNotIn("50 messages", context)
             self.assertNotIn(identifier, mappings[0].name)
             self.assertEqual(os.stat(mappings[0]).st_mode & 0o077, 0)
             Path(record["session_file"]).parent.mkdir()
@@ -153,19 +155,31 @@ class HookTests(unittest.TestCase):
             session_file.write_text("private")
             os.chmod(session_file, 0o600)
             event("end")
-            restart_error.append("session creation failed: 503 Service Unavailable")
-            with self.assertRaises(subprocess.CalledProcessError):
-                event("start")
-            self.assertEqual(calls[1], (first, None))
-            restart_error[0] = "session creation failed: 409 Conflict"
-            with self.assertRaises(subprocess.CalledProcessError):
-                event("start")
-            # The 409 moved on to a new ID, which this fake also refuses.
-            self.assertEqual(calls[2], (first, None))
-            self.assertNotEqual(calls[3][0], first)
+            # A server error, a rate limit or a lost connection keeps the ID.
+            restart_error.append(None)
+            for error in ("session creation failed: 503 Service Unavailable",
+                          "session creation failed: 429 Too Many Requests",
+                          "error sending request for url (https://chat.example/social/v1/sessions)"):
+                restart_error[0] = error
+                count = len(calls)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    event("start")
+                self.assertEqual(calls[count:], [(first, None)], error)
+            # A 409 from this server, or the 400 a 0.9.16 server answers for
+            # any ID it has seen, moves on to a new ID, which this fake also
+            # refuses.
+            for error in ("session creation failed: 409 Conflict",
+                          "session creation failed: 400 Bad Request"):
+                restart_error[0] = error
+                count = len(calls)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    event("start")
+                self.assertEqual(calls[count], (first, None), error)
+                self.assertNotEqual(calls[count + 1][0], first, error)
             restart_error.clear()
+            count = len(calls)
             event("start")
-            self.assertEqual(calls[4], (first, None))
+            self.assertEqual(calls[count], (first, None))
 
     def test_presence_returns_before_a_slow_server_answers(self):
         with tempfile.TemporaryDirectory() as root:

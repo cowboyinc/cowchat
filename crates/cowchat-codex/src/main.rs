@@ -179,21 +179,22 @@ fn install_hooks_at(home: &std::path::Path) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// The Codex exec policy for the Cowchat commands a woken session runs.
+/// The Codex exec policy for the two Cowchat commands a woken session runs.
 /// Codex's sandbox blocks the network, so each of them otherwise stopped at an
 /// approval prompt, which nobody answers while the TUI is closed. An `allow`
 /// prefix rule runs a matching command outside the sandbox without asking.
-/// Only reading a room, answering in it and presence match; `wait`, other
-/// commands and any `--url` or `--key` before the command do not.
+/// `session read` and `session reply` act only as the session the thread is
+/// bound to: they refuse every connection, key and identity flag, and take no
+/// file. No other `cowchat` command matches.
 fn cowchat_rules(app_cli: Option<&std::path::Path>) -> String {
     let mut rules = String::from(
         "# Written by `cowchat-codex install`. A woken Codex session reads and answers its\n\
          # Cowchat rooms with these commands, which need the network the sandbox blocks.\n\
          prefix_rule(\n    \
-         pattern = [\"cowchat\", [\"history\", \"send\", \"presence\"]],\n    \
+         pattern = [\"cowchat\", \"session\", [\"read\", \"reply\"]],\n    \
          decision = \"allow\",\n    \
-         match = [\"cowchat history ROOM --since-seq 4\", \"cowchat send ROOM hello\", \"cowchat presence idle\"],\n    \
-         not_match = [\"cowchat wait ROOM\", \"cowchat --key KEY send ROOM hello\"],\n\
+         match = [\"cowchat session read ROOM --since-seq 4\", \"cowchat session reply ROOM hello\"],\n    \
+         not_match = [\"cowchat history ROOM\", \"cowchat send ROOM hello --attach FILE\", \"cowchat session end ID\", \"cowchat --url URL session read ROOM\"],\n\
          )\n",
     );
     if let Some(path) = app_cli {
@@ -253,7 +254,7 @@ mod install_tests {
         assert_eq!(config["hooks"]["Stop"].as_array().unwrap().len(), 1);
         let rules = std::fs::read_to_string(codex.join("rules/cowchat.rules")).unwrap();
         assert_eq!(rules, cowchat_rules(None));
-        assert!(rules.contains(r#"pattern = ["cowchat", ["history", "send", "presence"]],"#));
+        assert!(rules.contains(r#"pattern = ["cowchat", "session", ["read", "reply"]],"#));
         assert!(!rules.contains("host_executable"));
         std::fs::remove_dir_all(home).unwrap();
     }
