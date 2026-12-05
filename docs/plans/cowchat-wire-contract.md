@@ -53,9 +53,8 @@ Renaming the room updates `room_name`. New session rooms drop any branch prefix 
 **Invitation create.** `POST /social/v1/rooms/:room/invitations` returns the invitation plus `"ok": true`. Adding `ok` makes Add person work in installed 0.9.16 Mac apps.
 
 **Credential create.** `POST /social/v1/agents/:id/credentials` adds `expires_at` (RFC 3339).
-- The body may name `replaces`: an existing mint-only key of the same bot and account.
-- With `replaces`, the server mints the new key in one transaction. It moves the old key's sessions, live and ended, to the new key by updating `minted_by`. Then it revokes the old key without ending those sessions or removing their approvals.
-- `replaces` must name an unrevoked mint-only key, even an expired one, and the new key must be `mint_only: true`. The 20-key limit doesn't count the key being replaced.
+
+**Credential handover.** `POST /social/v1/credentials/handover`, sent with the person's key, takes `{"from": <old key>, "to": <new key>}`. In one transaction it moves the old key's sessions, live and ended, to the new key by updating `minted_by`, then revokes the old key without ending those sessions or removing their approvals. Both must be mint-only keys of the same bot and account. `to` must be unrevoked and unexpired; `from` must be unrevoked but may be expired. When `from` is already revoked with no sessions left and `to` is valid, it answers success again, so a retry after a lost reply is safe. It answers 404 when either key is unknown to the account, and 400 for any other refusal.
 - Live sessions keep running on their own session tokens. Ended sessions can still come back, and the rule that only the minting key restarts a session still holds.
 
 **Inbox.** `GET /social/v1/inbox?cursor=` returns `{items, next_cursor}` in the shape of the Mac's `InboxReply`.
@@ -125,7 +124,7 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
   - It runs on Connect while signed in, after setup, and on a signed-in launch when the hooks are installed.
   - It keeps a saved key that matches the account, server and `mint_only` and has more than 7 days left. It reads `expires_at`, or for files written by 0.9.16, the file's time plus 30 days.
   - Otherwise it mints a key for the setup's bot, or any active bot, and writes `~/.cowchat/hosted-bot.json` with `expires_at`.
-  - It passes `replaces` only when the saved key is mint-only and matches the same account, server and bot. If the server rejects that old key, it mints again without `replaces`.
+  - Renewing the same bot's key mints a new key without revoking anything. The file keeps the old key as `previous` until a handover to the new key succeeds, and a failed handover is tried again on the next launch or Connect.
   - `expires_at` is optional when decoding, because older servers don't send it.
   - It never calls `DELETE /credentials` and never sets `issuedAgent`.
   - Connect while signed out still installs the hooks.

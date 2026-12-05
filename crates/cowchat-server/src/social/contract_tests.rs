@@ -422,8 +422,19 @@ async fn rooms_send_rfc3339_session_times_and_state_only_to_the_owner() {
     }
 }
 
+async fn handover(base: &str, owner_key: &str, from: &str, to: &str) -> StatusCode {
+    status(
+        base,
+        owner_key,
+        "POST",
+        "credentials/handover",
+        json!({"from":from,"to":to}),
+    )
+    .await
+}
+
 #[tokio::test]
-async fn replacing_a_mint_key_moves_its_sessions_without_ending_them() {
+async fn a_handover_moves_a_mint_keys_sessions_without_ending_them() {
     let (state, base, tasks) = fixture().await;
     let alice = login(&base, "github", "7401", None).await;
     let (bot, first_key) = mint_bot(&base, key(&alice), "Worker").await;
@@ -451,20 +462,31 @@ async fn replacing_a_mint_key_moves_its_sessions_without_ending_them() {
     .await
     .unwrap();
 
+    // Renewal mints the new key on its own, then hands the old key's sessions
+    // over to it.
     let endpoint = format!("agents/{bot}/credentials");
-    let replaced = call(
+    let renewed = call(
         &base,
         key(&alice),
         "POST",
         &endpoint,
-        json!({"mint_only":true,"replaces":first_key}),
+        json!({"mint_only":true}),
     )
     .await;
-    assert!(is_rfc3339(&replaced["expires_at"]), "{replaced}");
+    assert!(is_rfc3339(&renewed["expires_at"]), "{renewed}");
     let expires =
-        chrono::DateTime::parse_from_rfc3339(replaced["expires_at"].as_str().unwrap()).unwrap();
+        chrono::DateTime::parse_from_rfc3339(renewed["expires_at"].as_str().unwrap()).unwrap();
     assert!(expires > chrono::Utc::now() + chrono::Duration::days(29));
-    let second_key = replaced["api_key"].as_str().unwrap().to_owned();
+    let second_key = renewed["api_key"].as_str().unwrap().to_owned();
+    let handed = call(
+        &base,
+        key(&alice),
+        "POST",
+        "credentials/handover",
+        json!({"from":first_key,"to":second_key}),
+    )
+    .await;
+    assert_eq!(handed, json!({"ok":true}));
 
     // The live session keeps running on its own token.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -481,7 +503,8 @@ async fn replacing_a_mint_key_moves_its_sessions_without_ending_them() {
         json!({}),
     )
     .await;
-    // The ended session restarts into its room with the new key, not the old.
+    // The ended session restarts into its room with the new key, not the old,
+    // and the old key mints nothing more.
     let body =
         json!({"id":ended_id,"name":"worker","harness":"claude","folder":"repo","branch":"ended"});
     assert_ne!(
@@ -491,73 +514,27 @@ async fn replacing_a_mint_key_moves_its_sessions_without_ending_them() {
     let restarted = call(&base, &second_key, "POST", "sessions", body).await;
     assert_eq!(restarted["room_id"], room(&ended));
 
-    // Only an unrevoked mint-only key of this bot can be replaced, and the new
-    // key must be mint-only.
+    // The reply was lost after the server committed, so the Mac asks again.
     assert_eq!(
-        status(
-            &base,
-            key(&alice),
-            "POST",
-            &endpoint,
-            json!({"mint_only":true,"replaces":first_key})
-        )
-        .await,
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        status(
-            &base,
-            key(&alice),
-            "POST",
-            &endpoint,
-            json!({"replaces":second_key})
-        )
-        .await,
-        StatusCode::BAD_REQUEST
+        handover(&base, key(&alice), &first_key, &second_key).await,
+        StatusCode::OK
     );
 
-    // An expired key can be replaced, and the key it replaces is not counted
-    // against the 20-key limit.
-    state.store.social_expire_credential_for_test(&second_key);
+    // An expired key still hands its sessions over.
     let third = call(
         &base,
         key(&alice),
         "POST",
         &endpoint,
-        json!({"mint_only":true,"replaces":second_key}),
+        json!({"mint_only":true}),
     )
     .await;
     let third_key = third["api_key"].as_str().unwrap().to_owned();
-    for _ in 0..19 {
-        call(
-            &base,
-            key(&alice),
-            "POST",
-            &endpoint,
-            json!({"mint_only":true}),
-        )
-        .await;
-    }
+    state.store.social_expire_credential_for_test(&second_key);
     assert_eq!(
-        status(
-            &base,
-            key(&alice),
-            "POST",
-            &endpoint,
-            json!({"mint_only":true})
-        )
-        .await,
-        StatusCode::BAD_REQUEST
+        handover(&base, key(&alice), &second_key, &third_key).await,
+        StatusCode::OK
     );
-    let fourth = call(
-        &base,
-        key(&alice),
-        "POST",
-        &endpoint,
-        json!({"mint_only":true,"replaces":third_key}),
-    )
-    .await;
-    // Both sessions now belong to the newest key.
     call(
         &base,
         token(&live),
@@ -568,13 +545,121 @@ async fn replacing_a_mint_key_moves_its_sessions_without_ending_them() {
     .await;
     let again = call(
         &base,
-        fourth["api_key"].as_str().unwrap(),
+        &third_key,
         "POST",
         "sessions",
         json!({"id":live_id,"name":"worker","harness":"claude","folder":"repo","branch":"live"}),
     )
     .await;
     assert_eq!(again["room_id"], room(&live));
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_handover_refuses_keys_of_another_bot_or_account_and_a_revoked_key() {
+    let (state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7411", None).await;
+    let bob = login(&base, "github", "7412", None).await;
+    let (bot, old) = mint_bot(&base, key(&alice), "Worker").await;
+    let (_, other_bot) = mint_bot(&base, key(&alice), "Other").await;
+    let (_, bobs) = mint_bot(&base, key(&bob), "Worker").await;
+    let endpoint = format!("agents/{bot}/credentials");
+    let mint = |base: String, owner: String, endpoint: String| async move {
+        call(&base, &owner, "POST", &endpoint, json!({"mint_only":true})).await["api_key"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let new = mint(base.clone(), key(&alice).to_owned(), endpoint.clone()).await;
+    let (session_id, session) = start(&base, &old, "main").await;
+
+    // Another bot's key, the same key twice, and a full bot key are refused.
+    assert_eq!(
+        handover(&base, key(&alice), &old, &other_bot).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        handover(&base, key(&alice), &old, &old).await,
+        StatusCode::BAD_REQUEST
+    );
+    let full = call(&base, key(&alice), "POST", &endpoint, json!({})).await["api_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        handover(&base, key(&alice), &old, &full).await,
+        StatusCode::BAD_REQUEST
+    );
+    // Another account's key, or one the server never made, is unknown here.
+    assert_eq!(
+        handover(&base, key(&alice), &old, &bobs).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        handover(&base, key(&bob), &old, &new).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        handover(&base, key(&alice), "csoc_unknown", &new).await,
+        StatusCode::NOT_FOUND
+    );
+    // Only the person's own key may ask.
+    assert_eq!(
+        handover(&base, &new, &old, &new).await,
+        StatusCode::FORBIDDEN
+    );
+    // The new key must be live: neither revoked nor expired.
+    let revoked = mint(base.clone(), key(&alice).to_owned(), endpoint.clone()).await;
+    call(
+        &base,
+        key(&alice),
+        "DELETE",
+        "credentials",
+        json!({"api_key":revoked}),
+    )
+    .await;
+    assert_eq!(
+        handover(&base, key(&alice), &old, &revoked).await,
+        StatusCode::BAD_REQUEST
+    );
+    let expired = mint(base.clone(), key(&alice).to_owned(), endpoint.clone()).await;
+    state.store.social_expire_credential_for_test(&expired);
+    assert_eq!(
+        handover(&base, key(&alice), &old, &expired).await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // None of that moved the session or revoked the old key.
+    let body =
+        json!({"id":session_id,"name":"worker","harness":"claude","folder":"repo","branch":"main"});
+    call(
+        &base,
+        token(&session),
+        "POST",
+        &format!("sessions/{session_id}/end"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        call(&base, &old, "POST", "sessions", body).await["room_id"],
+        room(&session)
+    );
+
+    // A key revoked with its sessions ended can't hand them over later.
+    call(
+        &base,
+        key(&alice),
+        "DELETE",
+        "credentials",
+        json!({"api_key":old}),
+    )
+    .await;
+    assert_eq!(
+        handover(&base, key(&alice), &old, &new).await,
+        StatusCode::BAD_REQUEST
+    );
     for task in tasks {
         task.abort();
     }
@@ -1147,6 +1232,25 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
         "POST",
         &format!("sessions/{ended_id}/end"),
         json!({}),
+    )
+    .await;
+
+    // A renewed key takes the sessions over.
+    let renewed = call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("agents/{bot}/credentials"),
+        json!({"mint_only":true}),
+    )
+    .await;
+    recorded(
+        &base,
+        key(&alice),
+        "POST",
+        "credentials/handover",
+        json!({"from":mint,"to":renewed["api_key"]}),
+        "credential-handover.json",
     )
     .await;
 
