@@ -13,6 +13,10 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# These tests run as an interactive Claude Code session would. A test run
+# started from `claude -p` would otherwise switch the listener off.
+for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID"):
+    os.environ.pop(variable, None)
 spec = importlib.util.spec_from_file_location("cowchat_claude_hook", ROOT / "hooks/session.py")
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)

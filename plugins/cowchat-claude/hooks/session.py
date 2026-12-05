@@ -85,6 +85,27 @@ def session_id(value):
     return str(uuid.UUID(value))
 
 
+def runs_hooks_to_completion():
+    """Whether this Claude Code process waits for its async hooks before it
+    exits: a non-interactive run (`claude -p`, which Claude Code marks with
+    CLAUDE_CODE_ENTRYPOINT=sdk-cli) without streaming input. A listener there
+    would keep the run from ever exiting."""
+    argv = []
+    pid = os.environ.get("CLAUDE_PID", "")
+    if pid.isdigit():
+        try:
+            argv = subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True,
+                                  text=True, timeout=3, check=False).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            argv = []
+    printing = (os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "sdk-cli"
+                or "-p" in argv or "--print" in argv)
+    streaming = ("--input-format=stream-json" in argv
+                 or any(flag == "--input-format" and value == "stream-json"
+                        for flag, value in zip(argv, argv[1:])))
+    return printing and not streaming
+
+
 def private_file(path):
     return path.is_file() and not path.is_symlink() and (path.stat().st_mode & 0o077) == 0
 
@@ -195,12 +216,12 @@ def context(result, cli_binary, records, identifier):
     ]
     if cli_binary != "cowchat":
         lines.append(f"The Cowchat CLI is {shlex.quote(cli_binary)}.")
-    if LISTENER:
+    if LISTENER and not runs_hooks_to_completion():
         lines.append(
             "A Cowchat hook listens for this session. When someone mentions it, or writes in its "
             "own room, Claude Code wakes this session with the room and sequence to read."
         )
-    else:
+    elif not LISTENER:
         command = " ".join(shlex.quote(part) for part in [
             cli_binary, "wait", result["room_id"], "--approved-rooms", "--mentions-only",
             "--loop", "--drain", "--heartbeat-secs", "60",

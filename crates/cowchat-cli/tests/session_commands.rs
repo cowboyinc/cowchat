@@ -489,6 +489,8 @@ impl<'a> Claude<'a> {
             .env("HOME", &self.social.home)
             .env("PATH", &self.path)
             .env("CLAUDE_ENV_FILE", &self.env_file)
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .env_remove("CLAUDE_PID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -513,6 +515,10 @@ impl<'a> Claude<'a> {
             .arg(Self::script("listener.py"))
             .env("HOME", &self.social.home)
             .env("PATH", &self.path)
+            // As an interactive Claude Code session runs it; `claude -p` turns
+            // the listener off.
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .env_remove("CLAUDE_PID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

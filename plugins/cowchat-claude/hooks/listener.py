@@ -182,7 +182,7 @@ class Listener:
 
 
 def main(payload):
-    if not session.LISTENER:
+    if not session.LISTENER or session.runs_hooks_to_completion():
         return 0
     identifier = session.session_id(payload["session_id"])
     hosted = json.loads((Path.home() / ".cowchat" / "hosted-bot.json").read_text())

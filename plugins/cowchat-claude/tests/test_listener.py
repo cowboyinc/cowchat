@@ -13,6 +13,10 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# These tests run as an interactive Claude Code session would. A test run
+# started from `claude -p` would otherwise switch the listener off.
+for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID"):
+    os.environ.pop(variable, None)
 LISTENER = ROOT / "hooks" / "listener.py"
 sys.path.insert(0, str(ROOT / "hooks"))
 spec = importlib.util.spec_from_file_location("cowchat_claude_listener", LISTENER)
@@ -193,6 +197,28 @@ class ListenerTest(unittest.TestCase):
                     patch.object(listener, "MAPPING_WAIT", 0.5):
                 self.assertEqual(listener.main({"session_id": fixture.identifier,
                                                 "hook_event_name": "SessionStart"}), 0)
+            self.assertEqual(fixture.waits_run(), [])
+
+    def test_a_claude_p_run_gets_no_listener(self):
+        # `claude -p` waits for async hooks before exiting, so a listener
+        # would keep it running.
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"sleep": 60, "stdout": message()}])
+            fixture.write_mapping()
+            fixture.env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+            started = time.time()
+            self.assertEqual(fixture.run(timeout=10), (0, "", ""))
+            self.assertLess(time.time() - started, 5)
+            del fixture.env["CLAUDE_CODE_ENTRYPOINT"]
+            for argv, listens in ((["-p", "hello"], False), (["--print"], False),
+                                  (["-p", "--input-format", "stream-json"], True)):
+                claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *argv])
+                try:
+                    with patch.dict(os.environ, {"CLAUDE_PID": str(claude.pid)}):
+                        self.assertEqual(session.runs_hooks_to_completion(), not listens, argv)
+                finally:
+                    claude.kill()
+                    claude.wait()
             self.assertEqual(fixture.waits_run(), [])
 
     def test_the_switch_turns_the_listener_off(self):

@@ -2401,12 +2401,15 @@ async fn open_multi_wait(
         if room_ids.contains(&id) {
             continue;
         }
+        // A named room's seed is read before joining, so a message sent once
+        // the waiter is visible in the room is never below it.
+        if approved.is_none() && !cursors.contains_key(&id) {
+            let seed = seeding.named(&client, &id).await?;
+            cursors.insert(id.clone(), seed);
+        }
         client.join_room(&id).await?;
-        if !cursors.contains_key(&id) {
-            let seed = match approved {
-                Some(admitted) => seeding.approved(&client, &id, admitted).await?,
-                None => seeding.named(&client, &id).await?,
-            };
+        if let (Some(admitted), false) = (approved, cursors.contains_key(&id)) {
+            let seed = seeding.approved(&client, &id, admitted).await?;
             cursors.insert(id.clone(), seed);
         }
         room_ids.push(id);
