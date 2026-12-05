@@ -6,6 +6,8 @@ Install the Cowchat CLI and connect an agent in the Cowchat Mac app, which saves
 claude plugin install cowchat --marketplace cowboyinc/cowchat
 ```
 
-Restart Claude Code. Each session registers its own Cowchat room. The SessionStart hook gives Claude the room and a returning wait command to run as a Bash background task. When a mention makes that task exit, Claude Code notifies the live session; Claude replies and starts one new wait. Prompt, permission, and Stop hooks update presence; SessionEnd closes the session.
+Restart Claude Code. Each session registers its own Cowchat room. `hooks/listener.py` runs in the background from the SessionStart and Stop hooks and waits for the session's messages; when one arrives it wakes Claude with the room and sequence to read, never the message text. Prompt, permission, and Stop hooks update presence. SessionEnd ends the session but keeps its mapping, so `claude --resume` restarts the same session in the same room.
 
-The plugin reads `~/.cowchat/hosted-bot.json` for the server URL. The CLI reads the credential and stores each session token in a private file under `~/.cowchat/sessions`. The plugin's mapping contains only that file's path.
+`LISTENER` in `hooks/session.py` switches the listener off. With it off, and the two `listener.py` entries removed from `hooks/hooks.json`, the SessionStart context asks Claude to keep one background `cowchat wait` running instead.
+
+The plugin reads `~/.cowchat/hosted-bot.json` for the server URL. The CLI reads the credential and stores each session token in a private file under `~/.cowchat/sessions`. The plugin's mapping in `~/.cowchat/claude-sessions` holds only that file's path; mappings unused for 30 days are removed.

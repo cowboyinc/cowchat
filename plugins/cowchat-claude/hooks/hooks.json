@@ -1,10 +1,16 @@
 {
-  "description": "Register and update each Claude Code session in Cowchat",
+  "description": "Register and update each Claude Code session in Cowchat. listener.py wakes the session on a message; LISTENER in session.py switches it off.",
   "hooks": {
-    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session.py\" start", "timeout": 20}]}],
+    "SessionStart": [{"hooks": [
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session.py\" start", "timeout": 20},
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/listener.py\"", "async": true, "asyncRewake": true, "timeout": 604800}
+    ]}],
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session.py\" working", "timeout": 10}]}],
     "Notification": [{"matcher": "permission_prompt", "hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session.py\" prompt", "timeout": 10}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session.py\" idle", "timeout": 10}]}],
+    "Stop": [{"hooks": [
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session.py\" idle", "timeout": 10},
+      {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/listener.py\"", "async": true, "asyncRewake": true, "timeout": 604800}
+    ]}],
     "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session.py\" end", "timeout": 10}]}]
   }
 }

@@ -4,7 +4,7 @@ use cowchat_core::ChatMessage;
 use fs2::FileExt;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 #[derive(Deserialize)]
@@ -12,9 +12,30 @@ struct Mapping {
     thread_id: String,
     id: String,
     name: String,
-    session_file: PathBuf,
+    /// None once the session has ended. The hook keeps an ended session's
+    /// mapping so a resumed thread restarts the same session ID.
+    session_file: Option<PathBuf>,
+    #[serde(default)]
+    ended: bool,
     parent_pid: u32,
     parent_started: String,
+}
+
+/// How often the listener renews its session, well inside the server's
+/// five-minute expiry.
+const HEARTBEAT: Duration = Duration::from_secs(60);
+
+/// CLI stderr that means the session is over: ended, revoked, or its token
+/// file is gone. Any other failure is retried.
+fn session_over(stderr: &str) -> bool {
+    [
+        "401 Unauthorized",
+        "404 Not Found",
+        "session ended or revoked",
+        "session token file is gone",
+    ]
+    .iter()
+    .any(|marker| stderr.contains(marker))
 }
 
 fn parent_alive(mapping: &Mapping) -> bool {
@@ -36,8 +57,17 @@ struct SessionFile {
     session_token: String,
 }
 
-fn load(mapping_path: &Path) -> Result<(Mapping, SessionFile), Box<dyn std::error::Error>> {
-    let meta = std::fs::metadata(mapping_path)?;
+/// A live session: its mapping, its token file's contents, and that file.
+type LiveSession = (Mapping, SessionFile, PathBuf);
+
+/// The live session, or None once it has ended: the mapping is gone or
+/// marked ended, or the token file was removed.
+fn load(mapping_path: &Path) -> Result<Option<LiveSession>, Box<dyn std::error::Error>> {
+    let meta = match std::fs::metadata(mapping_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -46,7 +76,14 @@ fn load(mapping_path: &Path) -> Result<(Mapping, SessionFile), Box<dyn std::erro
         }
     }
     let mapping: Mapping = serde_json::from_slice(&std::fs::read(mapping_path)?)?;
-    let session_meta = std::fs::metadata(&mapping.session_file)?;
+    let Some(session_file) = mapping.session_file.clone().filter(|_| !mapping.ended) else {
+        return Ok(None);
+    };
+    let session_meta = match std::fs::metadata(&session_file) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -57,12 +94,52 @@ fn load(mapping_path: &Path) -> Result<(Mapping, SessionFile), Box<dyn std::erro
     if !session_meta.is_file() {
         return Err("Codex session token is not a file".into());
     }
-    let session: SessionFile = serde_json::from_slice(&std::fs::read(&mapping.session_file)?)?;
+    let session: SessionFile = serde_json::from_slice(&std::fs::read(&session_file)?)?;
     if mapping.id != session.id || !session.session_token.starts_with("csoc_") {
         return Err("Codex session mapping does not match its token".into());
     }
     uuid::Uuid::parse_str(&mapping.thread_id)?;
-    Ok((mapping, session))
+    Ok(Some((mapping, session, session_file)))
+}
+
+/// Renew the session. False only when the session is over; any other failure
+/// is retried at the next heartbeat.
+async fn heartbeat(
+    cli_binary: &str,
+    mapping: &Mapping,
+    session: &SessionFile,
+    session_file: &Path,
+) -> bool {
+    let mut command = Command::new(cli_binary);
+    command.kill_on_drop(true);
+    let beat = tokio::time::timeout(
+        Duration::from_secs(15),
+        command
+            .args(["--url", &session.url, "--name", &mapping.name])
+            .args([
+                "--agent-id",
+                &mapping.id,
+                "session",
+                "heartbeat",
+                &mapping.id,
+            ])
+            .env("COWCHAT_SESSION_FILE", session_file)
+            .output(),
+    )
+    .await;
+    match beat {
+        Ok(Ok(output)) if !output.status.success() => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if session_over(&stderr) {
+                return false;
+            }
+            eprintln!("Cowchat session heartbeat failed: {}", stderr.trim());
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => eprintln!("Cowchat session heartbeat failed: {error}"),
+        Err(_) => eprintln!("Cowchat session heartbeat timed out"),
+    }
+    true
 }
 
 pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -89,11 +166,22 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
     let codex = CodexAppServerClient::new(config);
     let cli_binary = std::env::var("COWCHAT_CLI_BINARY").unwrap_or_else(|_| "cowchat".into());
     let cursor = mapping_path.with_extension("cursor.json");
-    let mut wake_failures = 0u8;
-    while mapping_path.exists() {
-        let (mapping, session) = load(mapping_path)?;
+    let mut backoff = Duration::from_secs(5);
+    let mut last_heartbeat: Option<Instant> = None;
+    loop {
+        let Some((mapping, session, session_file)) = load(mapping_path)? else {
+            return Ok(());
+        };
         if !parent_alive(&mapping) {
             return Err("Codex parent process exited".into());
+        }
+        // Renew before asking Codex anything, so the session stays alive
+        // while the app server is down.
+        if last_heartbeat.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
+            if !heartbeat(&cli_binary, &mapping, &session, &session_file).await {
+                return Ok(());
+            }
+            last_heartbeat = Some(Instant::now());
         }
         match codex.thread_exists(&mapping.thread_id).await {
             Ok(false) => return Err("Codex thread no longer exists".into()),
@@ -103,29 +191,6 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 continue;
             }
             Ok(true) => {}
-        }
-        let mut heartbeat_command = Command::new(&cli_binary);
-        heartbeat_command.kill_on_drop(true);
-        let heartbeat = tokio::time::timeout(
-            Duration::from_secs(15),
-            heartbeat_command
-                .args([
-                    "--url",
-                    &session.url,
-                    "--name",
-                    &mapping.name,
-                    "--agent-id",
-                    &mapping.id,
-                    "session",
-                    "heartbeat",
-                    &mapping.id,
-                ])
-                .env("COWCHAT_SESSION_FILE", &mapping.session_file)
-                .output(),
-        )
-        .await??;
-        if !heartbeat.status.success() {
-            return Err("Cowchat session heartbeat failed or session ended".into());
         }
         let temporary = mapping_path.with_extension(format!("{}.cursor.tmp", uuid::Uuid::new_v4()));
         if cursor.exists() {
@@ -152,9 +217,15 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
             ])
             .arg(&temporary)
             .args(["--idle-timeout", "60"])
-            .env("COWCHAT_SESSION_FILE", &mapping.session_file)
+            .env("COWCHAT_SESSION_FILE", &session_file)
             .output();
-        let output = match tokio::time::timeout(Duration::from_secs(360), output).await {
+        let output = tokio::time::timeout(Duration::from_secs(360), output).await;
+        // `wait` locks `<cursor>.lock` beside the cursor it was given, which
+        // here is a copy made for this one run.
+        let mut wait_lock = temporary.clone().into_os_string();
+        wait_lock.push(".lock");
+        let _ = std::fs::remove_file(wait_lock);
+        let output = match output {
             Ok(result) => result?,
             Err(_) => {
                 let _ = std::fs::remove_file(&temporary);
@@ -162,16 +233,13 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 continue;
             }
         };
-        let messages = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() && !matches!(output.status.code(), Some(2 | 3)) {
-            let error = String::from_utf8_lossy(&output.stderr);
-            if error.contains("401 Unauthorized") || error.contains("404 Not Found") {
-                let _ = std::fs::remove_file(&temporary);
-                return Err("Cowchat session ended or was revoked".into());
-            }
+        let finished = output.status.success() || matches!(output.status.code(), Some(2 | 3));
+        if !finished && session_over(&String::from_utf8_lossy(&output.stderr)) {
+            let _ = std::fs::remove_file(&temporary);
+            return Ok(());
         }
         let mut delivered = true;
-        for line in messages.lines() {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
             let message: ChatMessage = match serde_json::from_str(line) {
                 Ok(message) => message,
                 Err(_) => continue,
@@ -194,23 +262,19 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 break;
             }
         }
-        if delivered && (output.status.success() || matches!(output.status.code(), Some(2 | 3))) {
-            wake_failures = 0;
+        if delivered && finished {
+            backoff = Duration::from_secs(5);
             if temporary.exists() {
                 std::fs::rename(&temporary, &cursor)?;
             }
         } else {
+            // A failed wait or wake keeps the old cursor, so the same messages
+            // come back on the next run.
             let _ = std::fs::remove_file(&temporary);
-            wake_failures = wake_failures.saturating_add(1);
-            if wake_failures >= 12 {
-                return Err(
-                    "Cowchat Codex listener stopped after 12 consecutive wake failures".into(),
-                );
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -232,7 +296,8 @@ mod tests {
             thread_id: String::new(),
             id: String::new(),
             name: String::new(),
-            session_file: PathBuf::new(),
+            session_file: None,
+            ended: false,
             parent_pid: pid,
             parent_started: String::from_utf8_lossy(&started.stdout).trim().to_string(),
         };
@@ -240,5 +305,62 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!parent_alive(&mapping));
+    }
+
+    fn private(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn an_ended_mapping_stops_the_listener() {
+        let dir = std::env::temp_dir().join(format!("cowchat-listener-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mapping = dir.join("mapping.json");
+        let token = dir.join("token.json");
+        let id = format!("session:{}", uuid::Uuid::new_v4());
+        private(
+            &token,
+            &serde_json::json!({"id":id,"url":"wss://chat.example/ws","room_id":"r","session_token":"csoc_x"})
+                .to_string(),
+        );
+        let record = |session_file: Option<&Path>, ended: bool| {
+            serde_json::json!({
+                "thread_id": uuid::Uuid::new_v4().to_string(), "id": id, "name": "Codex · repo",
+                "session_file": session_file, "ended": ended,
+                "parent_pid": 1, "parent_started": "now",
+            })
+            .to_string()
+        };
+        private(&mapping, &record(Some(&token), false));
+        assert!(load(&mapping).unwrap().is_some());
+        private(&mapping, &record(None, true));
+        assert!(load(&mapping).unwrap().is_none());
+        // A token file removed by `session end` also means the session ended.
+        private(&mapping, &record(Some(&dir.join("gone.json")), false));
+        assert!(load(&mapping).unwrap().is_none());
+        std::fs::remove_file(&mapping).unwrap();
+        assert!(load(&mapping).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_session_that_is_over_stops_the_listener() {
+        assert!(session_over(
+            "Error: session heartbeat failed: 401 Unauthorized"
+        ));
+        assert!(session_over(
+            "Error: session ended or revoked: approved rooms failed: 404 Not Found"
+        ));
+        assert!(session_over(
+            "Error: session token file is gone; the session ended"
+        ));
+        assert!(!session_over(
+            "Error: error sending request: operation timed out"
+        ));
+        assert!(!session_over(
+            "Error: session heartbeat failed: 503 Service Unavailable"
+        ));
     }
 }
