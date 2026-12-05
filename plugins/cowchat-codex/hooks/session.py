@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bind a Codex thread to one private Cowchat session."""
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -10,12 +11,20 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 import uuid
 
 # The server answers 409 only when it refuses to restart this session ID, for
 # example one minted by a key the bot has since rotated away from. Any other
 # failure, a 400 included, may be temporary and keeps the saved ID.
 RESTART_REFUSED = ("session creation failed: 409",)
+# A saved token the server no longer accepts.
+TOKEN_GONE = ("session heartbeat failed: 401", "session heartbeat failed: 404")
+# Mappings, cursors, locks and logs of sessions unused this long are removed.
+UNUSED_SECONDS = 30 * 24 * 3600
+# Commands a hook runner may wrap the hook in. The listener watches the first
+# ancestor that is none of these.
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "env"}
 
 
 def private_mapping(directory, identifier):
@@ -50,6 +59,74 @@ def run(args, session_file=None):
     return subprocess.run(args, env=env, text=True, capture_output=True, timeout=15, check=True)
 
 
+def detach(commands, session_file):
+    """Run CLI commands one after another in a child that outlives the hook.
+
+    The hook returns at once, so a slow server never holds up Codex, which
+    also gives SessionEnd hooks only 3 seconds. The child's three standard
+    streams go to /dev/null.
+    """
+    env = os.environ.copy()
+    env["COWCHAT_SESSION_FILE"] = session_file
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "detached", json.dumps(commands)],
+                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+def run_detached(commands):
+    for command in commands:
+        try:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def live(saved):
+    """Whether a mapping names a running session with a private token file.
+
+    An ended session keeps its mapping, with `ended` set and no session file,
+    so a resumed thread restarts the same ID.
+    """
+    return bool(saved and not saved.get("ended") and saved.get("session_file")
+                and private_file(Path(saved["session_file"])))
+
+
+def save(directory, mapping, record):
+    temporary = directory / f".{uuid.uuid4()}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(record, stream)
+    os.replace(temporary, mapping)
+
+
+def locked(path):
+    """Whether another process holds an flock on `path`."""
+    try:
+        fd = os.open(path, os.O_WRONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def prune(directory, keep):
+    """Remove mappings unused for 30 days, with the listener's cursor, lock
+    and log. A session whose listener still holds its lock stays."""
+    cutoff = time.time() - UNUSED_SECONDS
+    for mapping in directory.glob("*.json"):
+        if (mapping == keep or mapping.name.endswith(".cursor.json") or mapping.is_symlink()
+                or mapping.stat().st_mtime > cutoff or locked(mapping.with_suffix(".lock"))):
+            continue
+        for suffix in (".json", ".lock", ".log", ".cursor.json", ".cursor.json.lock"):
+            mapping.with_suffix(suffix).unlink(missing_ok=True)
+
+
 def cowchat_binary():
     config = Path.home() / ".cowchat/app-cli-binary"
     if config.exists() or config.is_symlink():
@@ -79,13 +156,33 @@ def start_listener(binary, mapping, cli_binary):
         os.close(fd)
 
 
+def process_info(pid):
+    """(parent pid, command name, start time) of a running process. The start
+    time is exactly what `ps -o lstart=` prints, which the listener compares."""
+    def ps(fields):
+        return subprocess.run(["ps", "-o", fields, "-p", str(pid)],
+                              capture_output=True, text=True, timeout=3, check=False).stdout.strip()
+    parent_and_command = ps("ppid=,comm=").split(None, 1)
+    started = ps("lstart=")
+    if len(parent_and_command) < 2 or not started:
+        return None
+    return int(parent_and_command[0]), os.path.basename(parent_and_command[1]), started
+
+
 def parent_process():
+    """The Codex process this hook belongs to: the nearest ancestor that is not
+    a shell, so a hook runner that wraps the command in `sh -c` doesn't leave
+    the listener watching a shell that exits at once."""
     pid = os.getppid()
-    started = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=3, check=True).stdout.strip()
-    if not started:
-        raise ValueError("Codex parent process has exited")
-    return pid, started
+    for _ in range(8):
+        info = process_info(pid)
+        if info is None:
+            raise ValueError("Codex parent process has exited")
+        parent, command, started = info
+        if command not in SHELLS or parent <= 1:
+            return pid, started
+        pid = parent
+    raise ValueError("Codex parent process not found")
 
 
 def hook_main(event, payload):
@@ -99,11 +196,9 @@ def hook_main(event, payload):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
     mapping = private_mapping(directory, identifier)
-    if mapping.exists() and not private_file(mapping):
+    if (mapping.exists() or mapping.is_symlink()) and not private_file(mapping):
         raise ValueError("Cowchat session mapping must be private")
     saved = json.loads(mapping.read_text()) if mapping.exists() else None
-    if saved and not private_file(Path(saved["session_file"])):
-        saved = None
     agent_id = saved["id"] if saved else f"session:{uuid.uuid4()}"
     name = saved["name"] if saved else f"Codex · {Path(payload.get('cwd') or os.getcwd()).name}"
     folder = saved["folder"] if saved else Path(payload.get("cwd") or os.getcwd()).name
@@ -112,39 +207,41 @@ def hook_main(event, payload):
                        capture_output=True, text=True, timeout=3, check=False).stdout.strip() or "main"
     )
     cli_binary = cowchat_binary()
-    common = [cli_binary, "--url", url, "--name", name, "--agent-id", agent_id]
+
+    def common(current_id):
+        return [cli_binary, "--url", url, "--name", name, "--agent-id", current_id]
 
     if event == "start":
         parent_pid, parent_started = parent_process()
-        start = common + ["session", "start", "--id", agent_id,
-                          "--harness", "codex", "--folder", folder, "--branch", branch]
-        try:
-            result = json.loads(run(start, saved["session_file"] if saved else None).stdout)
-        except subprocess.CalledProcessError as error:
-            if not saved or not any(marker in error.stderr for marker in
-                                    ("session heartbeat failed: 401", "session heartbeat failed: 404")):
-                raise
-            def start_fresh():
-                return json.loads(run(common + ["session", "start", "--id", agent_id,
-                                                "--harness", "codex", "--folder", folder,
-                                                "--branch", branch]).stdout)
+
+        def start(current_id, session_file=None):
+            return json.loads(run(common(current_id) + [
+                "session", "start", "--id", current_id, "--harness", "codex",
+                "--folder", folder, "--branch", branch], session_file).stdout)
+
+        result = None
+        if live(saved):
             try:
-                result = start_fresh()
+                result = start(agent_id, saved["session_file"])
             except subprocess.CalledProcessError as error:
-                # Any other failure may be temporary, so the saved identity stays.
-                if not any(refused in error.stderr for refused in RESTART_REFUSED):
+                if not any(marker in error.stderr for marker in TOKEN_GONE):
+                    raise
+        if result is None:
+            # An ended or expired session restarts under its saved ID, keeping
+            # its room and approvals. Only a refused restart starts a new ID.
+            try:
+                result = start(agent_id)
+            except subprocess.CalledProcessError as error:
+                if not saved or not any(refused in error.stderr for refused in RESTART_REFUSED):
                     raise
                 agent_id = f"session:{uuid.uuid4()}"
-                common = [cli_binary, "--url", url, "--name", name, "--agent-id", agent_id]
-                result = start_fresh()
-        record = {"thread_id": identifier, "id": agent_id, "name": name, "folder": folder, "branch": branch,
-                  "session_file": result["session_file"], "parent_pid": parent_pid,
-                  "parent_started": parent_started}
-        temporary = directory / f".{uuid.uuid4()}.tmp"
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as stream:
-            json.dump(record, stream)
-        os.replace(temporary, mapping)
+                result = start(agent_id)
+        save(directory, mapping, {
+            "thread_id": identifier, "id": agent_id, "name": name, "folder": folder,
+            "branch": branch, "session_file": result["session_file"], "parent_pid": parent_pid,
+            "parent_started": parent_started, "started_at": time.time(), "ended": False,
+        })
+        prune(directory, mapping)
         binary_file = home / "codex-hook/binary"
         binary = binary_file.read_text().strip() if binary_file.exists() else "cowchat-codex"
         try:
@@ -159,23 +256,30 @@ def hook_main(event, payload):
             "this room. Your Cowchat CLI uses this Codex session's private binding automatically."
         )
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}))
-    elif saved:
+    elif live(saved):
         session_file = saved["session_file"]
         if event == "end":
-            try:
-                run(common + ["session", "end", agent_id], session_file)
-            finally:
-                mapping.unlink(missing_ok=True)
+            # Keep the mapping so `codex resume` restarts this session ID. The
+            # listener sees `ended` and stops.
+            save(directory, mapping, {**saved, "session_file": None, "ended": True})
+            detach([common(agent_id) + ["session", "end", agent_id]], session_file)
         elif event in ("working", "prompt", "idle"):
-            run(common + ["session", "heartbeat", agent_id], session_file)
-            run(common + ["presence", event, "--detail", "Codex session"], session_file)
+            os.utime(mapping)
+            # The server before presence refreshed `last_seen` needs the
+            # heartbeat to keep the session alive.
+            detach([common(agent_id) + ["session", "heartbeat", agent_id],
+                    common(agent_id) + ["presence", event, "--detail", "Codex session"]], session_file)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["detached"]:
+        run_detached(json.loads(sys.argv[2]))
+        sys.exit(0)
     try:
         events = {"SessionStart": "start", "UserPromptSubmit": "working",
                   "PermissionRequest": "prompt", "Stop": "idle", "SessionEnd": "end"}
         payload = json.load(sys.stdin)
         hook_main(events.get(payload["hook_event_name"], "unknown"), payload)
     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
-        print(f"Cowchat Codex hook: {error}", file=sys.stderr)
+        detail = getattr(error, "stderr", None) or ""
+        print(f"Cowchat Codex hook: {error} {detail}".strip(), file=sys.stderr)
