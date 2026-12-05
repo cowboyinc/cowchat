@@ -581,6 +581,31 @@ async fn replacing_a_mint_key_moves_its_sessions_without_ending_them() {
 }
 
 #[tokio::test]
+async fn revoking_a_key_the_server_does_not_know_is_not_found() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7421", None).await;
+    let bob = login(&base, "github", "7422", None).await;
+    let (_, bobs) = mint_bot(&base, key(&bob), "Worker").await;
+    for unknown in ["csoc_unknown", bobs.as_str()] {
+        let response = reqwest::Client::new()
+            .delete(format!("{base}/social/v1/credentials"))
+            .header("x-cowchat-key", key(&alice))
+            .json(&json!({"api_key":unknown}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"not found"})
+        );
+    }
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn approvals_record_the_room_tip_and_room_approved_carries_it() {
     let (state, base, tasks) = fixture().await;
     let alice = login(&base, "github", "7501", None).await;

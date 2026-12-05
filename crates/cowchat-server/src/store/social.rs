@@ -1756,7 +1756,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     params![digest, a],
                     |row| row.get(0),
                 )?;
-                anyhow::ensure!(known, "credential not found");
+                anyhow::ensure!(known, "not found");
                 tx.execute(
                     "UPDATE social_credentials SET revoked=1 WHERE digest=?1",
                     [&digest],
