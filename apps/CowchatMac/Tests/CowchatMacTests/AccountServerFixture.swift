@@ -18,15 +18,31 @@ final class AccountServerProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        do {
-            guard let server = Self.server(for: request) else { throw URLError(.cannotConnectToHost) }
-            let (status, body) = try server.answer(request)
-            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
-                                                                  headerFields: ["Content-Type": "application/json"])!,
-                                cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: body)
-            client?.urlProtocolDidFinishLoading(self)
-        } catch { client?.urlProtocol(self, didFailWithError: error) }
+        let server = Self.server(for: request)
+        let answer = Result { () throws -> (Int, Data) in
+            guard let server else { throw URLError(.cannotConnectToHost) }
+            return try server.answer(request)
+        }
+        let deliver = { [self] in
+            switch answer {
+            case .success(let (status, body)):
+                client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
+                                                                      headerFields: ["Content-Type": "application/json"])!,
+                                    cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            case .failure(let error):
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+        // A held reply is delivered later on this loading thread's run loop, where the client expects it.
+        let runLoop = CFRunLoopGetCurrent()
+        let later = {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue, deliver)
+            CFRunLoopWakeUp(runLoop)
+        }
+        if server?.holdsReply(to: request, deliver: later) == true { return }
+        deliver()
     }
     override func stopLoading() {}
 }
@@ -49,6 +65,9 @@ final class AccountServer {
     var files: [String: Data] = [:]
     private let lock = NSLock()
     private var recorded: [Call] = []
+    /// Routes whose next reply waits for `release`, as a slow server's does, and the replies waiting.
+    private var holding: Set<String> = []
+    private var waiting: [String: [() -> Void]] = [:]
 
     init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -63,9 +82,32 @@ final class AccountServer {
         calls.filter { $0.method == method && $0.path == path }
     }
 
-    /// Stops answering. The session stays valid, since work a test started may still be running.
+    /// Stops answering, and lets any held reply go. The session stays valid, since work a test started may still be
+    /// running.
     func close() {
         AccountServerProtocol.unregister(host: host)
+        for route in lock.withLock({ Array(waiting.keys) }) { release(route) }
+    }
+
+    /// Holds the reply to the next request to `route` ("METHOD /path") until `release(route)`. The request is
+    /// answered, and kept in `calls`, as it arrives.
+    func hold(_ route: String) { lock.withLock { _ = holding.insert(route) } }
+
+    func release(_ route: String) {
+        let replies = lock.withLock {
+            holding.remove(route)
+            return waiting.removeValue(forKey: route) ?? []
+        }
+        replies.forEach { $0() }
+    }
+
+    fileprivate func holdsReply(to request: URLRequest, deliver: @escaping () -> Void) -> Bool {
+        let route = "\(request.httpMethod ?? "GET") \(request.url?.path ?? "")"
+        return lock.withLock {
+            guard holding.remove(route) != nil else { return false }
+            waiting[route, default: []].append(deliver)
+            return true
+        }
     }
 
     func answer(_ request: URLRequest) throws -> (Int, Data) {

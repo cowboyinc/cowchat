@@ -550,7 +550,9 @@ final class SocialStore: ObservableObject {
     /// How long a saved key must still last to be kept.
     static let hostedKeyRenewal: TimeInterval = 7 * 86_400
 
-    private var hostedKeyTask: Task<Bool, Error>?
+    /// The run of `ensureHostedBotKey` under way, with the generation it started in. A caller after a sign-out or an
+    /// account switch starts its own run rather than waiting for one that will stop.
+    private var hostedKeyTask: (generation: UUID, task: Task<Bool, Error>)?
 
     /// Makes sure this Mac has a working mint-only key for the account's bot in `~/.cowchat/hosted-bot.json`, which
     /// the Claude Code and Codex hooks register sessions with. It runs on Connect, after setup, and on a signed-in
@@ -563,10 +565,10 @@ final class SocialStore: ObservableObject {
     /// and never shows one. Returns false when signed out or when the account has no active bot.
     @discardableResult
     func ensureHostedBotKey() async throws -> Bool {
-        if let running = hostedKeyTask { return try await running.value }
+        if let running = hostedKeyTask, running.generation == generation { return try await running.task.value }
         let task = Task { try await self.ensureHostedBotKeyOnce(now: Date()) }
-        hostedKeyTask = task
-        defer { hostedKeyTask = nil }
+        hostedKeyTask = (generation, task)
+        defer { if hostedKeyTask?.task == task { hostedKeyTask = nil } }
         return try await task.value
     }
 

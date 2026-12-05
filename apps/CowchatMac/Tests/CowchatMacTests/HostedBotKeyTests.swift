@@ -331,6 +331,65 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(try saved()["api_key"], "csoc_new1")
     }
 
+    // MARK: Another account
+
+    func testARunFromBeforeAnAccountSwitchDoesNotHoldUpTheNextAccountsKey() async throws {
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        let social = try signedInStore()
+        await social.loadSetup()
+        server.hold("GET /social/v1/agents")
+        let before = Task { try await social.ensureHostedBotKey() }
+        for _ in 0..<500 where server.calls("GET", "/social/v1/agents").isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+
+        await social.signOut()
+        try await signIn(social, as: #"{"id":"other","handle":"renzo","display_name":"Renzo Bianchi"}"#)
+        XCTAssertEqual(social.account?.id, "other")
+        let bot = #"{"id":"bot-other","owner_id":"other","name":"Renzo_bot","discoverable":true}"#
+        server.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[\#(bot)]}"#) }
+        server.routes["GET /social/v1/setup"] = { _ in
+            (200, #"{"setup":{"agent_id":"bot-other","agent_name":"Renzo_bot","agent":\#(bot),"bot_admitted":false}}"#)
+        }
+        server.routes["POST /social/v1/agents/bot-other/credentials"] = { _ in
+            (200, #"{"agent":\#(bot),"api_key":"csoc_other","expires_at":"2099-01-01T00:00:00+00:00"}"#)
+        }
+        let after = Task { try await social.ensureHostedBotKey() }
+        for _ in 0..<500 where server.calls("POST", "/social/v1/agents/bot-other/credentials").isEmpty {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        server.release("GET /social/v1/agents")
+        let stale = try await before.value
+        XCTAssertFalse(stale, "The first account's run stops at the switch")
+        let written = try await after.value
+        XCTAssertTrue(written, "The new account's run doesn't wait on the old one")
+        XCTAssertEqual(try saved()["account_id"], "other")
+        XCTAssertEqual(try saved()["api_key"], "csoc_other")
+    }
+
+    /// Signs `social` in through the browser flow as the account `json` describes.
+    private func signIn(_ social: SocialStore, as json: String) async throws {
+        var port = 0
+        server.routes["POST /auth/social/start"] = { body in
+            port = body["callback_port"] as? Int ?? 0
+            return (200, #"{"request_id":"request","authorization_url":"https://github.com/login/oauth/authorize","expires_in":600}"#)
+        }
+        server.routes["POST /auth/social/exchange"] = { _ in
+            (200, #"{"status":"complete","device_key":"csoc_other_device","account":\#(json)}"#)
+        }
+        server.routes["GET /social/v1/me"] = { _ in (200, #"{"account":\#(json),"identities":[]}"#) }
+        for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        let code = String(repeating: "b", count: 64)
+        let login = social.signIn(provider: "github", open: { _ in
+            Task {
+                let callback = URL(string: "http://127.0.0.1:\(port)/cowchat/oauth?request_id=request&completion_code=\(code)")!
+                _ = try await URLSession.shared.data(from: callback)
+            }
+            return true
+        })
+        await login?.value
+    }
+
     // MARK: Sign-out
 
     func testSignOutClearsLocalCredentialsFirstWhenTheServerIsUnreachable() async throws {
