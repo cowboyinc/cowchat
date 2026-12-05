@@ -306,6 +306,8 @@ async fn action(
                 (Ok(_), Some(name), Ok(room))
                     if state.store.social_room_access(room, &key) == Some(true) =>
                 {
+                    // A session that talks over HTTP is alive.
+                    let _ = state.store.social_touch_session(&key, id);
                     let frame = crate::handler::handle_send_message(
                         None,
                         data.clone(),
@@ -334,6 +336,7 @@ async fn action(
             state.store.social_display_name(&key, id),
         ) {
             (Ok(_), Some(name)) => {
+                let _ = state.store.social_touch_session(&key, id);
                 let frame = crate::handler::handle_set_presence(
                     None,
                     data.clone(),

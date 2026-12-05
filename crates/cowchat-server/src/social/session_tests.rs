@@ -303,5 +303,63 @@ async fn a_session_takes_over_its_own_connection_at_the_connection_limit() {
     }
 }
 
+#[tokio::test]
+async fn presence_sends_one_session_state_and_both_endpoints_refresh_last_seen() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8701", None).await;
+    let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
+    let human =
+        cowchat_client::CowchatClient::connect_ws(&ws_url, key(&owner), "Owner", None, vec![])
+            .await
+            .unwrap();
+    let mut events = human.subscribe();
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let (token, room_id) = start(&base, &mint, &id).await;
+    let (_online, ok) = register(&base, &token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    while events.try_recv().is_ok() {}
+
+    state.store.social_age_session_for_test(&id);
+    call(
+        &base,
+        &token,
+        "POST",
+        &format!("sessions/{id}/presence"),
+        json!({"status":"prompt","status_detail":"permission"}),
+    )
+    .await;
+    assert!(state.store.social_seen_within_for_test(&id, 5));
+    let mut states = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+        loop {
+            let frame = events.recv().await.unwrap().frame;
+            if frame.frame_type == FrameType::SessionState {
+                states.push(frame.payload);
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        states,
+        [json!({"agent_id":id,"room_id":room_id,"state":"prompt"})]
+    );
+
+    state.store.social_age_session_for_test(&id);
+    call(
+        &base,
+        &token,
+        "POST",
+        &format!("sessions/{id}/messages"),
+        json!({"room_id":room_id,"content":"working"}),
+    )
+    .await;
+    assert!(state.store.social_seen_within_for_test(&id, 5));
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[allow(dead_code)]
 async fn unused(_: &mut Socket) {}

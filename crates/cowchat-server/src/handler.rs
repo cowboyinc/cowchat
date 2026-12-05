@@ -2664,10 +2664,7 @@ pub(crate) async fn handle_set_presence(
                     p.status_detail.as_deref(),
                     p.progress,
                 ) {
-                    Ok(()) => {
-                        publish_session_presence(store, broker, agent_id, &p);
-                        Frame::ok(req_id, serde_json::json!({"status":p.status}))
-                    }
+                    Ok(()) => Frame::ok(req_id, serde_json::json!({"status":p.status})),
                     Err(error) => append_error(req_id, error),
                 };
             }
@@ -2691,7 +2688,11 @@ pub(crate) async fn handle_set_presence(
             p.status_detail.as_deref(),
             p.progress,
         );
-        publish_session_presence(store, broker, agent_id, &p);
+        // The session presence endpoint (`allow_offline`) records the session's
+        // state itself, once per call.
+        if !allow_offline {
+            publish_session_presence(store, broker, agent_id, &p);
+        }
     }
 
     let rooms = broker.rooms_for_agent(agent_id);

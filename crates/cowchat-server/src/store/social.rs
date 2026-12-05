@@ -2249,6 +2249,17 @@ impl Store {
             )
             .unwrap();
     }
+    pub(crate) fn social_seen_within_for_test(&self, id: &str, seconds: i64) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT last_seen>=unixepoch()-?2 FROM social_sessions WHERE id=?1",
+                params![id, seconds],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
     pub(crate) fn social_expire_credential_for_test(&self, key: &str) {
         self.conn
             .lock()
