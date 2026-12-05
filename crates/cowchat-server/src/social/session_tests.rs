@@ -403,6 +403,3 @@ async fn the_same_large_chart_goes_over_websocket_and_session_http() {
         task.abort();
     }
 }
-
-#[allow(dead_code)]
-async fn unused(_: &mut Socket) {}

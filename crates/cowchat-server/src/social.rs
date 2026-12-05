@@ -721,7 +721,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{collections::HashMap, sync::Arc};
 
-    pub(super) async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -1355,7 +1355,7 @@ mod tests {
             }
         }
     }
-    pub(super) async fn assert_no_marker(socket: &mut Socket, marker: &str) {
+    async fn assert_no_marker(socket: &mut Socket, marker: &str) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
         loop {
             match tokio::time::timeout_at(deadline, socket.next()).await {
