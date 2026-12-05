@@ -105,6 +105,10 @@ pub struct AgentConnection {
     pub disconnect: std::sync::Arc<Notify>,
     /// The API key this agent authenticated with (for room visibility checks).
     pub api_key: String,
+    /// Who may reconnect as or take over this agent: its session for a
+    /// session token, whose token changes when the session restarts, and the
+    /// key itself otherwise.
+    pub owner_identity: String,
     /// Wallet address verified by a member-session proof. API-key and local
     /// connections have no member address.
     pub member_address: Option<String>,
@@ -150,6 +154,7 @@ impl AgentConnection {
             send_task,
             receive_task,
             disconnect,
+            owner_identity: api_key.clone(),
             api_key,
             member_address,
         }

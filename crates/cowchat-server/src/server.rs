@@ -633,27 +633,16 @@ impl CowchatServer {
         if !self.broker.is_hosted() {
             let session_store = self.store.clone();
             let session_broker = self.broker.clone();
+            let session_reconnect = self.reconnect_mgr.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(SOCIAL_SESSION_SWEEP_INTERVAL);
                 loop {
                     tick.tick().await;
-                    match session_store.social_expire_sessions() {
-                        Ok(ids) => {
-                            for id in ids {
-                                if let Some(connection) = session_broker.agents.get(&id) {
-                                    connection.disconnect.notify_one();
-                                }
-                                if let Ok(event) = session_store.social_session_state_by_id(&id) {
-                                    crate::social::broadcast_session_state(
-                                        &session_broker,
-                                        &session_store,
-                                        &event,
-                                    );
-                                }
-                            }
-                        }
-                        Err(error) => log::warn!("social session sweep failed: {error}"),
-                    }
+                    crate::social::sweep_sessions(
+                        &session_store,
+                        &session_broker,
+                        &session_reconnect,
+                    );
                 }
             });
 
@@ -820,6 +809,7 @@ where
         member_address,
         social_session_room,
         agent_lifecycle_guard,
+        agent_owner_identity,
     ) = loop {
         let line = tokio::time::timeout(
             Duration::from_secs(REGISTER_TIMEOUT_SECS),
@@ -1080,6 +1070,7 @@ where
             None
         };
 
+        let owner_identity = store.social_reconnect_identity(&authenticated_key);
         if !store.social_identity_allowed(&agent_id, &authenticated_key) {
             let err = Frame::error(
                 frame.id.as_deref(),
@@ -1134,7 +1125,7 @@ where
         let mut reclaim_lease = None;
 
         if payload.reconnect {
-            match reconnect_mgr.begin_reclaim(&agent_id, &authenticated_key, no_auth) {
+            match reconnect_mgr.begin_reclaim(&agent_id, &owner_identity, no_auth) {
                 Ok(Some(lease)) => {
                     let stashed = lease
                         .snapshot()
@@ -1201,7 +1192,7 @@ where
         if reclaim_lease.is_none() {
             if let Some(existing) = broker.agents.get(&agent_id) {
                 if payload.reconnect {
-                    if !no_auth && existing.api_key != authenticated_key {
+                    if !no_auth && existing.owner_identity != owner_identity {
                         drop(existing);
                         drop(agent_lifecycle_guard);
                         let err = Frame::error(
@@ -1306,6 +1297,7 @@ where
             member_address,
             social_session_room,
             agent_lifecycle_guard,
+            owner_identity,
         );
     };
 
@@ -1397,7 +1389,7 @@ where
     };
 
     // Store the connection
-    let conn = AgentConnection::new_with_member(
+    let mut conn = AgentConnection::new_with_member(
         agent_info,
         session_id.clone(),
         tx.clone(),
@@ -1407,6 +1399,7 @@ where
         agent_api_key.clone(),
         member_address.clone(),
     );
+    conn.owner_identity = agent_owner_identity.clone();
     broker.agents.insert(agent_id.clone(), conn);
     if let Some(room) = social_session_room.as_ref() {
         broker
@@ -1791,14 +1784,24 @@ where
     // Collect room memberships BEFORE leaving them (for stash)
     let agent_rooms: HashSet<String> = broker.rooms_for_agent(&agent_id).into_iter().collect();
 
-    // Stash for reconnect
-    if !agent_rooms.is_empty() {
-        reconnect_mgr.stash(
+    // Stash for reconnect, unless the credential has ended, as a session's does
+    // when it ends or expires. Ending clears any stash, so the check runs again
+    // after stashing in case the end landed in between.
+    let credential_live = |store: &Store| {
+        !agent_api_key.starts_with(crate::store::social::PREFIX)
+            || store.social_credential_valid(&agent_api_key)
+    };
+    if !agent_rooms.is_empty() && credential_live(&store) {
+        reconnect_mgr.stash_with_identity(
             agent_id.clone(),
             agent_name.clone(),
             agent_api_key.clone(),
+            agent_owner_identity.clone(),
             agent_rooms.clone(),
         );
+        if !credential_live(&store) {
+            reconnect_mgr.forget_agent(&agent_id);
+        }
     }
 
     // Leave all rooms

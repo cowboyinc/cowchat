@@ -670,6 +670,16 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     pub fn social_principal(&self, key: &str) -> Option<Principal> {
         principal(&self.conn.lock().unwrap(), key).ok().flatten()
     }
+    /// The identity a reconnect or takeover compares. A session token stands
+    /// for its session, as `social_identity_allowed` resolves it, so the token
+    /// a restart issues reclaims the session and a sibling's or the mint-only
+    /// key's does not. Any other key stands for itself.
+    pub fn social_reconnect_identity(&self, key: &str) -> String {
+        match self.social_principal(key).and_then(|p| p.session_id) {
+            Some(session) => format!("{OWNER_PREFIX}{session}"),
+            None => key.to_owned(),
+        }
+    }
     pub fn social_rate_limit_key(&self, key: &str) -> String {
         self.social_principal(key)
             .and_then(|p| {
@@ -785,7 +795,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             let room_name = free_room_name(&tx, &p.account_id, &room_name)?;
             let token = session_token();
             tx.execute(
-                "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,room_name=?6,token_digest=?7,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch() WHERE id=?1",
+                "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,room_name=?6,token_digest=?7,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch(),state='idle' WHERE id=?1",
                 params![session_id, name, harness, folder, branch, room_name, hash(&token)],
             )?;
             tx.commit()?;
@@ -807,7 +817,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             {
                 let token = session_token();
                 tx.execute(
-                    "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,token_digest=?6,last_seen=unixepoch() WHERE id=?1 AND ended_at IS NULL",
+                    "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,token_digest=?6,last_seen=unixepoch(),state='idle' WHERE id=?1 AND ended_at IS NULL",
                     params![session_id, name, harness, folder, branch, hash(&token)],
                 )?;
                 tx.commit()?;
@@ -2228,6 +2238,16 @@ impl Store {
             )
             .unwrap();
         }
+    }
+    pub(crate) fn social_age_session_for_test(&self, id: &str) {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_sessions SET last_seen=unixepoch()-301 WHERE id=?1",
+                [id],
+            )
+            .unwrap();
     }
     pub(crate) fn social_expire_credential_for_test(&self, key: &str) {
         self.conn

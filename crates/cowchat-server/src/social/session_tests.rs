@@ -86,5 +86,186 @@ async fn session_rooms_do_not_count_toward_the_room_limit() {
     }
 }
 
+/// A bot with a mint-only key, as the Mac sets one up for the hooks.
+async fn mint_bot(base: &str, owner_key: &str) -> String {
+    call(
+        base,
+        owner_key,
+        "POST",
+        "agents",
+        json!({"name":"Worker","mint_only":true}),
+    )
+    .await["api_key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn session_body(id: &str) -> Value {
+    json!({"id":id,"name":"worker","harness":"claude","folder":"repo","branch":"main"})
+}
+
+/// Starts (or restarts) a session and returns its token.
+async fn start(base: &str, mint_key: &str, id: &str) -> (String, String) {
+    let session = call(base, mint_key, "POST", "sessions", session_body(id)).await;
+    (
+        session["session_token"].as_str().unwrap().to_owned(),
+        session["room_id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Registers over WebSocket as `id` with `key`, as `cowchat wait` does.
+async fn register(base: &str, key: &str, id: &str) -> (Socket, Frame) {
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
+            .await
+            .unwrap();
+    let reply = frame(
+        &mut socket,
+        FrameType::Register,
+        json!({
+            "name":"worker","agent_id":id,"key":key,"reconnect":true,
+            "protocol_version":cowchat_core::PROTOCOL_VERSION,
+            "capabilities":[format!("cowchat.session.v1:{}", json!({"harness":"claude","folder":"repo","branch":"main"}))],
+        }),
+    )
+    .await;
+    (socket, reply)
+}
+
+async fn until_gone(state: &AppState, id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while state.broker.agents.contains_key(id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connection must close");
+}
+
+fn owner_state(rooms: &Value, room_id: &str) -> Value {
+    rooms["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|room| room["room_id"] == room_id)
+        .unwrap()["session"]["state"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_session_ended_while_connected_restarts_idle_and_reconnects_at_once() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8301", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let (first_token, room_id) = start(&base, &mint, &id).await;
+    let (_socket, ok) = register(&base, &first_token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    call(
+        &base,
+        &first_token,
+        "POST",
+        &format!("sessions/{id}/presence"),
+        json!({"status":"prompt","status_detail":"permission"}),
+    )
+    .await;
+
+    // The session ends itself while its WebSocket is open. The disconnect
+    // cleanup runs after the end and must not leave a stash behind.
+    call(
+        &base,
+        &first_token,
+        "POST",
+        &format!("sessions/{id}/end"),
+        json!({}),
+    )
+    .await;
+    until_gone(&state, &id).await;
+    assert!(!state.reconnect_mgr.is_stashed(&id));
+
+    let (second_token, restarted_room) = start(&base, &mint, &id).await;
+    assert_eq!(restarted_room, room_id);
+    let rooms = call(&base, key(&owner), "GET", "rooms", json!({})).await;
+    assert_eq!(owner_state(&rooms, &room_id), "idle");
+    let (_socket, ok) = register(&base, &second_token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_restarted_session_reclaims_its_stash_and_siblings_cannot() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8401", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let sibling = format!("session:{}", uuid::Uuid::new_v4());
+    let (first_token, _) = start(&base, &mint, &id).await;
+    let (sibling_token, _) = start(&base, &mint, &sibling).await;
+
+    // A dropped connection leaves a stash, then a restart whose reply was lost
+    // gives the session a new token.
+    let (socket, ok) = register(&base, &first_token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    drop(socket);
+    until_gone(&state, &id).await;
+    assert!(state.reconnect_mgr.is_stashed(&id));
+    let (second_token, _) = start(&base, &mint, &id).await;
+
+    // Neither a sibling session nor the mint-only key can take its place.
+    for key in [sibling_token.as_str(), mint.as_str()] {
+        let (_, refused) = register(&base, key, &id).await;
+        assert_eq!(refused.frame_type, FrameType::Error, "{refused:?}");
+    }
+    let (_live, ok) = register(&base, &second_token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    assert_eq!(ok.payload["reconnected"], true, "{ok:?}");
+
+    // Nor can they take over its live connection.
+    for key in [sibling_token.as_str(), mint.as_str()] {
+        let (_, refused) = register(&base, key, &id).await;
+        assert_eq!(refused.frame_type, FrameType::Error, "{refused:?}");
+    }
+    assert!(state.broker.agents.contains_key(&id));
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn ending_or_expiring_a_session_clears_its_stash() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8501", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    for expire in [false, true] {
+        let id = format!("session:{}", uuid::Uuid::new_v4());
+        let (token, _) = start(&base, &mint, &id).await;
+        let (socket, ok) = register(&base, &token, &id).await;
+        assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+        drop(socket);
+        until_gone(&state, &id).await;
+        assert!(state.reconnect_mgr.is_stashed(&id));
+        if expire {
+            state.store.social_age_session_for_test(&id);
+            sweep_sessions(&state.store, &state.broker, &state.reconnect_mgr);
+        } else {
+            call(
+                &base,
+                &token,
+                "POST",
+                &format!("sessions/{id}/end"),
+                json!({}),
+            )
+            .await;
+        }
+        assert!(!state.reconnect_mgr.is_stashed(&id), "expire: {expire}");
+    }
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[allow(dead_code)]
 async fn unused(_: &mut Socket) {}

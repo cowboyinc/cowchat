@@ -33,6 +33,29 @@ pub(crate) fn broadcast_session_state(
     }
 }
 
+/// Ends the sessions not seen for five minutes, closes their connections and
+/// tells their owners.
+pub(crate) fn sweep_sessions(
+    store: &crate::store::Store,
+    broker: &crate::broker::Broker,
+    reconnect_mgr: &crate::reconnect::ReconnectManager,
+) {
+    match store.social_expire_sessions() {
+        Ok(ids) => {
+            for id in ids {
+                reconnect_mgr.forget_agent(&id);
+                if let Some(connection) = broker.agents.get(&id) {
+                    connection.disconnect.notify_one();
+                }
+                if let Ok(event) = store.social_session_state_by_id(&id) {
+                    broadcast_session_state(broker, store, &event);
+                }
+            }
+        }
+        Err(error) => log::warn!("social session sweep failed: {error}"),
+    }
+}
+
 #[derive(Clone)]
 struct Provider {
     id: String,
@@ -343,6 +366,7 @@ async fn action(
         },
         ("POST", ["sessions", id, "end"]) => {
             state.store.social_end_session(&key, id).map(|room_id| {
+                state.reconnect_mgr.forget_agent(id);
                 if let Ok(event) = state.store.social_session_state_by_id(id) {
                     broadcast_session_state(&state.broker, &state.store, &event);
                 }
@@ -361,6 +385,7 @@ async fn action(
                     .social_session_state_by_id(&session.agent_id)
                     .is_ok_and(|current| current.state == "ended")
                 {
+                    state.reconnect_mgr.forget_agent(&session.agent_id);
                     let event = crate::store::social::SessionState {
                         state: "ended".into(),
                         ..session
