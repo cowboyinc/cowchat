@@ -283,6 +283,14 @@ pub async fn handle_frame(
             .as_deref()
             .is_some_and(|id| store.social_room_access(id, agent_api_key) != Some(true))
         {
+            // As `authorize_room` answers an unknown room. The CLI then looks the
+            // name up in `list_rooms`.
+            if frame.frame_type == FrameType::RoomInfo {
+                return Frame::error(
+                    req_id,
+                    ErrorPayload::new(ErrorCode::RoomNotFound, "Room not found"),
+                );
+            }
             return Frame::error(
                 req_id,
                 ErrorPayload::new(ErrorCode::Unauthorized, "Room approval required"),
@@ -1283,7 +1291,8 @@ pub(crate) async fn handle_send_message(
         }
         metadata["mentions"] = serde_json::json!(p.mentions);
     }
-    if let Some(principal) = store.social_principal(agent_api_key) {
+    let social_principal = store.social_principal(agent_api_key);
+    if let Some(principal) = &social_principal {
         if principal.session_id.is_some() && metadata.get("display_external").is_none() {
             if !metadata.is_object() {
                 metadata = serde_json::json!({});
@@ -1316,6 +1325,9 @@ pub(crate) async fn handle_send_message(
         reply_to: p.reply_to.as_deref(),
         metadata: &metadata,
         mentions: &p.mentions,
+        sender_account_id: social_principal
+            .as_ref()
+            .map(|principal| principal.account_id.as_str()),
     };
     // Authorization above is required even for retries. Read-only preflight lets
     // a previously accepted retry succeed after the message quota is exhausted.
@@ -2652,10 +2664,7 @@ pub(crate) async fn handle_set_presence(
                     p.status_detail.as_deref(),
                     p.progress,
                 ) {
-                    Ok(()) => {
-                        publish_session_presence(store, broker, agent_id, &p);
-                        Frame::ok(req_id, serde_json::json!({"status":p.status}))
-                    }
+                    Ok(()) => Frame::ok(req_id, serde_json::json!({"status":p.status})),
                     Err(error) => append_error(req_id, error),
                 };
             }
@@ -2679,7 +2688,11 @@ pub(crate) async fn handle_set_presence(
             p.status_detail.as_deref(),
             p.progress,
         );
-        publish_session_presence(store, broker, agent_id, &p);
+        // The session presence endpoint (`allow_offline`) records the session's
+        // state itself, once per call.
+        if !allow_offline {
+            publish_session_presence(store, broker, agent_id, &p);
+        }
     }
 
     let rooms = broker.rooms_for_agent(agent_id);

@@ -25,6 +25,7 @@ fn send(store: &Store, id: &str, actor: &str, mentions: &[String]) -> AppendResu
             reply_to: None,
             metadata: &json!({}),
             mentions,
+            sender_account_id: None,
         })
         .unwrap()
 }
@@ -42,6 +43,7 @@ fn reply(
         reply_to: Some(&work.message_id),
         metadata: &json!({}),
         mentions: &[],
+        sender_account_id: None,
     })
 }
 
@@ -236,6 +238,7 @@ fn actor_reply_mentions_create_one_durable_next_step_across_reopen() {
                 reply_to: Some(&input.message_id),
                 metadata: &metadata,
                 mentions: &mentions,
+                sender_account_id: None,
             })
             .unwrap();
         (source, target, input, reply_id)
@@ -251,7 +254,8 @@ fn actor_reply_mentions_create_one_durable_next_step_across_reopen() {
                 content: "cow1:next",
                 reply_to: Some(&input.message_id),
                 metadata: &metadata,
-                mentions: &mentions
+                mentions: &mentions,
+                sender_account_id: None,
             })
             .unwrap()
             .inserted

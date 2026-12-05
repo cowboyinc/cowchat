@@ -33,6 +33,29 @@ pub(crate) fn broadcast_session_state(
     }
 }
 
+/// Ends the sessions not seen for five minutes, closes their connections and
+/// tells their owners.
+pub(crate) fn sweep_sessions(
+    store: &crate::store::Store,
+    broker: &crate::broker::Broker,
+    reconnect_mgr: &crate::reconnect::ReconnectManager,
+) {
+    match store.social_expire_sessions() {
+        Ok(ids) => {
+            for id in ids {
+                reconnect_mgr.forget_agent(&id);
+                if let Some(connection) = broker.agents.get(&id) {
+                    connection.disconnect.notify_one();
+                }
+                if let Ok(event) = store.social_session_state_by_id(&id) {
+                    broadcast_session_state(broker, store, &event);
+                }
+            }
+        }
+        Err(error) => log::warn!("social session sweep failed: {error}"),
+    }
+}
+
 #[derive(Clone)]
 struct Provider {
     id: String,
@@ -130,6 +153,14 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/social/exchange", post(exchange))
         .route("/auth/social/{provider}/callback", get(callback))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        // A session's message may be as large as a WebSocket frame. The shared
+        // send handler's content limits then decide, as they do over WebSocket.
+        .route(
+            "/social/v1/sessions/{id}/messages",
+            post(session_messages).layer(axum::extract::DefaultBodyLimit::max(
+                crate::server::MAX_FRAME_BYTES,
+            )),
+        )
 }
 fn fail(error: anyhow::Error) -> Response {
     let msg = error.to_string();
@@ -242,6 +273,9 @@ async fn action(
         Vec::new()
     };
     let result = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["inbox"]) => state
+            .store
+            .social_inbox(&key, query.get("cursor").map(String::as_str)),
         ("GET", ["team"]) => state
             .store
             .social_team(&key, query.get("team_id").map(String::as_str)),
@@ -269,45 +303,14 @@ async fn action(
             .map(|()| json!({"ok":true})),
         ("GET", ["sessions", id, "rooms"]) => state.store.social_session_rooms(&key, id),
         ("POST", ["sessions", id, "messages"]) => {
-            let room = data["room_id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid room_id"));
-            match (
-                state.store.social_session_name(&key, id),
-                state.store.social_display_name(&key, id),
-                room,
-            ) {
-                (Ok(_), Some(name), Ok(room))
-                    if state.store.social_room_access(room, &key) == Some(true) =>
-                {
-                    let frame = crate::handler::handle_send_message(
-                        None,
-                        data.clone(),
-                        id,
-                        &name,
-                        &state.broker,
-                        &state.store,
-                        &key,
-                        &state.rate_limiter,
-                        false,
-                        &state.webhook_mgr,
-                        false,
-                    )
-                    .await;
-                    if frame.frame_type == FrameType::Ok {
-                        Ok(frame.payload)
-                    } else {
-                        Err(anyhow::anyhow!("message rejected: {}", frame.payload))
-                    }
-                }
-                _ => Err(anyhow::anyhow!("not found")),
-            }
+            send_session_message(&state, &key, id, &data).await
         }
         ("POST", ["sessions", id, "presence"]) => match (
             state.store.social_session_name(&key, id),
             state.store.social_display_name(&key, id),
         ) {
             (Ok(_), Some(name)) => {
+                let _ = state.store.social_touch_session(&key, id);
                 let frame = crate::handler::handle_set_presence(
                     None,
                     data.clone(),
@@ -340,6 +343,7 @@ async fn action(
         },
         ("POST", ["sessions", id, "end"]) => {
             state.store.social_end_session(&key, id).map(|room_id| {
+                state.reconnect_mgr.forget_agent(id);
                 if let Ok(event) = state.store.social_session_state_by_id(id) {
                     broadcast_session_state(&state.broker, &state.store, &event);
                 }
@@ -358,6 +362,7 @@ async fn action(
                     .social_session_state_by_id(&session.agent_id)
                     .is_ok_and(|current| current.state == "ended")
                 {
+                    state.reconnect_mgr.forget_agent(&session.agent_id);
                     let event = crate::store::social::SessionState {
                         state: "ended".into(),
                         ..session
@@ -370,19 +375,30 @@ async fn action(
                     value["url"] = json!(format!("{}/friends/{}", config.origin, slug));
                 }
             }
+            // Each session the request admitted hears of its new room, with the
+            // room's tip at admission so its listener starts there.
             let approved_room = match (method.as_str(), parts.as_slice()) {
                 ("POST", ["rooms", room, "agents"]) => Some(*room),
-                ("POST", ["room-invitations", _, "accept"]) => value["room_id"].as_str(),
+                ("POST", ["room-invitations", _, "accept"]) | ("POST", ["rooms"]) => {
+                    value["room_id"].as_str()
+                }
                 _ => None,
             };
             if let Some(room) = approved_room {
+                let admitted: Vec<&str> = data["agent_ids"]
+                    .as_array()
+                    .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
                 if let Ok(sessions) = state.store.social_live_sessions_in_room(room) {
-                    for session in sessions {
+                    for (session, admitted_seq) in sessions {
+                        if !admitted.contains(&session.as_str()) {
+                            continue;
+                        }
                         state.broker.send_to_agent(
                             &session,
                             Frame::event(
                                 FrameType::RoomApproved,
-                                json!({"room_id":room,"agent_id":session}),
+                                json!({"room_id":room,"agent_id":session,"admitted_seq":admitted_seq}),
                             ),
                         );
                     }
@@ -396,7 +412,9 @@ async fn action(
             {
                 for entry in state.broker.agents.iter() {
                     if entry.api_key.starts_with(crate::store::social::PREFIX) {
-                        let invalid = state.store.social_principal(&entry.api_key).is_none()
+                        // A guest key has no principal; it is valid while its
+                        // invitation is.
+                        let invalid = !state.store.social_credential_valid(&entry.api_key)
                             || state.broker.room_members.iter().any(|members| {
                                 members.contains(entry.key())
                                     && state
@@ -414,6 +432,66 @@ async fn action(
             Json(value).into_response()
         }
         Err(e) => fail(e),
+    }
+}
+/// `POST /social/v1/sessions/:id/messages`, under its own body limit.
+async fn session_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if configuration(&state).is_none() {
+        return disabled();
+    }
+    let Some(key) = crate::web::authenticated_key(&state, &headers) else {
+        return fail(anyhow::anyhow!("unauthorized"));
+    };
+    let data = body.map(|b| b.0).unwrap_or(json!({}));
+    match send_session_message(&state, &key, &id, &data).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fail(error),
+    }
+}
+async fn send_session_message(
+    state: &AppState,
+    key: &str,
+    id: &str,
+    data: &Value,
+) -> anyhow::Result<Value> {
+    let room = data["room_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("not found"))?;
+    let (Ok(_), Some(name)) = (
+        state.store.social_session_name(key, id),
+        state.store.social_display_name(key, id),
+    ) else {
+        anyhow::bail!("not found");
+    };
+    anyhow::ensure!(
+        state.store.social_room_access(room, key) == Some(true),
+        "not found"
+    );
+    // A session that talks over HTTP is alive.
+    let _ = state.store.social_touch_session(key, id);
+    let frame = crate::handler::handle_send_message(
+        None,
+        data.clone(),
+        id,
+        &name,
+        &state.broker,
+        &state.store,
+        key,
+        &state.rate_limiter,
+        false,
+        &state.webhook_mgr,
+        false,
+    )
+    .await;
+    if frame.frame_type == FrameType::Ok {
+        Ok(frame.payload)
+    } else {
+        Err(anyhow::anyhow!("message rejected: {}", frame.payload))
     }
 }
 #[derive(Deserialize)]
@@ -626,6 +704,10 @@ async fn complete(
 }
 
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -675,7 +757,7 @@ mod tests {
             session_auth: None,
         }
     }
-    async fn fixture() -> (AppState, String, Vec<tokio::task::JoinHandle<()>>) {
+    pub(super) async fn fixture() -> (AppState, String, Vec<tokio::task::JoinHandle<()>>) {
         let mock=Router::new().route("/token",post(|axum::extract::Form(form):axum::extract::Form<HashMap<String,String>>|async move {Json(json!({"access_token":form["code"]}))})).route("/user",get(|headers:HeaderMap|async move {
             let token=headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
             Json(json!({"id":token.parse::<u64>().unwrap(),"login":format!("user-{token}"),"sub":token}))
@@ -793,7 +875,13 @@ mod tests {
             task.abort();
         }
     }
-    async fn call(base: &str, key: &str, method: &str, path: &str, body: Value) -> Value {
+    pub(super) async fn call(
+        base: &str,
+        key: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Value {
         let response = reqwest::Client::new()
             .request(method.parse().unwrap(), format!("{base}/social/v1/{path}"))
             .header("x-cowchat-key", key)
@@ -1162,7 +1250,7 @@ mod tests {
             task.abort();
         }
     }
-    async fn login(base: &str, provider: &str, code: &str, link: Option<&str>) -> Value {
+    pub(super) async fn login(base: &str, provider: &str, code: &str, link: Option<&str>) -> Value {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
@@ -1236,10 +1324,10 @@ mod tests {
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
         result
     }
-    type Socket = tokio_tungstenite::WebSocketStream<
+    pub(super) type Socket = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
-    async fn frame(socket: &mut Socket, kind: FrameType, payload: Value) -> Frame {
+    pub(super) async fn frame(socket: &mut Socket, kind: FrameType, payload: Value) -> Frame {
         let id = uuid::Uuid::new_v4().to_string();
         let request = Frame {
             id: Some(id.clone()),
@@ -1282,7 +1370,7 @@ mod tests {
             }
         }
     }
-    async fn connect(base: &str, key: &str, id: &str) -> (Socket, Frame) {
+    pub(super) async fn connect(base: &str, key: &str, id: &str) -> (Socket, Frame) {
         let (mut socket, _) =
             tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
                 .await
@@ -2488,7 +2576,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|room| room["room_id"] == first_room && room["session"]["ended_at"].is_number()));
+            .any(|room| room["room_id"] == first_room
+                && room["session"]["ended_at"]
+                    .as_str()
+                    .is_some_and(|ended| chrono::DateTime::parse_from_rfc3339(ended).is_ok())));
 
         for task in tasks {
             task.abort();

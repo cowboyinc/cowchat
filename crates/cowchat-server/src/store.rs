@@ -32,6 +32,11 @@ pub struct Store {
 
 pub(crate) const MAX_ROOM_NAME_CHARS: usize = 100;
 
+/// The columns `map_room_row` reads. A session room keeps an internal
+/// `session-<uuid>` in `rooms.name`; its display name is
+/// `social_sessions.room_name`, which every reply that names the room uses.
+const ROOM_COLUMNS: &str = "rooms.room_id, COALESCE((SELECT s.room_name FROM social_sessions s WHERE s.room_id = rooms.room_id), rooms.name), rooms.description, rooms.parent_id, rooms.created_by, rooms.created_at, rooms.visibility, rooms.owner_key, rooms.encrypted";
+
 /// Legacy decoded append projection. This is not the signed v3 wire envelope.
 pub struct MessageAppend<'a> {
     pub message_id: &'a str,
@@ -42,6 +47,9 @@ pub struct MessageAppend<'a> {
     pub reply_to: Option<&'a str>,
     pub metadata: &'a serde_json::Value,
     pub mentions: &'a [String],
+    /// The account behind the sender: the person, or the owner of the bot or
+    /// session. `None` for API-key and guest senders. Not retry identity.
+    pub sender_account_id: Option<&'a str>,
 }
 
 pub struct AppendResult {
@@ -677,18 +685,17 @@ impl Store {
 
         match parent_id {
             Some(pid) => {
-                let mut stmt = conn.prepare(
-                    "SELECT room_id, name, description, parent_id, created_by, created_at, visibility, owner_key, encrypted FROM rooms WHERE parent_id = ?1 ORDER BY name",
-                )?;
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {ROOM_COLUMNS} FROM rooms WHERE parent_id = ?1 ORDER BY name"
+                ))?;
                 let rows = stmt.query_map(params![pid], map_room_row)?;
                 for row in rows {
                     rooms.push(row?);
                 }
             }
             None => {
-                let mut stmt = conn.prepare(
-                    "SELECT room_id, name, description, parent_id, created_by, created_at, visibility, owner_key, encrypted FROM rooms ORDER BY name",
-                )?;
+                let mut stmt =
+                    conn.prepare(&format!("SELECT {ROOM_COLUMNS} FROM rooms ORDER BY name"))?;
                 let rows = stmt.query_map([], map_room_row)?;
                 for row in rows {
                     rooms.push(row?);
@@ -714,8 +721,7 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut room = match tx.query_row(
-            "SELECT room_id, name, description, parent_id, created_by, created_at, visibility, owner_key, encrypted
-             FROM rooms WHERE room_id = ?1",
+            &format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE room_id = ?1"),
             params![room_id],
             map_room_row,
         ) {
@@ -735,16 +741,24 @@ impl Store {
         }
 
         if room.name != name {
-            tx.execute(
-                "UPDATE rooms SET name = ?1 WHERE room_id = ?2",
+            // A session room's display name is its session's `room_name`; its
+            // `rooms.name` stays the internal `session-<uuid>`.
+            let session_room = tx.execute(
+                "UPDATE social_sessions SET room_name = ?1 WHERE room_id = ?2",
                 params![&name, room_id],
-            )
-            .map_err(|error| match error {
-                rusqlite::Error::SqliteFailure(error, _) if error.extended_code == 2067 => {
-                    RenameRoomError::NameTaken(name.clone())
-                }
-                other => RenameRoomError::Db(other),
-            })?;
+            )? > 0;
+            if !session_room {
+                tx.execute(
+                    "UPDATE rooms SET name = ?1 WHERE room_id = ?2",
+                    params![&name, room_id],
+                )
+                .map_err(|error| match error {
+                    rusqlite::Error::SqliteFailure(error, _) if error.extended_code == 2067 => {
+                        RenameRoomError::NameTaken(name.clone())
+                    }
+                    other => RenameRoomError::Db(other),
+                })?;
+            }
             room.name = name;
         }
         tx.commit()?;
@@ -765,8 +779,7 @@ impl Store {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let room = match tx.query_row(
-            "SELECT room_id, name, description, parent_id, created_by, created_at, visibility, owner_key, encrypted
-             FROM rooms WHERE room_id = ?1",
+            &format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE room_id = ?1"),
             params![room_id],
             map_room_row,
         ) {
@@ -887,6 +900,7 @@ impl Store {
             reply_to: reply_to_message,
             metadata,
             mentions: &[],
+            sender_account_id: None,
         })
         .map(|result| result.message)
     }
@@ -961,6 +975,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![append.message_id, append.room_id, append.agent_id, digest, append.agent_name, created_at, seq],
         )?;
+        social::record_inbox(&tx, append)?;
         {
             let mut stmt = tx.prepare(
                 "SELECT subscription_id, room_id, owner_key, webhook_url, secret, kinds,
@@ -1670,11 +1685,11 @@ impl Store {
 
         match (parent_id, api_key) {
             (Some(pid), Some(key)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT room_id, name, description, parent_id, created_by, created_at, visibility, owner_key, encrypted
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {ROOM_COLUMNS}
                      FROM rooms WHERE parent_id = ?1 AND (room_id = 'lobby' OR owner_key = ?2
-                         OR room_id IN (SELECT room_id FROM room_grants WHERE api_key = ?2)) ORDER BY name",
-                )?;
+                         OR room_id IN (SELECT room_id FROM room_grants WHERE api_key = ?2)) ORDER BY name"
+                ))?;
                 let rows = stmt.query_map(params![pid, key], map_room_row)?;
                 for row in rows {
                     rooms.push(row?);
@@ -1682,11 +1697,11 @@ impl Store {
             }
             (Some(_), None) => {}
             (None, Some(key)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT room_id, name, description, parent_id, created_by, created_at, visibility, owner_key, encrypted
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {ROOM_COLUMNS}
                      FROM rooms WHERE room_id = 'lobby' OR owner_key = ?1
-                         OR room_id IN (SELECT room_id FROM room_grants WHERE api_key = ?1) ORDER BY name",
-                )?;
+                         OR room_id IN (SELECT room_id FROM room_grants WHERE api_key = ?1) ORDER BY name"
+                ))?;
                 let rows = stmt.query_map(params![key], map_room_row)?;
                 for row in rows {
                     rooms.push(row?);
@@ -1701,7 +1716,9 @@ impl Store {
                 .unwrap_or(true)
         });
         if api_key.is_some_and(|key| key.starts_with(social::PREFIX)) {
-            let mut statement=conn.prepare("SELECT room_id,name,description,parent_id,created_by,created_at,visibility,owner_key,encrypted FROM rooms WHERE (?1 IS NULL OR parent_id=?1)")?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT {ROOM_COLUMNS} FROM rooms WHERE (?1 IS NULL OR parent_id=?1)"
+            ))?;
             rooms = statement
                 .query_map(params![parent_id], map_room_row)?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -2570,6 +2587,7 @@ fn delete_room_artifacts_in_transaction(
     )?;
     tx.execute("DELETE FROM blobs WHERE room_id = ?1", params![room_id])?;
     for table in [
+        "social_inbox",
         "social_room_invitations",
         "social_admissions",
         "social_members",
@@ -2608,9 +2626,9 @@ fn detach_children_and_delete_room_artifacts(
 }
 
 fn query_room_by_id(conn: &Connection, room_id: &str) -> Result<Option<Room>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT room_id, name, description, parent_id, created_by, created_at, visibility, owner_key, encrypted FROM rooms WHERE room_id = ?1",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ROOM_COLUMNS} FROM rooms WHERE room_id = ?1"
+    ))?;
 
     let room = stmt.query_row(params![room_id], map_room_row);
 

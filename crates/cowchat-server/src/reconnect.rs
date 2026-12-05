@@ -60,6 +60,8 @@ pub struct StashedAgent {
     pub agent_id: String,
     pub name: String,
     pub api_key: String,
+    /// The connection's `owner_identity`, which a reclaim must match.
+    pub owner_identity: String,
     pub rooms: HashSet<String>,
     pub missed_messages: Vec<Frame>,
     pub disconnected_at: Instant,
@@ -150,12 +152,20 @@ impl ReconnectManager {
         mgr
     }
 
-    /// Stash an agent's state on disconnect. Returns immediately.
-    pub fn stash(
+    /// Stash an agent's state on disconnect, owned by its key. Returns immediately.
+    pub fn stash(&self, agent_id: String, name: String, api_key: String, rooms: HashSet<String>) {
+        let owner_identity = api_key.clone();
+        self.stash_with_identity(agent_id, name, api_key, owner_identity, rooms);
+    }
+
+    /// Stash an agent's state on disconnect. A reclaim must present
+    /// `owner_identity`.
+    pub fn stash_with_identity(
         &self,
         agent_id: String,
         name: String,
         api_key: String,
+        owner_identity: String,
         mut rooms: HashSet<String>,
     ) {
         rooms.retain(|room_id| !self.room_is_destroyed(room_id));
@@ -172,6 +182,7 @@ impl ReconnectManager {
                 agent_id,
                 name,
                 api_key,
+                owner_identity,
                 rooms,
                 missed_messages: Vec::new(),
                 disconnected_at: Instant::now(),
@@ -194,10 +205,11 @@ impl ReconnectManager {
 
     /// Begin an exclusive reconnect claim without removing the stash. This
     /// closes the interval where the agent was neither live nor bufferable.
+    /// `owner_identity` is the connecting key's, as `AgentConnection` holds it.
     pub fn begin_reclaim(
         &self,
         agent_id: &str,
-        api_key: &str,
+        owner_identity: &str,
         no_auth: bool,
     ) -> Result<Option<ReclaimLease>, ReclaimError> {
         let Some(mut stashed) = self.stashed.get_mut(agent_id) else {
@@ -208,7 +220,7 @@ impl ReconnectManager {
             self.stashed.remove(agent_id);
             return Ok(None);
         }
-        if !no_auth && stashed.api_key != api_key {
+        if !no_auth && stashed.owner_identity != owner_identity {
             return Err(ReclaimError::CredentialMismatch);
         }
         if stashed.reclaim_token.is_some() {
@@ -284,6 +296,11 @@ impl ReconnectManager {
             }
         }
         buffered
+    }
+
+    /// Drop an agent's stash, as when its session ends: nothing comes back.
+    pub fn forget_agent(&self, agent_id: &str) {
+        self.stashed.remove(agent_id);
     }
 
     /// Check if an agent_id is stashed (recently disconnected, awaiting reconnect).
