@@ -57,7 +57,7 @@ final class WorkspaceStore: ObservableObject {
     let inbox: InboxStore
     let team = TeamStore()
     /// The page the main area shows, or nil while it shows the open room.
-    @Published private(set) var page: Page?
+    @Published private(set) var page: Page? { didSet { showSelectedRooms() } }
     /// Where first run stands, and its wait for the first session to register.
     lazy var firstRun: FirstRun = {
         let firstRun = FirstRun(sessions: liveSessions, defaults: defaults)
@@ -87,9 +87,17 @@ final class WorkspaceStore: ObservableObject {
     private var sessionRoomArchiveChecks: Set<String> = []
     private var sessionRoomArchiveScheduled = false
     private var watchingAccount: Set<AnyCancellable> = []
-    @Published private(set) var global: ChatStore?
-    @Published private(set) var accountGlobal: ChatStore?
-    @Published private(set) var activeServer: Server = .local
+    @Published private(set) var global: ChatStore? { didSet { showSelectedRooms() } }
+    @Published private(set) var accountGlobal: ChatStore? { didSet { showSelectedRooms() } }
+    @Published private(set) var activeServer: Server = .local { didSet { showSelectedRooms() } }
+
+    /// Tells each connection whether the window shows its selected room: only the active server's, and only while no
+    /// page covers it. A room selected out of sight stays unread, so the archive rule doesn't take it.
+    private func showSelectedRooms() {
+        for server in Server.allCases {
+            store(for: server)?.isOnScreen = page == nil && activeServer == server
+        }
+    }
     /// Inline error for the global-server settings card. Connection failures
     /// live on the store; this only carries save/enable problems.
     @Published var globalSetupError: String?
@@ -386,6 +394,7 @@ final class WorkspaceStore: ObservableObject {
             ChatStore(connection: CowchatConnection(profile: profile), defaults: defaults, connectionProfile: profile)
         }
         self.requestAPIKey = requestAPIKey
+        showSelectedRooms()
         // Connect while signed in gives the hooks the account's key. Signed out, it only installs them.
         self.agentConnections.onConnected = { [weak self] in _ = try await self?.social.ensureHostedBotKey() }
     }
@@ -637,6 +646,14 @@ final class WorkspaceStore: ObservableObject {
 
     /// Whether Join with invite code can redeem a code: the API-key connection is connected, as Settings checked.
     var canJoinWithCode: Bool { global?.connectionStatus.isConnected == true }
+
+    /// Whether a room offers Copy connect prompt: every room but an account room someone else owns, since only an
+    /// account room's owner can mint the guest invite the prompt carries.
+    func offersConnectPrompt(roomID: String, on server: Server) -> Bool {
+        guard server == .accountGlobal else { return true }
+        guard let viewer = social.account?.id else { return false }
+        return social.rooms.first { $0.roomId == roomID }?.ownerId == viewer
+    }
 
     /// "Add person…" on one of the person's live sessions' rooms.
     func presentAddPerson(to session: LiveSession) {

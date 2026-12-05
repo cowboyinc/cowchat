@@ -45,11 +45,7 @@ struct RoomView: View {
         PresenceLine.summary(members: session.members[roomID] ?? [], myAgentID: session.myAgentID, phase: session.phase)
     }
     private var needsSecret: Bool { (room?.isEncrypted ?? false) && !(room?.hasSecret ?? false) }
-    /// Every room offers Share invite but an account room someone else owns, since only its owner can mint the invite.
-    private var offersInvite: Bool {
-        guard let account = store.account(for: session.connectionID), account.isAccountRoom(roomID) else { return true }
-        return account.canInvite(roomID: roomID)
-    }
+    private var offersInvite: Bool { store.account(for: session.connectionID)?.offersInvite(roomID: roomID) ?? true }
 
     // The screen is built in three steps. As one chain of some twenty modifiers it took the compiler long enough
     // to type-check that a slower build machine gave up on it.

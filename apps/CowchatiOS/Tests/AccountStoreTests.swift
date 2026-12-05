@@ -579,4 +579,14 @@ final class AccountStoreTests: XCTestCase {
         let mentions = await store.mentions(in: text, roomID: "r2")
         XCTAssertEqual(mentions, ["account:a2"])
     }
+
+    func testOnlyTheOwnerOfAnAccountRoomIsOfferedShareInvite() async {
+        api.roomList = [SocialRoom(roomId: "mine", name: "Mine", ownerId: "me"),
+                        SocialRoom(roomId: "theirs", name: "Theirs", ownerId: "a2")]
+        let store = makeStore()
+        await store.refresh()
+        XCTAssertTrue(store.offersInvite(roomID: "mine"))
+        XCTAssertFalse(store.offersInvite(roomID: "theirs"), "Only the owner can mint the invite")
+        XCTAssertTrue(store.offersInvite(roomID: "lobby"), "A room on an API key isn't the account's")
+    }
 }

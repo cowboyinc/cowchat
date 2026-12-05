@@ -87,6 +87,12 @@ final class ChatStore: ObservableObject {
     var onSessionState: ((SessionStateEvent) -> Void)?
     /// Called with a room an agent joined or left, whose participants change.
     var onRoomPeopleChanged: ((String) -> Void)?
+    /// Whether the window shows this connection's selected room. The workspace says so: a store whose server isn't
+    /// the active one, or that sits under the Inbox, Team or Friends, keeps a room selected that no one sees, and that
+    /// room is neither read nor counted read until it shows.
+    var isOnScreen = true {
+        didSet { if isOnScreen, !oldValue { markSelectedRoomRead() } }
+    }
     /// What the archive rule for ended sessions did with each session room on this Mac (navigation note, section 4.4).
     @Published private(set) var sessionRoomArchiveOutcomes: [String: SessionRoomArchive.Outcome] = [:]
 
@@ -579,7 +585,7 @@ final class ChatStore: ObservableObject {
         var request = URLRequest(url: url)
         request.setValue(connectionProfile.apiKey, forHTTPHeaderField: "x-cowchat-key")
         request.timeoutInterval = 60
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.attachmentSession.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else { throw AttachmentError.httpStatus(status) }
 
@@ -1239,7 +1245,7 @@ final class ChatStore: ObservableObject {
     }
 
     func isUnread(_ room: Room) -> Bool {
-        readState.isUnread(roomAsShown(room), selectedRoomID: selectedRoomID)
+        readState.isUnread(roomAsShown(room), selectedRoomID: isOnScreen ? selectedRoomID : nil)
     }
 
     /// The room as its sidebar row and unread dot read it: once its newest shown message is known for its current
@@ -2252,7 +2258,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func markSelectedRoomRead() {
-        guard let selectedRoomID,
+        guard isOnScreen, let selectedRoomID,
               let room = rooms.first(where: { $0.id == selectedRoomID }) else { return }
         let before = readState.entries[selectedRoomID]
         readState.markRead(roomID: selectedRoomID, activityDate: room.activityDate)

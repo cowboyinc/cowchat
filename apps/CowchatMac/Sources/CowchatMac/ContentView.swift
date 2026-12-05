@@ -913,9 +913,7 @@ private struct ChatRoomView: View {
         return sessions.name(of: session)
     }
 
-    /// Whether the room offers Copy connect prompt: every room but an account room someone else owns, since only an
-    /// account room's owner can mint the guest invite the prompt carries.
-    private var offersConnectPrompt: Bool { !isAccountRoom || ownsRoom }
+    private var offersConnectPrompt: Bool { workspace.offersConnectPrompt(roomID: room.id, on: workspace.activeServer) }
 
     /// The @names this room's messages and composer draw in the accent. In an account room they are its participants,
     /// the names a mention can resolve to, once they have loaded; before that, and in other rooms, the live sessions

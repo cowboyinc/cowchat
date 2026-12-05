@@ -270,6 +270,10 @@ final class AccountStore: ObservableObject {
 
     func isAccountRoom(_ roomID: String) -> Bool { rooms.contains { $0.roomId == roomID } }
 
+    /// Whether a room offers Share invite: every room but an account room someone else owns, since only its owner can
+    /// mint the invite.
+    func offersInvite(roomID: String) -> Bool { !isAccountRoom(roomID) || canInvite(roomID: roomID) }
+
     func participants(roomID: String) async -> SocialParticipants? {
         try? await api.participants(roomID: roomID)
     }

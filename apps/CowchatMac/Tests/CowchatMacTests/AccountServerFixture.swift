@@ -24,7 +24,7 @@ final class AccountServerProtocol: URLProtocol {
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
                                                                   headerFields: ["Content-Type": "application/json"])!,
                                 cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocol(self, didLoad: body)
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
@@ -38,12 +38,15 @@ final class AccountServer {
         let method: String
         let path: String
         let body: [String: Any]
+        let key: String?
     }
 
     let host = "fixture-\(UUID().uuidString.lowercased()).example"
     var endpoint: URL { URL(string: "wss://\(host)/ws")! }
     let session: URLSession
     var routes: [String: ([String: Any]) throws -> (Int, String)] = [:]
+    /// Bytes `GET` answers with, by path, such as a blob's.
+    var files: [String: Data] = [:]
     private let lock = NSLock()
     private var recorded: [Call] = []
 
@@ -65,13 +68,16 @@ final class AccountServer {
         AccountServerProtocol.unregister(host: host)
     }
 
-    func answer(_ request: URLRequest) throws -> (Int, String) {
+    func answer(_ request: URLRequest) throws -> (Int, Data) {
         let body = Self.body(request)
         let method = request.httpMethod ?? "GET"
         let path = request.url?.path ?? ""
-        lock.withLock { recorded.append(Call(method: method, path: path, body: body)) }
-        guard let route = routes["\(method) \(path)"] else { return (404, #"{"error":"not found"}"#) }
-        return try route(body)
+        let call = Call(method: method, path: path, body: body, key: request.value(forHTTPHeaderField: "x-cowchat-key"))
+        lock.withLock { recorded.append(call) }
+        if method == "GET", let file = lock.withLock({ files[path] }) { return (200, file) }
+        guard let route = routes["\(method) \(path)"] else { return (404, Data(#"{"error":"not found"}"#.utf8)) }
+        let (status, text) = try route(body)
+        return (status, Data(text.utf8))
     }
 
     private static func body(_ request: URLRequest) -> [String: Any] {

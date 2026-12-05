@@ -326,7 +326,7 @@ struct SocialAccountAPI: AccountAPI {
     }
 
     func invite(friendID: String, roomID: String) async throws {
-        let _: Anything = try await api.social(["rooms", roomID, "invitations"], method: "POST",
-                                                body: ["friend_id": friendID, "proposed_agent_ids": [String]()])
+        let _: SocialRoomInvitation = try await api.social(["rooms", roomID, "invitations"], method: "POST",
+                                                           body: ["friend_id": friendID, "proposed_agent_ids": [String]()])
     }
 }
