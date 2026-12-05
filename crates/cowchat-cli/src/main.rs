@@ -2577,12 +2577,12 @@ async fn run_wait_multiple(
                 }
                 Ok(false) => {}
                 Err(gone) if session::is_gone(gone.as_ref()) => {
-                    return Err(format!("session ended or revoked: {gone}").into());
+                    return Err(session::over(&gone));
                 }
                 Err(_) => {}
             }
             if session::is_gone(error.as_ref()) {
-                return Err(format!("session ended or revoked: {error}").into());
+                return Err(session::over(&error));
             }
             eprintln!("wait --loop: {error}; retrying in {backoff}s");
             tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
@@ -2613,7 +2613,7 @@ async fn run_wait_multiple(
                 if let Some((id, url)) = &approved_session {
                     if let Err(error) = session::renew(id, url).await {
                         if session::is_gone(error.as_ref()) {
-                            return Err(format!("session ended or revoked: {error}").into());
+                            return Err(session::over(&error));
                         }
                         eprintln!("wait: session heartbeat failed: {error}");
                     }
@@ -3060,7 +3060,7 @@ async fn run_wait_follow(
         let client = match connect(cli).await {
             Ok(client) => client,
             Err(error) if session::is_gone(error.as_ref()) => {
-                return Err(format!("session ended or revoked: {error}").into());
+                return Err(session::over(&error));
             }
             Err(error) => {
                 eprintln!("wait --follow: connect failed: {error}; retrying in {backoff}s");
@@ -3466,6 +3466,9 @@ async fn main() {
         while let Some(cause) = source {
             eprintln!("  caused by: {cause}");
             source = cause.source();
+        }
+        if e.downcast_ref::<session::SessionOver>().is_some() {
+            std::process::exit(session::OVER_EXIT_CODE);
         }
         std::process::exit(1);
     }
@@ -4106,7 +4109,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         eprintln!(
                                             "Error: session ended or revoked: {reconnect_error}"
                                         );
-                                        std::process::exit(1);
+                                        std::process::exit(session::OVER_EXIT_CODE);
                                     }
                                     Err(reconnect_error) => {
                                         match revive_session(&cli).await {
@@ -4118,7 +4121,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                                 eprintln!(
                                                     "Error: session ended or revoked: {gone}"
                                                 );
-                                                std::process::exit(1);
+                                                std::process::exit(session::OVER_EXIT_CODE);
                                             }
                                             _ => {}
                                         }

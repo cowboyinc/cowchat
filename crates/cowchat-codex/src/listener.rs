@@ -25,17 +25,19 @@ struct Mapping {
 /// five-minute expiry.
 const HEARTBEAT: Duration = Duration::from_secs(60);
 
-/// CLI stderr that means the session is over: ended, revoked, or its token
-/// file is gone. Any other failure is retried.
-fn session_over(stderr: &str) -> bool {
-    [
-        "401 Unauthorized",
-        "404 Not Found",
-        "session ended or revoked",
-        "session token file is gone",
-    ]
-    .iter()
-    .any(|marker| stderr.contains(marker))
+/// Whether a failed CLI command says the session is over: ended, revoked, or
+/// its token file is gone. The CLI exits 4 for that; the stderr markers cover
+/// a CLI from before that exit code. Any other failure is retried.
+fn session_over(code: Option<i32>, stderr: &str) -> bool {
+    code == Some(4)
+        || [
+            "401 Unauthorized",
+            "404 Not Found",
+            "session ended or revoked",
+            "session token file is gone",
+        ]
+        .iter()
+        .any(|marker| stderr.contains(marker))
 }
 
 fn parent_alive(mapping: &Mapping) -> bool {
@@ -130,7 +132,7 @@ async fn heartbeat(
     match beat {
         Ok(Ok(output)) if !output.status.success() => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if session_over(&stderr) {
+            if session_over(output.status.code(), &stderr) {
                 return false;
             }
             eprintln!("Cowchat session heartbeat failed: {}", stderr.trim());
@@ -234,7 +236,12 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
             }
         };
         let finished = output.status.success() || matches!(output.status.code(), Some(2 | 3));
-        if !finished && session_over(&String::from_utf8_lossy(&output.stderr)) {
+        if !finished
+            && session_over(
+                output.status.code(),
+                &String::from_utf8_lossy(&output.stderr),
+            )
+        {
             let _ = std::fs::remove_file(&temporary);
             return Ok(());
         }
@@ -347,20 +354,31 @@ mod tests {
 
     #[test]
     fn only_a_session_that_is_over_stops_the_listener() {
+        assert!(session_over(Some(4), ""));
         assert!(session_over(
+            Some(1),
             "Error: session heartbeat failed: 401 Unauthorized"
         ));
         assert!(session_over(
+            Some(1),
             "Error: session ended or revoked: approved rooms failed: 404 Not Found"
         ));
         assert!(session_over(
+            Some(1),
             "Error: session token file is gone; the session ended"
         ));
         assert!(!session_over(
+            Some(1),
             "Error: error sending request: operation timed out"
         ));
         assert!(!session_over(
+            Some(1),
             "Error: session heartbeat failed: 503 Service Unavailable"
+        ));
+        // A port or session UUID holding 401 or 404 is not a refusal.
+        assert!(!session_over(
+            Some(1),
+            "Error: error sending request for url (http://127.0.0.1:40401/social/v1/sessions/session:4044a2b1-0000-4000-8000-000000000404/heartbeat)"
         ));
     }
 }

@@ -431,12 +431,20 @@ async fn wait_stops_when_its_session_ends() {
         .unwrap();
     assert!(ended.status.success(), "{}", stderr(&ended));
     let output = finished(waiter, 15).await;
-    assert!(!output.status.success());
+    // 4 means the session is over, so a listener stops without reading stderr.
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("session ended or revoked"),
         "{}",
         stderr(&output)
     );
+    let beat = social
+        .bound(&session)
+        .args(["session", "heartbeat", &session.id])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(beat.status.code(), Some(4), "{}", stderr(&beat));
 }
 
 #[tokio::test]
@@ -1208,7 +1216,7 @@ async fn a_session_its_owner_ended_does_not_come_back() {
         .output()
         .await
         .unwrap();
-    assert!(!beat.status.success());
+    assert_eq!(beat.status.code(), Some(4), "{}", stderr(&beat));
     assert!(
         stderr(&beat).contains("session ended or revoked") && stderr(&beat).contains("409"),
         "{}",
@@ -1217,7 +1225,7 @@ async fn a_session_its_owner_ended_does_not_come_back() {
     let cursor = social.dir.path().join("dismissed.cursor");
     let waiter = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
     let output = finished(waiter, 15).await;
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("session ended or revoked"),
         "{}",

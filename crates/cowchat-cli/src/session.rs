@@ -30,6 +30,27 @@ pub(crate) fn is_gone(error: &(dyn std::error::Error + 'static)) -> bool {
     error.downcast_ref::<SessionGone>().is_some()
 }
 
+/// The exit code of `wait` and `session heartbeat` once the session is over:
+/// the server refused to restart it, or its session file is gone. A listener
+/// stops on it instead of reading the error text.
+pub(crate) const OVER_EXIT_CODE: i32 = 4;
+
+/// The session is over, so a waiter or heartbeat stops for good.
+#[derive(Debug)]
+pub(crate) struct SessionOver(String);
+
+impl std::fmt::Display for SessionOver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "session ended or revoked: {}", self.0)
+    }
+}
+
+impl std::error::Error for SessionOver {}
+
+pub(crate) fn over(error: &dyn std::fmt::Display) -> Box<dyn std::error::Error> {
+    Box::new(SessionOver(error.to_string()))
+}
+
 /// A 401 or 404 from a session route means the server no longer knows this
 /// session's token.
 fn gone_status(status: reqwest::StatusCode) -> bool {
@@ -545,9 +566,7 @@ pub(crate) async fn run(
         SessionAction::Heartbeat { id } => match renew(id, url).await {
             Ok(true) => eprintln!("session {id} restarted after the server ended it"),
             Ok(false) => {}
-            Err(error) if is_gone(error.as_ref()) => {
-                return Err(format!("session ended or revoked: {error}").into());
-            }
+            Err(error) if is_gone(error.as_ref()) => return Err(over(&error)),
             Err(error) => return Err(error),
         },
         SessionAction::Read { .. } | SessionAction::Reply { .. } => {}
