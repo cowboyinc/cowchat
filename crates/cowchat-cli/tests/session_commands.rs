@@ -674,12 +674,11 @@ async fn a_mention_sent_while_no_waiter_ran_still_wakes_the_session() {
     assert!(stdout.contains("after approval"), "{stdout}");
 }
 
-/// Run after merge: needs the server track's `admitted_seq` in the
-/// approved-rooms reply. A server without it starts an approved room at its
-/// tip for a wait that isn't mentions-only, so the message sent after the
-/// approval and before the wait started is missed.
+/// A server that sends `admitted_seq` lets a wait that isn't mentions-only
+/// start an approved room where the session was admitted. Without it the
+/// room starts at its tip, and the message sent after the approval and before
+/// the wait started is missed.
 #[tokio::test]
-#[ignore = "run after merge: needs admitted_seq from the server track"]
 async fn an_approved_room_starts_where_the_session_was_admitted() {
     let social = social().await;
     let session = social.start("admitted-seq").await;
