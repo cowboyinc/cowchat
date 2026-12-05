@@ -1965,8 +1965,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             }
             ("DELETE", ["rooms", room, "agents", agent]) => {
                 anyhow::ensure!(room_access(&tx, room, key)? == Some(true), "not found");
+                // A person can take out their own bot or session; the room's
+                // owner can take out anyone's.
                 let owned: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM social_agents WHERE id=?1 AND owner_id=?2)",
+                    "SELECT EXISTS(SELECT 1 FROM social_agents WHERE id=?1 AND owner_id=?2) OR EXISTS(SELECT 1 FROM social_sessions WHERE id=?1 AND owner_id=?2)",
                     params![agent, a],
                     |r| r.get(0),
                 )?;

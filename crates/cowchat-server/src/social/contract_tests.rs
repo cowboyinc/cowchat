@@ -962,3 +962,64 @@ async fn inbox_pages_by_cursor_and_drops_rooms_the_person_no_longer_reaches() {
         task.abort();
     }
 }
+
+#[tokio::test]
+async fn a_person_removes_their_own_session_from_a_room_they_do_not_own() {
+    let (_state, base, tasks) = fixture().await;
+    let patrick = login(&base, "github", "7801", None).await;
+    let chad = login(&base, "github", "7802", None).await;
+    let dana = login(&base, "github", "7803", None).await;
+    befriend(&base, &patrick, &chad).await;
+    befriend(&base, &patrick, &dana).await;
+    let (_, mint) = mint_bot(&base, key(&chad), "Chad bot").await;
+    let (session_id, session) = start(&base, &mint, "review").await;
+    let room = call(
+        &base,
+        key(&patrick),
+        "POST",
+        "rooms",
+        json!({"name":"patrick-room"}),
+    )
+    .await;
+    let room_id = room["room_id"].as_str().unwrap();
+    add_person(&base, &patrick, room_id, &chad, json!([session_id])).await;
+    add_person(&base, &patrick, room_id, &dana, json!([])).await;
+    let removal = format!("rooms/{room_id}/agents/{session_id}");
+    let admitted = |rooms: &Value| {
+        rooms["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|room| room["room_id"] == room_id)
+    };
+    let session_rooms = format!("sessions/{session_id}/rooms");
+    assert!(admitted(
+        &call(&base, token(&session), "GET", &session_rooms, json!({})).await
+    ));
+
+    // Another member who owns neither the room nor the session cannot.
+    assert_eq!(
+        status(&base, key(&dana), "DELETE", &removal, json!({})).await,
+        StatusCode::NOT_FOUND
+    );
+    assert!(admitted(
+        &call(&base, token(&session), "GET", &session_rooms, json!({})).await
+    ));
+    // The session's owner can.
+    call(&base, key(&chad), "DELETE", &removal, json!({})).await;
+    assert!(!admitted(
+        &call(&base, token(&session), "GET", &session_rooms, json!({})).await
+    ));
+    let participants = call(
+        &base,
+        key(&patrick),
+        "GET",
+        &format!("rooms/{room_id}/participants"),
+        json!({}),
+    )
+    .await;
+    assert!(!participants.to_string().contains(&session_id));
+    for task in tasks {
+        task.abort();
+    }
+}
