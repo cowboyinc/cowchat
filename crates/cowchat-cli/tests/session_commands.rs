@@ -1193,6 +1193,37 @@ async fn a_waiter_refused_by_the_server_restarts_the_session_and_keeps_waiting()
     assert_eq!(social.server_row(&session), (session.room.clone(), false));
 }
 
+/// The single-room form of `wait --loop` restarts an expired session on its
+/// first connection too, instead of exiting.
+#[tokio::test]
+async fn a_single_room_waiter_started_on_an_expired_token_restarts_the_session() {
+    let social = social().await;
+    let session = social.start("single").await;
+    let refused = social.token(&session);
+    social.expire(&session);
+    let waiter = social
+        .bound(&session)
+        .args(["wait", &session.room, "--loop", "--heartbeat-secs", "0"])
+        .args(["--idle-timeout", "20"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let human = social.human().await;
+    human.join_room(&session.room).await.unwrap();
+    joined(&human, &session.room, &session.id).await;
+    human
+        .send_message(&session.room, "still there?", None, vec![])
+        .await
+        .unwrap();
+    let output = finished(waiter, 15).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("still there?"));
+    assert_ne!(social.token(&session), refused);
+    assert_eq!(social.server_row(&session), (session.room.clone(), false));
+}
+
 #[tokio::test]
 async fn a_session_its_owner_ended_does_not_come_back() {
     let social = social().await;

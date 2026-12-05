@@ -3950,7 +3950,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             let _cursor_lock = cursor_file.as_deref().map(lock_cursor).transpose()?;
-            let mut client = connect(&cli).await?;
+            let mut client = match connect(&cli).await {
+                Ok(client) => client,
+                // As on a reconnect, a session the server ended for silence
+                // restarts in place, and one that can't come back stops.
+                Err(error) if *loop_ => match revive_session(&cli).await {
+                    Ok(true) => connect(&cli).await?,
+                    Err(gone) if session::is_gone(gone.as_ref()) => {
+                        return Err(session::over(&gone))
+                    }
+                    _ if session::is_gone(error.as_ref()) => return Err(session::over(&error)),
+                    _ => return Err(error),
+                },
+                Err(error) => return Err(error),
+            };
             let mut room_id = resolve_room_id(&client, room).await?;
             let _ = client.join_room(&room_id).await;
 
