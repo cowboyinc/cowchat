@@ -1503,12 +1503,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                             params![handle, a],
                         )?;
                     }
-                    bounded(
-                        &tx,
-                        "SELECT COUNT(*) FROM social_rooms WHERE owner_id=?1",
-                        a,
-                        100,
-                    )?;
+                    bounded(&tx, OWNED_ROOMS, a, 100)?;
                     let stem = starter_stem(name);
                     let agent_name = format!("{stem}_bot");
                     let base = format!("{stem}_Home");
@@ -1764,12 +1759,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 json!({"ok":true})
             }
             ("POST", ["rooms"]) => {
-                bounded(
-                    &tx,
-                    "SELECT COUNT(*) FROM social_rooms WHERE owner_id=?1",
-                    a,
-                    100,
-                )?;
+                bounded(&tx, OWNED_ROOMS, a, 100)?;
                 let name = super::normalize_room_name(string(body, "name")?)
                     .map_err(anyhow::Error::msg)?;
                 let kind = match body.get("kind") {
@@ -2196,6 +2186,9 @@ fn rfc3339_text(text: &str) -> String {
         })
         .unwrap_or_else(|_| text.to_owned())
 }
+/// The rooms that count toward an account's 100. A session's room doesn't:
+/// sessions have their own limits, and their rooms outlive them.
+const OWNED_ROOMS: &str = "SELECT COUNT(*) FROM social_rooms WHERE owner_id=?1 AND room_id NOT IN (SELECT room_id FROM social_sessions)";
 fn bounded(conn: &Connection, sql: &str, account: &str, limit: i64) -> anyhow::Result<()> {
     let count: i64 = conn.query_row(sql, [account], |r| r.get(0))?;
     anyhow::ensure!(count < limit, "account limit reached");
@@ -2208,6 +2201,34 @@ fn display_char(c: char) -> bool {
 
 #[cfg(test)]
 impl Store {
+    /// Adds `count` ended session rooms for `account` the way the server
+    /// has always stored them: a `chat` social room per session.
+    pub(crate) fn social_add_session_rooms_for_test(&self, account: &str, count: usize) {
+        let conn = self.conn.lock().unwrap();
+        for index in 0..count {
+            let room = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO rooms(room_id,name,visibility,owner_key,encrypted,created_by) VALUES(?1,?2,'private',?3,0,?4)",
+                params![room, format!("session-{room}"), format!("{OWNER_PREFIX}{account}"), account],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO social_rooms(room_id,owner_id,kind) VALUES(?1,?2,'chat')",
+                params![room, account],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO social_members(room_id,account_id) VALUES(?1,?2)",
+                params![room, account],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO social_sessions(id,bot_id,owner_id,name,harness,folder,branch,room_id,room_name,started_at,last_seen,ended_at) VALUES(?1,'old-bot',?2,'worker','claude','repo','main',?3,?4,unixepoch(),unixepoch(),unixepoch())",
+                params![format!("session:{}", uuid::Uuid::new_v4()), account, room, format!("old-{index}")],
+            )
+            .unwrap();
+        }
+    }
     pub(crate) fn social_expire_credential_for_test(&self, key: &str) {
         self.conn
             .lock()

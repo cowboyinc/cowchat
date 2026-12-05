@@ -58,5 +58,33 @@ async fn a_guest_stays_connected_while_another_account_writes() {
     }
 }
 
+#[tokio::test]
+async fn session_rooms_do_not_count_toward_the_room_limit() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8201", None).await;
+    let account = owner["account"]["id"].as_str().unwrap();
+    // As in today's databases: each session room is a `chat` social room.
+    state.store.social_add_session_rooms_for_test(account, 100);
+    call(
+        &base,
+        key(&owner),
+        "POST",
+        "rooms",
+        json!({"name":"after a hundred sessions"}),
+    )
+    .await;
+    call(
+        &base,
+        key(&owner),
+        "POST",
+        "setup",
+        json!({"display_name":"Owner"}),
+    )
+    .await;
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[allow(dead_code)]
 async fn unused(_: &mut Socket) {}
