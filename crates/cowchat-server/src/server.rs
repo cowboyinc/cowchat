@@ -978,7 +978,18 @@ where
             {
                 limits.max_agents = limits.max_agents.max(40);
             }
-            if !rate_limiter.check_agent_limit(&rate_limit_key, &limits) {
+            // Taking over one's own live connection replaces it, so it needs no
+            // free slot. The takeover check below decides whether it is one.
+            let replaces_own_connection = payload.reconnect
+                && payload.agent_id.as_deref().is_some_and(|id| {
+                    let identity = store.social_reconnect_identity(&authenticated_key);
+                    broker
+                        .agents
+                        .get(id)
+                        .is_some_and(|existing| existing.owner_identity == identity)
+                });
+            if !replaces_own_connection && !rate_limiter.check_agent_limit(&rate_limit_key, &limits)
+            {
                 let err = Frame::error(
                     frame.id.as_deref(),
                     ErrorPayload::new(

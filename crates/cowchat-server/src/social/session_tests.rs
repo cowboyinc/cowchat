@@ -267,5 +267,41 @@ async fn ending_or_expiring_a_session_clears_its_stash() {
     }
 }
 
+#[tokio::test]
+async fn a_session_takes_over_its_own_connection_at_the_connection_limit() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8601", None).await;
+    let bot = call(
+        &base,
+        key(&owner),
+        "POST",
+        "agents",
+        json!({"name":"Worker"}),
+    )
+    .await;
+    let mint = bot["api_key"].as_str().unwrap().to_owned();
+    let mut sessions = Vec::new();
+    let mut sockets = Vec::new();
+    for _ in 0..40 {
+        let id = format!("session:{}", uuid::Uuid::new_v4());
+        let (token, _) = start(&base, &mint, &id).await;
+        let (socket, ok) = register(&base, &token, &id).await;
+        assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+        sockets.push(socket);
+        sessions.push((id, token));
+    }
+    assert_eq!(state.broker.agents.len(), 40);
+    // A 41st connection of the bot, here the bot itself, is still refused.
+    let (_, refused) = connect(&base, &mint, bot["agent"]["id"].as_str().unwrap()).await;
+    assert_eq!(refused.payload["code"], "rate_limit_agents", "{refused:?}");
+    // Taking over one's own live connection replaces it rather than adding one.
+    let (id, token) = &sessions[0];
+    let (_replacement, ok) = register(&base, token, id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[allow(dead_code)]
 async fn unused(_: &mut Socket) {}
