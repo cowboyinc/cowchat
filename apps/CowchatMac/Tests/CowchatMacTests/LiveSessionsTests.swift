@@ -214,14 +214,14 @@ final class LiveSessionsTests: XCTestCase {
 
     // MARK: Mentions
 
-    func testADraftsMentionsAreTheLiveSessionsItNames() {
-        let live = sessions([
-            room("r-dash", name: "parity-sign-in", agent: "bot-patrick.p-dash", minute: 0),
-            room("r-chat", name: "unread-counts", agent: "bot-patrick.p-cowchat", minute: 1),
-        ])
-        XCTAssertEqual(live.mentions(in: "@parity-sign-in and @unread-counts, please check. @parity-sign-in."),
+    func testADraftsMentionsAreTheSessionsItNames() {
+        let resolver = MentionResolver(people: [], agents: [
+            SocialAgent(id: "bot-patrick.p-dash", ownerId: "patrick", name: "parity-sign-in", discoverable: false),
+            SocialAgent(id: "bot-patrick.p-cowchat", ownerId: "patrick", name: "unread-counts", discoverable: false),
+        ], viewerID: "patrick")
+        XCTAssertEqual(resolver.mentions(in: "@parity-sign-in and @unread-counts, please check. @parity-sign-in."),
                        ["bot-patrick.p-dash", "bot-patrick.p-cowchat"])
-        XCTAssertEqual(live.mentions(in: "@Chad and someone@parity-sign-in"), [], "No live session is named")
+        XCTAssertEqual(resolver.mentions(in: "@Chad and someone@parity-sign-in"), [], "No session is named")
     }
 
     // MARK: Mentions drawn in the accent

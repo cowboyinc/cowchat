@@ -135,8 +135,10 @@ public struct SocialRoomInvitation: Decodable, Identifiable {
     public let encrypted: Bool
     public let slackConnected: Bool
     public let status: String
+    /// When it was sent, as SQLite writes a time ("2026-12-05 10:00:00", UTC). Only an Inbox item's `at` is RFC 3339.
+    public let createdAt: String?
 
-    public init(id: String, roomId: String, roomName: String, from: SocialAccount, to: SocialAccount, proposedAgents: [SocialAgent], members: [SocialAccount], agents: [SocialAgent], historyPolicy: String, encrypted: Bool, slackConnected: Bool, status: String) {
+    public init(id: String, roomId: String, roomName: String, from: SocialAccount, to: SocialAccount, proposedAgents: [SocialAgent], members: [SocialAccount], agents: [SocialAgent], historyPolicy: String, encrypted: Bool, slackConnected: Bool, status: String, createdAt: String? = nil) {
         self.id = id
         self.roomId = roomId
         self.roomName = roomName
@@ -149,6 +151,7 @@ public struct SocialRoomInvitation: Decodable, Identifiable {
         self.encrypted = encrypted
         self.slackConnected = slackConnected
         self.status = status
+        self.createdAt = createdAt
     }
 }
 public struct SocialParticipants: Decodable {

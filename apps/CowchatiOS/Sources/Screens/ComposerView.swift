@@ -3,15 +3,25 @@ import CowchatKit
 
 struct ComposerView: View {
     @EnvironmentObject private var session: ChatSession
+    @EnvironmentObject private var store: ConnectionsStore
     let roomID: String
 
     @State private var text = ""
     @State private var draft = MentionDraft()
     @State private var error: String?
     @State private var isSending = false
+    /// An account room's people, sessions and bots, as `@` suggests them.
+    @State private var participants: [RoomMember] = []
+
+    /// The account the room belongs to, when it is an account room. Its mentions are its participants; a room on an
+    /// API key or this network keeps the agents `list_agents` names.
+    private var account: AccountStore? {
+        guard let account = store.account(for: session.connectionID), account.isAccountRoom(roomID) else { return nil }
+        return account
+    }
 
     private var suggestions: [RoomMember] {
-        MentionDraft.suggestions(text: text, members: session.members[roomID] ?? [])
+        MentionDraft.suggestions(text: text, members: account == nil ? session.members[roomID] ?? [] : participants)
     }
 
     private var canSend: Bool {
@@ -65,15 +75,28 @@ struct ComposerView: View {
             .padding(.vertical, 10)
         }
         .background(SemanticColor.surface500.ignoresSafeArea())
+        .task(id: roomID) { await loadParticipants(again: false) }
+        // Someone joining or leaving changes who can be mentioned.
+        .onChange(of: session.members[roomID]?.map(\.id) ?? []) { Task { await loadParticipants(again: true) } }
+    }
+
+    private func loadParticipants(again: Bool) async {
+        guard let account else { return }
+        if again { await account.roomParticipants.refresh(roomID) } else { _ = await account.roomParticipants.load(roomID) }
+        participants = account.mentionSuggestions(roomID: roomID)
     }
 
     private func send() {
         let body = text
-        let mentions = draft.mentionIDs(in: body)
+        let picked = draft.mentionIDs(in: body)
+        let account = self.account
         isSending = true
         error = nil
         Task {
             do {
+                // An account room's mentions are the @ words its participants answer to, typed or picked.
+                var mentions = picked
+                if let account { mentions = await account.mentions(in: body, roomID: roomID) }
                 try await session.send(roomID: roomID, text: body, mentions: mentions)
                 // Anything typed while it was sending stays.
                 if text == body {

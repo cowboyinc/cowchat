@@ -913,10 +913,19 @@ private struct ChatRoomView: View {
         return sessions.name(of: session)
     }
 
-    /// The @names this room's messages and composer draw in the accent: the live sessions of the room's owner when
-    /// that is the viewer, and the people the app knows.
+    /// Whether the room offers Copy connect prompt: every room but an account room someone else owns, since only an
+    /// account room's owner can mint the guest invite the prompt carries.
+    private var offersConnectPrompt: Bool { !isAccountRoom || ownsRoom }
+
+    /// The @names this room's messages and composer draw in the accent. In an account room they are its participants,
+    /// the names a mention can resolve to, once they have loaded; before that, and in other rooms, the live sessions
+    /// of the room's owner when that is the viewer, and the people the app knows.
     private var mentionMarks: MentionMarks {
         let social = workspace.social
+        if isAccountRoom, let list = workspace.participants[room.id] {
+            let names = list.agents.map(\.name) + (workspace.roomSession(of: room.id).map { [$0.name] } ?? [])
+            return MentionMarks(sessionNames: names, people: list.members, viewer: social.account)
+        }
         return MentionMarks(sessionNames: ownsRoom ? sessions.sessions.map(sessions.name(of:)) : [],
                             people: social.friends.map(\.account), viewer: social.account)
     }
@@ -950,6 +959,10 @@ private struct ChatRoomView: View {
             }
         }
         .background(SemanticColor.surface500)
+        .task(id: room.id) {
+            // The open account room's participants, for its mentions and their marks.
+            if isAccountRoom { await workspace.participants.load(room.id) }
+        }
         .sheet(isPresented: $isRoomKeyPresented) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Room key for \(room.name)").font(.headline)
@@ -1026,7 +1039,9 @@ private struct ChatRoomView: View {
                     }
                     Divider()
                     Button("Leases…") { isLeasesPresented = true }
-                    Button("Copy connect prompt") { copyConnectPrompt() }
+                    if offersConnectPrompt {
+                        Button("Copy connect prompt") { copyConnectPrompt() }
+                    }
                     if !store.isLocalConnection {
                         Button("Artifact…") { isArtifactPresented = true }
                         if offersPeople {
@@ -1373,8 +1388,10 @@ private struct ChatRoomView: View {
             Text("No messages yet")
                 .gallopText(.h5, color: SemanticColor.textPrimary)
                 .padding(.top, 10)
-            emptyRoomPromptButton
-                .padding(.top, 16)
+            if offersConnectPrompt {
+                emptyRoomPromptButton
+                    .padding(.top, 16)
+            }
         }
         .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1482,9 +1499,23 @@ private struct ChatRoomView: View {
         .background(SemanticColor.surface500)
     }
 
-    /// Sends the draft, with the live sessions it names after an @ as its mentions in an account room the person owns.
+    /// Sends the draft. In an account room, its @ words become mentions of the room's people, sessions and bots
+    /// (`MentionResolver`); when the room's participants haven't loaded and the draft has an @, it waits for them.
     private func sendDraft() {
-        store.sendDraft(mentions: ownsRoom ? sessions.mentions(in: store.draft) : [])
+        guard isAccountRoom, store.draft.contains("@") else {
+            store.sendDraft()
+            return
+        }
+        let roomID = room.id
+        if let list = workspace.participants[roomID] {
+            store.sendDraft(mentions: workspace.mentionResolver(for: roomID, participants: list).mentions(in: store.draft))
+            return
+        }
+        Task {
+            let mentions = await workspace.mentions(in: store.draft, inAccountRoom: roomID)
+            guard store.selectedRoomID == roomID else { return }
+            store.sendDraft(mentions: mentions)
+        }
     }
 
     private var isRoomWritable: Bool {

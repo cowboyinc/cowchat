@@ -90,4 +90,97 @@ final class AccountRoomTests: XCTestCase {
         XCTAssertEqual(outcome, .opened)
         XCTAssertEqual(workspace.accountGlobal?.errorMessage, "The room was made, but Nico Park could not be invited.")
     }
+
+    // MARK: Mentions
+
+    func testMentionsResolveInARoomThePersonDoesNotOwn() async throws {
+        server.routes["GET /social/v1/rooms/r-theirs/participants"] = { _ in
+            (200, #"""
+            {"room_id":"r-theirs","name":"fix-2","owner_id":"renzo","history_policy":"full","encrypted":false,
+             "slack_connected":false,
+             "members":[{"id":"me","handle":"chad","display_name":"Chad DePue"},
+                        {"id":"renzo","handle":"renzo","display_name":"Renzo Bianchi"},
+                        {"id":"nico","handle":"nico-p","display_name":"Nico Park"}],
+             "agents":[{"id":"bot-renzo","owner_id":"renzo","name":"Renzo_bot","discoverable":true},
+                       {"id":"s-theirs","owner_id":"renzo","name":"fix-2","discoverable":false}]}
+            """#)
+        }
+        let workspace = try workspace()
+        let mentions = await workspace.mentions(in: "@renzo can @fix-2 look? @Nico too. cc chad@example.com",
+                                                inAccountRoom: "r-theirs")
+        XCTAssertEqual(mentions, ["account:renzo", "s-theirs", "account:nico"])
+        let bot = await workspace.mentions(in: "@Renzo_bot", inAccountRoom: "r-theirs")
+        XCTAssertEqual(bot, ["bot-renzo"])
+        XCTAssertEqual(server.calls("GET", "/social/v1/rooms/r-theirs/participants").count, 1, "The list is kept")
+        XCTAssertEqual(workspace.participants["r-theirs"]?.members.count, 3)
+    }
+
+    func testTheRoomsOwnSessionResolvesOnAServerThatListsOnlyBots() async throws {
+        server.routes["GET /social/v1/rooms"] = { _ in
+            (200, #"""
+            {"rooms":[{"room_id":"r-mine","name":"inbox-fix","owner_id":"me","kind":"session",
+              "session":{"agent_id":"s-mine","name":"Claude · cowchat","harness":"claude","folder":"cowchat",
+                "branch":"chad/inbox-fix","started_at":1796464800,"last_seen":1796464900,"ended_at":null}}]}
+            """#)
+        }
+        server.routes["GET /social/v1/rooms/r-mine/participants"] = { _ in
+            (200, #"""
+            {"room_id":"r-mine","name":"session-0b6f","owner_id":"me","history_policy":"full","encrypted":false,
+             "slack_connected":false,"members":[{"id":"me","handle":"chad","display_name":"Chad DePue"}],"agents":[]}
+            """#)
+        }
+        let workspace = try workspace()
+        await workspace.social.refresh()
+        let mentions = await workspace.mentions(in: "Go on, @inbox-fix.", inAccountRoom: "r-mine")
+        XCTAssertEqual(mentions, ["s-mine"])
+    }
+
+    func testADraftWithoutAnAtLoadsNothing() async throws {
+        let workspace = try workspace()
+        let mentions = await workspace.mentions(in: "no mentions here", inAccountRoom: "r-theirs")
+        XCTAssertEqual(mentions, [])
+        XCTAssertTrue(server.calls("GET", "/social/v1/rooms/r-theirs/participants").isEmpty)
+    }
+
+    // MARK: The Inbox on a server without one
+
+    func testAServerWithoutTheInboxShowsOpenInvitationsAndFinishesLoading() async throws {
+        server.routes["GET /social/v1/room-invitations"] = { [unowned self] _ in
+            let incoming = invitation(to: "me", shape: .today).replacingOccurrences(of: #""id":"inv-me""#, with: #""id":"in""#)
+            let outgoing = invitation(to: "renzo", shape: .today)
+            return (200, #"{"invitations":[\#(incoming),\#(outgoing)]}"#)
+        }
+        let workspace = try workspace()
+        await workspace.social.refresh()
+        await workspace.inbox.refresh(social: workspace.social, community: nil, people: [], owner: { _ in nil })
+        XCTAssertEqual(server.calls("GET", "/social/v1/inbox").count, 1)
+        XCTAssertTrue(workspace.inbox.isLoaded, "A 404 from the Inbox no longer leaves it loading")
+        XCTAssertEqual(workspace.inbox.items.map(\.id), ["invitation.in"], "Only invitations sent to the person")
+        let item = try XCTUnwrap(workspace.inbox.items.first)
+        XCTAssertTrue(item.isOpenInvitation)
+        XCTAssertEqual(item.title { _ in nil }, "Chad DePue")
+        XCTAssertEqual(item.at, Date(timeIntervalSince1970: 1_796_464_800), "SQLite's time, read as UTC")
+        XCTAssertEqual(workspace.inbox.invitation(for: item)?.id, "in")
+    }
+
+    func testAnInboxThatFailsOtherwiseStaysAnError() async throws {
+        server.routes["GET /social/v1/inbox"] = { _ in (500, #"{"error":"Request could not be completed"}"#) }
+        let workspace = try workspace()
+        await workspace.social.refresh()
+        await workspace.inbox.refresh(social: workspace.social, community: nil, people: [], owner: { _ in nil })
+        XCTAssertFalse(workspace.inbox.isLoaded)
+        XCTAssertTrue(workspace.inbox.items.isEmpty)
+    }
+
+    func testACommunityMentionNamesThePersonEitherWay() throws {
+        func message(_ mentions: [String]) throws -> ChatMessage {
+            let object: [String: Any] = ["message_id": "m", "room_id": "r", "agent_id": "a", "agent_name": "A",
+                                         "content": "@chad", "timestamp": "2026-12-05T10:00:00Z", "seq": 1,
+                                         "metadata": ["mentions": mentions]]
+            return try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        XCTAssertTrue(InboxStore.mentions(me, in: try message(["me"])))
+        XCTAssertTrue(InboxStore.mentions(me, in: try message(["account:me"])))
+        XCTAssertFalse(InboxStore.mentions(me, in: try message(["account:renzo", "metoo"])))
+    }
 }

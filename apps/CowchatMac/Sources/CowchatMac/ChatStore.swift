@@ -85,6 +85,8 @@ final class ChatStore: ObservableObject {
     /// Called with each `session_state` frame, which says one of the person's sessions registered, changed state or
     /// ended (navigation note, section 4.1).
     var onSessionState: ((SessionStateEvent) -> Void)?
+    /// Called with a room an agent joined or left, whose participants change.
+    var onRoomPeopleChanged: ((String) -> Void)?
     /// What the archive rule for ended sessions did with each session room on this Mac (navigation note, section 4.4).
     @Published private(set) var sessionRoomArchiveOutcomes: [String: SessionRoomArchive.Outcome] = [:]
 
@@ -1639,6 +1641,7 @@ final class ChatStore: ObservableObject {
                 }
             }
         case "agent_joined", "agent_left":
+            if let roomID = payload["room_id"] as? String { onRoomPeopleChanged?(roomID) }
             guard payload["room_id"] as? String == selectedRoomID else { break }
             // Join/leave bursts can be much faster than a Cloud list request.
             // Funnel them through one request plus a dirty-bit rerun rather

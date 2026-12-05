@@ -139,6 +139,16 @@ final class WorkspaceStore: ObservableObject {
     }()
 
     private var watchingSocial: Set<AnyCancellable> = []
+
+    /// The participants of the account rooms the person opens, which mentions and their marks are read from.
+    lazy var participants: RoomParticipants = {
+        let participants = RoomParticipants { [weak self] roomID in
+            guard let self else { throw CancellationError() }
+            return try await self.social.readingAPI().social(["rooms", roomID, "participants"])
+        }
+        participants.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &watchingSocial)
+        return participants
+    }()
     /// The account's teams loading, cancelled when another account signs in.
     private var loadingTeams: Task<Void, Never>?
 
@@ -162,6 +172,7 @@ final class WorkspaceStore: ObservableObject {
         accountGlobal = nil
         watchingAccount = []
         liveSessions.clear()
+        participants.clear()
         inbox.use(account: session?.account, scope: session.map(Self.accountScope))
         team.use(accountID: session?.account.id)
         // The teams load as the account signs in. Waiting for the Team page would load the default team first and then
@@ -184,6 +195,29 @@ final class WorkspaceStore: ObservableObject {
             // Signed out, the window opens on this Mac's lobby, whose chat the sidebar lists. A hosted lobby is hidden.
             activeServer = .local
         }
+    }
+
+    // MARK: Mentions
+
+    /// The mentions a draft in an account room makes, resolved against the room's participants. When the room's list
+    /// hasn't loaded and the draft has an @, it waits for the list.
+    func mentions(in text: String, inAccountRoom roomID: String) async -> [String] {
+        guard text.contains("@") else { return [] }
+        let list = await participants.load(roomID)
+        return mentionResolver(for: roomID, participants: list).mentions(in: text)
+    }
+
+    /// The resolver for an account room: its participants, and the live session the room was made for, which is
+    /// always admitted to it even where a 0.9.16 server leaves sessions out of the list.
+    func mentionResolver(for roomID: String, participants list: SocialParticipants?) -> MentionResolver {
+        MentionResolver(participants: list, viewerID: social.account?.id, roomSession: roomSession(of: roomID))
+    }
+
+    /// The live session an account room was made for, as an agent named by the room.
+    func roomSession(of roomID: String) -> SocialAgent? {
+        guard let room = social.rooms.first(where: { $0.roomId == roomID }), let session = room.session,
+              !liveSessions.hasEnded(session) else { return nil }
+        return SocialAgent(id: session.agentId, ownerId: room.ownerId, name: room.name, discoverable: false)
     }
 
     // MARK: Sessions and their rooms
@@ -213,9 +247,18 @@ final class WorkspaceStore: ObservableObject {
     private func watchSessions(on store: ChatStore) {
         store.onSessionState = { [weak self, weak store] event in
             guard let self, let store, self.accountGlobal === store else { return }
-            if !self.liveSessions.apply(event) { Task { await self.social.refreshRooms() } }
+            let isNew = !self.liveSessions.apply(event)
+            if isNew { Task { await self.social.refreshRooms() } }
+            // A session that starts or ends joins or leaves the open room's participants.
+            if isNew || event.state == .ended, let open = store.selectedRoomID, self.participants[open] != nil {
+                Task { await self.participants.refresh(open) }
+            }
             // An ended session's room may archive, and a resumed one's may come back.
             self.scheduleSessionRoomArchive()
+        }
+        store.onRoomPeopleChanged = { [weak self, weak store] roomID in
+            guard let self, let store, self.accountGlobal === store, self.participants[roomID] != nil else { return }
+            Task { await self.participants.refresh(roomID) }
         }
         store.$rooms.map(\.count).removeDuplicates().sink { [weak self] _ in self?.scheduleSessionRoomArchive() }
             .store(in: &watchingAccount)

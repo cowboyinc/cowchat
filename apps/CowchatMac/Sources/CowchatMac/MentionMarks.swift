@@ -2,9 +2,9 @@ import AppKit
 import SwiftUI
 import CowchatKit
 
-/// The @names a room's messages draw in the accent, as the approved design draws them: the live sessions of the room's
-/// owner, and the people the app knows, by handle or by first name ("@Patrick-Mandia" or "@Patrick"). A mention of the
-/// viewer also sits on a fill. Names are kept lowercased, without their @.
+/// The @names a room's messages draw in the accent, as the approved design draws them: the room's sessions and bots,
+/// and its people by handle or by first name ("@Patrick-Mandia" or "@Patrick"). A mention of the viewer also sits on a
+/// fill. Names are kept lowercased, without their @.
 struct MentionMarks: Equatable {
     /// One @name to draw in the accent.
     struct Mark: Equatable {
@@ -26,7 +26,7 @@ struct MentionMarks: Equatable {
     /// the text, which is still being typed, is left out.
     func marks(in text: String, completedOnly: Bool = false) -> [Mark] {
         guard !names.isEmpty else { return [] }
-        return LiveSessions.mentionRanges(in: text).compactMap { range in
+        return MentionResolver.ranges(in: text).compactMap { range in
             let name = text[text.index(after: range.lowerBound)..<range.upperBound].lowercased()
             guard names.contains(name), !completedOnly || range.upperBound < text.endIndex else { return nil }
             return Mark(range: range, namesViewer: viewerNames.contains(name))

@@ -517,4 +517,66 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertTrue(accepted)
         XCTAssertTrue(api.calls.contains("accept in"))
     }
+
+    // MARK: Mentions
+
+    private func participantsInCalsRoom() throws -> SocialParticipants {
+        try decodeSocial(SocialParticipants.self, """
+        {"room_id":"r2","name":"fix-2","owner_id":"a2","history_policy":"full","encrypted":false,"slack_connected":false,
+         "members":[{"id":"me","handle":"ryan","display_name":"Ryan Chan"},{"id":"a2","handle":"cal","display_name":"Cal Fisher"},
+                    {"id":"a3","handle":"sam-o","display_name":"Sam Ortiz"}],
+         "agents":[{"id":"bot-cal","owner_id":"a2","name":"Cal_bot","discoverable":true},
+                   {"id":"s1","owner_id":"a2","name":"fix-2","discoverable":false}]}
+        """)
+    }
+
+    func testMentionsResolveInARoomThePersonDoesNotOwn() async throws {
+        api.participantReply = try participantsInCalsRoom()
+        api.roomList = [SocialRoom(roomId: "r2", name: "fix-2", ownerId: "a2")]
+        let store = makeStore()
+        await store.refresh()
+        XCTAssertFalse(store.canInvite(roomID: "r2"), "Cal owns the room")
+
+        let mentions = await store.mentions(in: "@cal can @fix-2 and @Sam check this? Mail ryan@example.com.", roomID: "r2")
+
+        XCTAssertEqual(mentions, ["account:a2", "s1", "account:a3"])
+        XCTAssertEqual(api.calls.filter { $0 == "participants r2" }.count, 1, "The list loads when the draft has an @")
+        let again = await store.mentions(in: "@Cal_bot", roomID: "r2")
+        XCTAssertEqual(again, ["bot-cal"])
+        XCTAssertEqual(api.calls.filter { $0 == "participants r2" }.count, 1, "and is kept")
+        let none = await store.mentions(in: "no mention here", roomID: "other")
+        XCTAssertEqual(none, [])
+        XCTAssertFalse(api.calls.contains("participants other"), "A draft without an @ loads nothing")
+    }
+
+    func testTheRoomsOwnSessionResolvesOnAServerThatListsOnlyBots() async throws {
+        api.participantReply = try decodeSocial(SocialParticipants.self, """
+        {"room_id":"r2","name":"session-1","owner_id":"me","history_policy":"full","encrypted":false,"slack_connected":false,
+         "members":[{"id":"me","handle":"ryan","display_name":"Ryan Chan"}],"agents":[]}
+        """)
+        api.roomList = try decodeSocial(SocialRooms.self, """
+        {"rooms":[{"room_id":"r2","name":"inbox-fix","owner_id":"me","kind":"session",
+          "session":{"agent_id":"s9","harness":"claude","folder":"cowchat","branch":"ryan/inbox-fix",
+            "started_at":1796464800,"last_seen":1796464900,"ended_at":null}}]}
+        """).rooms
+        let store = makeStore()
+        await store.refresh()
+        let mentions = await store.mentions(in: "@inbox-fix.", roomID: "r2")
+        XCTAssertEqual(mentions, ["s9"])
+    }
+
+    func testAnAccountRoomSuggestsItsParticipants() async throws {
+        api.participantReply = try participantsInCalsRoom()
+        api.roomList = [SocialRoom(roomId: "r2", name: "fix-2", ownerId: "a2")]
+        let store = makeStore()
+        await store.refresh()
+        _ = await store.roomParticipants.load("r2")
+        let suggested = store.mentionSuggestions(roomID: "r2")
+        XCTAssertEqual(suggested.map(\.name), ["cal", "sam-o", "Cal_bot", "fix-2"], "Handles, then sessions and bots")
+        var draft = MentionDraft()
+        let text = draft.accept(suggested[0], in: "thanks @c")
+        XCTAssertEqual(text, "thanks @cal ")
+        let mentions = await store.mentions(in: text, roomID: "r2")
+        XCTAssertEqual(mentions, ["account:a2"])
+    }
 }
