@@ -174,7 +174,7 @@ public final class LiveSessions: ObservableObject {
     /// before its room's `ended_at` clears.
     public func hasEnded(_ session: SocialRoom.Session) -> Bool {
         if let state = states[session.agentId] { return state == .ended }
-        return session.endedAt != nil
+        return session.endedAt != nil || session.state == "ended"
     }
 
     private func rebuild() {

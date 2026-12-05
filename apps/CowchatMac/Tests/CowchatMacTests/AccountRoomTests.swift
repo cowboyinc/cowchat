@@ -183,4 +183,18 @@ final class AccountRoomTests: XCTestCase {
         XCTAssertTrue(InboxStore.mentions(me, in: try message(["account:me"])))
         XCTAssertFalse(InboxStore.mentions(me, in: try message(["account:renzo", "metoo"])))
     }
+
+    func testAnInvitationItemWithASenderIsStillAnInvitation() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let wire = try decoder.decode(InboxWireItem.self, from: Data(#"""
+        {"id":"invitation.inv-me","kind":"invitation","room_id":"r-live","room_name":"fix","at":"2026-12-05T10:00:00+00:00",
+         "sender":{"kind":"person","account":{"id":"renzo","handle":"renzo","display_name":"Renzo Bianchi"},"name":"Renzo Bianchi"},
+         "invitation":\#(invitation(to: "me", shape: .contract))}
+        """#.utf8))
+        let item = try XCTUnwrap(InboxItem(wire: wire, viewer: me))
+        XCTAssertTrue(item.isOpenInvitation)
+        XCTAssertEqual(item.id, "invitation.inv-me")
+        XCTAssertEqual(item.invitationID, "inv-me")
+    }
 }

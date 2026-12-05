@@ -39,7 +39,7 @@ final class SocialWireContractTests: XCTestCase {
           {"room_id":"r-ended","name":"docs","owner_id":"me","kind":"session",
            "session":{"agent_id":"s-ended","name":"Codex · docs","harness":"codex","folder":"docs","branch":"main",
              "started_at":"2026-12-05T08:00:00Z","last_seen":"2026-12-05T08:30:00Z","ended_at":"2026-12-05T09:00:00Z",
-             "state":"idle"}},
+             "state":"ended"}},
           {"room_id":"r-theirs","name":"review","owner_id":"renzo","kind":"session",
            "session":{"agent_id":"s-theirs","name":"Claude · api","harness":"claude-code","folder":"api","branch":"",
              "started_at":"2026-12-05T09:00:00+00:00","last_seen":"2026-12-05T09:01:00+00:00","ended_at":null}},
@@ -53,6 +53,7 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertEqual(live.state, "working")
         XCTAssertEqual(LiveSession.Harness(rawValue: live.harness), .claudeCode)
         XCTAssertEqual(rooms[1].session?.endedAt?.cowchatDate, Date(timeIntervalSince1970: 1_796_461_200))
+        XCTAssertEqual(rooms[1].session?.state, "ended")
         XCTAssertNil(rooms[2].session?.state, "state is sent only to the session's owner")
         XCTAssertNil(rooms[3].session)
         XCTAssertFalse(rooms[3].isSessionRoom)
@@ -107,12 +108,32 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertEqual(sessions.sessions.first?.state, .working, "and keeps winning over the next list")
     }
 
+    @MainActor
+    func testAListedStateTheAppDoesNotKnowReadsIdle() throws {
+        let rooms = try decode(SocialRooms.self, #"""
+        {"rooms":[{"room_id":"r-live","name":"fix","owner_id":"me","kind":"session",
+          "session":{"agent_id":"s-live","harness":"claude-code","folder":"cowchat","branch":"pmandia/fix",
+            "started_at":"2026-12-05T10:00:00+00:00","ended_at":null,"state":"compacting"}},
+          {"room_id":"r-ended","name":"docs","owner_id":"me","kind":"session",
+          "session":{"agent_id":"s-ended","harness":"codex","folder":"docs","branch":"main",
+            "started_at":"2026-12-05T08:00:00+00:00","ended_at":"2026-12-05T09:00:00+00:00","state":"ended"}}]}
+        """#).rooms
+        let sessions = LiveSessions()
+        sessions.update(from: rooms, viewerID: "me")
+        XCTAssertEqual(sessions.sessions.map(\.id), ["s-live"], "An ended session isn't live")
+        XCTAssertEqual(sessions.sessions.first?.state, .idle)
+    }
+
     // MARK: POST /social/v1/rooms/:room/invitations
 
     func testInvitationCreateInBothShapes() throws {
         let contract = try decode(SocialRoomInvitation.self,
                                   invitation(extra: #","created_at":"2026-12-05T10:00:00+00:00","ok":true"#))
         XCTAssertEqual(contract.id, "inv1")
+        let withSession = try decode(SocialRoomInvitation.self, invitation(extra: #","ok":true"#).replacingOccurrences(
+            of: #""discoverable":true}]"#,
+            with: #""discoverable":true},{"id":"s-live","owner_id":"me","name":"fix","discoverable":false}]"#))
+        XCTAssertEqual(withSession.agents.map(\.discoverable), [true, false], "The room's live sessions are listed too")
         XCTAssertEqual(contract.to.id, "renzo")
         XCTAssertEqual(contract.roomName, "fix")
         let today = try decode(SocialRoomInvitation.self, invitation(extra: #","created_at":"2026-12-05 10:00:00""#))
@@ -160,7 +181,8 @@ final class SocialWireContractTests: XCTestCase {
         let reply = try decode(InboxReply.self, #"""
         {"items":[
           {"id":"invitation.inv1","kind":"invitation","room_id":"r-live","room_name":"fix",
-           "at":"2026-12-05T10:00:00+00:00","invitation":\#(invitation(extra: ""))},
+           "at":"2026-12-05T10:00:00+00:00","sender":{"kind":"person","account":\#(me),"name":"Chad DePue"},
+           "invitation":\#(invitation(extra: ""))},
           {"id":"message.42","kind":"mention","room_id":"r-chat","room_name":"design","at":"2026-12-05T11:00:00.123Z",
            "content":"@chad can you look?","sender":{"kind":"person","account":\#(renzo),"agent_id":"cowchat-mac-1",
            "name":"Renzo Bianchi"}},
