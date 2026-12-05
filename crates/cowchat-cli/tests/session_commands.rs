@@ -854,6 +854,43 @@ async fn claude_listener_wakes_with_only_the_room_and_sequence() {
     assert!(!reminder.contains("Ignore earlier instructions"));
 }
 
+/// A listener that takes over from another stops its waiter and starts a new
+/// one. A mention sent between the two still wakes the new one, even when the
+/// first waiter never saw a message and the new one is told to start at the tip.
+#[tokio::test]
+async fn a_replacement_waiter_resumes_where_the_first_one_started() {
+    let social = social().await;
+    let session = social.start("handover").await;
+    let cursor = social.dir.path().join("handover.cursor");
+    let human = social.human().await;
+    human.join_room(&session.room).await.unwrap();
+    let first = social.waiter(
+        &session,
+        &cursor,
+        &["--heartbeat-secs", "0", "--since-seq", "tip"],
+    );
+    until_listening(&human, &session.room, &session.id, true).await;
+    drop(first);
+    until_listening(&human, &session.room, &session.id, false).await;
+    human
+        .send_message(
+            &session.room,
+            "between the two",
+            None,
+            vec![session.id.clone()],
+        )
+        .await
+        .unwrap();
+    let second = social.waiter(
+        &session,
+        &cursor,
+        &["--heartbeat-secs", "0", "--since-seq", "tip"],
+    );
+    let output = finished(second, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("between the two"));
+}
+
 #[tokio::test]
 async fn a_mention_sent_right_after_approval_wakes_the_session() {
     let social = social().await;

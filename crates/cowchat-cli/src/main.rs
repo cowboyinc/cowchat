@@ -2600,6 +2600,12 @@ async fn run_wait_multiple(
         {
             Ok(wait) => {
                 newly_approved = true;
+                // A new cursor file starts with the positions this wait read,
+                // so a waiter that replaces this one before any message
+                // arrives resumes from them instead of from the tip.
+                if !cursor_file.exists() {
+                    write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
+                }
                 wait
             }
             Err(error) => {
