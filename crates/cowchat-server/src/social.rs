@@ -410,7 +410,9 @@ async fn action(
             {
                 for entry in state.broker.agents.iter() {
                     if entry.api_key.starts_with(crate::store::social::PREFIX) {
-                        let invalid = state.store.social_principal(&entry.api_key).is_none()
+                        // A guest key has no principal; it is valid while its
+                        // invitation is.
+                        let invalid = !state.store.social_credential_valid(&entry.api_key)
                             || state.broker.room_members.iter().any(|members| {
                                 members.contains(entry.key())
                                     && state
@@ -641,6 +643,8 @@ async fn complete(
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
