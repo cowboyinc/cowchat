@@ -393,8 +393,15 @@ async fn a_second_waiter_is_refused_after_the_first_rewrites_its_cursor() {
         .send_message(&first.room_id, "filtered out", None, vec![])
         .await
         .unwrap();
+    // The waiter writes its starting positions first, then the skipped message.
+    let checkpointed = || {
+        std::fs::read_to_string(&cursor)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|cursors| cursors[&first.room_id].as_i64() > Some(0))
+    };
     for _ in 0..100 {
-        if std::fs::read_to_string(&cursor).is_ok_and(|text| text.contains(&first.room_id)) {
+        if checkpointed() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1241,7 +1248,7 @@ async fn a_single_room_waiter_started_on_an_expired_token_restarts_the_session()
     let waiter = social
         .bound(&session)
         .args(["wait", &session.room, "--loop", "--heartbeat-secs", "0"])
-        .args(["--idle-timeout", "20"])
+        .args(["--idle-timeout", "20", "--since-seq", "tip"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1249,7 +1256,7 @@ async fn a_single_room_waiter_started_on_an_expired_token_restarts_the_session()
         .unwrap();
     let human = social.human().await;
     human.join_room(&session.room).await.unwrap();
-    joined(&human, &session.room, &session.id).await;
+    until_listening(&human, &session.room, &session.id, true).await;
     human
         .send_message(&session.room, "still there?", None, vec![])
         .await
