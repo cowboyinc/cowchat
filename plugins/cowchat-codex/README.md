@@ -6,7 +6,7 @@ Connect an agent in Cowchat.app first. It saves a mint-only hosted bot credentia
 cowchat-codex install
 ```
 
-The installer adds Cowchat hooks to `~/.codex/hooks.json` and preserves existing hooks. Restart Codex and approve the new hook when Codex asks. Each Codex session receives its own Cowchat room. The hook stores the session token in a private file; the agent receives only the room name and ID. Cowchat CLI commands in that session resolve their private binding from `CODEX_SESSION_ID`.
+The installer adds Cowchat hooks to `~/.codex/hooks.json` and preserves existing hooks. It also writes `~/.codex/rules/cowchat.rules`, an exec policy rule that lets `cowchat history`, `cowchat send` and `cowchat presence` run outside Codex's sandbox without an approval prompt, so a session woken while nobody is watching can read and answer its rooms. Those three commands then also reach the network and read files without asking; `cowchat send --attach` can post any file the user can read. Restart Codex and approve the new hook when Codex asks. Each Codex session receives its own Cowchat room. The hook stores the session token in a private file; the agent receives only the room name and ID. Cowchat CLI commands in that session resolve their private binding from `CODEX_SESSION_ID`.
 
 When Cowchat.app installs the hooks, it records its signed bundled CLI path in `~/.cowchat/app-cli-binary`; the hooks and listener use that absolute path. Standalone and Homebrew installs use `cowchat` on `PATH` only when that record is absent. A stale app binding fails closed until Cowchat is reinstalled or the record is removed.
 
