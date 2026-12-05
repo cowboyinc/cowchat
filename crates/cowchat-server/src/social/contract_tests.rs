@@ -258,6 +258,31 @@ async fn session_rooms_use_their_display_name_in_every_reply() {
 }
 
 #[tokio::test]
+async fn two_session_rooms_cannot_be_renamed_to_one_name() {
+    let (_state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7111", None).await;
+    let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let (_, first) = start(&base, &mint, "first").await;
+    let (_, second) = start(&base, &mint, "second").await;
+    let (mut human, _) = connect(&base, key(&owner), "owner-device").await;
+    let rename = |room: &str| json!({"room_id":room,"name":"shared"});
+    let renamed = frame(&mut human, FrameType::RenameRoom, rename(room(&first))).await;
+    assert_eq!(renamed.frame_type, FrameType::Ok, "{renamed:?}");
+    let refused = frame(&mut human, FrameType::RenameRoom, rename(room(&second))).await;
+    assert_eq!(refused.payload["code"], "room_name_taken", "{refused:?}");
+    // The first room may keep its own name.
+    let again = frame(&mut human, FrameType::RenameRoom, rename(room(&first))).await;
+    assert_eq!(again.frame_type, FrameType::Ok, "{again:?}");
+    let rooms = call(&base, key(&owner), "GET", "rooms", json!({})).await;
+    let listed = names(&rooms);
+    assert!(listed.contains(&(room(&first).to_owned(), "shared".to_owned())));
+    assert!(listed.contains(&(room(&second).to_owned(), "second".to_owned())));
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
     let (_state, base, tasks) = fixture().await;
     let alice = login(&base, "github", "7201", None).await;
