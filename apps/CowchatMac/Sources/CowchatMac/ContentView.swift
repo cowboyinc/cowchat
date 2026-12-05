@@ -1498,22 +1498,13 @@ private struct ChatRoomView: View {
     }
 
     /// Sends the draft. In an account room, its @ words become mentions of the room's people, sessions and bots
-    /// (`MentionResolver`); when the room's participants haven't loaded and the draft has an @, it waits for them.
+    /// (`WorkspaceStore.sendAccountDraft`).
     private func sendDraft() {
         guard isAccountRoom, store.draft.contains("@") else {
             store.sendDraft()
             return
         }
-        let roomID = room.id
-        if let list = workspace.participants[roomID] {
-            store.sendDraft(mentions: workspace.mentionResolver(for: roomID, participants: list).mentions(in: store.draft))
-            return
-        }
-        Task {
-            let mentions = await workspace.mentions(in: store.draft, inAccountRoom: roomID)
-            guard store.selectedRoomID == roomID else { return }
-            store.sendDraft(mentions: mentions)
-        }
+        Task { await workspace.sendAccountDraft(in: store, roomID: room.id) }
     }
 
     private var isRoomWritable: Bool {

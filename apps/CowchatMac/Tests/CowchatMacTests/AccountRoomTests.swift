@@ -135,6 +135,43 @@ final class AccountRoomTests: XCTestCase {
         XCTAssertEqual(mentions, ["s-mine"])
     }
 
+    func testADraftEditedWhileParticipantsLoadGoesOutWithItsOwnMentions() async throws {
+        server.routes["GET /social/v1/rooms/r-theirs/participants"] = { _ in
+            (200, #"""
+            {"room_id":"r-theirs","name":"fix-2","owner_id":"renzo","history_policy":"full","encrypted":false,
+             "slack_connected":false,
+             "members":[{"id":"me","handle":"chad","display_name":"Chad DePue"},
+                        {"id":"renzo","handle":"renzo","display_name":"Renzo Bianchi"},
+                        {"id":"nico","handle":"nico","display_name":"Nico Park"}],"agents":[]}
+            """#)
+        }
+        server.hold("GET /social/v1/rooms/r-theirs/participants")
+        let workspace = try workspace()
+        let connection = SendRecorder()
+        let suite = "AccountRoomTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let store = ChatStore(connection: connection, defaults: defaults, roomCredentialStore: AccountCredentials())
+        store.rooms = [Room(roomID: "r-theirs", name: "fix-2", description: nil, parentID: nil,
+                            createdAt: "2026-12-05T10:00:00Z", createdBy: nil, visibility: "private", lastActivity: nil,
+                            memberCount: nil, encrypted: false)]
+        store.selectedRoomID = "r-theirs"
+        store.connectionStatus = .connected
+        store.draft = "@renzo can you look?"
+
+        // Enter while the participants load, then an edit before they arrive.
+        let sending = Task { await workspace.sendAccountDraft(in: store, roomID: "r-theirs") }
+        for _ in 0..<500 where server.calls("GET", "/social/v1/rooms/r-theirs/participants").isEmpty {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        store.draft = "@nico can you look?"
+        server.release("GET /social/v1/rooms/r-theirs/participants")
+        await sending.value
+        for _ in 0..<500 where connection.sent.isEmpty { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(connection.sent.map(\.content), ["@nico can you look?"])
+        XCTAssertEqual(connection.sent.first?.mentions, ["account:nico"], "The mentions are the sent text's")
+    }
+
     func testADraftWithoutAnAtLoadsNothing() async throws {
         let workspace = try workspace()
         let mentions = await workspace.mentions(in: "no mentions here", inAccountRoom: "r-theirs")
@@ -197,4 +234,34 @@ final class AccountRoomTests: XCTestCase {
         XCTAssertEqual(item.id, "invitation.inv-me")
         XCTAssertEqual(item.invitationID, "inv-me")
     }
+}
+
+/// A connection that keeps what it was asked to send, then fails the send.
+@MainActor
+private final class SendRecorder: CowchatConnectionProtocol {
+    var onEvent: ((String, [String: Any]) -> Void)?
+    var onStatusChange: ((ConnectionStatus) -> Void)?
+    private(set) var sent: [(content: String, mentions: [String])] = []
+
+    func connect() async throws {}
+    func register(name: String, agentID: String) async throws -> CowchatRegistration { CowchatRegistration(agentID: agentID) }
+    func listRooms() async throws -> [Room] { [] }
+    func listAgents(roomID: String) async throws -> [AgentPresence] { [] }
+    func createRoom(name: String, description: String?, parentID: String?, isPublic: Bool) async throws -> Room {
+        throw CancellationError()
+    }
+    func rename(roomID: String, name: String) async throws -> Room { throw CancellationError() }
+    func destroy(roomID: String) async throws {}
+    func createInvite(roomID: String, singleUse: Bool) async throws -> String { throw CancellationError() }
+    func listInvites(roomID: String) async throws -> [RoomInvite] { [] }
+    func revokeInvite(inviteID: String) async throws {}
+    func redeemInvite(token: String) async throws -> String { throw CancellationError() }
+    func join(roomID: String) async throws {}
+    func leave(roomID: String) async throws {}
+    func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] { [] }
+    func send(roomID: String, content: String, mentions: [String]) async throws -> ChatMessage {
+        sent.append((content, mentions))
+        throw CancellationError()
+    }
+    func disconnect() {}
 }

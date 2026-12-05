@@ -215,6 +215,18 @@ final class WorkspaceStore: ObservableObject {
         return mentionResolver(for: roomID, participants: list).mentions(in: text)
     }
 
+    /// Sends the draft of an account room, with its @ words as mentions of the room's people, sessions and bots. When
+    /// the room's participants haven't loaded and the draft has an @, it waits for them, then reads the mentions from
+    /// the draft as it is when sent, so an edit made meanwhile goes out with its own mentions.
+    func sendAccountDraft(in store: ChatStore, roomID: String) async {
+        var list = participants[roomID]
+        if list == nil, store.draft.contains("@") {
+            list = await participants.load(roomID)
+            guard store.selectedRoomID == roomID else { return }
+        }
+        store.sendDraft(mentions: mentionResolver(for: roomID, participants: list).mentions(in: store.draft))
+    }
+
     /// The resolver for an account room: its participants, and the live session the room was made for, which is
     /// always admitted to it even where a 0.9.16 server leaves sessions out of the list.
     func mentionResolver(for roomID: String, participants list: SocialParticipants?) -> MentionResolver {
