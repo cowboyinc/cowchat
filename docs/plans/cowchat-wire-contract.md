@@ -55,6 +55,7 @@ Renaming the room updates `room_name`. New session rooms drop any branch prefix 
 **Credential create.** `POST /social/v1/agents/:id/credentials` adds `expires_at` (RFC 3339).
 - The body may name `replaces`: an existing mint-only key of the same bot and account.
 - With `replaces`, the server mints the new key in one transaction. It moves the old key's sessions, live and ended, to the new key by updating `minted_by`. Then it revokes the old key without ending those sessions or removing their approvals.
+- `replaces` must name an unrevoked mint-only key, even an expired one, and the new key must be `mint_only: true`. The 20-key limit doesn't count the key being replaced.
 - Live sessions keep running on their own session tokens. Ended sessions can still come back, and the rule that only the minting key restarts a session still holds.
 
 **Inbox.** `GET /social/v1/inbox?cursor=` returns `{items, next_cursor}` in the shape of the Mac's `InboxReply`.
@@ -64,7 +65,9 @@ Renaming the room updates `room_name`. New session rooms drop any branch prefix 
 - `room_name` is the display name. `sender.name` is the session's room name for a session, or the person's display name.
 - Community rooms on API keys are not included, as Chad's plan allows. Mentions sent before the upgrade don't appear.
 
-**Room approval.** `social_admissions` gains `admitted_seq`: the room's tip when the session was admitted. The session's approved-rooms endpoint returns it with each room. `POST rooms` sends `room_approved` when it admits sessions at creation, as accepting an invitation already does.
+**Room approval.** `social_admissions` gains `admitted_seq`, a nullable integer: the room's tip when the session was admitted. Rows from before the upgrade stay null, and a null means "start at the current tip".
+- The session's approved-rooms endpoint returns `admitted_seq` with each room. The `room_approved` event carries it too.
+- `POST rooms` sends `room_approved` when it admits sessions at creation, as accepting an invitation already does.
 
 ## Tasks
 
@@ -78,9 +81,9 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
 
 **1. Server: contract and Inbox** (`crates/cowchat-server`)
 - **Contract.** Build the wire contract above.
-- **Inbox table.** A `social_inbox` table holds `(id INTEGER PRIMARY KEY, account_id, room_id, message_id, kind)`, with `UNIQUE(account_id, message_id)`. It stores no message text. It is written in the same transaction as the message append. `MessageAppend` carries the sender's account ID.
+- **Inbox table.** A `social_inbox` table holds `(id INTEGER PRIMARY KEY, account_id, room_id, message_id, kind, sender_account_id)`, with `UNIQUE(account_id, message_id)`. `sender_account_id` lets a read name the person who sent a mention. It stores no message text. It is written in the same transaction as the message append. `MessageAppend` carries the sender's account ID.
 - **When a row is written:**
-  - A `mention` row is written when the message's `mentions` include `account:<id>` and the sender isn't that person.
+  - A `mention` row is written when the message's `mentions` include `account:<id>`. It is skipped only when a person mentions themselves. A person's own session mentioning them still counts.
   - A `marked` row is written when a session sends `display_external: true` in its own room. The row goes to the owner.
   - A message that is both gets one row, as a mention.
 - **Read check.** A read joins `messages` and `social_members`, so a person sees an item only while they are in its room and the message exists. This holds for every page, including one requested with an older cursor.
@@ -107,7 +110,7 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
 - **Verify, then fix:** `RateLimiter` can underflow its connection count and race in `get_or_create`.
 - **Done when:** each fix has a test that failed before it. These include:
   - A guest that stays connected while another account creates a room.
-  - 100 existing rooms of kind `chat` plus session rooms, then a room creation. Bots or rows are added directly, so the session limits stay as they are.
+  - 100 existing session rooms, whose `social_rooms.kind` is `chat` as in today's databases, then a `POST rooms` that succeeds. The rows are added directly, so the session limits stay as they are.
   - A session ended while its WebSocket is connected, then restarted, then reconnecting at once.
   - Refusal of a sibling session and of the mint-only key.
   - One `session_state` frame per presence call while online.
@@ -121,7 +124,9 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
 - **The hooks' key.** One `ensureHostedBotKey()` makes sure this Mac has a working mint-only key for the account's bot.
   - It runs on Connect while signed in, after setup, and on a signed-in launch when the hooks are installed.
   - It keeps a saved key that matches the account, server and `mint_only` and has more than 7 days left. It reads `expires_at`, or for files written by 0.9.16, the file's time plus 30 days.
-  - Otherwise it mints a key for the setup's bot, or any active bot, passing `replaces` when an old key exists, and writes `~/.cowchat/hosted-bot.json` with `expires_at`.
+  - Otherwise it mints a key for the setup's bot, or any active bot, and writes `~/.cowchat/hosted-bot.json` with `expires_at`.
+  - It passes `replaces` only when the saved key is mint-only and matches the same account, server and bot. If the server rejects that old key, it mints again without `replaces`.
+  - `expires_at` is optional when decoding, because older servers don't send it.
   - It never calls `DELETE /credentials` and never sets `issuedAgent`.
   - Connect while signed out still installs the hooks.
 - **Mentions.** Each app loads and caches the participants of the open account room, and refreshes them on joins, leaves and session events. Send waits for an unloaded list when the draft has an `@`.
@@ -129,6 +134,7 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
   - It sends `account:<id>` for people, and the agent ID for admitted sessions and bots, in any room the person is in.
   - iOS autocomplete in account rooms draws from the participants. API-key and local rooms keep `list_agents`.
   - Both apps' community-mention checks also match `account:<id>`.
+  - The Mac's mention highlighting (`MentionMarks`, `ContentView.swift:918-922`) draws from the same cached participants.
 - **Inbox fallback.** When the server answers 404, the Mac Inbox shows pending invitations and community mentions and finishes loading. Other errors stay errors.
 - **Owner-only buttons.** Only room owners see Copy connect prompt (Mac) and Share invite (iOS).
 - **Verify, then fix:**
@@ -147,7 +153,8 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
   - SessionStart with an ended mapping restarts the saved ID. If the server answers 409, it starts a new ID.
   - Every reader handles an ended mapping: both hooks, `listener.rs` and `session.rs`.
   - Mappings unused for 30 days are removed.
-- **Presence.** The working, idle and prompt hooks send one presence request from a detached child with all three standard streams closed. The hook returns at once.
+- **Presence.** The working, idle and prompt hooks send one presence request from a detached child whose three standard streams go to `/dev/null`. The hook returns at once.
+- **Hooks reach users before the CLI does.** The Mac app installs the Claude plugin from `main`, so the new hooks will run next to the 0.9.16 `cowchat` CLI. The hooks use only CLI flags that 0.9.16 has.
 - **HTTP.** The CLI's HTTP clients don't follow redirects. They time out after 5 seconds for presence and heartbeat, and after 60 seconds for files.
 - **`wait --approved-rooms`:**
   - It restarts its listeners only on `room_approved`, and reloads the room list if it falls behind.
@@ -165,8 +172,11 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
 - **Claude listens without depending on the model.** Claude Code's hooks reference documents `"async": true, "asyncRewake": true` command hooks. Such a hook runs in the background. Exiting with code 2 wakes Claude, even when idle, with the hook's stderr as a system reminder.
   - A small listener script runs from SessionStart, and again from Stop, so it re-arms after each wake.
   - It waits for the start hook's fresh mapping. It runs `cowchat wait` in a loop and keeps the session's heartbeat.
-  - On a message it prints only a fixed line built from the validated room ID and sequence, then exits 2. Message text never reaches the reminder. Claude reads the message with `cowchat history`, as Codex already does.
-  - The cursor lock keeps one listener per session.
+  - It captures `wait`'s output and error streams, and passes none of it on.
+  - On a message it writes to stderr only a fixed line built from the validated room ID and the sequence before the message, then exits 2. Claude reads from there with `cowchat history --since-seq`, as Codex already does. Message text never reaches the reminder.
+  - It runs `wait` without `--drain`, so each wake names one room and the cursor never passes a room it didn't announce.
+  - `wait`'s own exit 2, an idle timeout, never becomes the listener's exit 2.
+  - The listener holds its own lock file, apart from `wait`'s cursor lock, so there is one listener per session even with the 0.9.16 CLI.
 - **Fallback for listening.** The real test in task 5 decides whether the listener is used. If an idle session stops listening when the hook reaches its time limit, or older Claude Code rejects the fields, or the test otherwise fails, the hook keeps today's instruction to start a background `wait`.
 - **Skills.**
   - `skill/SKILL.md`, `SKILLS.md` and the plugin's `skills/cowchat/SKILL.md` drop instructions that code now does.
@@ -191,7 +201,7 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
   - Credential create.
 
   Swift tests in CowchatKit decode each fixture when the variable is set, and skip otherwise. Plain `cargo test` and `swift test` stay self-contained and never write to the checkout.
-- **CI.** `scripts/test-social-contract.sh` runs both halves against a temporary folder. The macOS CI job runs it, and CI also runs both plugins' Python tests.
+- **CI.** `scripts/test-social-contract.sh` runs both halves against a temporary folder. Its cleanup becomes `rm -rf` on that folder. The macOS CI job runs it after the chart bundle step, and CI also runs both plugins' Python tests.
 - **Hook test.** A test runs the hook's start, end and start again against a local `cowchat-server` and checks that the same room comes back.
 - **The real run.** A debug Mac app on a local server, with a real Claude Code session and a real Codex session. Screenshots show:
   - Each session in the sidebar with its state and its display name.
@@ -209,7 +219,7 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
 
 ## Review
 
-Neon checks that this version meets its required changes before the tracks start. After task 5, Neon, Fable and Codex review the branch. There are at most two fix rounds. Anything still open after that goes to Patrick in the report.
+Neon reviewed the plan, then checked the revision and approved it after seven more changes, which are in this version (`target/neon-context/reports/plan-confirm.md`). After task 5, Neon, Fable and Codex review the branch. There are at most two fix rounds. Anything still open after that goes to Patrick in the report.
 
 ## Left for later, and for Patrick
 
