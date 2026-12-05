@@ -119,9 +119,8 @@ token lives in a private file under `~/.cowchat/sessions`, and
 - The hooks wake an idle session with the room and sequence of a new
   message, never its text.
 - `session heartbeat` and `wait --loop` restart a session the server ended
-  after five minutes of silence, such as a Mac sleep, under its ID, room and
-  approvals. They exit 4 when the session file is gone or the server refuses
-  the restart: its owner ended it or its key was revoked.
+  after five minutes of silence, keeping its ID, room and approvals, and exit
+  4 once the session file is gone or the restart is refused.
 - SessionEnd ends the session; resuming the Claude Code or Codex session
   restarts the same session ID with its room and approvals.
 
