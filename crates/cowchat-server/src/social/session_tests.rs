@@ -361,5 +361,48 @@ async fn presence_sends_one_session_state_and_both_endpoints_refresh_last_seen()
     }
 }
 
+#[tokio::test]
+async fn the_same_large_chart_goes_over_websocket_and_session_http() {
+    let (_state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "8801", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let (token, room_id) = start(&base, &mint, &id).await;
+    let mut png = vec![0u8; 150 * 1024];
+    png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+    png[16..20].copy_from_slice(&64u32.to_be_bytes());
+    png[20..24].copy_from_slice(&64u32.to_be_bytes());
+    let chart = crate::chart::Chart::encode("Build times", &png).unwrap();
+    assert!(chart.len() > 200 * 1024, "{}", chart.len());
+    let message = json!({"room_id":room_id,"content":chart,"metadata":{"type":"chart"}});
+
+    let (mut socket, ok) = register(&base, &token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    let sent = frame(&mut socket, FrameType::SendMessage, message.clone()).await;
+    assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    let posted = call(
+        &base,
+        &token,
+        "POST",
+        &format!("sessions/{id}/messages"),
+        message,
+    )
+    .await;
+    assert_eq!(posted["content"].as_str().unwrap().len(), chart.len());
+
+    // Other social routes keep their 16 KiB body limit.
+    let oversized = reqwest::Client::new()
+        .post(format!("{base}/social/v1/rooms"))
+        .header("x-cowchat-key", key(&owner))
+        .json(&json!({"name":"x".repeat(17 * 1024)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[allow(dead_code)]
 async fn unused(_: &mut Socket) {}

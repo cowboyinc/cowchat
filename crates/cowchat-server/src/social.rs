@@ -153,6 +153,14 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/social/exchange", post(exchange))
         .route("/auth/social/{provider}/callback", get(callback))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        // A session's message may be as large as a WebSocket frame. The shared
+        // send handler's content limits then decide, as they do over WebSocket.
+        .route(
+            "/social/v1/sessions/{id}/messages",
+            post(session_messages).layer(axum::extract::DefaultBodyLimit::max(
+                crate::server::MAX_FRAME_BYTES,
+            )),
+        )
 }
 fn fail(error: anyhow::Error) -> Response {
     let msg = error.to_string();
@@ -295,41 +303,7 @@ async fn action(
             .map(|()| json!({"ok":true})),
         ("GET", ["sessions", id, "rooms"]) => state.store.social_session_rooms(&key, id),
         ("POST", ["sessions", id, "messages"]) => {
-            let room = data["room_id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid room_id"));
-            match (
-                state.store.social_session_name(&key, id),
-                state.store.social_display_name(&key, id),
-                room,
-            ) {
-                (Ok(_), Some(name), Ok(room))
-                    if state.store.social_room_access(room, &key) == Some(true) =>
-                {
-                    // A session that talks over HTTP is alive.
-                    let _ = state.store.social_touch_session(&key, id);
-                    let frame = crate::handler::handle_send_message(
-                        None,
-                        data.clone(),
-                        id,
-                        &name,
-                        &state.broker,
-                        &state.store,
-                        &key,
-                        &state.rate_limiter,
-                        false,
-                        &state.webhook_mgr,
-                        false,
-                    )
-                    .await;
-                    if frame.frame_type == FrameType::Ok {
-                        Ok(frame.payload)
-                    } else {
-                        Err(anyhow::anyhow!("message rejected: {}", frame.payload))
-                    }
-                }
-                _ => Err(anyhow::anyhow!("not found")),
-            }
+            send_session_message(&state, &key, id, &data).await
         }
         ("POST", ["sessions", id, "presence"]) => match (
             state.store.social_session_name(&key, id),
@@ -458,6 +432,66 @@ async fn action(
             Json(value).into_response()
         }
         Err(e) => fail(e),
+    }
+}
+/// `POST /social/v1/sessions/:id/messages`, under its own body limit.
+async fn session_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if configuration(&state).is_none() {
+        return disabled();
+    }
+    let Some(key) = crate::web::authenticated_key(&state, &headers) else {
+        return fail(anyhow::anyhow!("unauthorized"));
+    };
+    let data = body.map(|b| b.0).unwrap_or(json!({}));
+    match send_session_message(&state, &key, &id, &data).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fail(error),
+    }
+}
+async fn send_session_message(
+    state: &AppState,
+    key: &str,
+    id: &str,
+    data: &Value,
+) -> anyhow::Result<Value> {
+    let room = data["room_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("not found"))?;
+    let (Ok(_), Some(name)) = (
+        state.store.social_session_name(key, id),
+        state.store.social_display_name(key, id),
+    ) else {
+        anyhow::bail!("not found");
+    };
+    anyhow::ensure!(
+        state.store.social_room_access(room, key) == Some(true),
+        "not found"
+    );
+    // A session that talks over HTTP is alive.
+    let _ = state.store.social_touch_session(key, id);
+    let frame = crate::handler::handle_send_message(
+        None,
+        data.clone(),
+        id,
+        &name,
+        &state.broker,
+        &state.store,
+        key,
+        &state.rate_limiter,
+        false,
+        &state.webhook_mgr,
+        false,
+    )
+    .await;
+    if frame.frame_type == FrameType::Ok {
+        Ok(frame.payload)
+    } else {
+        Err(anyhow::anyhow!("message rejected: {}", frame.payload))
     }
 }
 #[derive(Deserialize)]
