@@ -163,6 +163,38 @@ class ListenerTest(unittest.TestCase):
             self.assertEqual(process.returncode, 0)
             self.assertEqual(err, "")
 
+    def test_the_listener_stops_once_claude_code_is_gone(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"sleep": 60}])
+            fixture.write_mapping()
+            payload = fixture.home / "Stop.json"
+            payload.write_text(json.dumps({"session_id": fixture.identifier, "hook_event_name": "Stop"}))
+            # A stand-in for Claude Code: it starts the listener, waits for its
+            # first `cowchat wait`, then exits.
+            agent = subprocess.run([sys.executable, "-c", (
+                "import os,subprocess,sys,time\n"
+                "p=subprocess.Popen([sys.executable,sys.argv[1]],stdin=open(sys.argv[2]),"
+                "stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                "end=time.time()+10\n"
+                "while time.time()<end and not (os.path.exists(os.environ['CALLS']) and "
+                "'\"wait\"' in open(os.environ['CALLS']).read()): time.sleep(0.05)\n"
+                "print(p.pid)\n"), str(LISTENER), str(payload)],
+                env=fixture.env, capture_output=True, text=True, timeout=20)
+            listener_pid = int(agent.stdout)
+            self.assertEqual(len(fixture.waits_run()), 1)
+
+            def running():
+                try:
+                    os.kill(listener_pid, 0)
+                except ProcessLookupError:
+                    return False
+                return True
+
+            deadline = time.time() + 15
+            while running() and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(running())
+
     def test_one_listener_per_session(self):
         with tempfile.TemporaryDirectory() as root:
             fixture = Fixture(root, [{"sleep": 60}])

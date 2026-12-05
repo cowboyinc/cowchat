@@ -2202,6 +2202,16 @@ fn is_retryable_wait_error(error: &ClientError) -> bool {
     )
 }
 
+/// After a waiter fails to connect or read: when it acts for a hosted
+/// session whose token the server refused, restart the session in place.
+/// Ok(true) when it restarted; `SessionGone` when the session can't come back.
+async fn revive_session(cli: &Cli) -> Result<bool, Box<dyn std::error::Error>> {
+    match (resolve_agent_id(cli), cli.url.as_deref()) {
+        (Some(id), Some(url)) if id.starts_with("session:") => session::renew(&id, url).await,
+        _ => Ok(false),
+    }
+}
+
 /// Holds `<cursor>.lock` for the life of this process, so a second waiter on
 /// the same cursor fails at once instead of splitting or repeating wakes. The
 /// cursor file is replaced on every write, so it can't hold the lock itself.
@@ -2524,14 +2534,27 @@ async fn run_wait_multiple(
     let started = std::time::Instant::now();
     let mut last_session_heartbeat = std::time::Instant::now();
     let effective_timeout = if timeout == 0 { 86_400 } else { timeout };
-    // In --loop, every step retries with growing backoff. A session that
-    // ended or was revoked stops the wait instead.
+    // In --loop, every step retries with growing backoff. A session the
+    // server ended for silence restarts in place; one that was ended or
+    // revoked stops the wait instead.
     let mut backoff = 1u64;
     let mut failure: Option<Box<dyn std::error::Error>> = None;
     'reconnect: loop {
         if let Some(error) = failure.take() {
             if !loop_ {
                 return Err(error);
+            }
+            match revive_session(cli).await {
+                Ok(true) => {
+                    eprintln!("wait --loop: the session restarted after the server ended it");
+                    backoff = 1;
+                    continue 'reconnect;
+                }
+                Ok(false) => {}
+                Err(gone) if session::is_gone(gone.as_ref()) => {
+                    return Err(format!("session ended or revoked: {gone}").into());
+                }
+                Err(_) => {}
             }
             if session::is_gone(error.as_ref()) {
                 return Err(format!("session ended or revoked: {error}").into());
@@ -2559,11 +2582,7 @@ async fn run_wait_multiple(
         loop {
             if heartbeat_secs > 0 && last_session_heartbeat.elapsed().as_secs() >= heartbeat_secs {
                 if let Some((id, url)) = &approved_session {
-                    let beat = match session::load_bound(id, url) {
-                        Ok((record, _)) => session::heartbeat(url, &record).await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = beat {
+                    if let Err(error) = session::renew(id, url).await {
                         if session::is_gone(error.as_ref()) {
                             return Err(format!("session ended or revoked: {error}").into());
                         }
@@ -4058,6 +4077,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                         std::process::exit(1);
                                     }
                                     Err(reconnect_error) => {
+                                        match revive_session(&cli).await {
+                                            Ok(true) => {
+                                                backoff = 1;
+                                                continue;
+                                            }
+                                            Err(gone) if session::is_gone(gone.as_ref()) => {
+                                                eprintln!(
+                                                    "Error: session ended or revoked: {gone}"
+                                                );
+                                                std::process::exit(1);
+                                            }
+                                            _ => {}
+                                        }
                                         eprintln!(
                                             "wait --loop: reconnect failed: {reconnect_error}; retrying in {}s",
                                             (backoff * 2).min(30)
