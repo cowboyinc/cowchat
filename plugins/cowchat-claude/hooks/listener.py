@@ -92,15 +92,24 @@ def await_mapping(mapping, fresh_since):
 
 
 class Listener:
-    def __init__(self, cli_binary, url, mapping, saved):
+    def __init__(self, cli_binary, url, mapping, saved, parent):
         self.cli = cli_binary
         self.url = url
         self.mapping = mapping
         self.agent_id = saved["id"]
         self.room_id = saved["room_id"]
         self.cursor = saved.get("cursor")
+        # Claude Code, which started this hook. The heartbeat restarts a
+        # session the server ended, so it must stop once Claude Code is gone.
+        self.parent = parent
         self.last_heartbeat = time.time()
         self.child = None
+
+    def current(self):
+        """The live mapping while Claude Code still runs, else None."""
+        if os.getppid() != self.parent:
+            return None
+        return current(self.mapping, self.agent_id)
 
     def env(self, saved):
         env = os.environ.copy()
@@ -108,7 +117,8 @@ class Listener:
         return env
 
     def heartbeat(self, saved):
-        """Renew the session every minute. False once the session is over."""
+        """Renew the session every minute. `cowchat session heartbeat` restarts
+        a session the server ended for silence. False once the session is over."""
         if time.time() - self.last_heartbeat < HEARTBEAT:
             return True
         self.last_heartbeat = time.time()
@@ -140,7 +150,7 @@ class Listener:
                     out, err = self.child.communicate(timeout=POLL)
                     return self.child.returncode, out, err
                 except subprocess.TimeoutExpired:
-                    saved = current(self.mapping, self.agent_id)
+                    saved = self.current()
                     if saved is None or not self.heartbeat(saved):
                         return None
         finally:
@@ -158,7 +168,7 @@ class Listener:
     def run(self):
         backoff = 5
         while True:
-            saved = current(self.mapping, self.agent_id)
+            saved = self.current()
             if saved is None or not self.heartbeat(saved):
                 return 0
             result = self.wait(saved)
@@ -184,6 +194,7 @@ class Listener:
 def main(payload):
     if not session.LISTENER or session.runs_hooks_to_completion():
         return 0
+    parent = os.getppid()
     identifier = session.session_id(payload["session_id"])
     hosted = json.loads((Path.home() / ".cowchat" / "hosted-bot.json").read_text())
     cli_binary = session.cowchat_binary()
@@ -199,7 +210,7 @@ def main(payload):
     saved = await_mapping(mapping, fresh_since)
     if saved is None or not saved.get("cursor"):
         return 0
-    listener = Listener(cli_binary, hosted["url"], mapping, saved)
+    listener = Listener(cli_binary, hosted["url"], mapping, saved, parent)
 
     def stop(_signum, _frame):
         listener.stop()

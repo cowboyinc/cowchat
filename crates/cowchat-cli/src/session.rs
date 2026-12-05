@@ -1,4 +1,4 @@
-use super::{default_data_dir, load_key, Cli};
+use super::{default_data_dir, hosted_key, load_key, Cli};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
@@ -169,10 +169,19 @@ pub(crate) fn load_bound(
 }
 
 fn save(record: &SessionRecord) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    validate_id(&record.id)?;
     let target = default_data_dir()
         .join("sessions")
         .join(format!("{}.json", uuid::Uuid::new_v4()));
+    write_record(&target, record)?;
+    Ok(target)
+}
+
+/// Writes a session file atomically, private to the user.
+fn write_record(
+    target: &std::path::Path,
+    record: &SessionRecord,
+) -> Result<(), Box<dyn std::error::Error>> {
+    validate_id(&record.id)?;
     let parent = target.parent().ok_or("invalid session file path")?;
     fs::create_dir_all(parent)?;
     #[cfg(unix)]
@@ -187,13 +196,124 @@ fn save(record: &SessionRecord) -> Result<PathBuf, Box<dyn std::error::Error>> {
             .open(&temporary)?;
         file.write_all(&serde_json::to_vec(record)?)?;
         file.sync_all()?;
-        fs::rename(&temporary, &target)?;
+        fs::rename(&temporary, target)?;
     }
     #[cfg(not(unix))]
     {
         return Err("hosted session files require Unix permissions".into());
     }
-    Ok(target)
+    Ok(())
+}
+
+/// Holds `<session file>.lock`, so two processes never restart one session at
+/// once and a restart never races `session end`.
+fn lock_session_file(path: &std::path::Path) -> Result<fs::File, Box<dyn std::error::Error>> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(PathBuf::from(name))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock only reads the descriptor, which `file` owns and keeps
+        // open until the lock is no longer needed.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(file)
+}
+
+/// Removes an ended session's file and its lock file.
+fn remove_session_file(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    fs::remove_file(path)?;
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    let _ = fs::remove_file(PathBuf::from(lock));
+    Ok(())
+}
+
+/// Restarts a session the server ended because it stopped hearing from it,
+/// for example while the Mac slept, under the same ID with the saved
+/// mint-only key. As at SessionStart, it keeps its room and approvals. The new
+/// token replaces the old one in the same file, so an agent that holds the
+/// file's path keeps working. A refusal is final: 409 when the owner ended the
+/// session or its key was replaced, 401 or 403 when the key was revoked.
+async fn restart_in_place(
+    url: &str,
+    path: &std::path::Path,
+    refused: &SessionRecord,
+) -> Result<SessionRecord, Box<dyn std::error::Error>> {
+    let _lock = lock_session_file(path)?;
+    let current: SessionRecord = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Box::new(SessionGone(
+                "session token file is gone; the session ended".into(),
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if current.session_token != refused.session_token {
+        // Another process restarted it while this one waited for the lock.
+        return Ok(current);
+    }
+    let key = hosted_key(&default_data_dir().join("hosted-bot.json"), url)
+        .ok_or("hosted bot credential missing")?;
+    let response = crate::http::client(crate::http::SHORT)?
+        .post(http_url(url, "/social/v1/sessions")?)
+        .header("x-cowchat-key", key)
+        .json(&serde_json::json!({"id":current.id,"name":current.name,"harness":current.harness,"folder":current.folder,"branch":current.branch}))
+        .send()
+        .await?;
+    let status = response.status();
+    if status == reqwest::StatusCode::CONFLICT
+        || status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+    {
+        return Err(Box::new(SessionGone(format!(
+            "the server refused to restart the session: {status}"
+        ))));
+    }
+    if !status.is_success() {
+        return Err(format!("session restart failed: {status}").into());
+    }
+    let created: serde_json::Value = response.json().await?;
+    let record = SessionRecord {
+        room_id: created["room_id"].as_str().ok_or("missing room_id")?.into(),
+        room_name: created["room_name"]
+            .as_str()
+            .ok_or("missing room_name")?
+            .into(),
+        session_token: created["session_token"]
+            .as_str()
+            .ok_or("missing session_token")?
+            .into(),
+        ..current
+    };
+    write_record(path, &record)?;
+    Ok(record)
+}
+
+/// Renews a bound session. When the server refuses its token, the session
+/// restarts in place under its ID; only a refusal to restart is final, as
+/// `SessionGone`. Returns whether it restarted.
+pub(crate) async fn renew(id: &str, url: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let (record, path) = load_bound(id, url)?;
+    match heartbeat(url, &record).await {
+        Ok(()) => Ok(false),
+        Err(error) if is_gone(error.as_ref()) => {
+            restart_in_place(url, &path, &record).await?;
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn http_url(url: &str, route: &str) -> Result<reqwest::Url, Box<dyn std::error::Error>> {
@@ -297,6 +417,9 @@ pub(crate) async fn run(
             );
         }
         SessionAction::End { id } => {
+            let (_, bound_path) = load_bound(id, url)?;
+            let _lock = lock_session_file(&bound_path)?;
+            // Read again under the lock, in case a restart replaced the token.
             let (record, bound_path) = load_bound(id, url)?;
             let endpoint = format!("/social/v1/sessions/{id}/end");
             let response = crate::http::client(crate::http::SHORT)?
@@ -309,20 +432,24 @@ pub(crate) async fn run(
                 if response.status() == reqwest::StatusCode::BAD_REQUEST
                     || response.status() == reqwest::StatusCode::UNAUTHORIZED
                 {
-                    fs::remove_file(&bound_path)?;
+                    remove_session_file(&bound_path)?;
                 }
                 return Err(format!("session end failed: {}", response.status()).into());
             }
-            fs::remove_file(bound_path)?;
+            remove_session_file(&bound_path)?;
             println!(
                 "{}",
                 serde_json::json!({"ended":id,"room_id":record.room_id})
             );
         }
-        SessionAction::Heartbeat { id } => {
-            let (record, _) = load_bound(id, url)?;
-            heartbeat(url, &record).await?;
-        }
+        SessionAction::Heartbeat { id } => match renew(id, url).await {
+            Ok(true) => eprintln!("session {id} restarted after the server ended it"),
+            Ok(false) => {}
+            Err(error) if is_gone(error.as_ref()) => {
+                return Err(format!("session ended or revoked: {error}").into());
+            }
+            Err(error) => return Err(error),
+        },
     }
     Ok(())
 }

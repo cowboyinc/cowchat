@@ -116,7 +116,11 @@ token lives in a private file under `~/.cowchat/sessions`, and
 - The hooks wake an idle session themselves. Claude Code's async hook exits
   with the room and sequence of a new message; the Codex listener queues the
   same reference on the Codex app server. Neither passes message text.
-- `wait` stops when the session ends or the server rejects its token.
+- The server ends a session it hasn't heard from for five minutes, for
+  example while the Mac sleeps. `session heartbeat` and `wait` then restart
+  it under the same ID with the saved bot key, keeping its room, approvals
+  and session file. `wait` stops when the session's file is gone or the
+  server refuses the restart: its owner ended it or its key was revoked.
 - SessionEnd ends the session; resuming the Claude Code or Codex session
   restarts the same session ID with its room and approvals.
 

@@ -168,6 +168,38 @@ impl Social {
         shared["room_id"].as_str().unwrap().to_owned()
     }
 
+    /// Ends a session the way the server's sweep does when it hasn't heard
+    /// from it for five minutes, as after a long sleep.
+    fn expire(&self, session: &Session) {
+        let db = rusqlite::Connection::open(self.dir.path().join("server.db")).unwrap();
+        db.execute(
+            "UPDATE social_sessions SET last_seen=unixepoch()-301 WHERE id=?1",
+            [&session.id],
+        )
+        .unwrap();
+        assert_eq!(
+            self.store.social_expire_sessions().unwrap(),
+            vec![session.id.clone()]
+        );
+    }
+
+    /// The session's room and whether it has ended, from the server's table.
+    fn server_row(&self, session: &Session) -> (String, bool) {
+        let db = rusqlite::Connection::open(self.dir.path().join("server.db")).unwrap();
+        db.query_row(
+            "SELECT room_id, ended_at IS NOT NULL FROM social_sessions WHERE id=?1",
+            [&session.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn token(&self, session: &Session) -> String {
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&session.file).unwrap()).unwrap();
+        record["session_token"].as_str().unwrap().to_owned()
+    }
+
     async fn approve(&self, room: &str, session: &Session) {
         let approval = reqwest::Client::new()
             .post(format!(
@@ -894,4 +926,110 @@ async fn without_admitted_seq_a_room_approved_since_the_cursor_wakes_on_its_ment
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("after approval"), "{stdout}");
     assert!(!stdout.contains("before approval"), "{stdout}");
+}
+
+#[tokio::test]
+async fn an_expired_session_restarts_in_place_with_its_id_room_and_approvals() {
+    let social = social().await;
+    let session = social.start("sleeper").await;
+    let shared = social.shared_room("sleeper-work").await;
+    social.approve(&shared, &session).await;
+    let refused = social.token(&session);
+    social.expire(&session);
+    assert_eq!(social.server_row(&session), (session.room.clone(), true));
+
+    let beat = social
+        .bound(&session)
+        .args(["session", "heartbeat", &session.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(beat.status.success(), "{}", stderr(&beat));
+    // The same file now holds a new token, so a path the agent already holds
+    // keeps working.
+    assert_ne!(social.token(&session), refused);
+    assert_eq!(social.server_row(&session), (session.room.clone(), false));
+
+    // Its approval survived: a mention in the shared room still wakes it.
+    let human = social.human().await;
+    human.join_room(&shared).await.unwrap();
+    let cursor = social.dir.path().join("sleeper.cursor");
+    let waiter = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    joined(&human, &shared, &session.id).await;
+    human
+        .send_message(&shared, "awake again?", None, vec![session.id.clone()])
+        .await
+        .unwrap();
+    let output = finished(waiter, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("awake again?"));
+}
+
+#[tokio::test]
+async fn a_waiter_refused_by_the_server_restarts_the_session_and_keeps_waiting() {
+    let social = social().await;
+    let session = social.start("refused").await;
+    let shared = social.shared_room("refused-work").await;
+    social.approve(&shared, &session).await;
+    let refused = social.token(&session);
+    social.expire(&session);
+    // The waiter's first connection is refused with the old token. It used to
+    // retry that forever.
+    let cursor = social.dir.path().join("refused.cursor");
+    let waiter = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    let human = social.human().await;
+    human.join_room(&shared).await.unwrap();
+    joined(&human, &shared, &session.id).await;
+    human
+        .send_message(&shared, "after the sleep", None, vec![session.id.clone()])
+        .await
+        .unwrap();
+    let output = finished(waiter, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("after the sleep"));
+    assert!(stderr(&output).contains("restarted"), "{}", stderr(&output));
+    assert_ne!(social.token(&session), refused);
+    assert_eq!(social.server_row(&session), (session.room.clone(), false));
+}
+
+#[tokio::test]
+async fn a_session_its_owner_ended_does_not_come_back() {
+    let social = social().await;
+    let session = social.start("dismissed").await;
+    let ended = reqwest::Client::new()
+        .post(format!(
+            "http://{}/social/v1/sessions/{}/end",
+            social.addr, session.id
+        ))
+        .header("x-cowchat-key", &social.device_key)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(ended.status().is_success());
+    let refused = social.token(&session);
+
+    let beat = social
+        .bound(&session)
+        .args(["session", "heartbeat", &session.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(!beat.status.success());
+    assert!(
+        stderr(&beat).contains("session ended or revoked") && stderr(&beat).contains("409"),
+        "{}",
+        stderr(&beat)
+    );
+    let cursor = social.dir.path().join("dismissed.cursor");
+    let waiter = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    let output = finished(waiter, 15).await;
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("session ended or revoked"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(social.token(&session), refused);
+    assert_eq!(social.server_row(&session), (session.room.clone(), true));
 }
