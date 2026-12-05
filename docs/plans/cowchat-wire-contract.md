@@ -198,6 +198,7 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
   - Team.
   - Setup.
   - Credential create.
+  - Credential handover.
 
   Swift tests in CowchatKit decode each fixture when the variable is set, and skip otherwise. Plain `cargo test` and `swift test` stay self-contained and never write to the checkout.
 - **CI.** `scripts/test-social-contract.sh` runs both halves against a temporary folder. Its cleanup becomes `rm -rf` on that folder. The macOS CI job runs it after the chart bundle step, and CI also runs both plugins' Python tests.
