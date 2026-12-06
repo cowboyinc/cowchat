@@ -4083,6 +4083,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "-".to_string());
                 let mode_label = if *loop_ { "loop" } else { "once" };
+                // In --loop, a hosted session also renews here, restarting in
+                // place when the server ended it, as the multi-room wait does.
+                let session = match (resolve_agent_id(&cli), cli.url.clone()) {
+                    (Some(id), Some(url)) if *loop_ && id.starts_with("session:") => {
+                        Some((id, url))
+                    }
+                    _ => None,
+                };
                 Some(tokio::spawn(async move {
                     let started = std::time::Instant::now();
                     let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
@@ -4096,6 +4104,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             since_label,
                             mode_label,
                         );
+                        if let Some((id, url)) = session.clone() {
+                            // `renew`'s future isn't `Send`, so it runs on a
+                            // runtime of its own.
+                            let renewed = tokio::task::spawn_blocking(move || {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|error| (false, error.to_string()))?
+                                    .block_on(session::renew(&id, &url))
+                                    .map_err(|error| {
+                                        (session::is_gone(error.as_ref()), error.to_string())
+                                    })
+                            })
+                            .await
+                            .unwrap_or_else(|error| Err((false, error.to_string())));
+                            match renewed {
+                                Ok(true) => eprintln!(
+                                    "wait --loop: the session restarted after the server ended it"
+                                ),
+                                Ok(false) => {}
+                                Err((true, error)) => {
+                                    eprintln!("Error: session ended or revoked: {error}");
+                                    std::process::exit(session::OVER_EXIT_CODE);
+                                }
+                                Err((false, error)) => {
+                                    eprintln!("wait: session heartbeat failed: {error}");
+                                }
+                            }
+                        }
                     }
                 }))
             } else {

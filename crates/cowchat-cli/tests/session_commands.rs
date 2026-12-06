@@ -1484,6 +1484,47 @@ async fn a_restart_tries_the_previous_key_while_a_handover_is_pending() {
     assert_eq!(social.server_row(&restarted), (session.room.clone(), false));
 }
 
+/// The single-room `wait --loop` heartbeat restarts a session the server
+/// ended while the waiter ran, as the multi-room wait does.
+#[tokio::test]
+async fn a_single_room_waiter_heartbeat_restarts_an_expired_session() {
+    let social = social().await;
+    let session = social.start("single-beat").await;
+    let waiter = social
+        .bound(&session)
+        .args(["wait", &session.room, "--loop", "--heartbeat-secs", "1"])
+        .args(["--idle-timeout", "20", "--since-seq", "tip"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let human = social.human().await;
+    human.join_room(&session.room).await.unwrap();
+    until_listening(&human, &session.room, &session.id, true).await;
+    let refused = social.token(&session);
+    social.expire(&session);
+    for _ in 0..100 {
+        if social.token(&session) != refused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(
+        social.token(&session),
+        refused,
+        "the heartbeat never restarted it"
+    );
+    assert_eq!(social.server_row(&session), (session.room.clone(), false));
+    human
+        .send_message(&session.room, "after the restart", None, vec![])
+        .await
+        .unwrap();
+    let output = finished(waiter, 15).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("after the restart"));
+}
+
 #[tokio::test]
 async fn a_session_its_owner_ended_does_not_come_back() {
     let social = social().await;
