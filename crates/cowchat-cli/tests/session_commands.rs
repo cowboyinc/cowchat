@@ -685,6 +685,60 @@ async fn a_woken_session_reads_and_replies_with_only_its_binding() {
     );
 }
 
+/// A Codex task that inherited another session's `COWCHAT_SESSION_FILE`
+/// must not act as that session.
+#[tokio::test]
+async fn two_bindings_that_name_different_sessions_are_refused() {
+    let social = social().await;
+    let codex = social.start("codex-own").await;
+    let other = social.start("claude-other").await;
+    let thread = uuid::Uuid::new_v4().to_string();
+    bind_codex_thread(&social, &codex, &thread);
+    let conflicting = || {
+        let mut command = woken(&social);
+        command
+            .env("CODEX_SESSION_ID", &thread)
+            .env("COWCHAT_SESSION_FILE", &other.file);
+        command
+    };
+    for args in [
+        vec!["session", "read", other.room.as_str()],
+        vec!["session", "reply", other.room.as_str(), "posing"],
+    ] {
+        let refused = conflicting().args(&args).output().await.unwrap();
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(
+            stderr(&refused).contains("name different sessions"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    let sent = conflicting()
+        .args(["--url", &social.url, "--agent-id", &other.id])
+        .args(["send", &other.room, "posing"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!sent.status.success());
+    assert!(
+        stderr(&sent).contains("name different sessions"),
+        "{}",
+        stderr(&sent)
+    );
+    let history = social.store.get_history(&other.room, 10, None).unwrap();
+    assert!(history.iter().all(|message| message.content != "posing"));
+
+    // The same session in both is fine, as the Codex listener and hook set it.
+    let same = woken(&social)
+        .env("CODEX_SESSION_ID", &thread)
+        .env("COWCHAT_SESSION_FILE", &codex.file)
+        .args(["session", "reply", &codex.room, "mine"])
+        .output()
+        .await
+        .unwrap();
+    assert!(same.status.success(), "{}", stderr(&same));
+}
+
 /// One Claude Code session's hooks, run the way Claude Code runs them.
 struct Claude<'a> {
     social: &'a Social,
@@ -1085,6 +1139,82 @@ async fn relay_without_admitted_seq(mut inbound: tokio::net::TcpStream, upstream
     }
 }
 
+/// Relays every connection to `social`'s server, except that the first
+/// request for a session's approved rooms is answered 401, as when its token
+/// was refused for a moment. `social`'s commands go through it from then on.
+async fn rooms_refused_once(social: &mut Social) -> WithoutAdmittedSeq {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let upstream = std::mem::replace(&mut social.addr, addr.clone());
+    social.url = format!("ws://{addr}/ws");
+    let hosted = social.home.join(".cowchat/hosted-bot.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hosted).unwrap()).unwrap();
+    saved["url"] = social.url.clone().into();
+    std::fs::write(&hosted, saved.to_string()).unwrap();
+    let refused = std::sync::Arc::new(AtomicBool::new(false));
+    WithoutAdmittedSeq(tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let (upstream, refused) = (upstream.clone(), refused.clone());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut head = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match inbound.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => head.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let mut request = text.split_whitespace();
+                let (method, path) = (request.next(), request.next().unwrap_or_default());
+                if method == Some("GET")
+                    && path.starts_with("/social/v1/sessions/")
+                    && path.ends_with("/rooms")
+                    && !refused.swap(true, Ordering::SeqCst)
+                {
+                    let body = r#"{"error":"Invalid credential"}"#;
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = inbound.write_all(response.as_bytes()).await;
+                    return;
+                }
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                if outbound.write_all(&head).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    }))
+}
+
+/// A refusal the session's own heartbeat then doesn't see, because another
+/// process restarted it or the refusal passed, isn't the end of the session.
+#[tokio::test]
+async fn a_passing_refusal_of_the_approved_rooms_does_not_end_the_wait() {
+    let mut social = social().await;
+    let _relay = rooms_refused_once(&mut social).await;
+    let session = social.start("passing").await;
+    let cursor = social.dir.path().join("passing.cursor");
+    let waiter = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    let human = social.human().await;
+    human.join_room(&session.room).await.unwrap();
+    until_listening(&human, &session.room, &session.id, true).await;
+    human
+        .send_message(&session.room, "still listening?", None, vec![])
+        .await
+        .unwrap();
+    let output = finished(waiter, 15).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("still listening?"));
+}
+
 /// Whether `agent` has a live connection in `room` that says it is waiting,
 /// which `wait` says once it has read where each of its rooms starts.
 async fn listening(human: &CowchatClient, room: &str, agent: &str) -> bool {
@@ -1281,6 +1411,118 @@ async fn a_single_room_waiter_started_on_an_expired_token_restarts_the_session()
     assert!(String::from_utf8_lossy(&output.stdout).contains("still there?"));
     assert_ne!(social.token(&session), refused);
     assert_eq!(social.server_row(&session), (session.room.clone(), false));
+}
+
+/// While the Mac's handover of an old key's sessions to its new key is still
+/// pending, the old key owns them. A restart tries `api_key`, then each key
+/// in `previous`, so the session keeps its ID and room.
+#[tokio::test]
+async fn a_restart_tries_the_previous_key_while_a_handover_is_pending() {
+    let social = social().await;
+    let session = social.start("pending").await;
+    let ended = social
+        .bound(&session)
+        .args(["session", "end", &session.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    // The Mac renewed the key and saved the old one in `previous`, but the
+    // handover hasn't reached the server.
+    let hosted = social.home.join(".cowchat/hosted-bot.json");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hosted).unwrap()).unwrap();
+    let bot: String = rusqlite::Connection::open(social.dir.path().join("server.db"))
+        .unwrap()
+        .query_row("SELECT id FROM social_agents", [], |row| row.get(0))
+        .unwrap();
+    let renewed = social
+        .store
+        .social_action(
+            &social.device_key,
+            "POST",
+            &format!("agents/{bot}/credentials"),
+            &serde_json::json!({"mint_only": true}),
+        )
+        .unwrap();
+    std::fs::write(
+        &hosted,
+        serde_json::json!({"url": social.url, "api_key": renewed["api_key"], "kind": "mint_only",
+                           "previous": [saved["api_key"]]})
+        .to_string(),
+    )
+    .unwrap();
+
+    // The hook's restart of the saved ID after SessionEnd.
+    let restarted = social
+        .cli()
+        .args(["--name", "pending", "session", "start", "--id", &session.id])
+        .args(["--harness", "codex", "--folder", "pending"])
+        .output()
+        .await
+        .unwrap();
+    assert!(restarted.status.success(), "{}", stderr(&restarted));
+    let started: serde_json::Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_eq!(started["room_id"], session.room.as_str());
+    let restarted = Session {
+        id: session.id.clone(),
+        room: session.room.clone(),
+        file: started["session_file"].as_str().unwrap().to_owned(),
+    };
+
+    // The listener's restart in place after the server ended it for silence.
+    let refused = social.token(&restarted);
+    social.expire(&restarted);
+    let beat = social
+        .bound(&restarted)
+        .args(["session", "heartbeat", &restarted.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(beat.status.success(), "{}", stderr(&beat));
+    assert_ne!(social.token(&restarted), refused);
+    assert_eq!(social.server_row(&restarted), (session.room.clone(), false));
+}
+
+/// The single-room `wait --loop` heartbeat restarts a session the server
+/// ended while the waiter ran, as the multi-room wait does.
+#[tokio::test]
+async fn a_single_room_waiter_heartbeat_restarts_an_expired_session() {
+    let social = social().await;
+    let session = social.start("single-beat").await;
+    let waiter = social
+        .bound(&session)
+        .args(["wait", &session.room, "--loop", "--heartbeat-secs", "1"])
+        .args(["--idle-timeout", "20", "--since-seq", "tip"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let human = social.human().await;
+    human.join_room(&session.room).await.unwrap();
+    until_listening(&human, &session.room, &session.id, true).await;
+    let refused = social.token(&session);
+    social.expire(&session);
+    for _ in 0..100 {
+        if social.token(&session) != refused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(
+        social.token(&session),
+        refused,
+        "the heartbeat never restarted it"
+    );
+    assert_eq!(social.server_row(&session), (session.room.clone(), false));
+    human
+        .send_message(&session.room, "after the restart", None, vec![])
+        .await
+        .unwrap();
+    let output = finished(waiter, 15).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("after the restart"));
 }
 
 #[tokio::test]

@@ -111,6 +111,54 @@ fn render_export(
 }
 
 #[cfg(test)]
+mod binding_only_tests {
+    use super::{session, Cli, Commands};
+    use clap::{CommandFactory, FromArgMatches};
+
+    /// Every global flag in the CLI's definition, wherever it sits, is
+    /// refused by `session read` and `session reply`, which Codex's rule lets
+    /// run outside its sandbox.
+    #[test]
+    fn session_read_and_reply_refuse_every_global_flag() {
+        let command = Cli::command();
+        let globals: Vec<_> = command
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .collect();
+        assert!(globals.len() >= 8);
+        for arg in globals {
+            let long = format!("--{}", arg.get_long().expect("global flags are long"));
+            let mut flag = vec![long.clone()];
+            if arg.get_action().takes_values() {
+                flag.push("value".into());
+            }
+            for subcommand in [vec!["read", "ROOM"], vec!["reply", "ROOM", "text"]] {
+                let after: Vec<String> = ["cowchat", "session"]
+                    .iter()
+                    .map(|part| part.to_string())
+                    .chain(subcommand.iter().map(|part| part.to_string()))
+                    .chain(flag.iter().cloned())
+                    .collect();
+                let before: Vec<String> = std::iter::once("cowchat".to_owned())
+                    .chain(flag.iter().cloned())
+                    .chain(std::iter::once("session".to_owned()))
+                    .chain(subcommand.iter().map(|part| part.to_string()))
+                    .collect();
+                for argv in [after, before] {
+                    let matches = Cli::command().try_get_matches_from(&argv).unwrap();
+                    let cli = Cli::from_arg_matches(&matches).unwrap();
+                    let Commands::Session { action } = &cli.command else {
+                        panic!("{argv:?} is not a session command");
+                    };
+                    let refused = session::refuse_flags(action, &matches);
+                    assert!(refused.is_err(), "{argv:?} was not refused");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod hosted_key_tests {
     use super::hosted_key;
 
@@ -1645,6 +1693,10 @@ struct HostedBotCredential {
     url: String,
     api_key: String,
     kind: Option<String>,
+    /// Keys a renewal replaced whose sessions the server hasn't handed over
+    /// to `api_key` yet.
+    #[serde(default)]
+    previous: Vec<String>,
 }
 
 fn hosted_credential(path: &std::path::Path, url: &str) -> Option<HostedBotCredential> {
@@ -1662,6 +1714,17 @@ fn hosted_credential(path: &std::path::Path, url: &str) -> Option<HostedBotCrede
 
 fn hosted_key(path: &std::path::Path, url: &str) -> Option<String> {
     hosted_credential(path, url).map(|saved| saved.api_key)
+}
+
+/// The saved bot key, then the keys in `previous`, for restarting a session.
+/// While a handover is pending, a session still belongs to the key it was
+/// started with, so the server refuses `api_key` until one of these accepts.
+fn hosted_restart_keys(path: &std::path::Path, url: &str) -> Vec<String> {
+    hosted_credential(path, url).map_or_else(Vec::new, |saved| {
+        std::iter::once(saved.api_key)
+            .chain(saved.previous.into_iter().filter(|key| !key.is_empty()))
+            .collect()
+    })
 }
 
 fn load_key(key_arg: &Option<String>, url: Option<&str>, tcp: Option<&str>) -> String {
@@ -2575,14 +2638,15 @@ async fn run_wait_multiple(
                     backoff = 1;
                     continue 'reconnect;
                 }
+                // The session is live: another process restarted it, or the
+                // refusal was passing. Reconnect with the file's token.
                 Ok(false) => {}
+                // Only a refused restart, or a session file that is gone,
+                // ends the session. A temporary failure is retried.
                 Err(gone) if session::is_gone(gone.as_ref()) => {
                     return Err(session::over(&gone));
                 }
                 Err(_) => {}
-            }
-            if session::is_gone(error.as_ref()) {
-                return Err(session::over(&error));
             }
             eprintln!("wait --loop: {error}; retrying in {backoff}s");
             tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
@@ -4019,6 +4083,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "-".to_string());
                 let mode_label = if *loop_ { "loop" } else { "once" };
+                // In --loop, a hosted session also renews here, restarting in
+                // place when the server ended it, as the multi-room wait does.
+                let session = match (resolve_agent_id(&cli), cli.url.clone()) {
+                    (Some(id), Some(url)) if *loop_ && id.starts_with("session:") => {
+                        Some((id, url))
+                    }
+                    _ => None,
+                };
                 Some(tokio::spawn(async move {
                     let started = std::time::Instant::now();
                     let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval));
@@ -4032,6 +4104,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             since_label,
                             mode_label,
                         );
+                        if let Some((id, url)) = session.clone() {
+                            // `renew`'s future isn't `Send`, so it runs on a
+                            // runtime of its own.
+                            let renewed = tokio::task::spawn_blocking(move || {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|error| (false, error.to_string()))?
+                                    .block_on(session::renew(&id, &url))
+                                    .map_err(|error| {
+                                        (session::is_gone(error.as_ref()), error.to_string())
+                                    })
+                            })
+                            .await
+                            .unwrap_or_else(|error| Err((false, error.to_string())));
+                            match renewed {
+                                Ok(true) => eprintln!(
+                                    "wait --loop: the session restarted after the server ended it"
+                                ),
+                                Ok(false) => {}
+                                Err((true, error)) => {
+                                    eprintln!("Error: session ended or revoked: {error}");
+                                    std::process::exit(session::OVER_EXIT_CODE);
+                                }
+                                Err((false, error)) => {
+                                    eprintln!("wait: session heartbeat failed: {error}");
+                                }
+                            }
+                        }
                     }
                 }))
             } else {

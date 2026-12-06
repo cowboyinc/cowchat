@@ -41,11 +41,12 @@ TAKEOVER_WAIT = 30
 # `cowchat wait` and `session heartbeat` exit 4 once the session is over: the
 # server refused to restart it, or its session file is gone.
 OVER_EXIT = 4
-# The same from the 0.9.16 CLI, which has no exit 4, by its exact messages, and
-# a waiter that can't run here at all.
-OVER_MESSAGES = ("session heartbeat failed: 401", "session heartbeat failed: 404",
-                 "client error (401 Unauthorized)", "client error (404 Not Found)",
-                 "session must be bound by its hook", "another cowchat wait is using this cursor")
+# A waiter that can't run here at all.
+OVER_MESSAGES = ("session must be bound by its hook", "another cowchat wait is using this cursor")
+# The 0.9.16 CLI's words for a refused session token. That CLI can't restart a
+# session in place, so the listener restarts it as session.py start does.
+TOKEN_REFUSED = ("session heartbeat failed: 401", "session heartbeat failed: 404",
+                 "client error (401 Unauthorized)", "client error (404 Not Found)")
 
 
 # How long the listener waits for the user's shell to name its `cowchat`.
@@ -54,7 +55,7 @@ SHELL_LOOKUP = 5
 
 def wake_line(room, seq, cli, read="session read"):
     """The line that wakes Claude. It names the listener's own CLI, as
-    `wake_command` calls it, and that CLI's command for reading a room:
+    `wake_command` calls it at the wake, and that CLI's command for reading a room:
     `session read`, or `history` for a CLI from before it, such as 0.9.16."""
     return (f"Cowchat: a message for this session arrived in room {room} at sequence {seq}. "
             f"Read it with `{shlex.quote(cli)} {read} {room} --since-seq {seq - 1}`; "
@@ -72,9 +73,11 @@ def shell_cowchat(shell):
         output = subprocess.run(
             [shell, "-ilc", 'printf "\\ncowchat-path:%s\\n" "$(command -v cowchat)"'],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=SHELL_LOOKUP,
-            check=False).stdout
+            check=False, start_new_session=True).stdout
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return None
+    # An interactive shell takes the terminal's foreground for the commands it
+    # runs; in a session of its own it has no terminal to take from Claude Code.
     for line in reversed(output.splitlines()):
         if line.startswith("cowchat-path:"):
             found = line[len("cowchat-path:"):]
@@ -124,6 +127,25 @@ def over(code, text):
     return code == OVER_EXIT or any(marker in text for marker in OVER_MESSAGES)
 
 
+def token_refused(text):
+    return any(marker in text for marker in TOKEN_REFUSED)
+
+
+def takeover_writer():
+    """What a new listener writes in its takeover request: its pid and start
+    time, so a running listener can tell a live request from a stale one."""
+    return f"{os.getpid()} {session.process_started(os.getpid())}"
+
+
+def live_request(text):
+    """Whether a takeover request came from a listener that still runs."""
+    pid, _, started = text.partition(" ")
+    try:
+        return pid.isdigit() and bool(started) and session.process_started(int(pid)) == started
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
 def hold_lock(mapping):
     """Takes this session's listener lock and returns its descriptor, or None.
 
@@ -132,6 +154,7 @@ def hold_lock(mapping):
     """
     lock = os.open(session.listener_lock(mapping), os.O_WRONLY | os.O_CREAT, 0o600)
     request = session.takeover_request(mapping)
+    writer = takeover_writer()
     deadline = time.time() + TAKEOVER_WAIT
     try:
         while True:
@@ -142,9 +165,11 @@ def hold_lock(mapping):
                 if time.time() >= deadline:
                     os.close(lock)
                     return None
-            # Touched each time, so the request is newer than whichever
+            # Written each time, so the request is newer than whichever
             # listener holds the lock by then.
-            request.touch(mode=0o600)
+            fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                stream.write(writer)
             time.sleep(0.2)
     finally:
         request.unlink(missing_ok=True)
@@ -180,7 +205,6 @@ def await_mapping(mapping, fresh_since):
 class Listener:
     def __init__(self, cli_binary, url, mapping, saved, parent, read):
         self.cli = cli_binary
-        self.wake_cli = wake_command(cli_binary, os.environ.get("SHELL"))
         self.url = url
         self.mapping = mapping
         self.agent_id = saved["id"]
@@ -203,14 +227,27 @@ class Listener:
         if os.getppid() != self.direct_parent:
             return False
         pid, started = self.parent
-        return pid == self.direct_parent or session.process_started(pid) == started
+        if pid == self.direct_parent:
+            return True
+        try:
+            return session.process_started(pid) == started
+        except (OSError, subprocess.SubprocessError):
+            # A slow `ps` is checked again on the next tick.
+            return True
 
     def replaced(self):
-        """Whether a newer listener has asked to take over."""
+        """Whether a newer listener that still runs has asked to take over.
+        A request whose writer is gone, killed while it waited, is stale."""
+        request = session.takeover_request(self.mapping)
         try:
-            return session.takeover_request(self.mapping).stat().st_mtime >= self.locked_at
+            if request.stat().st_mtime < self.locked_at:
+                return False
+            if live_request(request.read_text()):
+                return True
+            request.unlink(missing_ok=True)
         except OSError:
-            return False
+            pass
+        return False
 
     def current(self):
         """The live mapping while this listener should keep serving it, else None."""
@@ -237,7 +274,63 @@ class Listener:
                 text=True, timeout=15, check=False)
         except (OSError, subprocess.SubprocessError):
             return True
-        return beat.returncode == 0 or not over(beat.returncode, beat.stderr)
+        if beat.returncode == 0:
+            return True
+        if over(beat.returncode, beat.stderr):
+            return False
+        if token_refused(beat.stderr):
+            return self.revive(saved)
+        return True
+
+    def revive(self, saved):
+        """Restart a session whose token the server refused, under its saved
+        ID, as session.py start does. The 0.9.16 CLI reports the refusal but
+        can't restart in place. Its new token file replaces the old one at the
+        same path, so Claude's COWCHAT_SESSION_FILE keeps working. False only
+        when the server refuses the restart."""
+        env = os.environ.copy()
+        env.pop("COWCHAT_SESSION_FILE", None)
+        try:
+            started = subprocess.run(
+                [self.cli, "--url", self.url, "--name", saved["name"], "--agent-id", self.agent_id,
+                 "session", "start", "--id", self.agent_id, "--harness", "claude",
+                 "--folder", saved["folder"], "--branch", saved["branch"]],
+                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                check=False)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if started.returncode != 0:
+            return not session.restart_refused(started.stderr, True)
+        try:
+            os.replace(json.loads(started.stdout)["session_file"], saved["session_file"])
+        except (ValueError, KeyError, TypeError, OSError):
+            pass
+        return True
+
+    def seed_cursor(self, saved):
+        """Write the cursor at the room's tip before the first `wait`. A
+        listener that takes over then resumes from it, so a mention sent
+        between the two still wakes the session, with the 0.9.16 CLI too."""
+        if Path(self.cursor).exists():
+            return
+        try:
+            tip = subprocess.run(
+                [self.cli, "--url", self.url, "--agent-id", self.agent_id, "rooms", "tip",
+                 self.room_id],
+                env=self.env(saved), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return
+        if tip.returncode != 0 or not tip.stdout.strip().isdigit():
+            return
+        temporary = Path(f"{self.cursor}.{os.getpid()}.tmp")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            json.dump({self.room_id: int(tip.stdout.strip())}, stream)
+        if Path(self.cursor).exists():
+            temporary.unlink(missing_ok=True)
+        else:
+            os.replace(temporary, self.cursor)
 
     def pause(self, seconds):
         """Sleep between waits. False once this listener should stop."""
@@ -253,11 +346,10 @@ class Listener:
         long it ran, or None when this listener should stop."""
         command = [self.cli, "--url", self.url, "--agent-id", self.agent_id, "wait", self.room_id,
                    "--approved-rooms", "--mentions-only", "--loop", "--heartbeat-secs", "0",
-                   "--idle-timeout", str(WAIT_IDLE), "--cursor-file", self.cursor]
-        if not Path(self.cursor).exists():
-            # A session without a cursor starts at its room's tip instead of
-            # replaying the room's history.
-            command += ["--since-seq", "tip"]
+                   "--idle-timeout", str(WAIT_IDLE), "--cursor-file", self.cursor,
+                   # A room the cursor doesn't hold starts at its tip instead of
+                   # replaying its history.
+                   "--since-seq", "tip"]
         started = time.time()
         self.child = subprocess.Popen(command, env=self.env(saved), stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -305,6 +397,7 @@ class Listener:
             saved = self.current()
             if saved is None or not self.heartbeat(saved):
                 return 0
+            self.seed_cursor(saved)
             result = self.wait(saved)
             if result is None:
                 return 0
@@ -312,7 +405,8 @@ class Listener:
             if code in (0, 3):
                 reference = first_reference(out)
                 if reference:
-                    sys.stderr.write(wake_line(*reference, self.wake_cli, self.read))
+                    command = wake_command(self.cli, os.environ.get("SHELL"))
+                    sys.stderr.write(wake_line(*reference, command, self.read))
                     return 2
                 continue
             if code == 2 and ran >= WAIT_IDLE:
@@ -320,6 +414,8 @@ class Listener:
                 backoff = 5
                 continue
             if over(code, err):
+                return 0
+            if token_refused(err) and not self.revive(saved):
                 return 0
             # Any other failure, such as a usage error's fast exit 2, backs off.
             if not self.pause(backoff):
@@ -342,11 +438,15 @@ def main(payload):
     records = session.records_dir()
     mapping = session.private_mapping(records, identifier)
     fresh_since = time.time() if payload.get("hook_event_name") == "SessionStart" else None
+    # Only a listener with a live mapping to serve asks the running one to go.
+    saved = await_mapping(mapping, fresh_since)
+    if saved is None or not saved.get("cursor"):
+        return 0
     if hold_lock(mapping) is None:
         # The running listener didn't hand over; it keeps serving the session.
         return 0
-    saved = await_mapping(mapping, fresh_since)
-    if saved is None or not saved.get("cursor"):
+    saved = await_mapping(mapping, None)
+    if saved is None:
         return 0
     read = "session read" if session.session_commands(cli_binary) else "history"
     listener = Listener(cli_binary, hosted["url"], mapping, saved, parent, read)

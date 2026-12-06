@@ -140,8 +140,11 @@ def parent_process():
         if info is None:
             raise ValueError("Claude Code parent process has exited")
         parent, command, started = info
-        if command not in SHELLS or parent <= 1:
+        if command not in SHELLS:
             return pid, started
+        if parent <= 1:
+            # A shell left behind when Claude Code exited.
+            raise ValueError("Claude Code parent process has exited")
         pid = parent
     raise ValueError("Claude Code parent process not found")
 

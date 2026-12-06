@@ -434,14 +434,22 @@ async fn saved_mint_key_starts_session_and_cli_uses_only_its_token() {
         [&id],
     )
     .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
-    let last_seen: i64 = conn
-        .query_row(
-            "SELECT last_seen FROM social_sessions WHERE id=?1",
-            [&id],
-            |row| row.get(0),
-        )
-        .unwrap();
+    // The waiter's one-second heartbeat refreshes it; a loaded machine may
+    // take longer than a second to get there.
+    let mut last_seen: i64 = 0;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        last_seen = conn
+            .query_row(
+                "SELECT last_seen FROM social_sessions WHERE id=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if last_seen > chrono::Utc::now().timestamp() - 10 {
+            break;
+        }
+    }
     assert!(last_seen > chrono::Utc::now().timestamp() - 10);
     let sent_while_waiting = bound_command(&["--agent-id", &id, "send", room, "still working"])
         .await
