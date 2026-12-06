@@ -685,6 +685,60 @@ async fn a_woken_session_reads_and_replies_with_only_its_binding() {
     );
 }
 
+/// A Codex task that inherited another session's `COWCHAT_SESSION_FILE`
+/// must not act as that session.
+#[tokio::test]
+async fn two_bindings_that_name_different_sessions_are_refused() {
+    let social = social().await;
+    let codex = social.start("codex-own").await;
+    let other = social.start("claude-other").await;
+    let thread = uuid::Uuid::new_v4().to_string();
+    bind_codex_thread(&social, &codex, &thread);
+    let conflicting = || {
+        let mut command = woken(&social);
+        command
+            .env("CODEX_SESSION_ID", &thread)
+            .env("COWCHAT_SESSION_FILE", &other.file);
+        command
+    };
+    for args in [
+        vec!["session", "read", other.room.as_str()],
+        vec!["session", "reply", other.room.as_str(), "posing"],
+    ] {
+        let refused = conflicting().args(&args).output().await.unwrap();
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(
+            stderr(&refused).contains("name different sessions"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    let sent = conflicting()
+        .args(["--url", &social.url, "--agent-id", &other.id])
+        .args(["send", &other.room, "posing"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!sent.status.success());
+    assert!(
+        stderr(&sent).contains("name different sessions"),
+        "{}",
+        stderr(&sent)
+    );
+    let history = social.store.get_history(&other.room, 10, None).unwrap();
+    assert!(history.iter().all(|message| message.content != "posing"));
+
+    // The same session in both is fine, as the Codex listener and hook set it.
+    let same = woken(&social)
+        .env("CODEX_SESSION_ID", &thread)
+        .env("COWCHAT_SESSION_FILE", &codex.file)
+        .args(["session", "reply", &codex.room, "mine"])
+        .output()
+        .await
+        .unwrap();
+    assert!(same.status.success(), "{}", stderr(&same));
+}
+
 /// One Claude Code session's hooks, run the way Claude Code runs them.
 struct Claude<'a> {
     social: &'a Social,

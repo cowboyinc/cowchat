@@ -216,13 +216,7 @@ pub(crate) fn load_bound(
     id: &str,
     url: &str,
 ) -> Result<(SessionRecord, PathBuf), Box<dyn std::error::Error>> {
-    let path = std::env::var("COWCHAT_SESSION_FILE")
-        .map(PathBuf::from)
-        .or_else(|_| {
-            codex_binding()
-                .map(|(_, path)| path)
-                .ok_or("session must be bound by its hook")
-        })?;
+    let (path, _) = binding()?.ok_or("session must be bound by its hook")?;
     let record = read_session_file(&path)?;
     if record.id != id || record.url != url || !record.session_token.starts_with("csoc_") {
         return Err("session token does not match this ID and server".into());
@@ -230,17 +224,39 @@ pub(crate) fn load_bound(
     Ok((record, path))
 }
 
+/// The session file this process is bound to, and the Codex thread's session
+/// ID when that binding is the Codex one: `COWCHAT_SESSION_FILE`, or the
+/// mapping `CODEX_SESSION_ID` names. When both are set they must name the
+/// same session, so a Codex task that inherited another session's file can't
+/// act as that session.
+/// A session file, and the Codex session ID when the binding is Codex's.
+type Binding = (PathBuf, Option<String>);
+
+fn binding() -> Result<Option<Binding>, Box<dyn std::error::Error>> {
+    let codex = codex_binding();
+    let Some(file) = std::env::var_os("COWCHAT_SESSION_FILE") else {
+        return Ok(codex.map(|(id, path)| (path, Some(id))));
+    };
+    let path = PathBuf::from(file);
+    if let Some((codex_id, codex_path)) = &codex {
+        let same = *codex_path == path
+            || read_session_file(&path).is_ok_and(|record| record.id == *codex_id);
+        if !same {
+            return Err(
+                "COWCHAT_SESSION_FILE and CODEX_SESSION_ID name different sessions; \
+                        unset the one that doesn't belong to this agent"
+                    .into(),
+            );
+        }
+    }
+    Ok(Some((path, codex.map(|(id, _)| id))))
+}
+
 /// The session its hook bound this process to, from `COWCHAT_SESSION_FILE` or
 /// the Codex thread's mapping alone. Flags and other environment variables
 /// play no part.
 fn bound_session() -> Result<SessionRecord, Box<dyn std::error::Error>> {
-    let (path, codex_id) = match std::env::var_os("COWCHAT_SESSION_FILE") {
-        Some(path) => (PathBuf::from(path), None),
-        None => {
-            let (id, path) = codex_binding().ok_or("no Cowchat session is bound here")?;
-            (path, Some(id))
-        }
-    };
+    let (path, codex_id) = binding()?.ok_or("no Cowchat session is bound here")?;
     let record = read_session_file(&path)?;
     validate_id(&record.id)?;
     http_url(&record.url, "/social/v1/sessions")?;
