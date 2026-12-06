@@ -331,6 +331,99 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(try saved()["api_key"], "csoc_new1")
     }
 
+    // MARK: One key change at a time
+
+    func testAConnectDuringARenewalWaitsForItAndStartsFromTheRenewedKey() async throws {
+        try save(key: "csoc_saved", expiresIn: 3)
+        let social = try signedInStore()
+        server.hold("POST /social/v1/agents/bot/credentials")
+        let renewal = Task { try await social.ensureHostedBotKey() }
+        try await until { self.mints.count == 1 }
+        let connect = Task { await social.connectAgent("bot") }
+        try await Task.sleep(for: .milliseconds(200))
+        server.release("POST /social/v1/agents/bot/credentials")
+        _ = try await renewal.value
+        await connect.value
+        try assertEveryKeyIsAccountedFor(startingFrom: "csoc_saved")
+        XCTAssertEqual(social.issuedAgent?.apiKey, try saved()["api_key"], "Connect's key is the saved one")
+    }
+
+    func testARenewalDuringAConnectWaitsForItAndKeepsTheConnectsKey() async throws {
+        try save(key: "csoc_saved", expiresIn: 3)
+        let social = try signedInStore()
+        server.hold("POST /social/v1/agents/bot/credentials")
+        let connect = Task { await social.connectAgent("bot") }
+        try await until { self.mints.count == 1 }
+        let renewal = Task { try await social.ensureHostedBotKey() }
+        try await Task.sleep(for: .milliseconds(200))
+        server.release("POST /social/v1/agents/bot/credentials")
+        await connect.value
+        _ = try await renewal.value
+        try assertEveryKeyIsAccountedFor(startingFrom: "csoc_saved")
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1", "The renewal keeps the key Connect just made")
+        XCTAssertEqual(mints.count, 1)
+    }
+
+    /// Every key minted, and the one saved at the start, is the saved key, waits in `previous`, or was handed over,
+    /// so sign-out can revoke whatever still owns sessions.
+    private func assertEveryKeyIsAccountedFor(startingFrom first: String, file: StaticString = #filePath,
+                                              line: UInt = #line) throws {
+        let record = try XCTUnwrap(keyFile.load(), file: file, line: line)
+        let handedOver = Set(handovers.compactMap { $0.first ?? nil })
+        for key in [first] + (0..<minted).map({ "csoc_new\($0 + 1)" }) {
+            XCTAssertTrue(key == record.apiKey || record.previousKeys.contains(key) || handedOver.contains(key),
+                          "\(key) is lost", file: file, line: line)
+        }
+    }
+
+    // MARK: Retrying a handover while the app runs
+
+    func testAFailedHandoverIsTriedAgainWithoutARelaunch() async throws {
+        try save(key: "csoc_new", expiresIn: 20, previous: ["csoc_old"])
+        var available = false
+        server.routes["POST /social/v1/credentials/handover"] = { _ in
+            available ? (200, #"{"ok":true}"#) : (503, #"{"error":"unavailable"}"#)
+        }
+        let social = try signedInStore()
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .milliseconds(200))
+        defer { social.stopMonitoring() }
+        try await until { !self.handovers.isEmpty }
+        XCTAssertEqual(try previous(), ["csoc_old"])
+        available = true
+        try await until { (try? self.previous()) == nil }
+        XCTAssertNil(try previous(), "The timer tried the handover again")
+        XCTAssertEqual(handovers, [["csoc_old", "csoc_new"], ["csoc_old", "csoc_new"]])
+        XCTAssertTrue(mints.isEmpty)
+        XCTAssertTrue(revocations.isEmpty)
+    }
+
+    func testAFailedHandoverIsTriedAgainWhenTheServerAnswersAgain() async throws {
+        try save(key: "csoc_new", expiresIn: 20, previous: ["csoc_old"])
+        var down = true
+        server.routes["GET /social/v1/capabilities"] = { _ in
+            if down { throw URLError(.notConnectedToInternet) }
+            return (404, #"{"error":"not found"}"#)
+        }
+        server.routes["POST /social/v1/credentials/handover"] = { _ in
+            down ? (503, #"{"error":"unavailable"}"#) : (200, #"{"ok":true}"#)
+        }
+        let social = try signedInStore()
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        defer { social.stopMonitoring() }
+        try await until { !self.handovers.isEmpty }
+        try await until { self.server.calls("GET", "/social/v1/capabilities").count >= 5 }
+        XCTAssertEqual(handovers.count, 1, "No retry before the interval while the server can't be reached")
+        down = false
+        try await until { (try? self.previous()) == nil }
+        XCTAssertNil(try previous(), "The handover ran again as soon as the server answered")
+        XCTAssertEqual(handovers.count, 2)
+    }
+
+    /// Waits up to two seconds for `condition`.
+    private func until(_ condition: @escaping () -> Bool) async throws {
+        for _ in 0..<1_000 where !condition() { try await Task.sleep(for: .milliseconds(2)) }
+    }
+
     // MARK: Another account
 
     func testARunFromBeforeAnAccountSwitchDoesNotHoldUpTheNextAccountsKey() async throws {

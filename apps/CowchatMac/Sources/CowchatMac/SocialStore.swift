@@ -112,11 +112,17 @@ final class SocialStore: ObservableObject {
         } while refreshState == .queued && !Task.isCancelled
     }
 
-    func startMonitoring(interval: Duration = .seconds(30)) {
+    /// Refreshes the account every `interval` while the app runs. A handover a renewal couldn't finish is retried
+    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't.
+    func startMonitoring(interval: Duration = .seconds(30), handoverRetry: Duration = .seconds(600)) {
         guard monitoringTask == nil else { return }
         monitoringTask = Task { [weak self] in
             while !Task.isCancelled {
-                if let self, self.savedSession != nil, !self.busy { await self.refresh() }
+                if let self, self.savedSession != nil, !self.busy {
+                    let reachedBefore = self.reachedServer
+                    await self.refresh()
+                    await self.retryHandovers(every: handoverRetry, serverCameBack: !reachedBefore && self.reachedServer)
+                }
                 do { try await Task.sleep(for: interval) } catch { break }
             }
         }
@@ -136,6 +142,7 @@ final class SocialStore: ObservableObject {
         do {
             let boundAPI = try boundAPI()
             let capabilities: SocialCapabilities = try await boundAPI.social(["capabilities"])
+            reachedServer = true
             guard ticket == generation, !Task.isCancelled else { return }
             serverNeedsUpdate = false
             setupSupported = capabilities.setupVersion == 1
@@ -178,6 +185,8 @@ final class SocialStore: ObservableObject {
                 onSnapshot?(SocialNotificationSnapshot(session: savedSession, requests: requestList.requests, invitations: invitationList.invitations))
             }
         } catch {
+            if case SocialAPIError.friendsUnavailable = error { reachedServer = true }
+            else { reachedServer = SocialAPI.httpStatus(of: error) != nil }
             guard ticket == generation, !Task.isCancelled else { return }
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
@@ -516,18 +525,19 @@ final class SocialStore: ObservableObject {
     /// it. When the saved key is already this bot's, it is renewed as `ensureHostedBotKey` renews it: the old key
     /// stays in the file until its sessions are handed over to the new one, so they keep running and can still
     /// resume. Any other saved key is revoked first, as before, which ends its sessions; a key the server no longer
-    /// knows counts as revoked.
+    /// knows counts as revoked. It waits for a renewal under way and starts from the key that renewal wrote.
     func connectAgent(_ id: String) async {
         let ticket = generation
         await perform { api in
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
-            let saved = self.savedBotKey(accountID: accountID)
-            if saved?.agentID != id { try await self.revokeHostedCredential(using: api) }
-            let created = try await self.mintKey(api, bot: id)
-            guard ticket == self.generation else { return }
-            try self.saveRenewal(created, bot: id, accountID: accountID, replacing: saved?.agentID == id ? saved : nil)
-            self.issuedAgent = created
-            await self.handOverPreviousKeys(using: api, accountID: accountID)
+            try await self.oneKeyChangeAtATime {
+                if self.savedBotKey(accountID: accountID)?.agentID != id { try await self.revokeHostedCredential(using: api) }
+                let created = try await self.mintKey(api, bot: id)
+                guard ticket == self.generation else { return }
+                try self.saveRenewal(created, bot: id, accountID: accountID)
+                self.issuedAgent = created
+                await self.handOverPreviousKeys(using: api, accountID: accountID)
+            }
         }
     }
 
@@ -535,13 +545,16 @@ final class SocialStore: ObservableObject {
     func createAgent(name: String) async {
         let ticket = generation
         await perform { api in
-            try await self.revokeHostedCredential(using: api)
-            let created: SocialCreatedAgent = try await api.social(["agents"], method: "POST", body: ["name": name, "mint_only": true])
-            guard ticket == self.generation else { return }
-            guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
-            try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
-                                               agentID: created.agent.id, expiresAt: created.expiresAt)
-            self.issuedAgent = created
+            try await self.oneKeyChangeAtATime {
+                try await self.revokeHostedCredential(using: api)
+                let created: SocialCreatedAgent = try await api.social(["agents"], method: "POST",
+                                                                         body: ["name": name, "mint_only": true])
+                guard ticket == self.generation else { return }
+                guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
+                try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
+                                                   agentID: created.agent.id, expiresAt: created.expiresAt)
+                self.issuedAgent = created
+            }
         }
     }
 
@@ -553,6 +566,25 @@ final class SocialStore: ObservableObject {
     /// The run of `ensureHostedBotKey` under way, with the generation it started in. A caller after a sign-out or an
     /// account switch starts its own run rather than waiting for one that will stop.
     private var hostedKeyTask: (generation: UUID, task: Task<Bool, Error>)?
+
+    /// The last change to the key file queued in this generation. Renewals, handovers, Connect and New bot each wait
+    /// for the one before, so none writes the file from a read another has made stale. A later generation, after a
+    /// sign-out or an account switch, doesn't wait: the earlier one's work stops at its generation check.
+    private var keyChanges: (generation: UUID, task: Task<Void, Never>)?
+
+    /// When a handover was last tried, and whether the last refresh reached the server.
+    private var lastHandover: ContinuousClock.Instant?
+    private var reachedServer = true
+
+    private func oneKeyChangeAtATime<T: Sendable>(_ change: @escaping () async throws -> T) async throws -> T {
+        let earlier = keyChanges?.generation == generation ? keyChanges?.task : nil
+        let task = Task {
+            await earlier?.value
+            return try await change()
+        }
+        keyChanges = (generation, Task { _ = try? await task.value })
+        return try await task.value
+    }
 
     /// Makes sure this Mac has a working mint-only key for the account's bot in `~/.cowchat/hosted-bot.json`, which
     /// the Claude Code and Codex hooks register sessions with. It runs on Connect, after setup, and on a signed-in
@@ -566,7 +598,7 @@ final class SocialStore: ObservableObject {
     @discardableResult
     func ensureHostedBotKey() async throws -> Bool {
         if let running = hostedKeyTask, running.generation == generation { return try await running.task.value }
-        let task = Task { try await self.ensureHostedBotKeyOnce(now: Date()) }
+        let task = Task { try await self.oneKeyChangeAtATime { try await self.ensureHostedBotKeyOnce(now: Date()) } }
         hostedKeyTask = (generation, task)
         defer { if hostedKeyTask?.task == task { hostedKeyTask = nil } }
         return try await task.value
@@ -597,7 +629,7 @@ final class SocialStore: ObservableObject {
         else { return false }
         let created = try await mintKey(api, bot: bot)
         guard ticket == generation, savedSession?.account.id == accountID else { return false }
-        try saveRenewal(created, bot: bot, accountID: accountID, replacing: saved?.agentID == bot ? saved : nil)
+        try saveRenewal(created, bot: bot, accountID: accountID)
         await handOverPreviousKeys(using: api, accountID: accountID)
         return true
     }
@@ -613,21 +645,22 @@ final class SocialStore: ObservableObject {
         try await api.social(["agents", bot, "credentials"], method: "POST", body: ["mint_only": true])
     }
 
-    /// Writes a new key for `bot`. The key it renews, and any older keys still waiting for their handover, stay in
-    /// the file as `previous`.
-    private func saveRenewal(_ created: SocialCreatedAgent, bot: String, accountID: String,
-                             replacing old: HostedAgentCredentialFile.Record?) throws {
+    /// Writes a new key for `bot`, reading the file again first. The key it holds for the same bot, and any older
+    /// keys still waiting for their handover, stay in it as `previous`.
+    private func saveRenewal(_ created: SocialCreatedAgent, bot: String, accountID: String) throws {
+        let old = savedBotKey(accountID: accountID).flatMap { $0.agentID == bot ? $0 : nil }
         let previous = old.map { $0.previousKeys + [$0.apiKey] } ?? []
         try hostedCredentialFile.save(apiKey: created.apiKey, endpoint: endpoint, accountID: accountID, agentID: bot,
                                       expiresAt: created.expiresAt, previous: previous)
     }
 
     /// Asks the server to hand each previous key's sessions over to the saved key (`POST credentials/handover`), and
-    /// drops each key it took from the file. A key whose handover fails, for any reason, stays for the next launch or
-    /// Connect, and is never revoked here.
+    /// drops each key it took from the file. A key whose handover fails, for any reason, stays for the next try, and
+    /// is never revoked here.
     private func handOverPreviousKeys(using api: SocialAPI, accountID: String) async {
         guard let saved = savedBotKey(accountID: accountID), !saved.previousKeys.isEmpty else { return }
         let ticket = generation
+        lastHandover = .now
         var handed: Set<String> = []
         for old in saved.previousKeys {
             let reply: SocialAcknowledgement? = try? await api.social(["credentials", "handover"], method: "POST",
@@ -636,6 +669,16 @@ final class SocialStore: ObservableObject {
             if reply != nil { handed.insert(old) }
         }
         if !handed.isEmpty { try? hostedCredentialFile.dropPrevious(handed, heldBy: saved.apiKey) }
+    }
+
+    /// Tries the handovers a renewal left in `previous` again while the app runs: once `interval` has passed since
+    /// the last try, or at once when the server is reachable again.
+    private func retryHandovers(every interval: Duration, serverCameBack: Bool) async {
+        guard phase == .signedIn, let accountID = savedSession?.account.id,
+              savedBotKey(accountID: accountID)?.previousKeys.isEmpty == false,
+              serverCameBack || lastHandover.map({ $0.duration(to: .now) >= interval }) ?? true,
+              let api = try? boundAPI() else { return }
+        try? await oneKeyChangeAtATime { await self.handOverPreviousKeys(using: api, accountID: accountID) }
     }
 
     /// A room New room made, with the friends after the first whose invitations failed, in the order picked.
