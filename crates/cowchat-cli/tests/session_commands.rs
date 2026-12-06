@@ -739,6 +739,66 @@ async fn two_bindings_that_name_different_sessions_are_refused() {
     assert!(same.status.success(), "{}", stderr(&same));
 }
 
+/// A Codex task whose own session ended, or was never bound, can't fall
+/// back to a session file it inherited.
+#[tokio::test]
+async fn a_codex_task_without_a_live_session_does_not_use_an_inherited_file() {
+    let social = social().await;
+    let codex = social.start("codex-ended").await;
+    let inherited = social.start("claude-inherited").await;
+    let ended_thread = uuid::Uuid::new_v4().to_string();
+    bind_codex_thread(&social, &codex, &ended_thread);
+    // The hook keeps an ended session's mapping, marked ended.
+    let directory = social.home.join(".cowchat/codex-sessions");
+    for entry in std::fs::read_dir(&directory).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            std::fs::write(
+                &path,
+                serde_json::json!({"id": codex.id, "session_file": null, "ended": true})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+    }
+    let unbound_thread = uuid::Uuid::new_v4().to_string();
+    for thread in [&ended_thread, &unbound_thread] {
+        let inheriting = || {
+            let mut command = woken(&social);
+            command
+                .env("CODEX_SESSION_ID", thread)
+                .env("COWCHAT_SESSION_FILE", &inherited.file);
+            command
+        };
+        for args in [
+            vec!["session", "read", inherited.room.as_str()],
+            vec!["session", "reply", inherited.room.as_str(), "posing"],
+        ] {
+            let refused = inheriting().args(&args).output().await.unwrap();
+            assert!(!refused.status.success(), "{args:?}");
+            assert!(
+                stderr(&refused).contains("names no live Cowchat session"),
+                "{}",
+                stderr(&refused)
+            );
+        }
+        let sent = inheriting()
+            .args(["--url", &social.url, "--agent-id", &inherited.id])
+            .args(["send", &inherited.room, "posing"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!sent.status.success());
+        assert!(
+            stderr(&sent).contains("names no live Cowchat session"),
+            "{}",
+            stderr(&sent)
+        );
+    }
+    let history = social.store.get_history(&inherited.room, 10, None).unwrap();
+    assert!(history.iter().all(|message| message.content != "posing"));
+}
+
 /// One Claude Code session's hooks, run the way Claude Code runs them.
 struct Claude<'a> {
     social: &'a Social,
@@ -1411,6 +1471,201 @@ async fn a_single_room_waiter_started_on_an_expired_token_restarts_the_session()
     assert!(String::from_utf8_lossy(&output.stdout).contains("still there?"));
     assert_ne!(social.token(&session), refused);
     assert_eq!(social.server_row(&session), (session.room.clone(), false));
+}
+
+/// Mints another mint-only key for the fixture's bot, as a renewal does.
+fn renewed_key(social: &Social) -> String {
+    let bot: String = rusqlite::Connection::open(social.dir.path().join("server.db"))
+        .unwrap()
+        .query_row("SELECT id FROM social_agents", [], |row| row.get(0))
+        .unwrap();
+    social
+        .store
+        .social_action(
+            &social.device_key,
+            "POST",
+            &format!("agents/{bot}/credentials"),
+            &serde_json::json!({"mint_only": true}),
+        )
+        .unwrap()["api_key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Saves `hosted-bot.json` as the Mac does after a renewal whose handover
+/// hasn't reached the server: the new key, and the replaced ones in
+/// `previous`, oldest first.
+fn save_renewal(social: &Social, api_key: &str, previous: &[&str]) {
+    std::fs::write(
+        social.home.join(".cowchat/hosted-bot.json"),
+        serde_json::json!({"url": social.url, "api_key": api_key, "kind": "mint_only",
+                           "previous": previous})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn saved_key(social: &Social) -> String {
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(social.home.join(".cowchat/hosted-bot.json")).unwrap(),
+    )
+    .unwrap();
+    saved["api_key"].as_str().unwrap().to_owned()
+}
+
+/// `session start --id` as the hooks run it to restart a saved ID.
+async fn restart(social: &Social, session: &Session, name: &str) -> std::process::Output {
+    social
+        .cli()
+        .args(["--name", name, "session", "start", "--id", &session.id])
+        .args(["--harness", "codex", "--folder", name])
+        .output()
+        .await
+        .unwrap()
+}
+
+/// A dead key, revoked or unknown to the server, answers 401. It must not
+/// stop the search before the key that owns the session.
+#[tokio::test]
+async fn a_dead_previous_key_does_not_hide_the_owning_key() {
+    let social = social().await;
+    let session = social.start("dead-key").await;
+    let ended = social
+        .bound(&session)
+        .args(["session", "end", &session.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    let owner = saved_key(&social);
+    let renewed = renewed_key(&social);
+    let dead_older = format!("csoc_{}", "0".repeat(48));
+    let dead_newer = format!("csoc_{}", "1".repeat(48));
+    save_renewal(&social, &renewed, &[&dead_older, &owner, &dead_newer]);
+    let restarted = restart(&social, &session, "dead-key").await;
+    assert!(restarted.status.success(), "{}", stderr(&restarted));
+    let started: serde_json::Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_eq!(started["room_id"], session.room.as_str());
+}
+
+/// A relay that commits the handover from `from` to `to` just before it
+/// passes on a session start made with `from`, as when the Mac's retry lands
+/// between the CLI's attempts.
+async fn handover_between_attempts(
+    social: &mut Social,
+    keys: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+) -> WithoutAdmittedSeq {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let upstream = std::mem::replace(&mut social.addr, addr.clone());
+    social.url = format!("ws://{addr}/ws");
+    let hosted = social.home.join(".cowchat/hosted-bot.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hosted).unwrap()).unwrap();
+    saved["url"] = social.url.clone().into();
+    std::fs::write(&hosted, saved.to_string()).unwrap();
+    let device_key = social.device_key.clone();
+    WithoutAdmittedSeq(tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let (upstream, keys, device_key) = (upstream.clone(), keys.clone(), device_key.clone());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut head = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match inbound.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => head.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let key = text
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("x-cowchat-key"))
+                    .map(|(_, value)| value.trim().to_owned());
+                let pending = keys.lock().unwrap().clone();
+                if let (Some((from, to)), Some(key)) = (pending, key) {
+                    if text.starts_with("POST /social/v1/sessions ") && key == from {
+                        keys.lock().unwrap().take();
+                        let handed = reqwest::Client::new()
+                            .post(format!("http://{upstream}/social/v1/credentials/handover"))
+                            .header("x-cowchat-key", &device_key)
+                            .json(&serde_json::json!({"from": from, "to": to}))
+                            .send()
+                            .await
+                            .unwrap();
+                        assert!(handed.status().is_success(), "{}", handed.status());
+                    }
+                }
+                // One request per connection, so the relay sees each key.
+                let end = head
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .unwrap();
+                head.splice(end..end, b"\r\nconnection: close".iter().copied());
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                if outbound.write_all(&head).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    }))
+}
+
+/// The new key gets 409 while the old key owns the session. The handover
+/// commits before the old key's attempt, which then gets 401; the new key,
+/// tried once more, now owns the session and restarts it.
+#[tokio::test]
+async fn a_handover_that_commits_between_attempts_keeps_the_room() {
+    let mut social = social().await;
+    let keys = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let _relay = handover_between_attempts(&mut social, keys.clone()).await;
+    let session = social.start("between-attempts").await;
+    let ended = social
+        .bound(&session)
+        .args(["session", "end", &session.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    let owner = saved_key(&social);
+    let renewed = renewed_key(&social);
+    save_renewal(&social, &renewed, &[&owner]);
+    *keys.lock().unwrap() = Some((owner, renewed));
+    let restarted = restart(&social, &session, "between-attempts").await;
+    assert!(restarted.status.success(), "{}", stderr(&restarted));
+    let started: serde_json::Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_eq!(started["room_id"], session.room.as_str());
+    assert!(keys.lock().unwrap().is_none(), "the handover never ran");
+}
+
+/// A session its owner ended stays ended, whichever key tries.
+#[tokio::test]
+async fn an_owner_ended_session_refuses_every_key() {
+    let social = social().await;
+    let session = social.start("owner-ended").await;
+    let ended = reqwest::Client::new()
+        .post(format!(
+            "http://{}/social/v1/sessions/{}/end",
+            social.addr, session.id
+        ))
+        .header("x-cowchat-key", &social.device_key)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(ended.status().is_success());
+    let owner = saved_key(&social);
+    let renewed = renewed_key(&social);
+    save_renewal(&social, &renewed, &[&owner]);
+    let restarted = restart(&social, &session, "owner-ended").await;
+    assert!(!restarted.status.success());
+    assert!(stderr(&restarted).contains("409"), "{}", stderr(&restarted));
+    assert_eq!(social.server_row(&session), (session.room.clone(), true));
 }
 
 /// While the Mac's handover of an old key's sessions to its new key is still

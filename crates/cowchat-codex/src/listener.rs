@@ -59,7 +59,10 @@ fn session_over(code: Option<i32>, stderr: &str) -> bool {
 pub(crate) fn cli_path(configured: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let configured = Path::new(configured);
     if configured.is_absolute() {
-        return executable(configured).then(|| configured.to_path_buf());
+        // By its real path, which is what Codex's rule lists.
+        return std::fs::canonicalize(configured)
+            .ok()
+            .filter(|real| executable(real));
     }
     if configured.components().count() != 1 {
         return None;
@@ -84,13 +87,13 @@ pub(crate) fn trusted_clis(
     home: Option<&Path>,
     homebrew_prefixes: &[&Path],
 ) -> Vec<PathBuf> {
-    let temporary = temporary_folders();
-    let app = app_record.filter(|path| app_cli(path, home, &temporary));
+    let roots = application_roots(home);
+    let app = app_record.and_then(|path| app_cli(path, &roots));
     let homebrew = homebrew_prefixes
         .iter()
         .filter_map(|prefix| homebrew_cli(prefix));
     let mut clis: Vec<PathBuf> = Vec::new();
-    for path in app.map(Path::to_path_buf).into_iter().chain(homebrew) {
+    for path in app.into_iter().chain(homebrew) {
         if !clis.contains(&path) && !path.to_string_lossy().chars().any(char::is_control) {
             clis.push(path);
         }
@@ -98,37 +101,34 @@ pub(crate) fn trusted_clis(
     clis
 }
 
-/// Cowchat.app's bundled CLI: an executable file, not a link, at
-/// `<name>.app/Contents/Helpers/cowchat`. In the user's home it must be under
-/// `~/Applications`, and never in a temporary folder.
-fn app_cli(path: &Path, home: Option<&Path>, temporary: &[PathBuf]) -> bool {
-    let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
-    let bundled = parts.len() >= 4
-        && parts[parts.len() - 3..] == ["Contents", "Helpers", "cowchat"].map(std::ffi::OsStr::new)
-        && parts[parts.len() - 4].to_string_lossy().ends_with(".app");
-    let not_link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
-    let Ok(real) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    let temporary = temporary.iter().any(|dir| real.starts_with(dir));
-    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
-    let in_home = home
-        .as_ref()
-        .is_some_and(|home| real.starts_with(home) && !real.starts_with(home.join("Applications")));
-    path.is_absolute() && bundled && not_link && executable(path) && !temporary && !in_home
+/// The folders Cowchat.app is installed in: the system's and the user's
+/// Applications folders, by their real paths.
+fn application_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    std::iter::once(PathBuf::from("/Applications"))
+        .chain(home.map(|home| home.join("Applications")))
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect()
 }
 
-fn temporary_folders() -> Vec<PathBuf> {
-    [
-        "/tmp",
-        "/private/tmp",
-        "/var/folders",
-        "/private/var/folders",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .chain(std::env::var_os("TMPDIR").and_then(|dir| std::fs::canonicalize(dir).ok()))
-    .collect()
+/// Cowchat.app's bundled CLI, by its real path: the recorded path is an
+/// executable file, not a link, and resolves to
+/// `<Applications>/<name>.app/Contents/Helpers/cowchat` in one of `roots`. A
+/// build in a project or on another volume, or a link into one, is not it.
+fn app_cli(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let file = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
+    if !path.is_absolute() || !file || !executable(path) {
+        return None;
+    }
+    let real = std::fs::canonicalize(path).ok()?;
+    let bundled = roots.iter().any(|root| {
+        real.strip_prefix(root).is_ok_and(|rest| {
+            let parts: Vec<_> = rest.components().map(|part| part.as_os_str()).collect();
+            parts.len() == 4
+                && parts[0].to_string_lossy().ends_with(".app")
+                && parts[1..] == ["Contents", "Helpers", "cowchat"].map(std::ffi::OsStr::new)
+        })
+    });
+    bundled.then_some(real)
 }
 
 /// `<prefix>/bin/cowchat` when Homebrew installed it: it resolves into
@@ -241,6 +241,7 @@ async fn heartbeat(
                 &mapping.id,
             ])
             .env("COWCHAT_SESSION_FILE", session_file)
+            .env_remove("CODEX_SESSION_ID")
             .output(),
     )
     .await;
@@ -342,6 +343,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
             .arg(&temporary)
             .args(["--idle-timeout", &WAIT_IDLE.as_secs().to_string()])
             .env("COWCHAT_SESSION_FILE", &session_file)
+            .env_remove("CODEX_SESSION_ID")
             .output();
         let output = tokio::time::timeout(Duration::from_secs(360), output).await;
         // `wait` locks `<cursor>.lock` beside the cursor it was given, which
@@ -495,8 +497,11 @@ mod tests {
         .unwrap();
         // The bare name resolves to the first executable on an absolute PATH entry.
         assert_eq!(cli_path("cowchat", Some(&path)), Some(cli.clone()));
-        // An absolute binding, as Cowchat.app records, is used as it is.
-        assert_eq!(cli_path(cli.to_str().unwrap(), None), Some(cli.clone()));
+        // An absolute binding, as Cowchat.app records, is used by its real path.
+        assert_eq!(
+            cli_path(cli.to_str().unwrap(), None),
+            Some(std::fs::canonicalize(&cli).unwrap())
+        );
         assert_eq!(
             cli_path(not_executable.to_str().unwrap(), Some(&path)),
             None
@@ -529,28 +534,56 @@ mod tests {
             trusted_clis(None, None, &[brew.as_path(), copied.as_path()]),
             vec![brew.join("bin/cowchat")]
         );
-        // Cowchat.app's CLI, outside the home and temporary folders; here the
-        // test's own folder stands in for /Applications.
-        let app = root.join("Cowchat.app/Contents/Helpers/cowchat");
+
+        // Here the test's own folder stands in for an Applications folder.
+        let applications = root.join("Applications");
+        let app = applications.join("Cowchat.app/Contents/Helpers/cowchat");
         executable(&app);
-        assert!(app_cli(&app, None, &[]));
-        assert!(!app_cli(&app, None, &temporary_folders()));
-        assert!(trusted_clis(Some(&app), None, &[]).is_empty());
-        let home = root.join("home");
-        let in_apps = home.join("Applications/Cowchat.app/Contents/Helpers/cowchat");
-        executable(&in_apps);
-        assert!(app_cli(&in_apps, Some(&home), &[]));
-        // A build in a project, a link to the app's CLI, or another shape is not.
-        let in_project = home.join("code/build/Cowchat.app/Contents/Helpers/cowchat");
-        executable(&in_project);
-        assert!(!app_cli(&in_project, Some(&home), &[]));
-        let linked = root.join("Linked.app/Contents/Helpers/cowchat");
-        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
-        symlink(&app, &linked).unwrap();
-        assert!(!app_cli(&linked, None, &[]));
-        let workspace_build = root.join("code/target/debug/cowchat");
-        executable(&workspace_build);
-        assert!(!app_cli(&workspace_build, None, &[]));
+        let roots = vec![std::fs::canonicalize(&applications).unwrap()];
+        let real_app = std::fs::canonicalize(&app).unwrap();
+        assert_eq!(app_cli(&app, &roots), Some(real_app.clone()));
+        // Outside the Applications folders: a project, or another volume.
+        for elsewhere in ["code/build/Cowchat.app", "Volumes/work/Cowchat.app"] {
+            let build = root.join(elsewhere).join("Contents/Helpers/cowchat");
+            executable(&build);
+            assert_eq!(app_cli(&build, &roots), None, "{elsewhere}");
+        }
+        // A link to the CLI is refused, and a linked parent is judged by
+        // where it resolves: into a project it is refused, into Applications
+        // it is trusted under its real path.
+        let linked_file = root.join("Linked.app/Contents/Helpers/cowchat");
+        std::fs::create_dir_all(linked_file.parent().unwrap()).unwrap();
+        symlink(&app, &linked_file).unwrap();
+        assert_eq!(app_cli(&linked_file, &roots), None);
+        let work = root.join("work/Cowchat.app");
+        executable(&work.join("Contents/Helpers/cowchat"));
+        symlink(&work, applications.join("Pointer.app")).unwrap();
+        assert_eq!(
+            app_cli(
+                &applications.join("Pointer.app/Contents/Helpers/cowchat"),
+                &roots
+            ),
+            None
+        );
+        symlink(applications.join("Cowchat.app"), root.join("Shortcut.app")).unwrap();
+        assert_eq!(
+            app_cli(&root.join("Shortcut.app/Contents/Helpers/cowchat"), &roots),
+            Some(real_app.clone())
+        );
+        // Another shape inside Applications is not it either.
+        let loose = applications.join("cowchat");
+        executable(&loose);
+        assert_eq!(app_cli(&loose, &roots), None);
+        // The listener runs, and names, the real path of an absolute binding.
+        assert_eq!(
+            cli_path(
+                root.join("Shortcut.app/Contents/Helpers/cowchat")
+                    .to_str()
+                    .unwrap(),
+                None
+            ),
+            Some(real_app)
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
