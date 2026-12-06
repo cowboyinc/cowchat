@@ -112,11 +112,17 @@ final class SocialStore: ObservableObject {
         } while refreshState == .queued && !Task.isCancelled
     }
 
-    func startMonitoring(interval: Duration = .seconds(30)) {
+    /// Refreshes the account every `interval` while the app runs. A handover a renewal couldn't finish is retried
+    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't.
+    func startMonitoring(interval: Duration = .seconds(30), handoverRetry: Duration = .seconds(600)) {
         guard monitoringTask == nil else { return }
         monitoringTask = Task { [weak self] in
             while !Task.isCancelled {
-                if let self, self.savedSession != nil, !self.busy { await self.refresh() }
+                if let self, self.savedSession != nil, !self.busy {
+                    let reachedBefore = self.reachedServer
+                    await self.refresh()
+                    await self.retryHandovers(every: handoverRetry, serverCameBack: !reachedBefore && self.reachedServer)
+                }
                 do { try await Task.sleep(for: interval) } catch { break }
             }
         }
@@ -136,6 +142,7 @@ final class SocialStore: ObservableObject {
         do {
             let boundAPI = try boundAPI()
             let capabilities: SocialCapabilities = try await boundAPI.social(["capabilities"])
+            reachedServer = true
             guard ticket == generation, !Task.isCancelled else { return }
             serverNeedsUpdate = false
             setupSupported = capabilities.setupVersion == 1
@@ -178,6 +185,8 @@ final class SocialStore: ObservableObject {
                 onSnapshot?(SocialNotificationSnapshot(session: savedSession, requests: requestList.requests, invitations: invitationList.invitations))
             }
         } catch {
+            if case SocialAPIError.friendsUnavailable = error { reachedServer = true }
+            else { reachedServer = SocialAPI.httpStatus(of: error) != nil }
             guard ticket == generation, !Task.isCancelled else { return }
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
@@ -563,6 +572,10 @@ final class SocialStore: ObservableObject {
     /// sign-out or an account switch, doesn't wait: the earlier one's work stops at its generation check.
     private var keyChanges: (generation: UUID, task: Task<Void, Never>)?
 
+    /// When a handover was last tried, and whether the last refresh reached the server.
+    private var lastHandover: ContinuousClock.Instant?
+    private var reachedServer = true
+
     private func oneKeyChangeAtATime<T: Sendable>(_ change: @escaping () async throws -> T) async throws -> T {
         let earlier = keyChanges?.generation == generation ? keyChanges?.task : nil
         let task = Task {
@@ -642,11 +655,12 @@ final class SocialStore: ObservableObject {
     }
 
     /// Asks the server to hand each previous key's sessions over to the saved key (`POST credentials/handover`), and
-    /// drops each key it took from the file. A key whose handover fails, for any reason, stays for the next launch or
-    /// Connect, and is never revoked here.
+    /// drops each key it took from the file. A key whose handover fails, for any reason, stays for the next try, and
+    /// is never revoked here.
     private func handOverPreviousKeys(using api: SocialAPI, accountID: String) async {
         guard let saved = savedBotKey(accountID: accountID), !saved.previousKeys.isEmpty else { return }
         let ticket = generation
+        lastHandover = .now
         var handed: Set<String> = []
         for old in saved.previousKeys {
             let reply: SocialAcknowledgement? = try? await api.social(["credentials", "handover"], method: "POST",
@@ -655,6 +669,16 @@ final class SocialStore: ObservableObject {
             if reply != nil { handed.insert(old) }
         }
         if !handed.isEmpty { try? hostedCredentialFile.dropPrevious(handed, heldBy: saved.apiKey) }
+    }
+
+    /// Tries the handovers a renewal left in `previous` again while the app runs: once `interval` has passed since
+    /// the last try, or at once when the server is reachable again.
+    private func retryHandovers(every interval: Duration, serverCameBack: Bool) async {
+        guard phase == .signedIn, let accountID = savedSession?.account.id,
+              savedBotKey(accountID: accountID)?.previousKeys.isEmpty == false,
+              serverCameBack || lastHandover.map({ $0.duration(to: .now) >= interval }) ?? true,
+              let api = try? boundAPI() else { return }
+        try? await oneKeyChangeAtATime { await self.handOverPreviousKeys(using: api, accountID: accountID) }
     }
 
     /// A room New room made, with the friends after the first whose invitations failed, in the order picked.

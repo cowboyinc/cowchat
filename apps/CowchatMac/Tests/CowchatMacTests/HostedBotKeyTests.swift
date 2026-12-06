@@ -376,6 +376,49 @@ final class HostedBotKeyTests: XCTestCase {
         }
     }
 
+    // MARK: Retrying a handover while the app runs
+
+    func testAFailedHandoverIsTriedAgainWithoutARelaunch() async throws {
+        try save(key: "csoc_new", expiresIn: 20, previous: ["csoc_old"])
+        var available = false
+        server.routes["POST /social/v1/credentials/handover"] = { _ in
+            available ? (200, #"{"ok":true}"#) : (503, #"{"error":"unavailable"}"#)
+        }
+        let social = try signedInStore()
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .milliseconds(200))
+        defer { social.stopMonitoring() }
+        try await until { !self.handovers.isEmpty }
+        XCTAssertEqual(try previous(), ["csoc_old"])
+        available = true
+        try await until { (try? self.previous()) == nil }
+        XCTAssertNil(try previous(), "The timer tried the handover again")
+        XCTAssertEqual(handovers, [["csoc_old", "csoc_new"], ["csoc_old", "csoc_new"]])
+        XCTAssertTrue(mints.isEmpty)
+        XCTAssertTrue(revocations.isEmpty)
+    }
+
+    func testAFailedHandoverIsTriedAgainWhenTheServerAnswersAgain() async throws {
+        try save(key: "csoc_new", expiresIn: 20, previous: ["csoc_old"])
+        var down = true
+        server.routes["GET /social/v1/capabilities"] = { _ in
+            if down { throw URLError(.notConnectedToInternet) }
+            return (404, #"{"error":"not found"}"#)
+        }
+        server.routes["POST /social/v1/credentials/handover"] = { _ in
+            down ? (503, #"{"error":"unavailable"}"#) : (200, #"{"ok":true}"#)
+        }
+        let social = try signedInStore()
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        defer { social.stopMonitoring() }
+        try await until { !self.handovers.isEmpty }
+        try await until { self.server.calls("GET", "/social/v1/capabilities").count >= 5 }
+        XCTAssertEqual(handovers.count, 1, "No retry before the interval while the server can't be reached")
+        down = false
+        try await until { (try? self.previous()) == nil }
+        XCTAssertNil(try previous(), "The handover ran again as soon as the server answered")
+        XCTAssertEqual(handovers.count, 2)
+    }
+
     /// Waits up to two seconds for `condition`.
     private func until(_ condition: @escaping () -> Bool) async throws {
         for _ in 0..<1_000 where !condition() { try await Task.sleep(for: .milliseconds(2)) }
