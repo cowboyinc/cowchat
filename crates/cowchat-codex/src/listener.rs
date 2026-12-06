@@ -59,65 +59,74 @@ pub(crate) fn cli_path(configured: &str, path_var: Option<&std::ffi::OsStr>) -> 
         .find(|candidate| executable(candidate))
 }
 
-/// How long the listener waits for the user's login shell to name its
-/// `cowchat`.
-const SHELL_LOOKUP: Duration = Duration::from_secs(5);
+/// Homebrew's prefixes on Apple silicon, Intel and Linux.
+pub(crate) const HOMEBREW_PREFIXES: [&str; 3] =
+    ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"];
 
-/// What the wake line calls the CLI. Codex runs a woken session's commands in
-/// the user's login shell (`$SHELL -lc`), whose profile may put another
-/// `cowchat` first, such as Homebrew's 0.9.16. When that shell's `cowchat` is
-/// this same file, the line says bare `cowchat`, which Codex runs as written.
-/// Otherwise, or when the lookup fails, it names the absolute path; Codex
-/// sometimes quotes an absolute path, and its rules can't match a quoted
-/// program.
-pub(crate) async fn wake_command(
-    cli: &Path,
-    shell: Option<&std::ffi::OsStr>,
-    limit: Duration,
-) -> String {
-    match shell_cowchat(shell, limit).await {
-        Some(found) if same_file(&found, cli) => "cowchat".to_owned(),
-        _ => cli.to_string_lossy().into_owned(),
-    }
-}
-
-/// The file the user's login shell runs for `cowchat`, or None when the
-/// lookup fails or takes longer than `limit`. Profiles may print their own
-/// output, so the answer follows a marker.
-async fn shell_cowchat(shell: Option<&std::ffi::OsStr>, limit: Duration) -> Option<PathBuf> {
-    let mut command = Command::new(shell?);
-    command
-        .args([
-            "-lc",
-            r#"printf '\ncowchat-path:%s\n' "$(command -v cowchat)""#,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(limit, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    let found = text
-        .lines()
-        .rev()
-        .find_map(|line| line.strip_prefix("cowchat-path:"))?;
-    let found = PathBuf::from(found);
-    found.is_absolute().then_some(found)
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        #[cfg(unix)]
-        (Ok(a), Ok(b)) => {
-            use std::os::unix::fs::MetadataExt;
-            a.dev() == b.dev() && a.ino() == b.ino()
+/// The CLIs a Codex rule may run outside the sandbox: Cowchat.app's bundled
+/// CLI as the app recorded it, and Homebrew's `cowchat`. Codex matches a rule
+/// against the literal program word, so a rule for bare `cowchat` would run
+/// whichever `cowchat` comes first on `PATH`, such as a build in a project
+/// folder. A rule lists only these absolute paths.
+pub(crate) fn trusted_clis(
+    app_record: Option<&Path>,
+    home: Option<&Path>,
+    homebrew_prefixes: &[&Path],
+) -> Vec<PathBuf> {
+    let temporary = temporary_folders();
+    let app = app_record.filter(|path| app_cli(path, home, &temporary));
+    let homebrew = homebrew_prefixes
+        .iter()
+        .filter_map(|prefix| homebrew_cli(prefix));
+    let mut clis: Vec<PathBuf> = Vec::new();
+    for path in app.map(Path::to_path_buf).into_iter().chain(homebrew) {
+        if !clis.contains(&path) && !path.to_string_lossy().chars().any(char::is_control) {
+            clis.push(path);
         }
-        #[cfg(not(unix))]
-        (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
-        _ => false,
     }
+    clis
+}
+
+/// Cowchat.app's bundled CLI: an executable file, not a link, at
+/// `<name>.app/Contents/Helpers/cowchat`. In the user's home it must be under
+/// `~/Applications`, and never in a temporary folder.
+fn app_cli(path: &Path, home: Option<&Path>, temporary: &[PathBuf]) -> bool {
+    let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
+    let bundled = parts.len() >= 4
+        && parts[parts.len() - 3..] == ["Contents", "Helpers", "cowchat"].map(std::ffi::OsStr::new)
+        && parts[parts.len() - 4].to_string_lossy().ends_with(".app");
+    let not_link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let temporary = temporary.iter().any(|dir| real.starts_with(dir));
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
+    let in_home = home
+        .as_ref()
+        .is_some_and(|home| real.starts_with(home) && !real.starts_with(home.join("Applications")));
+    path.is_absolute() && bundled && not_link && executable(path) && !temporary && !in_home
+}
+
+fn temporary_folders() -> Vec<PathBuf> {
+    [
+        "/tmp",
+        "/private/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .chain(std::env::var_os("TMPDIR").and_then(|dir| std::fs::canonicalize(dir).ok()))
+    .collect()
+}
+
+/// `<prefix>/bin/cowchat` when Homebrew installed it: it resolves into
+/// `<prefix>/Cellar/cowchat/`.
+fn homebrew_cli(prefix: &Path) -> Option<PathBuf> {
+    let linked = prefix.join("bin/cowchat");
+    let real = std::fs::canonicalize(&linked).ok()?;
+    let cellar = std::fs::canonicalize(prefix.join("Cellar/cowchat")).ok()?;
+    (real.starts_with(cellar) && executable(&real)).then_some(linked)
 }
 
 fn executable(path: &Path) -> bool {
@@ -264,12 +273,6 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
     let configured = std::env::var("COWCHAT_CLI_BINARY").unwrap_or_else(|_| "cowchat".into());
     let cli_binary = cli_path(&configured, std::env::var_os("PATH").as_deref())
         .ok_or_else(|| format!("the Cowchat CLI `{configured}` was not found"))?;
-    let wake_cli = wake_command(
-        &cli_binary,
-        std::env::var_os("SHELL").as_deref(),
-        SHELL_LOOKUP,
-    )
-    .await;
     let cli_binary = cli_binary
         .to_str()
         .ok_or("the Cowchat CLI path is not UTF-8")?
@@ -368,7 +371,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 event_type: "cowchat.message".into(),
             };
             if let Err(error) = codex
-                .queue_session_reference(&mapping.thread_id, &reference, &wake_cli)
+                .queue_session_reference(&mapping.thread_id, &reference, &cli_binary)
                 .await
             {
                 eprintln!("Cowchat Codex wake failed: {error}");
@@ -491,73 +494,52 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A stand-in for the user's login shell: it prints a profile's noise,
-    /// then answers the lookup with `answer`, after `delay` seconds.
-    fn fake_shell(dir: &Path, name: &str, answer: Option<&Path>, delay: u32) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let shell = dir.join(name);
-        let reply = answer.map_or_else(
-            || "exit 1".to_owned(),
-            |path| format!("printf '\\ncowchat-path:%s\\n' '{}'", path.display()),
-        );
-        std::fs::write(
-            &shell,
-            format!("#!/bin/sh\nsleep {delay}\necho 'Welcome back'\n{reply}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-        shell
-    }
-
-    #[tokio::test]
-    async fn the_wake_line_says_cowchat_only_when_codex_runs_the_same_file() {
+    #[test]
+    fn only_cowchat_app_and_homebrew_clis_are_trusted() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("cowchat-wake-cli-{}", uuid::Uuid::new_v4()));
-        let app = dir.join("Cowchat.app/Contents/Helpers");
-        std::fs::create_dir_all(&app).unwrap();
-        let cli = app.join("cowchat");
-        std::fs::write(&cli, "").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Homebrew links its bin folder to the real file, as here.
-        let linked = dir.join("bin");
-        std::fs::create_dir_all(&linked).unwrap();
-        symlink(&cli, linked.join("cowchat")).unwrap();
-        // Homebrew's own 0.9.16, a different file.
-        let older = dir.join("homebrew/bin");
-        std::fs::create_dir_all(&older).unwrap();
-        std::fs::write(older.join("cowchat"), "").unwrap();
-        let limit = Duration::from_secs(5);
-        let cli_text = cli.to_string_lossy().into_owned();
-
-        let same = fake_shell(&dir, "same", Some(&linked.join("cowchat")), 0);
+        let root = std::env::temp_dir().join(format!("cowchat-trust-{}", uuid::Uuid::new_v4()));
+        let executable = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // A Homebrew prefix: bin/cowchat links into the Cellar.
+        let brew = root.join("brew");
+        let cellar = brew.join("Cellar/cowchat/0.9.17/bin/cowchat");
+        executable(&cellar);
+        std::fs::create_dir_all(brew.join("bin")).unwrap();
+        symlink(&cellar, brew.join("bin/cowchat")).unwrap();
+        // A prefix whose bin/cowchat is a plain file, such as a copied build.
+        let copied = root.join("copied");
+        executable(&copied.join("bin/cowchat"));
+        std::fs::create_dir_all(copied.join("Cellar/cowchat")).unwrap();
         assert_eq!(
-            wake_command(&cli, Some(same.as_os_str()), limit).await,
-            "cowchat"
+            trusted_clis(None, None, &[brew.as_path(), copied.as_path()]),
+            vec![brew.join("bin/cowchat")]
         );
-        let other = fake_shell(&dir, "other", Some(&older.join("cowchat")), 0);
-        assert_eq!(
-            wake_command(&cli, Some(other.as_os_str()), limit).await,
-            cli_text
-        );
-        let failing = fake_shell(&dir, "failing", None, 0);
-        assert_eq!(
-            wake_command(&cli, Some(failing.as_os_str()), limit).await,
-            cli_text
-        );
-        let slow = fake_shell(&dir, "slow", Some(&cli), 5);
-        let started = Instant::now();
-        assert_eq!(
-            wake_command(&cli, Some(slow.as_os_str()), Duration::from_millis(300)).await,
-            cli_text
-        );
-        assert!(started.elapsed() < Duration::from_secs(3));
-        let missing = dir.join("no-such-shell");
-        assert_eq!(
-            wake_command(&cli, Some(missing.as_os_str()), limit).await,
-            cli_text
-        );
-        assert_eq!(wake_command(&cli, None, limit).await, cli_text);
-        std::fs::remove_dir_all(dir).unwrap();
+        // Cowchat.app's CLI, outside the home and temporary folders; here the
+        // test's own folder stands in for /Applications.
+        let app = root.join("Cowchat.app/Contents/Helpers/cowchat");
+        executable(&app);
+        assert!(app_cli(&app, None, &[]));
+        assert!(!app_cli(&app, None, &temporary_folders()));
+        assert!(trusted_clis(Some(&app), None, &[]).is_empty());
+        let home = root.join("home");
+        let in_apps = home.join("Applications/Cowchat.app/Contents/Helpers/cowchat");
+        executable(&in_apps);
+        assert!(app_cli(&in_apps, Some(&home), &[]));
+        // A build in a project, a link to the app's CLI, or another shape is not.
+        let in_project = home.join("code/build/Cowchat.app/Contents/Helpers/cowchat");
+        executable(&in_project);
+        assert!(!app_cli(&in_project, Some(&home), &[]));
+        let linked = root.join("Linked.app/Contents/Helpers/cowchat");
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        symlink(&app, &linked).unwrap();
+        assert!(!app_cli(&linked, None, &[]));
+        let workspace_build = root.join("code/target/debug/cowchat");
+        executable(&workspace_build);
+        assert!(!app_cli(&workspace_build, None, &[]));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

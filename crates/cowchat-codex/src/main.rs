@@ -94,7 +94,8 @@ fn install_hooks(start_daemon: bool) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("cannot locate home directory")?
         .home_dir()
         .to_path_buf();
-    install_hooks_at(&home, std::env::var_os("PATH").as_deref())?;
+    let homebrew = listener::HOMEBREW_PREFIXES.map(std::path::Path::new);
+    install_hooks_at(&home, &homebrew)?;
     if start_daemon {
         match std::process::Command::new("codex")
             .args(["app-server", "daemon", "start"])
@@ -111,7 +112,7 @@ fn install_hooks(start_daemon: bool) -> Result<(), Box<dyn std::error::Error>> {
 
 fn install_hooks_at(
     home: &std::path::Path,
-    path_var: Option<&std::ffi::OsStr>,
+    homebrew_prefixes: &[&std::path::Path],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let script_dir = home.join(".cowchat/codex-hook");
     std::fs::create_dir_all(&script_dir)?;
@@ -177,7 +178,7 @@ fn install_hooks_at(
         std::fs::set_permissions(&temporary, permissions)?;
     }
     std::fs::rename(temporary, hooks_path)?;
-    install_rules_at(home, path_var)?;
+    install_rules_at(home, homebrew_prefixes)?;
     println!("Cowchat Codex hooks installed");
     Ok(())
 }
@@ -190,66 +191,57 @@ fn install_hooks_at(
 /// bound to: they refuse every connection, key and identity flag, and take no
 /// file. No other `cowchat` command matches.
 ///
-/// The wake line names the listener's CLI by its absolute path, so the rule
-/// lists each path the listener may use beside the bare name.
+/// Codex matches the program as the literal word, so the rule names only the
+/// trusted CLIs' absolute paths, which the wake line uses. A rule for bare
+/// `cowchat` would let any `cowchat` first on `PATH` run outside the sandbox.
 fn cowchat_rules(clis: &[PathBuf]) -> String {
+    let mut rules = String::from(
+        "# Written by `cowchat-codex install`. A woken Codex session reads and answers its\n\
+         # Cowchat rooms with these commands, which need the network the sandbox blocks.\n",
+    );
+    let Some(example) = clis.first() else {
+        rules.push_str(
+            "# No Cowchat.app or Homebrew `cowchat` was found, so no command runs without approval.\n",
+        );
+        return rules;
+    };
     let paths = clis
         .iter()
         .map(|path| json!(path.to_string_lossy()).to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let program = if clis.is_empty() {
-        "\"cowchat\"".to_owned()
-    } else {
-        format!("[\"cowchat\", {paths}]")
-    };
-    let mut rules = format!(
-        "# Written by `cowchat-codex install`. A woken Codex session reads and answers its\n\
-         # Cowchat rooms with these commands, which need the network the sandbox blocks.\n\
-         prefix_rule(\n    \
-         pattern = [{program}, \"session\", [\"read\", \"reply\"]],\n    \
+    let example = example.to_string_lossy();
+    let example = |rest: &str| json!(format!("{example} {rest}")).to_string();
+    rules.push_str(&format!(
+        "prefix_rule(\n    \
+         pattern = [[{paths}], \"session\", [\"read\", \"reply\"]],\n    \
          decision = \"allow\",\n    \
-         match = [\"cowchat session read ROOM --since-seq 4\", \"cowchat session reply ROOM hello\"],\n    \
-         not_match = [\"cowchat history ROOM\", \"cowchat send ROOM hello --attach FILE\", \"cowchat session end ID\", \"cowchat --url URL session read ROOM\"],\n\
+         match = [{}, {}],\n    \
+         not_match = [\"cowchat session read ROOM\", {}, {}, {}],\n\
          )\n",
-    );
-    if !clis.is_empty() {
-        rules.push_str(&format!(
-            "host_executable(name = \"cowchat\", paths = [{paths}])\n"
-        ));
-    }
+        example("session read ROOM --since-seq 4"),
+        example("session reply ROOM hello"),
+        example("history ROOM"),
+        example("send ROOM hello --attach FILE"),
+        example("session end ID"),
+    ));
     rules
-}
-
-/// The CLIs the listener may run: Cowchat.app's bundled CLI when the app
-/// recorded it, and the `cowchat` first on `PATH`, as the listener resolves it.
-fn listener_clis(home: &std::path::Path, path_var: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
-    let app_cli = std::fs::read_to_string(home.join(".cowchat/app-cli-binary"))
-        .ok()
-        .map(|text| PathBuf::from(text.trim()))
-        .filter(|path| {
-            path.is_absolute() && path.file_name() == Some(std::ffi::OsStr::new("cowchat"))
-        });
-    let on_path = listener::cli_path("cowchat", path_var);
-    let mut clis = Vec::new();
-    for path in app_cli.into_iter().chain(on_path) {
-        if !clis.contains(&path) && !path.to_string_lossy().chars().any(char::is_control) {
-            clis.push(path);
-        }
-    }
-    clis
 }
 
 /// Writes `~/.codex/rules/cowchat.rules`, which Codex loads with every other
 /// `.rules` file there.
 fn install_rules_at(
     home: &std::path::Path,
-    path_var: Option<&std::ffi::OsStr>,
+    homebrew_prefixes: &[&std::path::Path],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let app_record = std::fs::read_to_string(home.join(".cowchat/app-cli-binary"))
+        .ok()
+        .map(|text| PathBuf::from(text.trim()));
+    let clis = listener::trusted_clis(app_record.as_deref(), Some(home), homebrew_prefixes);
     let directory = home.join(".codex/rules");
     std::fs::create_dir_all(&directory)?;
     let temporary = directory.join(format!(".cowchat-{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, cowchat_rules(&listener_clis(home, path_var)))?;
+    std::fs::write(&temporary, cowchat_rules(&clis))?;
     std::fs::rename(temporary, directory.join("cowchat.rules"))?;
     Ok(())
 }
@@ -272,8 +264,8 @@ mod install_tests {
         std::fs::create_dir_all(&codex).unwrap();
         let path = codex.join("hooks.json");
         std::fs::write(&path, r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"existing-hook"}]}]}}"#).unwrap();
-        install_hooks_at(&home, None).unwrap();
-        install_hooks_at(&home, None).unwrap();
+        install_hooks_at(&home, &[]).unwrap();
+        install_hooks_at(&home, &[]).unwrap();
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(config["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
@@ -282,65 +274,65 @@ mod install_tests {
             "existing-hook"
         );
         assert_eq!(config["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        // With no trusted CLI, nothing runs without approval.
         let rules = std::fs::read_to_string(codex.join("rules/cowchat.rules")).unwrap();
         assert_eq!(rules, cowchat_rules(&[]));
-        assert!(rules.contains(r#"pattern = ["cowchat", "session", ["read", "reply"]],"#));
-        assert!(!rules.contains("host_executable"));
+        assert!(!rules.contains("prefix_rule"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_rule_names_the_cli_the_listener_finds_on_path() {
-        use std::os::unix::fs::PermissionsExt;
+    fn the_rule_names_only_trusted_clis_by_their_absolute_paths() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let home =
-            std::env::temp_dir().join(format!("cowchat-codex-path-{}", uuid::Uuid::new_v4()));
-        let bin = home.join("Homebrew bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let cli = bin.join("cowchat");
-        std::fs::write(&cli, "").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::env::temp_dir().join(format!("cowchat-codex-trust-{}", uuid::Uuid::new_v4()));
+        // Homebrew's link into its Cellar.
+        let brew = home.join("brew");
+        let cellar = brew.join("Cellar/cowchat/0.9.17/bin/cowchat");
+        std::fs::create_dir_all(cellar.parent().unwrap()).unwrap();
+        std::fs::write(&cellar, "").unwrap();
+        std::fs::set_permissions(&cellar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(brew.join("bin")).unwrap();
+        symlink(&cellar, brew.join("bin/cowchat")).unwrap();
+        // An app record for a build in a temporary project folder.
         std::fs::create_dir_all(home.join(".cowchat")).unwrap();
+        let build = home.join("code/Cowchat.app/Contents/Helpers/cowchat");
+        std::fs::create_dir_all(build.parent().unwrap()).unwrap();
+        std::fs::write(&build, "").unwrap();
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(
             home.join(".cowchat/app-cli-binary"),
-            "/Applications/Cowchat.app/Contents/Helpers/cowchat\n",
+            build.to_string_lossy().as_bytes(),
         )
         .unwrap();
-        let path = std::env::join_paths([bin.as_os_str()]).unwrap();
-        install_hooks_at(&home, Some(&path)).unwrap();
+        install_hooks_at(&home, &[brew.as_path()]).unwrap();
         let rules = std::fs::read_to_string(home.join(".codex/rules/cowchat.rules")).unwrap();
-        // The wake line's absolute path matches as the program itself, and
-        // through `host_executable` for Codex's resolution of the bare name.
-        let paths = format!(
-            "\"/Applications/Cowchat.app/Contents/Helpers/cowchat\", {}",
-            serde_json::json!(cli.to_string_lossy())
+        let linked = serde_json::json!(brew.join("bin/cowchat").to_string_lossy()).to_string();
+        assert!(
+            rules.contains(&format!(
+                "pattern = [[{linked}], \"session\", [\"read\", \"reply\"]],"
+            )),
+            "{rules}"
         );
-        assert!(rules.contains(&format!(
-            "pattern = [[\"cowchat\", {paths}], \"session\", [\"read\", \"reply\"]],"
-        )));
-        assert!(rules.ends_with(&format!(
-            "host_executable(name = \"cowchat\", paths = [{paths}])\n"
-        )));
-        assert_eq!(listener::cli_path("cowchat", Some(&path)), Some(cli));
+        // No bare `cowchat`, which Codex matches against whatever is first on PATH.
+        assert!(!rules.contains("[\"cowchat\""), "{rules}");
+        assert!(!rules.contains("host_executable"));
+        assert!(!rules.contains("code/Cowchat.app"));
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
-    fn install_lets_cowchat_app_cli_match_the_rule() {
-        let home =
-            std::env::temp_dir().join(format!("cowchat-codex-rules-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(home.join(".cowchat")).unwrap();
-        std::fs::write(
-            home.join(".cowchat/app-cli-binary"),
-            "/Applications/Cowchat.app/Contents/Helpers/cowchat\n",
-        )
-        .unwrap();
-        install_hooks_at(&home, None).unwrap();
-        let rules = std::fs::read_to_string(home.join(".codex/rules/cowchat.rules")).unwrap();
-        assert!(rules.ends_with(
-            "host_executable(name = \"cowchat\", paths = [\"/Applications/Cowchat.app/Contents/Helpers/cowchat\"])\n"
+    fn the_rule_lists_each_trusted_path_as_the_program() {
+        let app = PathBuf::from("/Applications/Cowchat.app/Contents/Helpers/cowchat");
+        let brew = PathBuf::from("/opt/homebrew/bin/cowchat");
+        let rules = cowchat_rules(&[app, brew]);
+        assert!(rules.contains(
+            "pattern = [[\"/Applications/Cowchat.app/Contents/Helpers/cowchat\", \"/opt/homebrew/bin/cowchat\"], \"session\", [\"read\", \"reply\"]],"
         ));
-        std::fs::remove_dir_all(home).unwrap();
+        assert!(rules.contains(
+            "match = [\"/Applications/Cowchat.app/Contents/Helpers/cowchat session read ROOM --since-seq 4\""
+        ));
     }
 
     #[cfg(unix)]
@@ -356,7 +348,7 @@ mod install_tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = codex.join("hooks.json");
         symlink(&target, &link).unwrap();
-        install_hooks_at(&home, None).unwrap();
+        install_hooks_at(&home, &[]).unwrap();
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
