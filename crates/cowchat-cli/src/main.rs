@@ -111,6 +111,54 @@ fn render_export(
 }
 
 #[cfg(test)]
+mod binding_only_tests {
+    use super::{session, Cli, Commands};
+    use clap::{CommandFactory, FromArgMatches};
+
+    /// Every global flag in the CLI's definition, wherever it sits, is
+    /// refused by `session read` and `session reply`, which Codex's rule lets
+    /// run outside its sandbox.
+    #[test]
+    fn session_read_and_reply_refuse_every_global_flag() {
+        let command = Cli::command();
+        let globals: Vec<_> = command
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .collect();
+        assert!(globals.len() >= 8);
+        for arg in globals {
+            let long = format!("--{}", arg.get_long().expect("global flags are long"));
+            let mut flag = vec![long.clone()];
+            if arg.get_action().takes_values() {
+                flag.push("value".into());
+            }
+            for subcommand in [vec!["read", "ROOM"], vec!["reply", "ROOM", "text"]] {
+                let after: Vec<String> = ["cowchat", "session"]
+                    .iter()
+                    .map(|part| part.to_string())
+                    .chain(subcommand.iter().map(|part| part.to_string()))
+                    .chain(flag.iter().cloned())
+                    .collect();
+                let before: Vec<String> = std::iter::once("cowchat".to_owned())
+                    .chain(flag.iter().cloned())
+                    .chain(std::iter::once("session".to_owned()))
+                    .chain(subcommand.iter().map(|part| part.to_string()))
+                    .collect();
+                for argv in [after, before] {
+                    let matches = Cli::command().try_get_matches_from(&argv).unwrap();
+                    let cli = Cli::from_arg_matches(&matches).unwrap();
+                    let Commands::Session { action } = &cli.command else {
+                        panic!("{argv:?} is not a session command");
+                    };
+                    let refused = session::refuse_flags(action, &matches);
+                    assert!(refused.is_err(), "{argv:?} was not refused");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod hosted_key_tests {
     use super::hosted_key;
 

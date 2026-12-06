@@ -159,21 +159,17 @@ pub(crate) enum SessionAction {
     },
 }
 
-/// The global flags `session read` and `session reply` refuse: they take the
-/// server and the identity only from the session's own binding, so a woken
-/// agent can't point them at another server or credential.
-const BINDING_ONLY_REFUSES: [&str; 8] = [
-    "url", "tcp", "socket", "key", "key_file", "room_key", "name", "agent_id",
-];
-
 impl SessionAction {
     fn binding_only(&self) -> bool {
         matches!(self, Self::Read { .. } | Self::Reply { .. })
     }
 }
 
-/// Refuses a global flag on `session read` or `session reply`, before any of
-/// them is acted on.
+/// Refuses every global flag on `session read` or `session reply`, before any
+/// of them is acted on. These commands take the server and the identity only
+/// from the session's own binding, so a woken agent can't point them at
+/// another server or credential. The flags come from the CLI's own
+/// definition, so a global flag added later is refused too.
 pub(crate) fn refuse_flags(
     action: &SessionAction,
     matches: &clap::ArgMatches,
@@ -181,11 +177,13 @@ pub(crate) fn refuse_flags(
     if !action.binding_only() {
         return Ok(());
     }
-    for id in BINDING_ONLY_REFUSES {
+    let command = <Cli as clap::CommandFactory>::command();
+    for arg in command.get_arguments().filter(|arg| arg.is_global_set()) {
+        let id = arg.get_id().as_str();
         if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
+            let flag = arg.get_long().unwrap_or(id);
             return Err(format!(
-                "`session read` and `session reply` take no --{}; they act only as the session bound here",
-                id.replace('_', "-")
+                "`session read` and `session reply` take no --{flag}; they act only as the session bound here"
             )
             .into());
         }
