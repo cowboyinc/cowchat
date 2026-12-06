@@ -759,6 +759,9 @@ impl<'a> Claude<'a> {
             // the listener off.
             .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .env_remove("CLAUDE_PID")
+            // A shell whose `cowchat` lookup fails, so the wake line names the
+            // CLI's path; the user's own shell would run their profile.
+            .env("SHELL", "/usr/bin/false")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -849,8 +852,9 @@ async fn claude_listener_wakes_with_only_the_room_and_sequence() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(output.stdout.is_empty());
     let reminder = stderr(&output);
-    // The line names the CLI the listener found on PATH, this build's, by its
-    // absolute path, as Python's `shlex.quote` writes it.
+    // The shell lookup fails, so the line names the CLI the listener found on
+    // PATH, this build's, by its absolute path, as Python's `shlex.quote`
+    // writes it.
     let cli = env!("CARGO_BIN_EXE_cowchat");
     let cli = if cli
         .chars()

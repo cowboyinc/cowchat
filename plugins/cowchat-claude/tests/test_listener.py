@@ -73,8 +73,10 @@ class Fixture:
         self.identifier = str(uuid.uuid4())
         self.agent_id = f"session:{uuid.uuid4()}"
         self.env = os.environ.copy()
+        # A shell whose lookup fails, unless a test gives another: the
+        # user's own shell would run their real profile.
         self.env.update(HOME=str(self.home), PATH=f"{self.home}:{self.env['PATH']}",
-                        CALLS=str(self.calls), WAITS=str(self.waits))
+                        CALLS=str(self.calls), WAITS=str(self.waits), SHELL="/usr/bin/false")
         with patch.object(session.Path, "home", return_value=self.home):
             self.records = session.records_dir()
             self.mapping = session.private_mapping(self.records, self.identifier)
@@ -115,6 +117,16 @@ class Fixture:
         while len(self.waits_run()) < count and time.time() < deadline:
             time.sleep(0.05)
         return self.waits_run()
+
+    def shell(self, answer, delay=0):
+        """A stand-in for the user's shell that prints a profile's noise, then
+        answers the `cowchat` lookup with `answer`."""
+        shell = self.home / f"shell-{uuid.uuid4().hex[:6]}"
+        shell.write_text(f"#!/bin/sh\nsleep {delay}\necho 'Welcome back'\n"
+                         f"printf '\\ncowchat-path:%s\\n' {shlex.quote(str(answer))}\n")
+        shell.chmod(0o755)
+        self.env["SHELL"] = str(shell)
+        return shell
 
     def main(self, event="Stop", **constants):
         """Run the listener in this process, with its constants overridden.
@@ -185,6 +197,45 @@ class ListenerTest(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli, "history"))
             self.assertIn(f"`{fixture.cli} history {ROOM} --since-seq 41`", err)
+
+    def test_the_line_says_cowchat_when_claudes_shell_runs_the_same_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            # Homebrew links its bin folder to the real file, as here.
+            linked = fixture.home / "brew" / "bin" / "cowchat"
+            linked.parent.mkdir(parents=True)
+            linked.symlink_to(fixture.cli)
+            fixture.shell(linked)
+            fixture.write_mapping()
+            code, _, err = fixture.run()
+            self.assertEqual(code, 2)
+            self.assertEqual(err, listener.wake_line(ROOM, 42, "cowchat"))
+            self.assertIn(f"`cowchat session read {ROOM} --since-seq 41`", err)
+
+    def test_the_line_names_the_path_when_claudes_shell_finds_another_cowchat(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            # Homebrew's 0.9.16 comes first in the user's profile.
+            older = fixture.home / "homebrew" / "bin" / "cowchat"
+            older.parent.mkdir(parents=True)
+            older.write_text(FAKE_CLI)
+            older.chmod(0o755)
+            fixture.shell(older)
+            fixture.write_mapping()
+            code, _, err = fixture.run()
+            self.assertEqual(code, 2)
+            self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli))
+
+    def test_a_slow_or_failed_shell_lookup_names_the_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            fixture.shell(fixture.cli, delay=10)
+            fixture.write_mapping()
+            started = time.time()
+            self.assertEqual(fixture.main(SHELL_LOOKUP=0.5), (2, listener.wake_line(ROOM, 42, fixture.cli)))
+            self.assertLess(time.time() - started, 5)
+        for shell in ("/usr/bin/false", "/no/such/shell", ""):
+            self.assertIsNone(listener.shell_cowchat(shell), shell)
 
     def test_the_app_cli_is_named_by_its_quoted_path(self):
         with tempfile.TemporaryDirectory() as root:
