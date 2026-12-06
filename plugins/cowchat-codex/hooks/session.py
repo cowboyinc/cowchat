@@ -66,11 +66,20 @@ def private_file(path):
     return path.is_file() and not path.is_symlink() and (path.stat().st_mode & 0o077) == 0
 
 
-def run(args, session_file=None):
+def command_env(session_file=None):
+    """The hook's environment for a CLI command. The hook binds the command
+    by its session file alone; the CLI refuses a CODEX_SESSION_ID whose
+    mapping has ended, as it is at SessionEnd."""
     env = os.environ.copy()
+    env.pop("CODEX_SESSION_ID", None)
     if session_file:
         env["COWCHAT_SESSION_FILE"] = session_file
-    return subprocess.run(args, env=env, text=True, capture_output=True, timeout=15, check=True)
+    return env
+
+
+def run(args, session_file=None):
+    return subprocess.run(args, env=command_env(session_file), text=True, capture_output=True,
+                          timeout=15, check=True)
 
 
 def detach(commands, session_file):
@@ -80,11 +89,10 @@ def detach(commands, session_file):
     also gives SessionEnd hooks only 3 seconds. The child's three standard
     streams go to /dev/null.
     """
-    env = os.environ.copy()
-    env["COWCHAT_SESSION_FILE"] = session_file
     subprocess.Popen([sys.executable, os.path.abspath(__file__), "detached", json.dumps(commands)],
-                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+                     env=command_env(session_file), stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                     close_fds=True)
 
 
 def run_detached(commands):
@@ -163,7 +171,7 @@ def start_listener(binary, mapping, cli_binary):
     try:
         os.fchmod(fd, 0o600)
         subprocess.Popen([binary, "listen-session", "--mapping", str(mapping)],
-                         env={**os.environ, "COWCHAT_CLI_BINARY": cli_binary},
+                         env={**command_env(), "COWCHAT_CLI_BINARY": cli_binary},
                          start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=fd)
     finally:

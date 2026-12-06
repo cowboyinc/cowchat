@@ -739,6 +739,66 @@ async fn two_bindings_that_name_different_sessions_are_refused() {
     assert!(same.status.success(), "{}", stderr(&same));
 }
 
+/// A Codex task whose own session ended, or was never bound, can't fall
+/// back to a session file it inherited.
+#[tokio::test]
+async fn a_codex_task_without_a_live_session_does_not_use_an_inherited_file() {
+    let social = social().await;
+    let codex = social.start("codex-ended").await;
+    let inherited = social.start("claude-inherited").await;
+    let ended_thread = uuid::Uuid::new_v4().to_string();
+    bind_codex_thread(&social, &codex, &ended_thread);
+    // The hook keeps an ended session's mapping, marked ended.
+    let directory = social.home.join(".cowchat/codex-sessions");
+    for entry in std::fs::read_dir(&directory).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            std::fs::write(
+                &path,
+                serde_json::json!({"id": codex.id, "session_file": null, "ended": true})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+    }
+    let unbound_thread = uuid::Uuid::new_v4().to_string();
+    for thread in [&ended_thread, &unbound_thread] {
+        let inheriting = || {
+            let mut command = woken(&social);
+            command
+                .env("CODEX_SESSION_ID", thread)
+                .env("COWCHAT_SESSION_FILE", &inherited.file);
+            command
+        };
+        for args in [
+            vec!["session", "read", inherited.room.as_str()],
+            vec!["session", "reply", inherited.room.as_str(), "posing"],
+        ] {
+            let refused = inheriting().args(&args).output().await.unwrap();
+            assert!(!refused.status.success(), "{args:?}");
+            assert!(
+                stderr(&refused).contains("names no live Cowchat session"),
+                "{}",
+                stderr(&refused)
+            );
+        }
+        let sent = inheriting()
+            .args(["--url", &social.url, "--agent-id", &inherited.id])
+            .args(["send", &inherited.room, "posing"])
+            .output()
+            .await
+            .unwrap();
+        assert!(!sent.status.success());
+        assert!(
+            stderr(&sent).contains("names no live Cowchat session"),
+            "{}",
+            stderr(&sent)
+        );
+    }
+    let history = social.store.get_history(&inherited.room, 10, None).unwrap();
+    assert!(history.iter().all(|message| message.content != "posing"));
+}
+
 /// One Claude Code session's hooks, run the way Claude Code runs them.
 struct Claude<'a> {
     social: &'a Social,

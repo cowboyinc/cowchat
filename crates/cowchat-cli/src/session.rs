@@ -225,13 +225,22 @@ pub(crate) fn load_bound(
 /// The session file this process is bound to, and the Codex thread's session
 /// ID when that binding is the Codex one: `COWCHAT_SESSION_FILE`, or the
 /// mapping `CODEX_SESSION_ID` names. When both are set they must name the
-/// same session, so a Codex task that inherited another session's file can't
-/// act as that session.
+/// same session, and a `CODEX_SESSION_ID` with no live mapping binds nothing,
+/// so a Codex task that inherited another session's file can't act as that
+/// session.
 /// A session file, and the Codex session ID when the binding is Codex's.
 type Binding = (PathBuf, Option<String>);
 
 fn binding() -> Result<Option<Binding>, Box<dyn std::error::Error>> {
     let codex = codex_binding();
+    // A Codex task whose own session has ended, or was never bound, doesn't
+    // fall back to a session file it may have inherited.
+    if codex.is_none() && std::env::var_os("CODEX_SESSION_ID").is_some_and(|id| !id.is_empty()) {
+        return Err(
+            "CODEX_SESSION_ID names no live Cowchat session; this Codex task's own session has ended"
+                .into(),
+        );
+    }
     let Some(file) = std::env::var_os("COWCHAT_SESSION_FILE") else {
         return Ok(codex.map(|(id, path)| (path, Some(id))));
     };

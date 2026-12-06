@@ -241,6 +241,7 @@ async fn heartbeat(
                 &mapping.id,
             ])
             .env("COWCHAT_SESSION_FILE", session_file)
+            .env_remove("CODEX_SESSION_ID")
             .output(),
     )
     .await;
@@ -342,6 +343,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
             .arg(&temporary)
             .args(["--idle-timeout", &WAIT_IDLE.as_secs().to_string()])
             .env("COWCHAT_SESSION_FILE", &session_file)
+            .env_remove("CODEX_SESSION_ID")
             .output();
         let output = tokio::time::timeout(Duration::from_secs(360), output).await;
         // `wait` locks `<cursor>.lock` beside the cursor it was given, which

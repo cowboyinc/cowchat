@@ -231,6 +231,14 @@ class HookTests(unittest.TestCase):
         self.assertEqual(started, subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())],
                                                  capture_output=True, text=True).stdout.strip())
 
+    def test_hook_commands_bind_by_the_session_file_alone(self):
+        # At SessionEnd the mapping is already ended, and the CLI refuses a
+        # CODEX_SESSION_ID with no live mapping.
+        with patch.dict(os.environ, {"CODEX_SESSION_ID": str(uuid.uuid4())}):
+            env = hook.command_env("/private/session.json")
+        self.assertNotIn("CODEX_SESSION_ID", env)
+        self.assertEqual(env["COWCHAT_SESSION_FILE"], "/private/session.json")
+
     def test_a_shell_left_behind_by_codex_is_not_its_parent(self):
         with patch.object(hook, "process_info", return_value=(1, "sh", "then")):
             with self.assertRaises(ValueError):
