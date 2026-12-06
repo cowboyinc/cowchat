@@ -315,6 +315,7 @@ final class SocialStore: ObservableObject {
         account = nil
         identities = []
         friends = []; requests = []; agents = []; invitations = []; sentInvitations = []; rooms = []; issuedAgent = nil
+        lastHandover = nil
         phase = .signedOut
         let ticket = generation
         onSessionChanged?(nil)
@@ -530,8 +531,11 @@ final class SocialStore: ObservableObject {
         let ticket = generation
         await perform { api in
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
-            try await self.oneKeyChangeAtATime {
-                if self.savedBotKey(accountID: accountID)?.agentID != id { try await self.revokeHostedCredential(using: api) }
+            _ = try await self.oneKeyChangeAtATime(ticket) {
+                if self.savedBotKey(accountID: accountID)?.agentID != id {
+                    try await self.revokeHostedCredential(using: api, accountID: accountID, ticket: ticket)
+                    guard ticket == self.generation else { return }
+                }
                 let created = try await self.mintKey(api, bot: id)
                 guard ticket == self.generation else { return }
                 try self.saveRenewal(created, bot: id, accountID: accountID)
@@ -545,12 +549,13 @@ final class SocialStore: ObservableObject {
     func createAgent(name: String) async {
         let ticket = generation
         await perform { api in
-            try await self.oneKeyChangeAtATime {
-                try await self.revokeHostedCredential(using: api)
+            guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
+            _ = try await self.oneKeyChangeAtATime(ticket) {
+                try await self.revokeHostedCredential(using: api, accountID: accountID, ticket: ticket)
+                guard ticket == self.generation else { return }
                 let created: SocialCreatedAgent = try await api.social(["agents"], method: "POST",
                                                                          body: ["name": name, "mint_only": true])
                 guard ticket == self.generation else { return }
-                guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
                 try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
                                                    agentID: created.agent.id, expiresAt: created.expiresAt)
                 self.issuedAgent = created
@@ -576,13 +581,17 @@ final class SocialStore: ObservableObject {
     private var lastHandover: ContinuousClock.Instant?
     private var reachedServer = true
 
-    private func oneKeyChangeAtATime<T: Sendable>(_ change: @escaping () async throws -> T) async throws -> T {
-        let earlier = keyChanges?.generation == generation ? keyChanges?.task : nil
-        let task = Task {
+    /// Runs `change` after the key change queued before it in the generation `ticket`, which the caller took when it
+    /// asked. Returns nil without running it when the generation moved on meanwhile, as at a sign-out.
+    private func oneKeyChangeAtATime<T: Sendable>(_ ticket: UUID,
+                                                  _ change: @escaping () async throws -> T) async throws -> T? {
+        let earlier = keyChanges?.generation == ticket ? keyChanges?.task : nil
+        let task = Task { () async throws -> T? in
             await earlier?.value
+            guard ticket == self.generation else { return nil }
             return try await change()
         }
-        keyChanges = (generation, Task { _ = try? await task.value })
+        if ticket == generation { keyChanges = (ticket, Task { _ = try? await task.value }) }
         return try await task.value
     }
 
@@ -597,16 +606,18 @@ final class SocialStore: ObservableObject {
     /// and never shows one. Returns false when signed out or when the account has no active bot.
     @discardableResult
     func ensureHostedBotKey() async throws -> Bool {
-        if let running = hostedKeyTask, running.generation == generation { return try await running.task.value }
-        let task = Task { try await self.oneKeyChangeAtATime { try await self.ensureHostedBotKeyOnce(now: Date()) } }
-        hostedKeyTask = (generation, task)
+        let ticket = generation
+        if let running = hostedKeyTask, running.generation == ticket { return try await running.task.value }
+        let task = Task {
+            try await self.oneKeyChangeAtATime(ticket) { try await self.ensureHostedBotKeyOnce(ticket, now: Date()) } ?? false
+        }
+        hostedKeyTask = (ticket, task)
         defer { if hostedKeyTask?.task == task { hostedKeyTask = nil } }
         return try await task.value
     }
 
-    private func ensureHostedBotKeyOnce(now: Date) async throws -> Bool {
-        guard phase == .signedIn, let session = savedSession else { return false }
-        let ticket = generation
+    private func ensureHostedBotKeyOnce(_ ticket: UUID, now: Date) async throws -> Bool {
+        guard ticket == generation, phase == .signedIn, let session = savedSession else { return false }
         let accountID = session.account.id
         let api = try boundAPI()
         let list: SocialAgents = try await api.social(["agents"])
@@ -674,11 +685,12 @@ final class SocialStore: ObservableObject {
     /// Tries the handovers a renewal left in `previous` again while the app runs: once `interval` has passed since
     /// the last try, or at once when the server is reachable again.
     private func retryHandovers(every interval: Duration, serverCameBack: Bool) async {
+        let ticket = generation
         guard phase == .signedIn, let accountID = savedSession?.account.id,
               savedBotKey(accountID: accountID)?.previousKeys.isEmpty == false,
               serverCameBack || lastHandover.map({ $0.duration(to: .now) >= interval }) ?? true,
               let api = try? boundAPI() else { return }
-        try? await oneKeyChangeAtATime { await self.handOverPreviousKeys(using: api, accountID: accountID) }
+        _ = try? await oneKeyChangeAtATime(ticket) { await self.handOverPreviousKeys(using: api, accountID: accountID) }
     }
 
     /// A room New room made, with the friends after the first whose invitations failed, in the order picked.
@@ -719,12 +731,15 @@ final class SocialStore: ObservableObject {
 
     func dismissAgentCredential() { issuedAgent = nil }
 
-    private func revokeHostedCredential(using api: SocialAPI) async throws {
+    /// Revokes the saved keys and removes the key and session files, for Connect on another bot and New bot. The file
+    /// must be `accountID`'s, the account that asked, and nothing is removed once the generation `ticket` has passed.
+    private func revokeHostedCredential(using api: SocialAPI, accountID: String, ticket: UUID) async throws {
         guard let saved = try hostedCredentialFile.load() else { return }
-        if let accountID = saved.accountID, accountID != account?.id {
+        if let owner = saved.accountID, owner != accountID {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
         for key in saved.previousKeys + [saved.apiKey] { try await revokeOnServer(key, using: api) }
+        guard ticket == generation else { return }
         try hostedCredentialFile.remove()
         try hostedCredentialFile.removeSessions()
     }

@@ -188,10 +188,12 @@ final class AccountRoomTests: XCTestCase {
             return (200, #"{"invitations":[\#(incoming),\#(outgoing)]}"#)
         }
         let workspace = try workspace()
+        // The account refresh polls the Inbox itself, as it does every 30 seconds in the app. The test waits for that
+        // one poll rather than starting a second that races it.
         await workspace.social.refresh()
-        await workspace.inbox.refresh(social: workspace.social, community: nil, people: [], owner: { _ in nil })
-        XCTAssertEqual(server.calls("GET", "/social/v1/inbox").count, 1)
+        for _ in 0..<2_000 where !workspace.inbox.isLoaded { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertTrue(workspace.inbox.isLoaded, "A 404 from the Inbox no longer leaves it loading")
+        XCTAssertEqual(server.calls("GET", "/social/v1/inbox").count, 1, "One poll asks once and stops at the 404")
         XCTAssertEqual(workspace.inbox.items.map(\.id), ["invitation.in"], "Only invitations sent to the person")
         let item = try XCTUnwrap(workspace.inbox.items.first)
         XCTAssertTrue(item.isOpenInvitation)

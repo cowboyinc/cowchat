@@ -459,7 +459,8 @@ final class HostedBotKeyTests: XCTestCase {
     }
 
     /// Signs `social` in through the browser flow as the account `json` describes.
-    private func signIn(_ social: SocialStore, as json: String) async throws {
+    private func signIn(_ social: SocialStore, as json: String, on target: AccountServer? = nil) async throws {
+        let server = target ?? server!
         var port = 0
         server.routes["POST /auth/social/start"] = { body in
             port = body["callback_port"] as? Int ?? 0
@@ -481,6 +482,87 @@ final class HostedBotKeyTests: XCTestCase {
             return true
         })
         await login?.value
+    }
+
+    // MARK: Work queued before a sign-out
+
+    private let otherAccount = #"{"id":"other","handle":"renzo","display_name":"Renzo Bianchi"}"#
+
+    func testAConnectQueuedBeforeASignOutLeavesTheNextAccountAlone() async throws {
+        try save(key: "csoc_a", expiresIn: 3)
+        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { _ = try? await $0.ensureHostedBotKey() },
+                                                            queued: { await $0.connectAgent("other-bot") })
+    }
+
+    func testANewBotQueuedBeforeASignOutLeavesTheNextAccountAlone() async throws {
+        try save(key: "csoc_a", expiresIn: 3)
+        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { _ = try? await $0.ensureHostedBotKey() },
+                                                            queued: { await $0.createAgent(name: "Second") })
+    }
+
+    func testARenewalQueuedBeforeASignOutLeavesTheNextAccountAlone() async throws {
+        try save(key: "csoc_a", expiresIn: 20)
+        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { await $0.connectAgent("bot") },
+                                                            queued: { _ = try? await $0.ensureHostedBotKey() })
+    }
+
+    /// Account A starts `first`, whose mint is held on A's server, and queues `queued` behind it. A signs out, and
+    /// account B signs in on another server and saves its key and a session file. Once `first` finishes, the queued
+    /// work must not run: B's files stay, A's server never sees B's keys, and B's server hears nothing more.
+    private func assertQueuedWorkLeavesTheNextAccountAlone(first: @escaping (SocialStore) async -> Void,
+                                                           queued: @escaping (SocialStore) async -> Void) async throws {
+        let social = try signedInStore()
+        server.hold("POST /social/v1/agents/bot/credentials")
+        let running = Task { await first(social) }
+        try await until { self.mints.count == 1 }
+        let waiting = Task { await queued(social) }
+        try await Task.sleep(for: .milliseconds(100))
+
+        await social.signOut()
+        let other = AccountServer()
+        defer { other.close() }
+        other.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        other.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[]}"#) }
+        social.configureEndpoint(other.endpoint)
+        await social.loadSetup()
+        try await signIn(social, as: otherAccount, on: other)
+        XCTAssertEqual(social.account?.id, "other")
+        try keyFile.save(apiKey: "csoc_b", endpoint: other.endpoint, accountID: "other", agentID: "bot-b",
+                         expiresAt: "2099-01-01T00:00:00+00:00")
+        let session = folder.appendingPathComponent("sessions/b.json")
+        try FileManager.default.createDirectory(at: session.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: session)
+        let heardByB = other.calls.count
+
+        server.release("POST /social/v1/agents/bot/credentials")
+        await running.value
+        await waiting.value
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_b", "B's key file stays")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.path), "B's session files stay")
+        XCTAssertFalse(server.calls.contains { call in
+            call.key == "csoc_other_device" || call.body.values.contains { $0 as? String == "csoc_b" }
+        }, "A's server never sees B's keys")
+        XCTAssertEqual(other.calls.count, heardByB, "A's queued work sends nothing to B's server")
+    }
+
+    func testASignOutForgetsWhenTheLastAccountTriedAHandover() async throws {
+        try save(key: "csoc_a", expiresIn: 20, previous: ["csoc_a_old"])
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["POST /social/v1/credentials/handover"] = { _ in (503, #"{"error":"unavailable"}"#) }
+        let social = try signedInStore()
+        await social.loadSetup()
+        _ = try await social.ensureHostedBotKey()
+        XCTAssertEqual(handovers, [["csoc_a_old", "csoc_a"]])
+
+        await social.signOut()
+        try await signIn(social, as: otherAccount)
+        try keyFile.save(apiKey: "csoc_b", endpoint: server.endpoint, accountID: "other", agentID: "bot-b",
+                         expiresAt: "2099-01-01T00:00:00+00:00", previous: ["csoc_b_old"])
+        server.routes["POST /social/v1/credentials/handover"] = { _ in (200, #"{"ok":true}"#) }
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        defer { social.stopMonitoring() }
+        try await until { self.handovers.contains(["csoc_b_old", "csoc_b"]) }
+        XCTAssertTrue(handovers.contains(["csoc_b_old", "csoc_b"]), "B's handover doesn't wait 10 minutes after A's")
     }
 
     // MARK: Sign-out
