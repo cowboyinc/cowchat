@@ -37,7 +37,7 @@ FAKE_CLI = (
     "import json,os,sys,time\n"
     "if '--help' in sys.argv: sys.exit(int(os.getenv('HELP_CODE','0')))\n"
     "calls=os.environ['CALLS']\n"
-    "with open(calls,'a') as out: out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'pid':os.getpid(),'listener':os.getppid(),'at':time.time()})+'\\n')\n"
+    "with open(calls,'a') as out: out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'pid':os.getpid(),'listener':os.getppid(),'at':time.time(),'argv0':sys.argv[0]})+'\\n')\n"
     "if 'heartbeat' in sys.argv:\n"
     "  error=os.getenv('HEARTBEAT_ERROR')\n"
     "  if error: print(error,file=sys.stderr); sys.exit(int(os.getenv('HEARTBEAT_CODE','1')))\n"
@@ -62,6 +62,8 @@ class Fixture:
         binary = self.home / "cowchat"
         binary.write_text(FAKE_CLI)
         binary.chmod(0o755)
+        # The listener finds it on PATH and names it by this absolute path.
+        self.cli = str(binary)
         self.calls = self.home / "calls.jsonl"
         self.waits = self.home / "waits.json"
         self.waits.write_text(json.dumps(waits))
@@ -158,8 +160,9 @@ class ListenerTest(unittest.TestCase):
             code, out, err = fixture.run()
             self.assertEqual(code, 2)
             self.assertEqual(out, "")
-            self.assertEqual(err, listener.wake_line(ROOM, 42))
-            self.assertIn(f"`cowchat session read {ROOM} --since-seq 41`", err)
+            self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli))
+            self.assertIn(f"`{fixture.cli} session read {ROOM} --since-seq 41`", err)
+            self.assertTrue(os.path.isabs(fixture.cli))
             self.assertNotIn(HOSTILE, err)
             (wait,) = fixture.waits_run()
             args = wait["args"]
@@ -173,14 +176,37 @@ class ListenerTest(unittest.TestCase):
             self.assertEqual(wait["file"], str(fixture.session_file))
 
     def test_an_older_cli_is_told_to_read_with_history(self):
+        # A 0.9.16 CLI has no `session read`; the line names its `history`.
         with tempfile.TemporaryDirectory() as root:
             fixture = Fixture(root, [{"stdout": message()}])
             fixture.env["HELP_CODE"] = "2"
             fixture.write_mapping()
             code, _, err = fixture.run()
             self.assertEqual(code, 2)
-            self.assertEqual(err, listener.wake_line(ROOM, 42, "history"))
-            self.assertIn(f"`cowchat history {ROOM} --since-seq 41`", err)
+            self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli, "history"))
+            self.assertIn(f"`{fixture.cli} history {ROOM} --since-seq 41`", err)
+
+    def test_the_app_cli_is_named_by_its_quoted_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            # Cowchat.app's bundled CLI, installed in a folder with a space.
+            app_cli = fixture.home / "My Apps" / "Cowchat.app" / "Contents" / "Helpers" / "cowchat"
+            app_cli.parent.mkdir(parents=True)
+            app_cli.write_text(FAKE_CLI)
+            app_cli.chmod(0o755)
+            record = fixture.home / ".cowchat" / "app-cli-binary"
+            record.write_text(str(app_cli))
+            record.chmod(0o600)
+            fixture.write_mapping()
+            code, _, err = fixture.run()
+            self.assertEqual(code, 2)
+            self.assertEqual(err, listener.wake_line(ROOM, 42, str(app_cli)))
+            command = err.split("`")[1]
+            self.assertTrue(command.startswith(f"'{app_cli}' session read "), command)
+            self.assertEqual(shlex.split(command),
+                             [str(app_cli), "session", "read", ROOM, "--since-seq", "41"])
+            # The listener ran that CLI too, not the `cowchat` on PATH.
+            self.assertEqual(fixture.waits_run()[0]["argv0"], str(app_cli))
 
     def test_an_idle_timeout_loops_at_once_and_a_fast_exit_2_backs_off(self):
         with tempfile.TemporaryDirectory() as root:
@@ -188,7 +214,7 @@ class ListenerTest(unittest.TestCase):
             fixture = Fixture(root, [{"code": 2, "sleep": 1.2}, {"stdout": message()}])
             fixture.write_mapping()
             started = time.time()
-            self.assertEqual(fixture.main(WAIT_IDLE=1), (2, listener.wake_line(ROOM, 42)))
+            self.assertEqual(fixture.main(WAIT_IDLE=1), (2, listener.wake_line(ROOM, 42, fixture.cli)))
             self.assertLess(time.time() - started, 5)
             self.assertEqual(len(fixture.waits_run()), 2)
         with tempfile.TemporaryDirectory() as root:
@@ -198,7 +224,7 @@ class ListenerTest(unittest.TestCase):
             fixture.write_mapping()
             code, _, err = fixture.run()
             self.assertEqual(code, 2)
-            self.assertEqual(err, listener.wake_line(ROOM, 42))
+            self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli))
             first, second = fixture.waits_run()
             self.assertGreaterEqual(second["at"] - first["at"], 5)
 
@@ -320,7 +346,7 @@ class ListenerTest(unittest.TestCase):
             started = time.time()
             code, out, err = fixture.run(timeout=40)
             self.assertEqual((code, out), (2, ""))
-            self.assertEqual(err, listener.wake_line(ROOM, 42))
+            self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli))
             first_out, first_err = first.communicate(timeout=10)
             self.assertEqual((first.returncode, first_out, first_err), (0, "", ""))
             self.assertLess(time.time() - started, 20)
