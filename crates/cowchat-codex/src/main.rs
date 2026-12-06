@@ -210,12 +210,15 @@ fn cowchat_rules(clis: &[PathBuf]) -> String {
         .map(|path| json!(path.to_string_lossy()).to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    // Codex checks the examples when it loads the file, splitting them at
-    // spaces, so only a path without one can serve as an example.
+    // Codex parses the examples as shell words when it loads the file, so
+    // only a path a shell leaves alone can serve as an example.
     let examples = clis
         .iter()
         .map(|path| path.to_string_lossy())
-        .find(|path| !path.contains(char::is_whitespace))
+        .find(|path| {
+            path.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-+@%:,=".contains(c))
+        })
         .map(|example| {
             let example = |rest: &str| json!(format!("{example} {rest}")).to_string();
             format!(
@@ -238,16 +241,28 @@ fn cowchat_rules(clis: &[PathBuf]) -> String {
     rules
 }
 
+/// The path Cowchat.app recorded for its bundled CLI, read only from a
+/// private file the user owns, not a link, as the Codex hook reads it.
+fn app_record(home: &std::path::Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let record = home.join(".cowchat/app-cli-binary");
+    let meta = std::fs::symlink_metadata(&record).ok()?;
+    let owner = std::fs::metadata(home).ok()?.uid();
+    let private =
+        meta.file_type().is_file() && meta.uid() == owner && meta.permissions().mode() & 0o077 == 0;
+    private
+        .then(|| std::fs::read_to_string(&record).ok())
+        .flatten()
+        .map(|text| PathBuf::from(text.trim()))
+}
+
 /// Writes `~/.codex/rules/cowchat.rules`, which Codex loads with every other
 /// `.rules` file there.
 fn install_rules_at(
     home: &std::path::Path,
     homebrew_prefixes: &[&std::path::Path],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let app_record = std::fs::read_to_string(home.join(".cowchat/app-cli-binary"))
-        .ok()
-        .map(|text| PathBuf::from(text.trim()));
-    let clis = listener::trusted_clis(app_record.as_deref(), Some(home), homebrew_prefixes);
+    let clis = listener::trusted_clis(app_record(home).as_deref(), Some(home), homebrew_prefixes);
     let directory = home.join(".codex/rules");
     std::fs::create_dir_all(&directory)?;
     let temporary = directory.join(format!(".cowchat-{}.tmp", uuid::Uuid::new_v4()));
@@ -343,15 +358,49 @@ mod install_tests {
         assert!(rules.contains(
             "match = [\"/Applications/Cowchat.app/Contents/Helpers/cowchat session read ROOM --since-seq 4\""
         ));
-        // An app in a folder with a space can't be an example, which Codex
-        // splits at spaces.
-        let spaced = PathBuf::from("/Applications/My Apps/Cowchat.app/Contents/Helpers/cowchat");
-        let rules = cowchat_rules(std::slice::from_ref(&spaced));
-        assert!(rules.contains(
-            "pattern = [[\"/Applications/My Apps/Cowchat.app/Contents/Helpers/cowchat\"]"
-        ));
-        assert!(!rules.contains("    match = ["), "{rules}");
-        assert!(rules.contains("not_match = [\"cowchat session read ROOM\"]"));
+        // An app in a folder whose path a shell would split or unquote can't
+        // be an example, which Codex parses as shell words.
+        for odd in [
+            "/Applications/My Apps/Cowchat.app/Contents/Helpers/cowchat",
+            "/Applications/Bob's.app/Contents/Helpers/cowchat",
+            "/Applications/Say\"hi\".app/Contents/Helpers/cowchat",
+            "/Applications/Back\\slash.app/Contents/Helpers/cowchat",
+        ] {
+            let rules = cowchat_rules(&[PathBuf::from(odd)]);
+            assert!(rules.contains("pattern = [["), "{rules}");
+            assert!(!rules.contains("    match = ["), "{odd}: {rules}");
+            assert!(rules.contains("not_match = [\"cowchat session read ROOM\"]"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_app_record_is_read_only_from_a_private_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let home =
+            std::env::temp_dir().join(format!("cowchat-codex-record-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join(".cowchat")).unwrap();
+        let record = home.join(".cowchat/app-cli-binary");
+        std::fs::write(
+            &record,
+            "/Applications/Cowchat.app/Contents/Helpers/cowchat\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            app_record(&home),
+            Some(PathBuf::from(
+                "/Applications/Cowchat.app/Contents/Helpers/cowchat"
+            ))
+        );
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(app_record(&home), None);
+        let elsewhere = home.join("elsewhere");
+        std::fs::rename(&record, &elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&elsewhere, &record).unwrap();
+        assert_eq!(app_record(&home), None);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(unix)]
