@@ -419,30 +419,52 @@ async fn restart_in_place(
     Ok(record)
 }
 
-/// Starts or restarts a session with each key in turn. A 409 refuses a restart
-/// by a key that didn't start the session; while a handover is pending, that
-/// session's key may be a later one in the list. The last answer stands.
+/// Starts or restarts a session, trying the saved keys in the order a
+/// pending handover needs. `api_key` goes first, and any answer but 409
+/// stands. A 409 refuses a restart by a key that didn't start the session;
+/// while a handover is pending that is one of the `previous` keys, tried
+/// newest first and past any that refuse (409) or are dead (401, 403). If
+/// none restarts it, `api_key` is tried once more, in case the handover
+/// committed meanwhile. A refusal then returns the first 409.
 async fn post_session(
     url: &str,
     keys: &[String],
     body: &serde_json::Value,
 ) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
+    use reqwest::StatusCode;
+    let (first, previous) = keys.split_first().ok_or("hosted bot credential missing")?;
     let client = crate::http::client(crate::http::SHORT)?;
-    let mut response = None;
-    for key in keys {
-        let answer = client
-            .post(http_url(url, "/social/v1/sessions")?)
+    let endpoint = http_url(url, "/social/v1/sessions")?;
+    let send = |key: &str| {
+        client
+            .post(endpoint.clone())
             .header("x-cowchat-key", key)
             .json(body)
             .send()
-            .await?;
-        let refused = answer.status() == reqwest::StatusCode::CONFLICT;
-        response = Some(answer);
-        if !refused {
-            break;
+    };
+    let refused = send(first).await?;
+    if refused.status() != StatusCode::CONFLICT || previous.is_empty() {
+        return Ok(refused);
+    }
+    for key in previous.iter().rev() {
+        let answer = send(key).await?;
+        if !matches!(
+            answer.status(),
+            StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Ok(answer);
         }
     }
-    response.ok_or_else(|| "hosted bot credential missing".into())
+    let again = send(first).await?;
+    // A success, or a passing failure the caller retries, stands; another
+    // refusal returns the first one.
+    if again.status().is_success()
+        || again.status().is_server_error()
+        || again.status() == StatusCode::TOO_MANY_REQUESTS
+    {
+        return Ok(again);
+    }
+    Ok(refused)
 }
 
 /// Renews a bound session. When the server refuses its token, the session
