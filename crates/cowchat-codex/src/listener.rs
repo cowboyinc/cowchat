@@ -40,6 +40,40 @@ fn session_over(code: Option<i32>, stderr: &str) -> bool {
         .any(|marker| stderr.contains(marker))
 }
 
+/// The Cowchat CLI as an absolute path: `configured` itself when it is
+/// absolute, as Cowchat.app's bundled CLI is, or else the first executable of
+/// that name in an absolute `PATH` entry. The listener runs this file and the
+/// wake line names it, so Codex runs the CLI the listener uses, not whichever
+/// `cowchat` its own shell finds first.
+pub(crate) fn cli_path(configured: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let configured = Path::new(configured);
+    if configured.is_absolute() {
+        return executable(configured).then(|| configured.to_path_buf());
+    }
+    if configured.components().count() != 1 {
+        return None;
+    }
+    std::env::split_paths(path_var?)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(configured))
+        .find(|candidate| executable(candidate))
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
 fn parent_alive(mapping: &Mapping) -> bool {
     std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &mapping.parent_pid.to_string()])
@@ -166,7 +200,13 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
         .app_server_endpoint
         .replace("~/", &format!("{}/", home.display()));
     let codex = CodexAppServerClient::new(config);
-    let cli_binary = std::env::var("COWCHAT_CLI_BINARY").unwrap_or_else(|_| "cowchat".into());
+    let configured = std::env::var("COWCHAT_CLI_BINARY").unwrap_or_else(|_| "cowchat".into());
+    let cli_binary = cli_path(&configured, std::env::var_os("PATH").as_deref())
+        .ok_or_else(|| format!("the Cowchat CLI `{configured}` was not found"))?;
+    let cli_binary = cli_binary
+        .to_str()
+        .ok_or("the Cowchat CLI path is not UTF-8")?
+        .to_owned();
     let cursor = mapping_path.with_extension("cursor.json");
     let mut backoff = Duration::from_secs(5);
     let mut last_heartbeat: Option<Instant> = None;
@@ -261,7 +301,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 event_type: "cowchat.message".into(),
             };
             if let Err(error) = codex
-                .queue_session_reference(&mapping.thread_id, &reference)
+                .queue_session_reference(&mapping.thread_id, &reference, &cli_binary)
                 .await
             {
                 eprintln!("Cowchat Codex wake failed: {error}");
@@ -349,6 +389,38 @@ mod tests {
         assert!(load(&mapping).unwrap().is_none());
         std::fs::remove_file(&mapping).unwrap();
         assert!(load(&mapping).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_cli_is_named_by_an_absolute_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cowchat-cli-path-{}", uuid::Uuid::new_v4()));
+        let (first, second) = (dir.join("first"), dir.join("second bin"));
+        for folder in [&first, &second] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let not_executable = first.join("cowchat");
+        std::fs::write(&not_executable, "").unwrap();
+        let cli = second.join("cowchat");
+        std::fs::write(&cli, "").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([
+            "relative",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ])
+        .unwrap();
+        // The bare name resolves to the first executable on an absolute PATH entry.
+        assert_eq!(cli_path("cowchat", Some(&path)), Some(cli.clone()));
+        // An absolute binding, as Cowchat.app records, is used as it is.
+        assert_eq!(cli_path(cli.to_str().unwrap(), None), Some(cli.clone()));
+        assert_eq!(
+            cli_path(not_executable.to_str().unwrap(), Some(&path)),
+            None
+        );
+        assert_eq!(cli_path("bin/cowchat", Some(&path)), None);
+        assert_eq!(cli_path("cowchat", None), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
