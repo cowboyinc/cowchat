@@ -231,6 +231,11 @@ class HookTests(unittest.TestCase):
         self.assertEqual(started, subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())],
                                                  capture_output=True, text=True).stdout.strip())
 
+    def test_a_shell_left_behind_by_codex_is_not_its_parent(self):
+        with patch.object(hook, "process_info", return_value=(1, "sh", "then")):
+            with self.assertRaises(ValueError):
+                hook.parent_process()
+
     def test_mappings_unused_for_thirty_days_are_removed_unless_listening(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
