@@ -1283,6 +1283,77 @@ async fn a_single_room_waiter_started_on_an_expired_token_restarts_the_session()
     assert_eq!(social.server_row(&session), (session.room.clone(), false));
 }
 
+/// While the Mac's handover of an old key's sessions to its new key is still
+/// pending, the old key owns them. A restart tries `api_key`, then each key
+/// in `previous`, so the session keeps its ID and room.
+#[tokio::test]
+async fn a_restart_tries_the_previous_key_while_a_handover_is_pending() {
+    let social = social().await;
+    let session = social.start("pending").await;
+    let ended = social
+        .bound(&session)
+        .args(["session", "end", &session.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    // The Mac renewed the key and saved the old one in `previous`, but the
+    // handover hasn't reached the server.
+    let hosted = social.home.join(".cowchat/hosted-bot.json");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hosted).unwrap()).unwrap();
+    let bot: String = rusqlite::Connection::open(social.dir.path().join("server.db"))
+        .unwrap()
+        .query_row("SELECT id FROM social_agents", [], |row| row.get(0))
+        .unwrap();
+    let renewed = social
+        .store
+        .social_action(
+            &social.device_key,
+            "POST",
+            &format!("agents/{bot}/credentials"),
+            &serde_json::json!({"mint_only": true}),
+        )
+        .unwrap();
+    std::fs::write(
+        &hosted,
+        serde_json::json!({"url": social.url, "api_key": renewed["api_key"], "kind": "mint_only",
+                           "previous": [saved["api_key"]]})
+        .to_string(),
+    )
+    .unwrap();
+
+    // The hook's restart of the saved ID after SessionEnd.
+    let restarted = social
+        .cli()
+        .args(["--name", "pending", "session", "start", "--id", &session.id])
+        .args(["--harness", "codex", "--folder", "pending"])
+        .output()
+        .await
+        .unwrap();
+    assert!(restarted.status.success(), "{}", stderr(&restarted));
+    let started: serde_json::Value = serde_json::from_slice(&restarted.stdout).unwrap();
+    assert_eq!(started["room_id"], session.room.as_str());
+    let restarted = Session {
+        id: session.id.clone(),
+        room: session.room.clone(),
+        file: started["session_file"].as_str().unwrap().to_owned(),
+    };
+
+    // The listener's restart in place after the server ended it for silence.
+    let refused = social.token(&restarted);
+    social.expire(&restarted);
+    let beat = social
+        .bound(&restarted)
+        .args(["session", "heartbeat", &restarted.id])
+        .output()
+        .await
+        .unwrap();
+    assert!(beat.status.success(), "{}", stderr(&beat));
+    assert_ne!(social.token(&restarted), refused);
+    assert_eq!(social.server_row(&restarted), (session.room.clone(), false));
+}
+
 #[tokio::test]
 async fn a_session_its_owner_ended_does_not_come_back() {
     let social = social().await;

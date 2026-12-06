@@ -1,4 +1,4 @@
-use super::{default_data_dir, hosted_key, load_key, Cli};
+use super::{default_data_dir, hosted_restart_keys, load_key, Cli};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
@@ -366,14 +366,16 @@ async fn restart_in_place(
         // Another process restarted it while this one waited for the lock.
         return Ok(current);
     }
-    let key = hosted_key(&default_data_dir().join("hosted-bot.json"), url)
-        .ok_or("hosted bot credential missing")?;
-    let response = crate::http::client(crate::http::SHORT)?
-        .post(http_url(url, "/social/v1/sessions")?)
-        .header("x-cowchat-key", key)
-        .json(&serde_json::json!({"id":current.id,"name":current.name,"harness":current.harness,"folder":current.folder,"branch":current.branch}))
-        .send()
-        .await?;
+    let keys = hosted_restart_keys(&default_data_dir().join("hosted-bot.json"), url);
+    if keys.is_empty() {
+        return Err("hosted bot credential missing".into());
+    }
+    let response = post_session(
+        url,
+        &keys,
+        &serde_json::json!({"id":current.id,"name":current.name,"harness":current.harness,"folder":current.folder,"branch":current.branch}),
+    )
+    .await?;
     let status = response.status();
     if status == reqwest::StatusCode::CONFLICT
         || status == reqwest::StatusCode::UNAUTHORIZED
@@ -401,6 +403,32 @@ async fn restart_in_place(
     };
     write_record(path, &record)?;
     Ok(record)
+}
+
+/// Starts or restarts a session with each key in turn. A 409 refuses a restart
+/// by a key that didn't start the session; while a handover is pending, that
+/// session's key may be a later one in the list. The last answer stands.
+async fn post_session(
+    url: &str,
+    keys: &[String],
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
+    let client = crate::http::client(crate::http::SHORT)?;
+    let mut response = None;
+    for key in keys {
+        let answer = client
+            .post(http_url(url, "/social/v1/sessions")?)
+            .header("x-cowchat-key", key)
+            .json(body)
+            .send()
+            .await?;
+        let refused = answer.status() == reqwest::StatusCode::CONFLICT;
+        response = Some(answer);
+        if !refused {
+            break;
+        }
+    }
+    response.ok_or_else(|| "hosted bot credential missing".into())
 }
 
 /// Renews a bound session. When the server refuses its token, the session
@@ -502,14 +530,25 @@ pub(crate) async fn run(
                 );
                 return Ok(());
             }
-            let key = load_key(&cli.key, Some(url), None);
-            if key.is_empty() {
+            let saved_keys = if cli.key.is_some() {
+                Vec::new()
+            } else {
+                hosted_restart_keys(&default_data_dir().join("hosted-bot.json"), url)
+            };
+            let keys = if saved_keys.is_empty() {
+                vec![load_key(&cli.key, Some(url), None)]
+            } else {
+                saved_keys
+            };
+            if keys[0].is_empty() {
                 return Err("hosted bot credential missing".into());
             }
-            let response = crate::http::client(crate::http::SHORT)?.post(http_url(url, "/social/v1/sessions")?)
-                .header("x-cowchat-key", key)
-                .json(&serde_json::json!({"id":id,"name":cli.name,"harness":harness,"folder":folder,"branch":branch}))
-                .send().await?;
+            let response = post_session(
+                url,
+                &keys,
+                &serde_json::json!({"id":id,"name":cli.name,"harness":harness,"folder":folder,"branch":branch}),
+            )
+            .await?;
             if !response.status().is_success() {
                 return Err(format!("session creation failed: {}", response.status()).into());
             }

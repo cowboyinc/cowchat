@@ -1645,6 +1645,10 @@ struct HostedBotCredential {
     url: String,
     api_key: String,
     kind: Option<String>,
+    /// Keys a renewal replaced whose sessions the server hasn't handed over
+    /// to `api_key` yet.
+    #[serde(default)]
+    previous: Vec<String>,
 }
 
 fn hosted_credential(path: &std::path::Path, url: &str) -> Option<HostedBotCredential> {
@@ -1662,6 +1666,17 @@ fn hosted_credential(path: &std::path::Path, url: &str) -> Option<HostedBotCrede
 
 fn hosted_key(path: &std::path::Path, url: &str) -> Option<String> {
     hosted_credential(path, url).map(|saved| saved.api_key)
+}
+
+/// The saved bot key, then the keys in `previous`, for restarting a session.
+/// While a handover is pending, a session still belongs to the key it was
+/// started with, so the server refuses `api_key` until one of these accepts.
+fn hosted_restart_keys(path: &std::path::Path, url: &str) -> Vec<String> {
+    hosted_credential(path, url).map_or_else(Vec::new, |saved| {
+        std::iter::once(saved.api_key)
+            .chain(saved.previous.into_iter().filter(|key| !key.is_empty()))
+            .collect()
+    })
 }
 
 fn load_key(key_arg: &Option<String>, url: Option<&str>, tcp: Option<&str>) -> String {
