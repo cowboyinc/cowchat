@@ -199,31 +199,41 @@ fn cowchat_rules(clis: &[PathBuf]) -> String {
         "# Written by `cowchat-codex install`. A woken Codex session reads and answers its\n\
          # Cowchat rooms with these commands, which need the network the sandbox blocks.\n",
     );
-    let Some(example) = clis.first() else {
+    if clis.is_empty() {
         rules.push_str(
             "# No Cowchat.app or Homebrew `cowchat` was found, so no command runs without approval.\n",
         );
         return rules;
-    };
+    }
     let paths = clis
         .iter()
         .map(|path| json!(path.to_string_lossy()).to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    let example = example.to_string_lossy();
-    let example = |rest: &str| json!(format!("{example} {rest}")).to_string();
+    // Codex checks the examples when it loads the file, splitting them at
+    // spaces, so only a path without one can serve as an example.
+    let examples = clis
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .find(|path| !path.contains(char::is_whitespace))
+        .map(|example| {
+            let example = |rest: &str| json!(format!("{example} {rest}")).to_string();
+            format!(
+                "    match = [{}, {}],\n    not_match = [\"cowchat session read ROOM\", {}, {}, {}],\n",
+                example("session read ROOM --since-seq 4"),
+                example("session reply ROOM hello"),
+                example("history ROOM"),
+                example("send ROOM hello --attach FILE"),
+                example("session end ID"),
+            )
+        })
+        .unwrap_or_else(|| "    not_match = [\"cowchat session read ROOM\"],\n".to_owned());
     rules.push_str(&format!(
         "prefix_rule(\n    \
          pattern = [[{paths}], \"session\", [\"read\", \"reply\"]],\n    \
-         decision = \"allow\",\n    \
-         match = [{}, {}],\n    \
-         not_match = [\"cowchat session read ROOM\", {}, {}, {}],\n\
+         decision = \"allow\",\n\
+         {examples}\
          )\n",
-        example("session read ROOM --since-seq 4"),
-        example("session reply ROOM hello"),
-        example("history ROOM"),
-        example("send ROOM hello --attach FILE"),
-        example("session end ID"),
     ));
     rules
 }
@@ -333,6 +343,15 @@ mod install_tests {
         assert!(rules.contains(
             "match = [\"/Applications/Cowchat.app/Contents/Helpers/cowchat session read ROOM --since-seq 4\""
         ));
+        // An app in a folder with a space can't be an example, which Codex
+        // splits at spaces.
+        let spaced = PathBuf::from("/Applications/My Apps/Cowchat.app/Contents/Helpers/cowchat");
+        let rules = cowchat_rules(std::slice::from_ref(&spaced));
+        assert!(rules.contains(
+            "pattern = [[\"/Applications/My Apps/Cowchat.app/Contents/Helpers/cowchat\"]"
+        ));
+        assert!(!rules.contains("    match = ["), "{rules}");
+        assert!(rules.contains("not_match = [\"cowchat session read ROOM\"]"));
     }
 
     #[cfg(unix)]
