@@ -21,6 +21,17 @@ struct Mapping {
     parent_started: String,
 }
 
+/// How long one `cowchat wait` runs without a message before it exits 2.
+const WAIT_IDLE: Duration = Duration::from_secs(60);
+
+/// Whether a `wait` run ended as it should: a message (0), the end of a
+/// conversation (3), or its idle timeout (2). An exit 2 sooner than that is a
+/// usage error, such as a flag an older CLI lacks, and backs off instead of
+/// running `wait` again at once.
+fn finished(code: Option<i32>, ran: Duration) -> bool {
+    matches!(code, Some(0 | 3)) || (code == Some(2) && ran >= WAIT_IDLE)
+}
+
 /// How often the listener renews its session, well inside the server's
 /// five-minute expiry.
 const HEARTBEAT: Duration = Duration::from_secs(60);
@@ -308,6 +319,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
         if cursor.exists() {
             std::fs::copy(&cursor, &temporary)?;
         }
+        let started = Instant::now();
         let mut wait = Command::new(&cli_binary);
         wait.kill_on_drop(true);
         let output = wait
@@ -328,7 +340,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 "--cursor-file",
             ])
             .arg(&temporary)
-            .args(["--idle-timeout", "60"])
+            .args(["--idle-timeout", &WAIT_IDLE.as_secs().to_string()])
             .env("COWCHAT_SESSION_FILE", &session_file)
             .output();
         let output = tokio::time::timeout(Duration::from_secs(360), output).await;
@@ -345,7 +357,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 continue;
             }
         };
-        let finished = output.status.success() || matches!(output.status.code(), Some(2 | 3));
+        let finished = finished(output.status.code(), started.elapsed());
         if !finished
             && session_over(
                 output.status.code(),
@@ -540,6 +552,17 @@ mod tests {
         executable(&workspace_build);
         assert!(!app_cli(&workspace_build, None, &[]));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_fast_exit_2_is_not_an_idle_timeout() {
+        assert!(finished(Some(0), Duration::ZERO));
+        assert!(finished(Some(3), Duration::ZERO));
+        assert!(finished(Some(2), WAIT_IDLE));
+        // A usage error exits 2 at once; it backs off instead of spinning.
+        assert!(!finished(Some(2), Duration::from_millis(30)));
+        assert!(!finished(Some(1), WAIT_IDLE));
+        assert!(!finished(None, WAIT_IDLE));
     }
 
     #[test]
