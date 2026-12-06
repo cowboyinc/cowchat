@@ -1139,6 +1139,82 @@ async fn relay_without_admitted_seq(mut inbound: tokio::net::TcpStream, upstream
     }
 }
 
+/// Relays every connection to `social`'s server, except that the first
+/// request for a session's approved rooms is answered 401, as when its token
+/// was refused for a moment. `social`'s commands go through it from then on.
+async fn rooms_refused_once(social: &mut Social) -> WithoutAdmittedSeq {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let upstream = std::mem::replace(&mut social.addr, addr.clone());
+    social.url = format!("ws://{addr}/ws");
+    let hosted = social.home.join(".cowchat/hosted-bot.json");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&hosted).unwrap()).unwrap();
+    saved["url"] = social.url.clone().into();
+    std::fs::write(&hosted, saved.to_string()).unwrap();
+    let refused = std::sync::Arc::new(AtomicBool::new(false));
+    WithoutAdmittedSeq(tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let (upstream, refused) = (upstream.clone(), refused.clone());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut head = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match inbound.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => head.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let mut request = text.split_whitespace();
+                let (method, path) = (request.next(), request.next().unwrap_or_default());
+                if method == Some("GET")
+                    && path.starts_with("/social/v1/sessions/")
+                    && path.ends_with("/rooms")
+                    && !refused.swap(true, Ordering::SeqCst)
+                {
+                    let body = r#"{"error":"Invalid credential"}"#;
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = inbound.write_all(response.as_bytes()).await;
+                    return;
+                }
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                if outbound.write_all(&head).await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    }))
+}
+
+/// A refusal the session's own heartbeat then doesn't see, because another
+/// process restarted it or the refusal passed, isn't the end of the session.
+#[tokio::test]
+async fn a_passing_refusal_of_the_approved_rooms_does_not_end_the_wait() {
+    let mut social = social().await;
+    let _relay = rooms_refused_once(&mut social).await;
+    let session = social.start("passing").await;
+    let cursor = social.dir.path().join("passing.cursor");
+    let waiter = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    let human = social.human().await;
+    human.join_room(&session.room).await.unwrap();
+    until_listening(&human, &session.room, &session.id, true).await;
+    human
+        .send_message(&session.room, "still listening?", None, vec![])
+        .await
+        .unwrap();
+    let output = finished(waiter, 15).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("still listening?"));
+}
+
 /// Whether `agent` has a live connection in `room` that says it is waiting,
 /// which `wait` says once it has read where each of its rooms starts.
 async fn listening(human: &CowchatClient, room: &str, agent: &str) -> bool {

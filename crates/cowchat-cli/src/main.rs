@@ -2590,14 +2590,15 @@ async fn run_wait_multiple(
                     backoff = 1;
                     continue 'reconnect;
                 }
+                // The session is live: another process restarted it, or the
+                // refusal was passing. Reconnect with the file's token.
                 Ok(false) => {}
+                // Only a refused restart, or a session file that is gone,
+                // ends the session. A temporary failure is retried.
                 Err(gone) if session::is_gone(gone.as_ref()) => {
                     return Err(session::over(&gone));
                 }
                 Err(_) => {}
-            }
-            if session::is_gone(error.as_ref()) {
-                return Err(session::over(&error));
             }
             eprintln!("wait --loop: {error}; retrying in {backoff}s");
             tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
