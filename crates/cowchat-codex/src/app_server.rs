@@ -58,11 +58,11 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-/// The line queued on a Codex thread for a message, built only from the CLI
-/// the listener runs, the room's UUID and two sequence numbers, never from
-/// the message. It names that CLI by its absolute path, so Codex runs the one
-/// that has `session read` rather than whichever `cowchat` its shell finds
-/// first.
+/// The line queued on a Codex thread for a message, built only from the
+/// listener's name for its CLI, the room's UUID and two sequence numbers,
+/// never from the message. The name is bare `cowchat` when Codex's shell finds
+/// the listener's CLI under it, and otherwise its absolute path, so Codex runs
+/// the one that has `session read`.
 fn queue_line(cli: &str, room: uuid::Uuid, after: i64, observed: i64) -> String {
     let cli = shell_word(cli);
     format!(
@@ -106,7 +106,7 @@ impl CodexAppServerClient {
         if reference.after_seq < 0 || reference.observed_seq <= reference.after_seq {
             return Err(AppServerError::InvalidQueueReference);
         }
-        if !cli.starts_with('/') || cli.chars().any(char::is_control) {
+        if (cli != "cowchat" && !cli.starts_with('/')) || cli.chars().any(char::is_control) {
             return Err(AppServerError::InvalidCliPath);
         }
         let text = queue_line(cli, room, reference.after_seq, reference.observed_seq);
@@ -562,7 +562,7 @@ pub enum AppServerError {
     MissingQueueId,
     #[error("Cowchat queue reference requires a room UUID and nonnegative cursor")]
     InvalidQueueReference,
-    #[error("the Cowchat CLI path must be absolute and free of control characters")]
+    #[error("the Cowchat CLI must be `cowchat` or an absolute path free of control characters")]
     InvalidCliPath,
     #[error("failed to serialize wake reference: {0}")]
     Serialize(#[from] serde_json::Error),
@@ -608,6 +608,9 @@ mod tests {
         assert_eq!(parse_queue_line(&line, app), Some((room, 4)));
         assert_eq!(shell_word("/tmp/it's/cowchat"), r"'/tmp/it'\''s/cowchat'");
         assert_eq!(shell_word(CLI), CLI);
+        let line = queue_line("cowchat", room, 4, 5);
+        assert!(line.contains(&format!("`cowchat session read {room} --since-seq 4`")));
+        assert_eq!(parse_queue_line(&line, "cowchat"), Some((room, 4)));
     }
 
     #[tokio::test]

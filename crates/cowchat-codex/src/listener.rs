@@ -59,6 +59,67 @@ pub(crate) fn cli_path(configured: &str, path_var: Option<&std::ffi::OsStr>) -> 
         .find(|candidate| executable(candidate))
 }
 
+/// How long the listener waits for the user's login shell to name its
+/// `cowchat`.
+const SHELL_LOOKUP: Duration = Duration::from_secs(5);
+
+/// What the wake line calls the CLI. Codex runs a woken session's commands in
+/// the user's login shell (`$SHELL -lc`), whose profile may put another
+/// `cowchat` first, such as Homebrew's 0.9.16. When that shell's `cowchat` is
+/// this same file, the line says bare `cowchat`, which Codex runs as written.
+/// Otherwise, or when the lookup fails, it names the absolute path; Codex
+/// sometimes quotes an absolute path, and its rules can't match a quoted
+/// program.
+pub(crate) async fn wake_command(
+    cli: &Path,
+    shell: Option<&std::ffi::OsStr>,
+    limit: Duration,
+) -> String {
+    match shell_cowchat(shell, limit).await {
+        Some(found) if same_file(&found, cli) => "cowchat".to_owned(),
+        _ => cli.to_string_lossy().into_owned(),
+    }
+}
+
+/// The file the user's login shell runs for `cowchat`, or None when the
+/// lookup fails or takes longer than `limit`. Profiles may print their own
+/// output, so the answer follows a marker.
+async fn shell_cowchat(shell: Option<&std::ffi::OsStr>, limit: Duration) -> Option<PathBuf> {
+    let mut command = Command::new(shell?);
+    command
+        .args([
+            "-lc",
+            r#"printf '\ncowchat-path:%s\n' "$(command -v cowchat)""#,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(limit, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let found = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("cowchat-path:"))?;
+    let found = PathBuf::from(found);
+    found.is_absolute().then_some(found)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        #[cfg(unix)]
+        (Ok(a), Ok(b)) => {
+            use std::os::unix::fs::MetadataExt;
+            a.dev() == b.dev() && a.ino() == b.ino()
+        }
+        #[cfg(not(unix))]
+        (Ok(_), Ok(_)) => std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok(),
+        _ => false,
+    }
+}
+
 fn executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -203,6 +264,12 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
     let configured = std::env::var("COWCHAT_CLI_BINARY").unwrap_or_else(|_| "cowchat".into());
     let cli_binary = cli_path(&configured, std::env::var_os("PATH").as_deref())
         .ok_or_else(|| format!("the Cowchat CLI `{configured}` was not found"))?;
+    let wake_cli = wake_command(
+        &cli_binary,
+        std::env::var_os("SHELL").as_deref(),
+        SHELL_LOOKUP,
+    )
+    .await;
     let cli_binary = cli_binary
         .to_str()
         .ok_or("the Cowchat CLI path is not UTF-8")?
@@ -301,7 +368,7 @@ pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error
                 event_type: "cowchat.message".into(),
             };
             if let Err(error) = codex
-                .queue_session_reference(&mapping.thread_id, &reference, &cli_binary)
+                .queue_session_reference(&mapping.thread_id, &reference, &wake_cli)
                 .await
             {
                 eprintln!("Cowchat Codex wake failed: {error}");
@@ -421,6 +488,75 @@ mod tests {
         );
         assert_eq!(cli_path("bin/cowchat", Some(&path)), None);
         assert_eq!(cli_path("cowchat", None), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stand-in for the user's login shell: it prints a profile's noise,
+    /// then answers the lookup with `answer`, after `delay` seconds.
+    fn fake_shell(dir: &Path, name: &str, answer: Option<&Path>, delay: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let shell = dir.join(name);
+        let reply = answer.map_or_else(
+            || "exit 1".to_owned(),
+            |path| format!("printf '\\ncowchat-path:%s\\n' '{}'", path.display()),
+        );
+        std::fs::write(
+            &shell,
+            format!("#!/bin/sh\nsleep {delay}\necho 'Welcome back'\n{reply}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        shell
+    }
+
+    #[tokio::test]
+    async fn the_wake_line_says_cowchat_only_when_codex_runs_the_same_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("cowchat-wake-cli-{}", uuid::Uuid::new_v4()));
+        let app = dir.join("Cowchat.app/Contents/Helpers");
+        std::fs::create_dir_all(&app).unwrap();
+        let cli = app.join("cowchat");
+        std::fs::write(&cli, "").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Homebrew links its bin folder to the real file, as here.
+        let linked = dir.join("bin");
+        std::fs::create_dir_all(&linked).unwrap();
+        symlink(&cli, linked.join("cowchat")).unwrap();
+        // Homebrew's own 0.9.16, a different file.
+        let older = dir.join("homebrew/bin");
+        std::fs::create_dir_all(&older).unwrap();
+        std::fs::write(older.join("cowchat"), "").unwrap();
+        let limit = Duration::from_secs(5);
+        let cli_text = cli.to_string_lossy().into_owned();
+
+        let same = fake_shell(&dir, "same", Some(&linked.join("cowchat")), 0);
+        assert_eq!(
+            wake_command(&cli, Some(same.as_os_str()), limit).await,
+            "cowchat"
+        );
+        let other = fake_shell(&dir, "other", Some(&older.join("cowchat")), 0);
+        assert_eq!(
+            wake_command(&cli, Some(other.as_os_str()), limit).await,
+            cli_text
+        );
+        let failing = fake_shell(&dir, "failing", None, 0);
+        assert_eq!(
+            wake_command(&cli, Some(failing.as_os_str()), limit).await,
+            cli_text
+        );
+        let slow = fake_shell(&dir, "slow", Some(&cli), 5);
+        let started = Instant::now();
+        assert_eq!(
+            wake_command(&cli, Some(slow.as_os_str()), Duration::from_millis(300)).await,
+            cli_text
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let missing = dir.join("no-such-shell");
+        assert_eq!(
+            wake_command(&cli, Some(missing.as_os_str()), limit).await,
+            cli_text
+        );
+        assert_eq!(wake_command(&cli, None, limit).await, cli_text);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
