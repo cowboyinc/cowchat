@@ -50,6 +50,8 @@ FAKE_CLI = (
     "  if error: print(error,file=sys.stderr); sys.exit(1)\n"
     "  new=os.path.join(os.environ['HOME'],'renewed-token.json')\n"
     "  open(new,'w').write('renewed')\n"
+    "  ended=os.getenv('END_DURING_START')\n"
+    "  if ended: os.replace(ended, os.environ['MAPPING'])\n"
     "  print(json.dumps({'session_file':new,'room_id':'r','room_name':'work','session_id':sys.argv[sys.argv.index('--id')+1]})); sys.exit(0)\n"
     "steps=json.load(open(os.environ['WAITS']))\n"
     "n=sum(1 for line in open(calls) if '\"wait\"' in line)-1\n"
@@ -343,6 +345,46 @@ class ListenerTest(unittest.TestCase):
                 fixture.write_mapping()
                 self.assertEqual(fixture.main(HEARTBEAT=0)[0], 0 if over else 2, error)
                 self.assertEqual(len(fixture.waits_run()), 0 if over else 1, error)
+
+    def test_an_older_cli_restart_stops_only_on_a_409(self):
+        # A 400 is the bot's 40-session or 60-per-hour limit, and a 429 a busy
+        # server; both clear up, so the listener tries again later.
+        for error, stops in (("Error: session creation failed: 400 Bad Request", False),
+                             ("Error: session creation failed: 429 Too Many Requests", False),
+                             ("Error: session creation failed: 409 Conflict", True)):
+            with tempfile.TemporaryDirectory() as root:
+                fixture = Fixture(root, [{"stdout": message()}])
+                fixture.env.update(HEARTBEAT_ERROR="Error: session heartbeat failed: 401 Unauthorized",
+                                   START_ERROR=error)
+                fixture.write_mapping()
+                code, _ = fixture.main(HEARTBEAT=0)
+                self.assertEqual(code, 0 if stops else 2, error)
+                self.assertEqual(len(fixture.waits_run()), 0 if stops else 1, error)
+
+    def test_a_session_that_ended_is_not_restarted(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            fixture.write_mapping()
+            saved = session.load(fixture.mapping)
+            waiter = listener.Listener.__new__(listener.Listener)
+            waiter.__init__(fixture.cli, "wss://chat.example/ws", fixture.mapping, saved,
+                            (os.getppid(), "now"), "session read")
+            # Claude Code quit: SessionEnd marked the mapping ended.
+            fixture.write_mapping(ended=True, session_file=None)
+            with patch.dict(os.environ, fixture.env):
+                self.assertFalse(waiter.revive(saved))
+            self.assertFalse(fixture.calls.exists())
+            # SessionEnd lands while the restart runs: the new token goes, and
+            # the file Claude holds keeps the old one.
+            fixture.write_mapping()
+            ended = fixture.records / "ended.json"
+            session.save(fixture.records, ended, {**session.load(fixture.mapping),
+                                                 "ended": True, "session_file": None})
+            with patch.dict(os.environ, {**fixture.env, "END_DURING_START": str(ended),
+                                         "MAPPING": str(fixture.mapping)}):
+                self.assertFalse(waiter.revive(saved))
+            self.assertEqual(fixture.session_file.read_text(), "private")
+            self.assertFalse((fixture.home / "renewed-token.json").exists())
 
     def test_an_older_cli_session_restarts_when_its_token_is_refused(self):
         # The 0.9.16 CLI reports a refused token after a sleep but can't

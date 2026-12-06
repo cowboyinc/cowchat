@@ -286,8 +286,14 @@ class Listener:
         """Restart a session whose token the server refused, under its saved
         ID, as session.py start does. The 0.9.16 CLI reports the refusal but
         can't restart in place. Its new token file replaces the old one at the
-        same path, so Claude's COWCHAT_SESSION_FILE keeps working. False only
-        when the server refuses the restart."""
+        same path, so Claude's COWCHAT_SESSION_FILE keeps working.
+
+        False when this listener should stop: the session ended or Claude Code
+        quit (the mapping no longer names a live session), or the server
+        refused the restart with 409. A 400, such as the bot's session or
+        hourly start limit, or a 429 is tried again later."""
+        if self.current() is None:
+            return False
         env = os.environ.copy()
         env.pop("COWCHAT_SESSION_FILE", None)
         try:
@@ -300,10 +306,18 @@ class Listener:
         except (OSError, subprocess.SubprocessError):
             return True
         if started.returncode != 0:
-            return not session.restart_refused(started.stderr, True)
+            return not session.restart_refused(started.stderr, False)
         try:
-            os.replace(json.loads(started.stdout)["session_file"], saved["session_file"])
-        except (ValueError, KeyError, TypeError, OSError):
+            renewed = json.loads(started.stdout)["session_file"]
+        except (ValueError, KeyError, TypeError):
+            return True
+        if self.current() is None:
+            # The session ended while it restarted; its new token goes too.
+            Path(renewed).unlink(missing_ok=True)
+            return False
+        try:
+            os.replace(renewed, saved["session_file"])
+        except OSError:
             pass
         return True
 
