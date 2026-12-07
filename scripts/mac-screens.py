@@ -199,9 +199,23 @@ case "windows":
 case "capture":
     // The app's main window with everything of the app drawn over it (sheets, popovers, menus), clipped to the
     // window, as a person sees it. Each window is read from its own backing store, so other apps never show.
+    // With a fourth argument `menu`, it first waits up to 6 seconds for a menu window and captures a quarter of a
+    // second after one shows, since a click anywhere on the screen closes it.
     let pid = Int32(args[2])!
     let output = URL(fileURLWithPath: args[3])
-    let mine = windows(of: pid).filter { layer($0) >= 0 && bounds($0).width > 30 && bounds($0).height > 30 }
+    func visible() -> [[String: Any]] {
+        windows(of: pid).filter { layer($0) >= 0 && bounds($0).width > 30 && bounds($0).height > 30 }
+    }
+    var mine = visible()
+    if args.count > 4 && args[4] == "menu" {
+        let deadline = Date().addingTimeInterval(6)
+        while !mine.contains(where: { layer($0) > 0 }) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+            mine = visible()
+        }
+        Thread.sleep(forTimeInterval: 0.25)
+        mine = visible()
+    }
     guard let main = mine.filter({ layer($0) == 0 }).max(by: { bounds($0).width * bounds($0).height
         < bounds($1).width * bounds($1).height }) else {
         json(["error": "no window"]); exit(1)
@@ -220,19 +234,32 @@ case "capture":
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
-    // The main window's capture already holds its attached sheets, and a sheet's capture is the whole window again,
-    // so only windows that capture at their own size (menus, popovers) are drawn over it.
+    // The windows over the main one are read first, since a menu can close at any moment.
+    let over = stack.filter { number($0) != number(main) }.map { ($0, shot($0)) }
     guard let base = shot(main) else { json(["error": "capture failed"]); exit(1) }
     var images: [(CGRect, CGImage)] = [(mainFrame, base)]
-    // Each window drawn over the main one, with the share of its pixels that are solid, so an empty window can be
-    // told from a drawn menu.
-    var drawn: [[String: Any]] = []
-    for window in stack where number(window) != number(main) {
-        guard let image = shot(window), image.width != base.width || image.height != base.height else { continue }
-        images.append((bounds(window), image))
-        drawn.append(["layer": layer(window), "solid": solid(image)])
-    }
+    // A window whose image is its own size (a menu or popover) is drawn over the main one. macOS sometimes reads a
+    // menu together with the window under it, as one image covering both; that image, cut to the main window, is
+    // used whole. A sheet's image is the whole window again, already in the main window's image. Each drawn window
+    // is listed with the share of its pixels that are solid, so an empty window can be told from a drawn menu.
     let scale = CGFloat(base.width) / mainFrame.width
+    func fits(_ image: CGImage, _ frame: CGRect) -> Bool {
+        abs(CGFloat(image.width) - frame.width * scale) < 3 && abs(CGFloat(image.height) - frame.height * scale) < 3
+    }
+    var drawn: [[String: Any]] = []
+    for (window, image) in over {
+        guard let image else { continue }
+        let frame = bounds(window), both = bounds(window).union(mainFrame)
+        if fits(image, frame) {
+            images.append((frame, image))
+            drawn.append(["layer": layer(window), "solid": solid(image), "with_window": false])
+        } else if layer(window) > 0, fits(image, both), let whole = image.cropping(to: CGRect(
+            x: (mainFrame.minX - both.minX) * scale, y: (mainFrame.minY - both.minY) * scale,
+            width: CGFloat(base.width), height: CGFloat(base.height))) {
+            images = [(mainFrame, whole)]
+            drawn.append(["layer": layer(window), "solid": solid(whole), "with_window": true])
+        }
+    }
     let width = base.width, height = base.height
     let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -240,9 +267,9 @@ case "capture":
     for (frame, image) in images {
         let x = (frame.minX - mainFrame.minX) * scale
         let top = (frame.minY - mainFrame.minY) * scale
-        let drawn = CGRect(x: x, y: CGFloat(height) - top - CGFloat(image.height),
+        let place = CGRect(x: x, y: CGFloat(height) - top - CGFloat(image.height),
                            width: CGFloat(image.width), height: CGFloat(image.height))
-        context.draw(image, in: drawn)
+        context.draw(image, in: place)
     }
     let result = context.makeImage()!
     // A locked screen gives black windows.
@@ -752,21 +779,32 @@ def captured(state: dict, slug: str) -> bool:
     return any(entry["file"][3:-4] == slug for entry in state["captures"])
 
 
+MENU_NOTES = {
+    False: "The menu was read on its own and drawn over the window. Read alone, its material comes out grey; on "
+           "screen it is lighter glass that blurs the window behind it.",
+    True: "macOS read the menu together with the window under it, so the menu's material blurs the app's own window, "
+          "as on screen.",
+}
+
+
 def capture(state: dict, slug: str, shows: str, how: str, note: str = "", menu: bool = False) -> str | None:
     """Captures the app's window into the next numbered file. With `menu`, a capture with no menu drawn over the
     window (it closed before its own window was read) is deleted and None is returned, so it can be tried again. The
-    menu's glass background is clear in the menu window's own image, so a drawn New menu has about a fifth of its
-    pixels solid (its text and edges) and an empty window has none."""
+    menu's window is larger than the menu and clear around it, so a drawn New menu read alone has about a fifth of
+    its pixels solid and an empty window has none. The note then says how the menu was read."""
     number = len(state["captures"]) + 1
     name = f"{number:02d}-{slug}.png"
-    result = tool("capture", str(app_pid(state)), str(OUT / name))
+    result = tool("capture", str(app_pid(state)), str(OUT / name), *(["menu"] if menu else []))
     if not isinstance(result, dict) or result.get("error"):
         raise SystemExit(f"capture {name} failed: {result}")
     if result.get("black"):
         raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
-    if menu and not any(w["layer"] > 0 and w["solid"] > 0.05 for w in result.get("drawn", [])):
-        (OUT / name).unlink(missing_ok=True)
-        return None
+    if menu:
+        menus = [w for w in result.get("drawn", []) if w["layer"] > 0 and w["solid"] > 0.05]
+        if not menus:
+            (OUT / name).unlink(missing_ok=True)
+            return None
+        note = MENU_NOTES[menus[0]["with_window"]]
     state["captures"].append({"file": name, "shows": shows, "how": how, "note": note,
                               "size": f"{result['width']}x{result['height']} px"})
     save_state(state)
@@ -901,7 +939,8 @@ def write_manifest(state: dict) -> None:
         if noticed:
             lines.append(f"- Noticed: {noticed}")
         lines.append("")
-    lines += ["## Not captured", ""] + [f"- {item}" for item in NOT_CAPTURED] + [""]
+    missed = list(state.get("missed", {}).values())
+    lines += ["## Not captured", ""] + [f"- {item}" for item in NOT_CAPTURED + missed] + [""]
     (OUT / "manifest.md").write_text("\n".join(lines))
 
 
@@ -1277,29 +1316,28 @@ def phase_capture(state: dict) -> None:
             "kept in a file.")
 
 
-def capture_menu(state: dict, slug: str, shows: str, how: str, note: str = "") -> None:
+def capture_menu(state: dict, slug: str, shows: str, how: str) -> None:
     """The toolbar's New menu. The debug build opens it with a click event of its own and closes it after four
-    seconds, so it is captured as soon as it shows. A real menu also closes when the person clicks anywhere, so a
-    capture without the menu is tried again."""
-    if captured(state, slug):
+    seconds, so it is captured as soon as it shows. The menu also closes when the person clicks anywhere or switches
+    apps, so a capture without the menu is tried again, and after 20 tries the run goes on without it and the
+    manifest says so."""
+    if captured(state, slug) or slug in state.get("missed", {}):
         return
-    for _ in range(8):
-        pid = launch(state, "newMenu", wait=0.2)
-        for _ in range(60):
-            if any(w["layer"] > 0 for w in tool("windows", str(pid))):
-                break
-            time.sleep(0.2)
-        time.sleep(0.4)
-        if capture(state, slug, shows, how, note, menu=True):
+    for _ in range(20):
+        launch(state, "newMenu", wait=0.2)
+        if capture(state, slug, shows, how, menu=True):
             return
-    raise SystemExit(f"the New menu never stayed open long enough to capture; see {RUN / 'logs' / 'app.log'}")
+    state.setdefault("missed", {})[slug] = (
+        f"{shows.split('.')[0]}. The menu closed before each of 20 captures in this run; it closes when the person "
+        "clicks or switches apps while it is open.")
+    log(f"note: {slug} not captured; the menu closed before each of 20 captures")
+    save_state(state)
+    write_manifest(state)
 
 
 def new_menu(state: dict) -> None:
     capture_menu(state, "new-menu", "The toolbar's New menu, open over the Inbox. Default window size.",
-                 "Launched with `-debugScreen newMenu`, which hands the window a click on the New button.",
-                 "A menu's material blurs whatever is behind it on the real screen. The app's window sat behind other "
-                 "windows, so the menu's grey comes from them, not from the app.")
+                 "Launched with `-debugScreen newMenu`, which hands the window a click on the New button.")
 
 
 def phase_join(state: dict) -> None:
@@ -1316,8 +1354,7 @@ def phase_join(state: dict) -> None:
            "connection is connected.")
     capture_menu(state, "new-menu-api-key", "The New menu with the API-key connection connected, so Join with "
                  "invite code is enabled. Default window size.", "Launched with `-debugScreen newMenu` after the step "
-                 "above.", "The menu's grey comes from whatever sits behind it on the real screen, as in the other New "
-                 "menu capture.")
+                 "above.")
 
 
 def phase_dark(state: dict) -> None:
