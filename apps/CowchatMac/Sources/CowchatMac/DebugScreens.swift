@@ -6,17 +6,21 @@ import CowchatKit
 /// Debug builds only: launch arguments that size the window and open one screen, so a script can capture every screen
 /// of the app without driving its window.
 ///
-/// - `-debugWindowSize <width>x<height>` sets the window's content size.
+/// - `-debugWindowSize <width>x<height>` sets the window's content size. While the app runs, the distributed
+///   notification `CowchatMac.debugWindowSize` with a size such as `900x740` as its object sets it again, so a
+///   step of first run can be captured at two widths.
 /// - `-debugNoActivate` keeps the app from bringing itself forward when it launches, so a capture run never takes the
-///   person's focus.
+///   person's focus, and keeps the window from taking pointer events.
 /// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `team`, `friends`,
-///   `room:<name>`, `people:<room>`, `invites:<room>`, `addPerson:<room>`, `newRoom`, `joinWithCode`, `whatsNew`,
+///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
+///   `addPerson:<room>`, `newRoom`, `joinWithCode`, `whatsNew`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`, `roomIcons`,
 ///   `notifications`, `updates` and `whatsNew`.
 enum DebugScreens {
     static let screenArgument = "-debugScreen"
     static let windowSizeArgument = "-debugWindowSize"
     static let noActivateArgument = "-debugNoActivate"
+    static let resizeNotification = Notification.Name("CowchatMac.debugWindowSize")
 
     static func value(after flag: String, in arguments: [String] = ProcessInfo.processInfo.arguments) -> String? {
         guard let index = arguments.firstIndex(of: flag), arguments.indices.contains(index + 1) else { return nil }
@@ -26,6 +30,12 @@ enum DebugScreens {
     static var screen: String? { value(after: screenArgument) }
 
     static var keepsInBackground: Bool { ProcessInfo.processInfo.arguments.contains(noActivateArgument) }
+
+    /// Whether a capture run launched the app: any of the arguments above.
+    static var isCapturing: Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        return [screenArgument, windowSizeArgument, noActivateArgument].contains(where: arguments.contains)
+    }
 
     static func windowSize(_ text: String?) -> CGSize? {
         guard let parts = text?.split(separator: "x"), parts.count == 2,
@@ -68,6 +78,11 @@ struct DebugScreenOpener: ViewModifier {
         case "team": workspace.show(.team)
         case "friends": workspace.show(.friends)
         case "room": await select(argument)
+        case "allMessages":
+            // The room's menu's Show all messages, which keeps agents' working messages in the feed.
+            if let room = await select(argument), let row = workspace.sidebarRooms.first(where: { $0.room.id == room.id }) {
+                workspace.store(for: row.server)?.setShowsAllMessages(true, in: room.id)
+            }
         case "people":
             if let room = await select(argument) { await workspace.showPeople(of: room.id) }
         case "invites":
@@ -113,27 +128,47 @@ struct DebugScreenOpener: ViewModifier {
     }
 }
 
-/// Opens the toolbar's New menu as a click on it does.
+/// Opens the toolbar's New menu as a click on it does, and closes it again after four seconds, so a capture run never
+/// leaves a menu open over the person's screen.
 enum DebugNewMenu {
     @MainActor static func open() {
-        guard let window = NSApp.windows.first(where: { $0.toolbar != nil }),
-              let item = window.toolbar?.items.first(where: { item in
-                  item.view.map { descendants(of: $0).contains { ($0 as? NSControl)?.toolTip == "New" || $0.toolTip == "New" } } == true
-                      || item.toolTip == "New" || item.label == "New"
-              }) else {
-            NSLog("Cowchat -debugScreen newMenu: no New item in the toolbar")
+        var tracked: NSMenu?
+        let token = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil,
+                                                           queue: nil) { tracked = $0.object as? NSMenu }
+        // A capture run's window ignores the pointer. It takes this one click, and ignores the pointer again once
+        // the menu has closed.
+        let window = NSApp.windows.first { $0.toolbar != nil }
+        let ignored = window?.ignoresMouseEvents ?? false
+        window?.ignoresMouseEvents = false
+        let timer = Timer(timeInterval: 4, repeats: false) { _ in
+            tracked?.cancelTracking()
+            NotificationCenter.default.removeObserver(token)
+            window?.ignoresMouseEvents = ignored
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        press()
+    }
+
+    @MainActor private static func press() {
+        // The toolbar lives in the window's frame view, above the content view.
+        let roots = NSApp.windows.filter { $0.toolbar != nil }.compactMap { $0.contentView?.superview }
+        let candidates = roots.flatMap(descendants(of:)).filter {
+            $0.toolTip == "New" || $0.accessibilityLabel() == "New" || ($0 as? NSControl)?.toolTip == "New"
+        }
+        // SwiftUI draws the menu's button itself, so the window is handed a click at its centre, as the pointer
+        // would give it. The click is the app's own event and never moves the person's pointer.
+        guard let view = candidates.first, let window = view.window else {
+            NSLog("Cowchat -debugScreen newMenu: no New button in the toolbar")
             return
         }
-        if let menuItem = item as? NSMenuToolbarItem {
-            menuItem.menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: menuItem.view)
-            return
+        let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        func click(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
         }
-        guard let view = item.view else { return }
-        if let button = descendants(of: view).compactMap({ $0 as? NSButton }).first {
-            button.performClick(nil)
-        } else {
-            NSLog("Cowchat -debugScreen newMenu: the New item has no button")
-        }
+        if let up = click(.leftMouseUp) { NSApp.postEvent(up, atStart: false) }
+        if let down = click(.leftMouseDown) { window.sendEvent(down) }
     }
 
     private static func descendants(of view: NSView) -> [NSView] {
@@ -147,12 +182,49 @@ private struct DebugWindowSizer: NSViewRepresentable {
 
     final class SizingView: NSView {
         var size: CGSize?
+        private var observer: NSObjectProtocol?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard let size, let window else { return }
+            // An ordinary debug launch keeps its window as it was.
+            guard let window, DebugScreens.isCapturing else { return }
+            // The window's frame is not saved from here on, so one run's size never carries into the next.
+            window.setFrameAutosaveName("")
+            // A capture run's window sits behind the person's, where their real pointer passes over it. It takes no
+            // pointer events and opens away from the pointer, so the pointer leaves no hover marks in a capture.
+            if DebugScreens.keepsInBackground {
+                window.ignoresMouseEvents = true
+                DispatchQueue.main.async { Self.moveAwayFromPointer(window) }
+            }
+            if observer == nil {
+                observer = DistributedNotificationCenter.default().addObserver(
+                    forName: DebugScreens.resizeNotification, object: nil, queue: .main
+                ) { [weak window] note in
+                    guard let size = DebugScreens.windowSize(note.object as? String) else { return }
+                    window?.setContentSize(size)
+                }
+            }
+            guard let size else { return }
             self.size = nil
             DispatchQueue.main.async { window.setContentSize(size) }
+        }
+
+        deinit {
+            if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
+        }
+
+        /// Puts the window in a corner of its screen that the pointer is not in.
+        static func moveAwayFromPointer(_ window: NSWindow) {
+            let pointer = NSEvent.mouseLocation
+            guard window.frame.contains(pointer), let screen = window.screen ?? NSScreen.main else { return }
+            let area = screen.visibleFrame
+            let size = window.frame.size
+            let corners = [CGPoint(x: area.minX, y: area.minY), CGPoint(x: area.maxX - size.width, y: area.minY),
+                           CGPoint(x: area.minX, y: area.maxY - size.height),
+                           CGPoint(x: area.maxX - size.width, y: area.maxY - size.height)]
+            if let origin = corners.first(where: { !CGRect(origin: $0, size: size).contains(pointer) }) {
+                window.setFrameOrigin(origin)
+            }
         }
     }
 

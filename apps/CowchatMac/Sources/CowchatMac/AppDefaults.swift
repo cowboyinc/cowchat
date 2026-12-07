@@ -7,9 +7,12 @@ enum AppDefaults {
     static let store: UserDefaults = {
         #if DEBUG
         if let home = DebugLoopback.current?.home {
-            let path = home.appendingPathComponent("Library/Preferences/CowchatMac").path
+            // A file of its own, away from Library/Preferences: a suite at <test home>/Library/Preferences/CowchatMac
+            // was saved to the person's real ~/Library/Preferences/CowchatMac.plist.
+            let path = home.appendingPathComponent(".cowchat/debug-settings").path
             try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
-                                                     withIntermediateDirectories: true)
+                                                     withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
             guard let defaults = UserDefaults(suiteName: path) else {
                 fatalError("Cowchat debug loopback: no settings file at \(path)")
             }

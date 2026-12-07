@@ -956,7 +956,11 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func savedOrDefaultGlobalURL() -> String {
-        preferences.loadSavedCloudURL() ?? ConnectionProfile.defaultGlobalURLString
+        #if DEBUG
+        // Against servers on this Mac, Settings offers the account server, never Cowboy's.
+        if let debug = DebugLoopback.current { return preferences.loadSavedCloudURL() ?? debug.accountEndpoint.absoluteString }
+        #endif
+        return preferences.loadSavedCloudURL() ?? ConnectionProfile.defaultGlobalURLString
     }
 
 }
