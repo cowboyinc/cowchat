@@ -13,6 +13,11 @@ in crates/cowchat-server/src/social/debug_oauth.rs. Port 9229 is never used.
 
 The app is never brought forward: it launches with -debugNoActivate, screens open through -debugScreen, first run is
 driven through `orca computer` in the background, and captures read each window with `screencapture -l`.
+
+Each run makes a random secret for the server's stand-in for GitHub, keeps it in a 0600 file in the run's folder and
+hands it to the server and the app through the environment. The script signals only processes it started, after
+checking that each ID still runs what it launched. MAC_SCREENS_RUN and MAC_SCREENS_OUT, paths under the repository,
+move the run's folder (default target/msh) and the captures (default target/mac-screens).
 """
 from __future__ import annotations
 
@@ -33,15 +38,18 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUN = ROOT / "target" / "msh"  # short, so the servers' Unix sockets fit
-OUT = ROOT / "target" / "mac-screens"
+SCRIPT = Path(__file__).resolve()
+# MAC_SCREENS_RUN and MAC_SCREENS_OUT move the run's folder and the captures elsewhere under target/, so a check run
+# never touches captures someone is reading. The run's folder stays short, so the servers' Unix sockets fit.
+RUN = ROOT / os.environ.get("MAC_SCREENS_RUN", "target/msh")
+OUT = ROOT / os.environ.get("MAC_SCREENS_OUT", "target/mac-screens")
 STATE = RUN / "state.json"
+SECRET = RUN / "oauth-secret"  # the run's secret for the server's stand-in for GitHub
 SERVER = ROOT / "target" / "debug" / "cowchat-server"
 CLI = ROOT / "target" / "debug" / "cowchat"
 APP = ROOT / "apps" / "CowchatMac" / ".build" / "debug" / "CowchatMac"
 TOOL = RUN / "bin" / "msh-tool"
-SETTINGS = RUN / "app" / ".cowchat" / "debug-settings"
-STANDARD_DOMAIN = Path.home() / "Library" / "Preferences" / "CowchatMac.plist"  # the app's settings file while it runs against these servers
+SETTINGS = RUN / "app" / ".cowchat" / "debug-settings"  # the app's settings file while it runs against these servers
 DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
 DEFAULT_SIZE = "1080x740"
 NARROW_SIZE = "900x740"  # the window's minimum width
@@ -64,6 +72,21 @@ def save_state(state: dict) -> None:
 
 def log(message: str) -> None:
     print(f"[mac-screens] {message}", flush=True)
+
+
+def private_log(name: str):
+    """A log file only the user can read, in the run's logs folder, which `stop` removes."""
+    folder = RUN / "logs"
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    path = folder / name
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.chmod(path, 0o600)
+    return os.fdopen(descriptor, "a")
+
+
+def oauth_secret() -> str:
+    return SECRET.read_text().strip()
 
 
 def private_write(path: Path, text: str) -> None:
@@ -263,86 +286,136 @@ def start_account_server(state: dict) -> None:
     acct = RUN / "acct"
     (acct / ".cowchat").mkdir(parents=True, exist_ok=True)
     port = state["account_port"]
-    env = dict(os.environ, HOME=str(acct), RUST_LOG="info",
+    # Warnings only: at info the server prints its API key.
+    env = dict(os.environ, HOME=str(acct), RUST_LOG="warn",
                COWCHAT_SOCIAL_PUBLIC_ORIGIN=f"http://127.0.0.1:{port}/",
-               COWCHAT_DEBUG_FAKE_OAUTH=f"{SIGNED_IN}:{PEOPLE[SIGNED_IN]}")
-    logfile = open(RUN / "logs" / "account-server.log", "a")
+               COWCHAT_DEBUG_FAKE_OAUTH=f"{SIGNED_IN}:{PEOPLE[SIGNED_IN]}",
+               COWCHAT_DEBUG_FAKE_OAUTH_SECRET=oauth_secret())
+    logfile = private_log("account-server.log")
     process = subprocess.Popen(
         [SERVER, "serve", "--http", f"127.0.0.1:{port}", "--no-tcp", "--enable-http-signup",
          "--socket", acct / ".cowchat" / "cowchat.sock", "--db", acct / ".cowchat" / "cowchat.db",
          "--key-file", acct / ".cowchat" / "auth.key"],
         env=env, stdout=logfile, stderr=logfile, start_new_session=True)
-    state["account_pid"] = process.pid
-    for _ in range(100):
+    remember(state, "account", process, SERVER)
+
+    def answers() -> bool:
         try:
             status, body, _ = request(state, "GET", "/social/v1/capabilities")
-            if status == 200 and body.get("providers") == ["github"]:
-                log(f"account server on 127.0.0.1:{port} (pid {process.pid})")
-                return
         except OSError:
-            pass
-        time.sleep(0.2)
-    raise SystemExit("account server did not start; see target/msh/logs/account-server.log")
+            return False
+        return status == 200 and isinstance(body, dict) and body.get("providers") == ["github"]
+
+    await_server(state, "account", process, port, answers)
 
 
 def start_local_server(state: dict) -> None:
     app = RUN / "app"
     (app / ".cowchat").mkdir(parents=True, exist_ok=True)
     port = state["local_port"]
-    logfile = open(RUN / "logs" / "local-server.log", "a")
+    logfile = private_log("local-server.log")
     process = subprocess.Popen(
         [SERVER, "serve", "--tcp", f"127.0.0.1:{port}", "--socket", app / ".cowchat" / "cowchat.sock"],
-        env=dict(os.environ, HOME=str(app), RUST_LOG="info"), stdout=logfile, stderr=logfile,
+        env=dict(os.environ, HOME=str(app), RUST_LOG="warn"), stdout=logfile, stderr=logfile,
         start_new_session=True)
-    state["local_pid"] = process.pid
-    for _ in range(100):
+    remember(state, "local", process, SERVER)
+
+    def answers() -> bool:
         with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                log(f"local server on 127.0.0.1:{port} (pid {process.pid})")
-                return
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+
+    await_server(state, "local", process, port, answers)
+
+
+def await_server(state: dict, name: str, process: subprocess.Popen, port: int, answers) -> None:
+    """Waits until the server the script started is running, listens on its port itself and answers there, so a
+    stranger's server on the same port is never taken for it."""
+    for _ in range(100):
+        if process.poll() is not None:
+            forget(state, name)
+            save_state(state)
+            raise SystemExit(f"the {name} server exited ({process.returncode}); see {RUN / 'logs'}")
+        if owns_port(process.pid, port) and answers():
+            log(f"{name} server on 127.0.0.1:{port} (pid {process.pid})")
+            return
         time.sleep(0.2)
-    raise SystemExit("local server did not start; see target/msh/logs/local-server.log")
+    stop_process(state, name)
+    raise SystemExit(f"the {name} server never listened on 127.0.0.1:{port}; see {RUN / 'logs'}")
 
 
-def stop_pid(pid: int | None, name: str) -> None:
+def owns_port(pid: int, port: int) -> bool:
+    result = run(["lsof", "-nP", "-a", "-p", str(pid), f"-iTCP:{port}", "-sTCP:LISTEN"], check=False)
+    return result.returncode == 0 and str(pid) in result.stdout
+
+
+def remember(state: dict, name: str, process: subprocess.Popen, executable: Path | str) -> None:
+    """Records a process the script started with what it runs, so it is only ever signalled while it still runs that."""
+    state.setdefault("procs", {})[name] = {"pid": process.pid, "exe": str(executable)}
+    save_state(state)
+
+
+def forget(state: dict, name: str) -> None:
+    state.setdefault("procs", {}).pop(name, None)
+
+
+def started(state: dict, name: str) -> int | None:
+    """The process ID of a process the script started, while that ID still runs what the script launched there. An ID
+    that now runs anything else is forgotten and never signalled."""
+    record = state.setdefault("procs", {}).get(name)
+    if not record:
+        return None
+    pid = record["pid"]
+    if record["exe"] == "heartbeat":
+        command = run(["ps", "-ww", "-p", str(pid), "-o", "args="], check=False).stdout.split()
+        ours = len(command) >= 3 and command[-2:] == [str(SCRIPT), "heartbeat"]
+    else:
+        ours = run(["ps", "-ww", "-p", str(pid), "-o", "comm="], check=False).stdout.strip() == record["exe"]
+    if not ours:
+        forget(state, name)
+        return None
+    return pid
+
+
+def stop_process(state: dict, name: str, first: signal.Signals = signal.SIGINT) -> None:
+    """Stops a process the script started, and only that: the ID is checked against what the script launched before
+    the first signal and again before the last."""
+    pid = started(state, name)
+    record = state.get("procs", {}).get(name)
+    forget(state, name)
+    save_state(state)
     if not pid:
         return
     try:
-        os.kill(pid, signal.SIGINT)
+        os.kill(pid, first)
     except ProcessLookupError:
         return
     for _ in range(50):
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            log(f"stopped {name} (pid {pid})")
+            log(f"stopped the {name} process (pid {pid})")
             return
         time.sleep(0.1)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    log(f"killed {name} (pid {pid})")
+    check = {"procs": {name: record}}
+    if started(check, name) == pid:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        log(f"killed the {name} process (pid {pid})")
 
 
 def phase_start(state: dict) -> None:
-    for key in ("app_pid", "heartbeat_pid", "account_pid", "local_pid"):
-        stop_pid(state.pop(key, None), key)
+    for name in ("app", "heartbeat", "account", "local"):
+        stop_process(state, name)
     # The settings file goes through cfprefsd, which keeps a copy after the file is deleted.
     run(["defaults", "delete", SETTINGS], check=False)
     for folder in ("acct", "app", "ryan", "cal", "assets", "logs"):
         subprocess.run(["rm", "-rf", str(RUN / folder)])
-    (RUN / "logs").mkdir(parents=True, exist_ok=True)
     subprocess.run(["rm", "-rf", str(OUT)])
     OUT.mkdir(parents=True)
-    existed = state.get("standard_domain_existed")
     state.clear()
-    if existed is not None:
-        state["standard_domain_existed"] = existed
-    # AppKit saves the window's frame in the debug binary's own defaults domain, `CowchatMac`, before the app can
-    # stop it. That domain is not the released app's (`inc.cowboy.cowchat`); `stop` removes it again when it did not
-    # exist before the run.
-    state.setdefault("standard_domain_existed", STANDARD_DOMAIN.exists())
+    private_write(SECRET, secrets.token_hex(32))
     state["account_port"] = free_port(19231, set())
     state["local_port"] = free_port(state["account_port"] + 1, {state["account_port"]})
     state["captures"] = []
@@ -404,7 +477,8 @@ def sign_in(state: dict, login: str, name: str) -> dict:
     assert status == 200, start
     authorize = urllib.parse.urlsplit(start["authorization_url"])
     query = authorize.query + "&" + urllib.parse.urlencode({"login": login, "name": name})
-    status, _, headers = request(state, "GET", f"{authorize.path}?{query}")
+    status, _, headers = request(state, "GET", f"{authorize.path}?{query}",
+                                 headers={"x-cowchat-debug-oauth-secret": oauth_secret()})
     assert status in (302, 303, 307), status
     callback = urllib.parse.urlsplit(headers["location"])
     status, _, headers = request(state, "GET", f"{callback.path}?{callback.query}")
@@ -446,6 +520,7 @@ def cli(state: dict, person: str, args: list, session: dict | None = None, check
     env.pop("COWCHAT_AGENT_ID", None)
     env.pop("CODEX_SESSION_ID", None)
     env.pop("COWCHAT_SESSION_FILE", None)
+    env.pop("COWCHAT_ROOM_KEY", None)
     command = [CLI, "--url", account_url(state)]
     if session:
         env["COWCHAT_SESSION_FILE"] = session["file"]
@@ -523,22 +598,22 @@ def heartbeat_forever(state: dict) -> None:
 
 
 def start_heartbeats(state: dict) -> None:
-    stop_pid(state.pop("heartbeat_pid", None), "heartbeats")
-    logfile = open(RUN / "logs" / "heartbeat.log", "a")
-    process = subprocess.Popen([sys.executable, __file__, "heartbeat"], stdout=logfile, stderr=logfile,
+    stop_process(state, "heartbeat")
+    logfile = private_log("heartbeat.log")
+    process = subprocess.Popen([sys.executable, str(SCRIPT), "heartbeat"], stdout=logfile, stderr=logfile,
                                start_new_session=True)
-    state["heartbeat_pid"] = process.pid
-    save_state(state)
+    remember(state, "heartbeat", process, "heartbeat")
 
 
 # MARK: The app
 
 def app_env(state: dict) -> dict:
     env = dict(os.environ)
-    for name in ("COWCHAT_URL", "COWCHAT_AGENT_ID", "COWCHAT_SESSION_FILE", "CODEX_SESSION_ID", "COWCHAT_ROOM_KEY"):
+    for name in ("COWCHAT_URL", "COWCHAT_AGENT_ID", "COWCHAT_SESSION_FILE", "CODEX_SESSION_ID", "COWCHAT_ROOM_KEY",
+                 "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
         env.pop(name, None)
     env.update(HOME=str(RUN / "app"), COWCHAT_DEBUG_SERVER=account_url(state),
-               COWCHAT_DEBUG_LOCAL_PORT=str(state["local_port"]))
+               COWCHAT_DEBUG_LOCAL_PORT=str(state["local_port"]), COWCHAT_DEBUG_FAKE_OAUTH_SECRET=oauth_secret())
     return env
 
 
@@ -554,19 +629,18 @@ def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wai
             "-NSAppSleepDisabled", "YES"]
     if screen:
         args += ["-debugScreen", screen]
-    logfile = open(RUN / "logs" / "app.log", "a")
+    logfile = private_log("app.log")
     logfile.write(f"\n--- launch {screen or 'plain'} {size} ---\n")
     logfile.flush()
     process = subprocess.Popen([str(a) for a in args], env=app_env(state), stdout=logfile, stderr=logfile,
                                start_new_session=True)
-    state["app_pid"] = process.pid
-    save_state(state)
+    remember(state, "app", process, APP)
     for _ in range(100):
         if any(w["layer"] == 0 and w["width"] > 500 for w in tool("windows", str(process.pid))):
             break
         time.sleep(0.2)
     else:
-        raise SystemExit("the app showed no window; see target/msh/logs/app.log")
+        raise SystemExit(f"the app showed no window; see {RUN / 'logs' / 'app.log'}")
     time.sleep(wait)
     front_after = tool("frontmost")
     if front_after.get("pid") == process.pid:
@@ -577,25 +651,14 @@ def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wai
 
 
 def quit_app(state: dict) -> None:
-    pid = state.pop("app_pid", None)
+    stop_process(state, "app", signal.SIGTERM)
+
+
+def app_pid(state: dict) -> int:
+    pid = started(state, "app")
     if not pid:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    for _ in range(50):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    else:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    save_state(state)
+        raise SystemExit("the app the script launched is not running")
+    return pid
 
 
 def resize(size: str) -> None:
@@ -611,7 +674,7 @@ def captured(state: dict, slug: str) -> bool:
 def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str:
     number = len(state["captures"]) + 1
     name = f"{number:02d}-{slug}.png"
-    result = tool("capture", str(state["app_pid"]), str(OUT / name))
+    result = tool("capture", str(app_pid(state)), str(OUT / name))
     if not isinstance(result, dict) or result.get("error"):
         raise SystemExit(f"capture {name} failed: {result}")
     if result.get("black"):
@@ -1052,7 +1115,7 @@ def newest_message_rowid() -> int:
 def backdate(state: dict) -> None:
     """Spreads the seeded messages over the last two hours: each message gets the age noted before it was sent.
     SQL is used for this only. The server is stopped while the database changes."""
-    stop_pid(state.pop("account_pid", None), "account server")
+    stop_process(state, "account")
     database = RUN / "acct" / ".cowchat" / "cowchat.db"
     with sqlite3.connect(database) as db:
         marks = state.get("ages", [])
@@ -1192,12 +1255,12 @@ def phase_dark(state: dict) -> None:
 
 def phase_disconnected(state: dict) -> None:
     launch(state, "inbox", wait=8)
-    stop_pid(state.pop("account_pid", None), "account server")
+    stop_process(state, "account")
     save_state(state)
     time.sleep(12)
     capture_both(state, "disconnected-account", "The account server stopped while the app runs: the Inbox and "
                  "sidebar after the connection drops.", "Launched on the Inbox, then stopped the account server.")
-    stop_pid(state.pop("local_pid", None), "local server")
+    stop_process(state, "local")
     save_state(state)
     time.sleep(10)
     capture(state, "disconnected-both", "Both servers stopped: the account server and the stand-in for the local "
@@ -1210,12 +1273,10 @@ def phase_disconnected(state: dict) -> None:
 
 def phase_stop(state: dict) -> None:
     quit_app(state)
-    for key in ("heartbeat_pid", "account_pid", "local_pid"):
-        stop_pid(state.pop(key, None), key)
-    if state.get("standard_domain_existed") is False and STANDARD_DOMAIN.exists():
-        run(["defaults", "delete", "CowchatMac"], check=False)
-        STANDARD_DOMAIN.unlink(missing_ok=True)
-        log("removed the window frame AppKit saved in the CowchatMac defaults domain")
+    for name in ("heartbeat", "account", "local"):
+        stop_process(state, name)
+    # The logs hold the servers' and the app's output from this run; they go with it.
+    subprocess.run(["rm", "-rf", str(RUN / "logs")])
     save_state(state)
 
 
@@ -1235,7 +1296,8 @@ def main() -> None:
     if names == ["heartbeat"]:
         heartbeat_forever(load_state())
         return
-    if names == ["all"]:
+    whole_run = names == ["all"]
+    if whole_run:
         names = ["build", "start", "seed-others", "first-run", "seed", "capture", "dark", "disconnected", "join",
                  "stop"]
     state = load_state()
@@ -1248,6 +1310,10 @@ def main() -> None:
         quit_app(state)
         save_state(state)
         raise
+    finally:
+        # A whole run leaves nothing running, whether it finished or failed.
+        if whole_run:
+            phase_stop(state)
 
 
 if __name__ == "__main__":
