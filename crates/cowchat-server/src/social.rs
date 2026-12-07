@@ -676,11 +676,19 @@ async fn complete(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("provider rejected"))?;
     anyhow::ensure!(code.len() <= 4096, "invalid code");
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Cowchat")
-        .build()?;
+        .user_agent("Cowchat");
+    // The loopback stand-in for GitHub gets the run's secret as its client
+    // secret, so that exchange always goes straight to it, never to a proxy.
+    #[cfg(debug_assertions)]
+    let builder = if config.debug_stand_in.is_some() {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let client = builder.build()?;
     let token: Value = client
         .post(&p.token)
         .header("Accept", "application/json")

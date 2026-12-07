@@ -10,8 +10,10 @@
 //!   `x-cowchat-debug-oauth-secret` header, and every code is signed with it, so
 //!   another account on the same Mac can't sign in.
 //! - `COWCHAT_SOCIAL_PUBLIC_ORIGIN` is `http://127.0.0.1:<port>/`,
-//!   `http://[::1]:<port>/` or `http://localhost:<port>/`.
-//! - The HTTP listener is bound to a loopback address.
+//!   `http://[::1]:<port>/` or `http://localhost:<port>/`, naming the address
+//!   the HTTP listener is bound to, which is on loopback. The server's own
+//!   calls to the stand-in therefore reach this server and no other, and they
+//!   never go through a proxy.
 //!
 //! The server then offers GitHub sign-in whose authorize, token and user
 //! endpoints are the routes below, on the server itself. They, and
@@ -143,17 +145,19 @@ pub(super) fn configuration_for(
     secret: &str,
     listener: Option<SocketAddr>,
 ) -> Option<Configuration> {
-    if !listener.is_some_and(|address| address.ip().is_loopback()) || secret.len() < 32 {
+    let listener = listener.filter(|address| address.ip().is_loopback())?;
+    if secret.len() < 32 {
         return None;
     }
     let url = url::Url::parse(origin).ok()?;
-    let loopback = match url.host()? {
+    // The origin names the listener itself: its address, or localhost for it.
+    let names_listener = match url.host()? {
         url::Host::Domain(domain) => domain == "localhost",
-        url::Host::Ipv4(ip) => ip == std::net::Ipv4Addr::LOCALHOST,
-        url::Host::Ipv6(ip) => ip == std::net::Ipv6Addr::LOCALHOST,
-    };
+        url::Host::Ipv4(ip) => std::net::IpAddr::V4(ip) == listener.ip(),
+        url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip) == listener.ip(),
+    } && url.port_or_known_default() == Some(listener.port());
     if url.scheme() != "http"
-        || !loopback
+        || !names_listener
         || url.path() != "/"
         || url.query().is_some()
         || url.fragment().is_some()
@@ -323,14 +327,16 @@ mod tests {
 
     #[test]
     fn loopback_http_origins_turn_it_on() {
-        for origin in [
-            "http://127.0.0.1:19231/",
-            "http://127.0.0.1:19231",
-            "http://[::1]:19231/",
-            "http://localhost:19231/",
+        for (origin, listener) in [
+            ("http://127.0.0.1:19231/", "127.0.0.1:19231"),
+            ("http://127.0.0.1:19231", "127.0.0.1:19231"),
+            ("http://[::1]:19231/", "[::1]:19231"),
+            ("http://localhost:19231/", "127.0.0.1:19231"),
+            ("http://localhost:19231/", "[::1]:19231"),
         ] {
-            let config = configuration_for(origin, "chad:Chad DePue", SECRET, loopback())
-                .unwrap_or_else(|| panic!("{origin} should be allowed"));
+            let config =
+                configuration_for(origin, "chad:Chad DePue", SECRET, listener.parse().ok())
+                    .unwrap_or_else(|| panic!("{origin} should be allowed"));
             assert_eq!(config.origin, origin.trim_end_matches('/'));
             let github = &config.providers["github"];
             assert_eq!(
@@ -364,6 +370,23 @@ mod tests {
     }
 
     #[test]
+    fn the_origin_must_name_the_listener_itself() {
+        for (origin, listener) in [
+            ("http://127.0.0.1:19999/", "127.0.0.1:19231"),
+            ("http://127.0.0.1/", "127.0.0.1:19231"),
+            ("http://[::1]:19231/", "127.0.0.1:19231"),
+            ("http://127.0.0.1:19231/", "[::1]:19231"),
+            ("http://localhost:19999/", "127.0.0.1:19231"),
+        ] {
+            assert!(
+                configuration_for(origin, "chad:Chad DePue", SECRET, listener.parse().ok())
+                    .is_none(),
+                "{origin} on {listener} should be refused"
+            );
+        }
+    }
+
+    #[test]
     fn a_listener_off_loopback_leaves_it_off() {
         let origin = "http://127.0.0.1:19231/";
         for listener in ["0.0.0.0:19231", "[::]:19231", "192.168.1.20:19231"] {
@@ -375,7 +398,7 @@ mod tests {
         }
         assert!(configuration_for(origin, "chad:Chad DePue", SECRET, None).is_none());
         assert!(configuration_for(
-            origin,
+            "http://[::1]:19231/",
             "chad:Chad DePue",
             SECRET,
             "[::1]:19231".parse().ok()
