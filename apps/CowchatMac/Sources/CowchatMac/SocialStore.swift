@@ -269,12 +269,12 @@ final class SocialStore: ObservableObject {
 
     /// Whether the server sent sign-in to its provider's own page: GitHub's or Google's, over https. A debug build
     /// against servers on this Mac (`DebugLoopback`) also takes the server's stand-in for GitHub, over plain http on
-    /// a loopback host only.
+    /// the loopback server given at launch only, whatever server Settings names now.
     func isProviderPage(_ url: URL, provider: String) -> Bool {
         guard url.user == nil, url.password == nil else { return false }
         #if DEBUG
         if DebugLoopback.current != nil, provider == "github", DebugLoopback.allowsSignInPage(url),
-           url.host == endpoint.host, url.port == endpoint.port, url.path == "/debug/oauth/authorize" {
+           DebugLoopback.isLaunchServer(url), url.path == "/debug/oauth/authorize" {
             return true
         }
         #endif

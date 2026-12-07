@@ -63,13 +63,15 @@ public enum DebugLoopback {
         }
 
         /// Whether the test home, or its `.cowchat`, `.claude` or `.codex`, resolves to the person's real home or
-        /// into its `.cowchat`, `.claude` or `.codex`, following symbolic links on both sides.
+        /// into its `.cowchat`, `.claude` or `.codex`. Symbolic links are followed on both sides, so a real `.cowchat`
+        /// that is itself a link protects where it leads.
         static func leadsIntoRealHome(_ home: URL, realHome: URL) -> Bool {
+            let folders = [".cowchat", ".claude", ".codex"]
             let real = resolved(realHome)
-            let protected = [".cowchat", ".claude", ".codex"].map { (real as NSString).appendingPathComponent($0) }
-            let paths = [resolved(home)] + [".cowchat", ".claude", ".codex"].map {
-                resolved(home.appendingPathComponent($0))
+            let protected = folders.flatMap { folder in
+                [(real as NSString).appendingPathComponent(folder), resolved(realHome.appendingPathComponent(folder))]
             }
+            let paths = [resolved(home)] + folders.map { resolved(home.appendingPathComponent($0)) }
             return paths.contains { path in path == real || protected.contains { inside(path, $0) } }
         }
 
@@ -155,11 +157,19 @@ public enum DebugLoopback {
         url?.scheme?.lowercased() == "http" && isLoopbackHost(url?.host) && url?.user == nil && url?.password == nil
     }
 
-    /// The browser's part of sign-in, for a page on the loopback server: after a pause in which the page would show,
-    /// the page is fetched with the run's secret and its redirects are followed to the app's own callback, as a browser
-    /// does once the person approves. A redirect off loopback is not followed.
+    /// Whether a page is on the account server given at launch (`COWCHAT_DEBUG_SERVER`), whatever server Settings
+    /// names now. Only that server gets the run's secret.
+    public static func isLaunchServer(_ url: URL?) -> Bool {
+        guard let current, let url else { return false }
+        return url.host?.lowercased() == current.accountEndpoint.host?.lowercased()
+            && url.port == current.accountEndpoint.port
+    }
+
+    /// The browser's part of sign-in, for a page on the loopback server given at launch: after a pause in which the
+    /// page would show, the page is fetched with the run's secret and its redirects are followed to the app's own
+    /// callback, as a browser does once the person approves. A redirect off loopback is not followed.
     public static func followSignInPage(_ url: URL, after delay: Duration = .seconds(5)) {
-        guard allowsSignInPage(url) else { return }
+        guard allowsSignInPage(url), isLaunchServer(url) else { return }
         let secret = current?.oauthSecret
         Task.detached {
             try? await Task.sleep(for: delay)

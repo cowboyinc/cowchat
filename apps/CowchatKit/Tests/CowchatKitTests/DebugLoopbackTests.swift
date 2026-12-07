@@ -100,6 +100,34 @@ final class DebugLoopbackTests: XCTestCase {
         guard case .success? = check(test.path) else { return XCTFail("a link outside the real home should be allowed") }
     }
 
+    func testARealFolderThatIsALinkProtectsWhereItLeads() throws {
+        let manager = FileManager.default
+        let fake = home.appendingPathComponent("someone", isDirectory: true)
+        let elsewhere = home.appendingPathComponent("dotfiles/cowchat", isDirectory: true)
+        try manager.createDirectory(at: fake, withIntermediateDirectories: true)
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        // The person's ~/.cowchat is itself a link to a folder elsewhere.
+        try manager.createSymbolicLink(at: fake.appendingPathComponent(".cowchat"), withDestinationURL: elsewhere)
+        let server = "ws://127.0.0.1:19231/ws"
+        func check(_ test: URL) -> Result<DebugLoopback.Settings, DebugLoopback.SettingsError>? {
+            DebugLoopback.Settings.from(environment: environment(server: server, home: test.path), realHome: fake)
+        }
+
+        // A test home whose .cowchat leads to that same folder, or that sits inside it, is refused.
+        let linked = home.appendingPathComponent("linked", isDirectory: true)
+        try manager.createDirectory(at: linked, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: linked.appendingPathComponent(".cowchat"), withDestinationURL: elsewhere)
+        XCTAssertEqual(check(linked), .failure(.home(linked.path)))
+        let inside = elsewhere.appendingPathComponent("test-home", isDirectory: true)
+        try manager.createDirectory(at: inside, withIntermediateDirectories: true)
+        XCTAssertEqual(check(inside), .failure(.home(inside.path)))
+
+        // A test home of its own is still fine.
+        let own = home.appendingPathComponent("own", isDirectory: true)
+        try manager.createDirectory(at: own, withIntermediateDirectories: true)
+        guard case .success? = check(own) else { return XCTFail("a test home of its own should be allowed") }
+    }
+
     func testTheRunsSecretIsReadFromTheEnvironment() {
         var values = environment(server: "ws://127.0.0.1:19231/ws")
         values[DebugLoopback.oauthSecretKey] = "s3cret"
@@ -107,6 +135,15 @@ final class DebugLoopbackTests: XCTestCase {
             return XCTFail("settings should load")
         }
         XCTAssertEqual(settings.oauthSecret, "s3cret")
+    }
+
+    func testOnlyTheServerGivenAtLaunchIsTheLaunchServer() {
+        XCTAssertFalse(DebugLoopback.isLaunchServer(URL(string: "http://127.0.0.1:19231/debug/oauth/authorize")))
+        turnOn()
+        XCTAssertTrue(DebugLoopback.isLaunchServer(URL(string: "http://127.0.0.1:19231/debug/oauth/authorize")))
+        XCTAssertFalse(DebugLoopback.isLaunchServer(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")))
+        XCTAssertFalse(DebugLoopback.isLaunchServer(URL(string: "http://localhost:19231/debug/oauth/authorize")))
+        XCTAssertFalse(DebugLoopback.isLaunchServer(nil))
     }
 
     func testTheDebugSignInFollowsLoopbackPagesOnly() {

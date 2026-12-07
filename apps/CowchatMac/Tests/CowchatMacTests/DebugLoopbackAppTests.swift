@@ -65,6 +65,26 @@ final class DebugLoopbackAppTests: XCTestCase {
         XCTAssertFalse(remote.isProviderPage(URL(string: "http://chat.example:19231/debug/oauth/authorize")!,
                                              provider: "github"))
         XCTAssertTrue(remote.isProviderPage(github, provider: "github"))
+
+        // Nor is a second server on this Mac chosen in Settings: only the one given at launch gets the secret.
+        let other = store(endpoint: "ws://127.0.0.1:19999/ws")
+        XCTAssertFalse(other.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!,
+                                            provider: "github"))
+        XCTAssertTrue(other.isProviderPage(standIn, provider: "github"))
+    }
+
+    func testCaptureArgumentsNeedTheTestHome() {
+        let arguments = ["CowchatMac", "-debugScreen", "allMessages:mac-launch", "-debugNoActivate"]
+        XCTAssertNil(DebugScreens.screen(in: arguments, loopbackIsOn: false))
+        XCTAssertFalse(DebugScreens.isCapturing(arguments, loopbackIsOn: false))
+        XCTAssertNil(DebugScreens.screen)
+        XCTAssertFalse(DebugScreens.isCapturing)
+        XCTAssertFalse(DebugScreens.keepsInBackground)
+        XCTAssertNil(DebugScreens.settingsPageName)
+
+        XCTAssertEqual(DebugScreens.screen(in: arguments, loopbackIsOn: true), "allMessages:mac-launch")
+        XCTAssertTrue(DebugScreens.isCapturing(arguments, loopbackIsOn: true))
+        XCTAssertFalse(DebugScreens.isCapturing(["CowchatMac"], loopbackIsOn: true))
     }
 
     func testTheDebugSignInFollowsNoRedirectOffLoopback() {

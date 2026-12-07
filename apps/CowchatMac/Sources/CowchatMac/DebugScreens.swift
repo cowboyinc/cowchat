@@ -16,6 +16,9 @@ import CowchatKit
 ///   `addPerson:<room>`, `newRoom`, `joinWithCode`, `whatsNew`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`, `roomIcons`,
 ///   `notifications`, `updates` and `whatsNew`.
+///
+/// Every one of them is ignored unless the app runs against servers on this Mac (`DebugLoopback`), with its test home,
+/// so a capture argument on an ordinary debug launch never selects a real room or changes real settings.
 enum DebugScreens {
     static let screenArgument = "-debugScreen"
     static let windowSizeArgument = "-debugWindowSize"
@@ -27,14 +30,24 @@ enum DebugScreens {
         return arguments[index + 1]
     }
 
-    static var screen: String? { value(after: screenArgument) }
+    /// Whether the app runs against servers on this Mac, which every capture argument needs.
+    static var loopbackIsOn: Bool { DebugLoopback.current != nil }
 
-    static var keepsInBackground: Bool { ProcessInfo.processInfo.arguments.contains(noActivateArgument) }
+    static var screen: String? { screen(in: ProcessInfo.processInfo.arguments, loopbackIsOn: loopbackIsOn) }
 
-    /// Whether a capture run launched the app: any of the arguments above.
-    static var isCapturing: Bool {
-        let arguments = ProcessInfo.processInfo.arguments
-        return [screenArgument, windowSizeArgument, noActivateArgument].contains(where: arguments.contains)
+    static func screen(in arguments: [String], loopbackIsOn: Bool) -> String? {
+        loopbackIsOn ? value(after: screenArgument, in: arguments) : nil
+    }
+
+    static var keepsInBackground: Bool {
+        loopbackIsOn && ProcessInfo.processInfo.arguments.contains(noActivateArgument)
+    }
+
+    /// Whether a capture run launched the app: any of the arguments above, with servers on this Mac.
+    static var isCapturing: Bool { isCapturing(ProcessInfo.processInfo.arguments, loopbackIsOn: loopbackIsOn) }
+
+    static func isCapturing(_ arguments: [String], loopbackIsOn: Bool) -> Bool {
+        loopbackIsOn && [screenArgument, windowSizeArgument, noActivateArgument].contains(where: arguments.contains)
     }
 
     static func windowSize(_ text: String?) -> CGSize? {
@@ -91,7 +104,8 @@ struct DebugScreenOpener: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(DebugWindowSizer(size: DebugScreens.windowSize(DebugScreens.value(after: DebugScreens.windowSizeArgument))))
+            .background(DebugWindowSizer(size: DebugScreens.isCapturing
+                ? DebugScreens.windowSize(DebugScreens.value(after: DebugScreens.windowSizeArgument)) : nil))
             .task { await open() }
     }
 
