@@ -27,6 +27,7 @@ import http.client
 import json
 import os
 import secrets
+import shutil
 import signal
 import socket
 import sqlite3
@@ -39,12 +40,29 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = Path(__file__).resolve()
+TARGET = (ROOT / "target").resolve()
+# The file the script leaves in each folder it makes. It deletes only inside folders that hold it.
+MARKER = ".made-by-mac-screens"
+
+
+def folder_in_target(value: str | None, name: str) -> Path:
+    """A folder strictly inside the worktree's target/, from a setting such as MAC_SCREENS_OUT, resolved to its real
+    path. An empty value, the repository itself, target/ itself or anywhere else stops the script."""
+    if value is None or not value.strip():
+        raise SystemExit(f"{name} is empty; give a folder inside {TARGET}")
+    path = (ROOT / value.strip()).resolve()
+    if path in (ROOT, TARGET) or TARGET not in path.parents:
+        raise SystemExit(f"{name} must be a folder inside {TARGET}, not {path}")
+    return path
+
+
 # MAC_SCREENS_RUN and MAC_SCREENS_OUT move the run's folder and the captures elsewhere under target/, so a check run
 # never touches captures someone is reading. The run's folder stays short, so the servers' Unix sockets fit.
-RUN = ROOT / os.environ.get("MAC_SCREENS_RUN", "target/msh")
-OUT = ROOT / os.environ.get("MAC_SCREENS_OUT", "target/mac-screens")
+RUN = folder_in_target(os.environ.get("MAC_SCREENS_RUN", "target/msh"), "MAC_SCREENS_RUN")
+OUT = folder_in_target(os.environ.get("MAC_SCREENS_OUT", "target/mac-screens"), "MAC_SCREENS_OUT")
 STATE = RUN / "state.json"
-SECRET = RUN / "oauth-secret"  # the run's secret for the server's stand-in for GitHub
+# The run's secret for the server's stand-in for GitHub, in the account server's own test home.
+SECRET = RUN / "acct" / ".cowchat" / "debug-oauth-secret"
 SERVER = ROOT / "target" / "debug" / "cowchat-server"
 CLI = ROOT / "target" / "debug" / "cowchat"
 APP = ROOT / "apps" / "CowchatMac" / ".build" / "debug" / "CowchatMac"
@@ -72,6 +90,34 @@ def save_state(state: dict) -> None:
 
 def log(message: str) -> None:
     print(f"[mac-screens] {message}", flush=True)
+
+
+def own_folder(path: Path) -> None:
+    """Makes a folder the script owns, or takes on an empty one, and marks it. A folder that already holds files the
+    script did not make stops the script."""
+    path.mkdir(parents=True, exist_ok=True)
+    marker = path / MARKER
+    if marker.is_file():
+        return
+    if any(path.iterdir()):
+        raise SystemExit(f"{path} holds files this script did not make; give another folder")
+    marker.write_text("Made by scripts/mac-screens.py, which deletes only inside folders that hold this file.\n")
+
+
+def remove(path: Path, owner: Path) -> None:
+    """Deletes a folder or file inside one of the script's own folders, and nothing else: the real path must be inside
+    target/, inside `owner`, and `owner` must hold the script's marker."""
+    real = path.resolve()
+    owner = owner.resolve()
+    if (TARGET not in real.parents or not (owner / MARKER).is_file()
+            or (real != owner and owner not in real.parents)):
+        raise SystemExit(f"refusing to delete {path}: not inside a folder this script made in {TARGET}")
+    if path.is_symlink():
+        path.unlink()
+    elif real.is_dir():
+        shutil.rmtree(real)
+    elif real.exists():
+        real.unlink()
 
 
 def private_log(name: str):
@@ -348,9 +394,15 @@ def owns_port(pid: int, port: int) -> bool:
     return result.returncode == 0 and str(pid) in result.stdout
 
 
+def start_time(pid: int) -> str:
+    return run(["ps", "-p", str(pid), "-o", "lstart="], check=False).stdout.strip()
+
+
 def remember(state: dict, name: str, process: subprocess.Popen, executable: Path | str) -> None:
-    """Records a process the script started with what it runs, so it is only ever signalled while it still runs that."""
-    state.setdefault("procs", {})[name] = {"pid": process.pid, "exe": str(executable)}
+    """Records a process the script started with what it runs and when it started, so it is only ever signalled while
+    the same process still runs."""
+    state.setdefault("procs", {})[name] = {"pid": process.pid, "exe": str(executable),
+                                           "started": start_time(process.pid)}
     save_state(state)
 
 
@@ -359,12 +411,15 @@ def forget(state: dict, name: str) -> None:
 
 
 def started(state: dict, name: str) -> int | None:
-    """The process ID of a process the script started, while that ID still runs what the script launched there. An ID
-    that now runs anything else is forgotten and never signalled."""
+    """The process ID of a process the script started, while that ID still runs what the script launched there and
+    started when it did. An ID that now runs anything else, or a later process, is forgotten and never signalled."""
     record = state.setdefault("procs", {}).get(name)
     if not record:
         return None
     pid = record["pid"]
+    if not record.get("started") or start_time(pid) != record["started"]:
+        forget(state, name)
+        return None
     if record["exe"] == "heartbeat":
         command = run(["ps", "-ww", "-p", str(pid), "-o", "args="], check=False).stdout.split()
         ours = len(command) >= 3 and command[-2:] == [str(SCRIPT), "heartbeat"]
@@ -406,14 +461,17 @@ def stop_process(state: dict, name: str, first: signal.Signals = signal.SIGINT) 
 
 
 def phase_start(state: dict) -> None:
+    own_folder(RUN)
     for name in ("app", "heartbeat", "account", "local"):
         stop_process(state, name)
     # The settings file goes through cfprefsd, which keeps a copy after the file is deleted.
     run(["defaults", "delete", SETTINGS], check=False)
     for folder in ("acct", "app", "ryan", "cal", "assets", "logs"):
-        subprocess.run(["rm", "-rf", str(RUN / folder)])
-    subprocess.run(["rm", "-rf", str(OUT)])
-    OUT.mkdir(parents=True)
+        remove(RUN / folder, RUN)
+    if OUT.exists():
+        own_folder(OUT)
+        remove(OUT, OUT)
+    own_folder(OUT)
     state.clear()
     private_write(SECRET, secrets.token_hex(32))
     state["account_port"] = free_port(19231, set())
@@ -1275,8 +1333,10 @@ def phase_stop(state: dict) -> None:
     quit_app(state)
     for name in ("heartbeat", "account", "local"):
         stop_process(state, name)
-    # The logs hold the servers' and the app's output from this run; they go with it.
-    subprocess.run(["rm", "-rf", str(RUN / "logs")])
+    # The logs hold the servers' and the app's output from this run, and the secret was for this run; both go.
+    if (RUN / MARKER).is_file():
+        remove(RUN / "logs", RUN)
+        remove(SECRET, RUN)
     save_state(state)
 
 
