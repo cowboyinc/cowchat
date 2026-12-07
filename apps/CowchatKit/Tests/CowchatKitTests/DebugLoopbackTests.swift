@@ -1,4 +1,4 @@
-#if DEBUG
+#if DEBUG && os(macOS)
 import Foundation
 import XCTest
 @testable import CowchatKit
@@ -62,6 +62,66 @@ final class DebugLoopbackTests: XCTestCase {
                                                    realHome: realHome), .failure(.home(realHome.path + "/")))
     }
 
+    func testATestHomeThatLeadsBackIntoTheRealHomeIsRefused() throws {
+        let fake = home.appendingPathComponent("someone", isDirectory: true)
+        let test = home.appendingPathComponent("test-home", isDirectory: true)
+        let manager = FileManager.default
+        for folder in [".cowchat", ".claude", ".codex"] {
+            try manager.createDirectory(at: fake.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try manager.createDirectory(at: test, withIntermediateDirectories: true)
+        let server = "ws://127.0.0.1:19231/ws"
+        func check(_ homePath: String) -> Result<DebugLoopback.Settings, DebugLoopback.SettingsError>? {
+            DebugLoopback.Settings.from(environment: environment(server: server, home: homePath), realHome: fake)
+        }
+        guard case .success? = check(test.path) else { return XCTFail("a plain test home should be allowed") }
+
+        // The test home itself is a link to the real home, or sits inside its .codex.
+        let linkedHome = home.appendingPathComponent("linked-home")
+        try manager.createSymbolicLink(at: linkedHome, withDestinationURL: fake)
+        XCTAssertEqual(check(linkedHome.path), .failure(.home(linkedHome.path)))
+        let inside = fake.appendingPathComponent(".codex/test-home")
+        try manager.createDirectory(at: inside, withIntermediateDirectories: true)
+        XCTAssertEqual(check(inside.path), .failure(.home(inside.path)))
+
+        // One of its folders is a link into the real home's.
+        for (folder, target) in [(".cowchat", ".cowchat"), (".claude", ".claude/plugins"), (".codex", ".codex")] {
+            let linked = home.appendingPathComponent("linked-\(folder)", isDirectory: true)
+            try manager.createDirectory(at: linked, withIntermediateDirectories: true)
+            try manager.createSymbolicLink(at: linked.appendingPathComponent(folder),
+                                           withDestinationURL: fake.appendingPathComponent(target))
+            XCTAssertEqual(check(linked.path), .failure(.home(linked.path)), folder)
+        }
+
+        // A link elsewhere is fine.
+        let elsewhere = home.appendingPathComponent("elsewhere", isDirectory: true)
+        try manager.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: test.appendingPathComponent(".cowchat"), withDestinationURL: elsewhere)
+        guard case .success? = check(test.path) else { return XCTFail("a link outside the real home should be allowed") }
+    }
+
+    func testTheRunsSecretIsReadFromTheEnvironment() {
+        var values = environment(server: "ws://127.0.0.1:19231/ws")
+        values[DebugLoopback.oauthSecretKey] = "s3cret"
+        guard case .success(let settings)? = DebugLoopback.Settings.from(environment: values, realHome: realHome) else {
+            return XCTFail("settings should load")
+        }
+        XCTAssertEqual(settings.oauthSecret, "s3cret")
+    }
+
+    func testTheDebugSignInFollowsLoopbackPagesOnly() {
+        for page in ["http://127.0.0.1:19231/debug/oauth/authorize", "http://localhost:50123/cowchat/oauth?x=1",
+                     "http://[::1]:19231/auth/social/github/callback"] {
+            XCTAssertTrue(DebugLoopback.allowsSignInPage(URL(string: page)), page)
+        }
+        for page in ["https://127.0.0.1:19231/debug/oauth/authorize", "http://chat.example/debug/oauth/authorize",
+                     "http://10.0.0.5:19231/auth/social/github/callback", "http://user@127.0.0.1:19231/x",
+                     "https://github.com/login/oauth/authorize"] {
+            XCTAssertFalse(DebugLoopback.allowsSignInPage(URL(string: page)), page)
+        }
+        XCTAssertFalse(DebugLoopback.allowsSignInPage(nil))
+    }
+
     func testWhileOnLoopbackWebSocketAddressesAreAcceptedAndOthersRefused() throws {
         turnOn()
         for url in ["ws://127.0.0.1:19231/ws", "ws://[::1]:19231/ws", "ws://localhost:19231/ws"] {
@@ -99,6 +159,10 @@ final class DebugLoopbackTests: XCTestCase {
                        "https://chat.example/social/v1/me")
         XCTAssertEqual(ConnectionProfile.local.localPort, 9229)
         XCTAssertNil(DebugLoopback.credentialStore)
+        // The account server's scheme is exactly lowercase wss, as before; only the saved address is normalised.
+        XCTAssertTrue(ConnectionProfile.isAccountServerScheme("wss", host: "chat.example"))
+        XCTAssertFalse(ConnectionProfile.isAccountServerScheme("WSS", host: "chat.example"))
+        XCTAssertFalse(ConnectionProfile.isAccountServerScheme("Wss", host: "chat.example"))
     }
 
     func testWhileOnCredentialsGoToAPrivateFileInTheTestHome() throws {

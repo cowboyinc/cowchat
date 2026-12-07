@@ -126,6 +126,13 @@ struct CowchatMacApp: App {
     @AppStorage(CowchatOnboarding.completedVersionKey, store: AppDefaults.store)
     private var completedOnboardingVersion = 0
 
+    init() {
+        #if DEBUG
+        // Before any window exists, so AppKit never saves a frame while the app runs against servers on this Mac.
+        DebugScreens.stopSavingWindowFrames()
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {

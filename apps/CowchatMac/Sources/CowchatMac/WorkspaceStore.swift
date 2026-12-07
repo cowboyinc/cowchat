@@ -427,10 +427,7 @@ final class WorkspaceStore: ObservableObject {
         // Contents/Helpers, so allow the fixed Homebrew install locations as
         // helper fallbacks. Deliberately empty in release: the shipped app
         // only ever spawns the helper it was signed with.
-        //
-        // Against servers on this Mac (`DebugLoopback`) there is no fallback, so a stopped stand-in for the local server
-        // is never replaced by a Homebrew server on the person's own port and files.
-        let devFallbackServerPaths = DebugLoopback.current != nil ? [] : [
+        let devFallbackServerPaths = [
             "/opt/homebrew/bin/cowchat-server",
             "/usr/local/bin/cowchat-server",
         ]
@@ -441,9 +438,7 @@ final class WorkspaceStore: ObservableObject {
             connection: CowchatConnection(profile: .local),
             defaults: defaults,
             connectionProfile: .local,
-            localServerSupervisor: LocalServerSupervisor(
-                devFallbackServerPaths: devFallbackServerPaths
-            )
+            localServerSupervisor: Self.localServerSupervisor(devFallbackServerPaths: devFallbackServerPaths)
         )
         var global: ChatStore?
         if preferences.isGlobalEnabled() {
@@ -455,6 +450,16 @@ final class WorkspaceStore: ObservableObject {
             }
         }
         self.init(local: local, preferences: preferences, defaults: defaults, global: global)
+    }
+
+    /// What starts the local server when it isn't running: the bundled one, or in a debug build one of the fallback
+    /// paths. A debug build against servers on this Mac (`DebugLoopback`) starts none, so a stopped stand-in for the
+    /// local server is never replaced by a server on the person's own port and files.
+    static func localServerSupervisor(devFallbackServerPaths: [String]) -> LocalServerSupervisor? {
+        #if DEBUG
+        if DebugLoopback.current != nil { return nil }
+        #endif
+        return LocalServerSupervisor(devFallbackServerPaths: devFallbackServerPaths)
     }
 
     func start() {

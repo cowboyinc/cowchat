@@ -1,23 +1,30 @@
-#if DEBUG
+#if DEBUG && os(macOS)
 import Foundation
 
-/// Debug builds only: runs the app against Cowchat servers on this Mac instead of Cowboy's, so a debug build can sign
-/// in to a server built from the same branch. A release build compiles none of this.
+/// Debug builds of the Mac app only: runs the app against Cowchat servers on this Mac instead of Cowboy's, so a debug
+/// build can sign in to a server built from the same branch. A release build compiles none of this, and neither does
+/// iOS.
 ///
 /// The launch environment turns it on, never a saved preference:
 ///
 /// - `COWCHAT_DEBUG_SERVER`: the account server, `ws://127.0.0.1:<port>/ws`, `ws://[::1]:<port>/ws` or
 ///   `ws://localhost:<port>/ws`. Its sign-in is the server's loopback stand-in for GitHub (`COWCHAT_DEBUG_FAKE_OAUTH`
 ///   in `crates/cowchat-server/src/social/debug_oauth.rs`).
+/// - `COWCHAT_DEBUG_FAKE_OAUTH_SECRET`: the run's secret, which the stand-in's sign-in page needs.
 /// - `COWCHAT_DEBUG_LOCAL_PORT`: the TCP port of the server that stands in for the app's bundled local server, which
 ///   is never 9229.
-/// - `HOME`: a folder that is not the person's own home. The app's files, credentials and settings go under it, and
-///   nothing is written to the person's `~/.cowchat`, `~/.claude`, `~/.codex`, Keychain or app settings.
+/// - `HOME`: a folder that is not the person's own home, and whose `.cowchat`, `.claude` and `.codex` don't lead back
+///   into the person's own. The app's files, credentials and its own settings go under it. AppKit's saved window
+///   frame would still go to the debug binary's `CowchatMac` defaults domain, so the app stops AppKit saving it while
+///   this is on (`DebugScreens.stopSavingWindowFrames`).
 ///
 /// While it is on, a `ws://` address is accepted for these loopback hosts only, and its HTTP calls go over `http://`.
 public enum DebugLoopback {
     public static let serverKey = "COWCHAT_DEBUG_SERVER"
     public static let localPortKey = "COWCHAT_DEBUG_LOCAL_PORT"
+    public static let oauthSecretKey = "COWCHAT_DEBUG_FAKE_OAUTH_SECRET"
+    /// The header the stand-in's sign-in page reads the run's secret from.
+    public static let oauthSecretHeader = "x-cowchat-debug-oauth-secret"
 
     public struct Settings: Equatable {
         /// The account server's `ws://…/ws` address.
@@ -26,6 +33,15 @@ public enum DebugLoopback {
         public let localPort: UInt16
         /// The folder that stands in for the home folder.
         public let home: URL
+        /// The run's secret for the stand-in's sign-in page, when the environment gives one.
+        public var oauthSecret: String?
+
+        public init(accountEndpoint: URL, localPort: UInt16, home: URL, oauthSecret: String? = nil) {
+            self.accountEndpoint = accountEndpoint
+            self.localPort = localPort
+            self.home = home
+            self.oauthSecret = oauthSecret
+        }
 
         /// The settings the environment asks for, nil when it doesn't name a server, or why they can't be used.
         public static func from(environment: [String: String], realHome: URL) -> Result<Settings, SettingsError>? {
@@ -39,9 +55,42 @@ public enum DebugLoopback {
             }
             guard let homePath = environment["HOME"], homePath.hasPrefix("/") else { return .failure(.home("")) }
             let home = URL(fileURLWithPath: homePath, isDirectory: true).standardizedFileURL
-            let real = realHome.standardizedFileURL
-            guard home.path != real.path, home.path != "/" else { return .failure(.home(homePath)) }
-            return .success(Settings(accountEndpoint: endpoint, localPort: port, home: home))
+            guard home.path != "/", !leadsIntoRealHome(home, realHome: realHome) else {
+                return .failure(.home(homePath))
+            }
+            let secret = environment[DebugLoopback.oauthSecretKey].flatMap { $0.isEmpty ? nil : $0 }
+            return .success(Settings(accountEndpoint: endpoint, localPort: port, home: home, oauthSecret: secret))
+        }
+
+        /// Whether the test home, or its `.cowchat`, `.claude` or `.codex`, resolves to the person's real home or
+        /// into its `.cowchat`, `.claude` or `.codex`, following symbolic links on both sides.
+        static func leadsIntoRealHome(_ home: URL, realHome: URL) -> Bool {
+            let real = resolved(realHome)
+            let protected = [".cowchat", ".claude", ".codex"].map { (real as NSString).appendingPathComponent($0) }
+            let paths = [resolved(home)] + [".cowchat", ".claude", ".codex"].map {
+                resolved(home.appendingPathComponent($0))
+            }
+            return paths.contains { path in path == real || protected.contains { inside(path, $0) } }
+        }
+
+        /// The path with every symbolic link in it followed, including a last one whose target doesn't exist yet,
+        /// which the app would create through the link.
+        static func resolved(_ url: URL) -> String {
+            var path = url.standardizedFileURL.path
+            for _ in 0..<32 {
+                let existing = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+                guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: existing) else {
+                    return existing
+                }
+                let folder = (existing as NSString).deletingLastPathComponent
+                path = URL(fileURLWithPath: target.hasPrefix("/") ? target
+                           : (folder as NSString).appendingPathComponent(target)).standardizedFileURL.path
+            }
+            return path
+        }
+
+        private static func inside(_ path: String, _ folder: String) -> Bool {
+            path == folder || path.hasPrefix(folder + "/")
         }
     }
 
@@ -58,7 +107,7 @@ public enum DebugLoopback {
             case .localPort(let value):
                 return "\(DebugLoopback.localPortKey) must be a TCP port other than 9229, not \(value)."
             case .home(let value):
-                return "HOME must be a test folder, not your home folder (\(value))."
+                return "HOME must be a test folder whose .cowchat, .claude and .codex are its own, not \(value)."
             }
         }
     }
@@ -100,12 +149,37 @@ public enum DebugLoopback {
         current.map { DebugFileCredentialStore(url: $0.home.appendingPathComponent(".cowchat/debug-credentials.json")) }
     }
 
+    /// Whether the debug sign-in may go on to a page: plain http on a loopback host. The stand-in's page sends the
+    /// browser to the server's callback and then to the app's own listener, both on loopback, and nowhere else.
+    public static func allowsSignInPage(_ url: URL?) -> Bool {
+        url?.scheme?.lowercased() == "http" && isLoopbackHost(url?.host) && url?.user == nil && url?.password == nil
+    }
+
     /// The browser's part of sign-in, for a page on the loopback server: after a pause in which the page would show,
-    /// the page's redirects are followed to the app's own callback, as a browser does once the person approves.
+    /// the page is fetched with the run's secret and its redirects are followed to the app's own callback, as a browser
+    /// does once the person approves. A redirect off loopback is not followed.
     public static func followSignInPage(_ url: URL, after delay: Duration = .seconds(5)) {
+        guard allowsSignInPage(url) else { return }
+        let secret = current?.oauthSecret
         Task.detached {
             try? await Task.sleep(for: delay)
-            _ = try? await URLSession(configuration: .ephemeral).data(from: url)
+            var request = URLRequest(url: url)
+            request.setValue(secret, forHTTPHeaderField: oauthSecretHeader)
+            let session = URLSession(configuration: .ephemeral, delegate: LoopbackRedirects(), delegateQueue: nil)
+            _ = try? await session.data(for: request)
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    /// Follows a sign-in page's redirects only while they stay on loopback, and sends the secret to the first page
+    /// alone.
+    final class LoopbackRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            guard DebugLoopback.allowsSignInPage(request.url) else { return completionHandler(nil) }
+            var next = request
+            next.setValue(nil, forHTTPHeaderField: DebugLoopback.oauthSecretHeader)
+            completionHandler(next)
         }
     }
 }

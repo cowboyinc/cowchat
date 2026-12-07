@@ -50,6 +50,30 @@ enum DebugScreens {
     }
 }
 
+extension DebugScreens {
+    /// Stops AppKit saving windows' frames, which it does in the debug binary's own `CowchatMac` defaults domain in
+    /// the person's real Library, while the app runs against servers on this Mac (`DebugLoopback`).
+    @MainActor static func stopSavingWindowFrames() {
+        guard DebugLoopback.current != nil, !savingStopped,
+              let original = class_getInstanceMethod(NSWindow.self, #selector(NSWindow.setFrameAutosaveName(_:))),
+              let replacement = class_getInstanceMethod(
+                  NSWindow.self, #selector(NSWindow.cowchatDebugSetFrameAutosaveName(_:))) else { return }
+        method_exchangeImplementations(original, replacement)
+        savingStopped = true
+    }
+
+    @MainActor private static var savingStopped = false
+
+    /// Whether `stopSavingWindowFrames` has taken effect.
+    @MainActor static var savesWindowFrames: Bool { !savingStopped }
+}
+
+extension NSWindow {
+    /// Stands in for `setFrameAutosaveName(_:)` once `DebugScreens.stopSavingWindowFrames` runs: the window keeps no
+    /// autosave name, so AppKit saves no frame.
+    @objc fileprivate func cowchatDebugSetFrameAutosaveName(_ name: NSWindow.FrameAutosaveName) -> Bool { false }
+}
+
 extension Notification.Name {
     /// Debug builds only: a screen the window opens itself, as `-debugScreen` asks: `whatsNew` or `invites`.
     static let cowchatDebugOpen = Notification.Name("CowchatMac.debugOpen")

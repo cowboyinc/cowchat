@@ -66,7 +66,7 @@ public struct ConnectionProfile: Equatable, CustomStringConvertible, CustomDebug
     )
 
     private static var localPort: UInt16 {
-        #if DEBUG
+        #if DEBUG && os(macOS)
         if let port = DebugLoopback.current?.localPort { return port }
         #endif
         return 9229
@@ -198,7 +198,7 @@ public struct ConnectionProfile: Equatable, CustomStringConvertible, CustomDebug
         guard var components = URLComponents(string: trimmedURL),
               let host = components.host,
               !host.isEmpty,
-              isAccountServerScheme(components.scheme, host: host),
+              isAccountServerScheme(components.scheme?.lowercased(), host: host),
               components.user == nil,
               components.password == nil,
               components.query == nil,
@@ -212,11 +212,12 @@ public struct ConnectionProfile: Equatable, CustomStringConvertible, CustomDebug
         return components.url
     }
 
-    /// Whether an account server's address uses its scheme: `wss`. A debug build that runs against a server on this
-    /// Mac (`DebugLoopback`) also takes `ws` for a loopback host.
+    /// Whether an account server's address uses its scheme: exactly `wss`, as release builds have always required. A
+    /// debug build of the Mac app that runs against a server on this Mac (`DebugLoopback`) also takes `ws` for a
+    /// loopback host.
     public static func isAccountServerScheme(_ scheme: String?, host: String?) -> Bool {
-        if scheme?.lowercased() == "wss" { return true }
-        #if DEBUG
+        if scheme == "wss" { return true }
+        #if DEBUG && os(macOS)
         return DebugLoopback.allowsInsecure(scheme: scheme, host: host)
         #else
         return false
@@ -225,7 +226,7 @@ public struct ConnectionProfile: Equatable, CustomStringConvertible, CustomDebug
 
     /// The scheme an account server's HTTP routes answer on: `https`, or `http` for a debug build's loopback `ws`.
     public static func httpScheme(for endpoint: URL) -> String {
-        #if DEBUG
+        #if DEBUG && os(macOS)
         if DebugLoopback.allowsInsecure(scheme: endpoint.scheme, host: endpoint.host) { return "http" }
         #endif
         return "https"
@@ -275,7 +276,7 @@ public struct KeychainCowchatCredentialStore: CowchatCredentialStore {
     }
 
     public func credential(for account: String) throws -> String? {
-        #if DEBUG
+        #if DEBUG && os(macOS)
         if let file = DebugLoopback.credentialStore { return try file.credential(for: "\(service)/\(account)") }
         #endif
         var query = baseQuery(account: account)
@@ -296,7 +297,7 @@ public struct KeychainCowchatCredentialStore: CowchatCredentialStore {
     }
 
     public func setCredential(_ credential: String?, for account: String) throws {
-        #if DEBUG
+        #if DEBUG && os(macOS)
         if let file = DebugLoopback.credentialStore {
             return try file.setCredential(credential, for: "\(service)/\(account)")
         }

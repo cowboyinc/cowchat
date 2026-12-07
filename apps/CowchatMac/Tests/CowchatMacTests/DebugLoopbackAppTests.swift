@@ -59,12 +59,85 @@ final class DebugLoopbackAppTests: XCTestCase {
         XCTAssertFalse(loopback.isProviderPage(URL(string: "http://10.0.0.5:19231/debug/oauth/authorize")!,
                                                provider: "github"))
         XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19231/elsewhere")!, provider: "github"))
+
+        // Signed out, Settings can point the store at another server. Its plain http page is never the stand-in's.
+        let remote = store(endpoint: "wss://chat.example:19231/ws")
+        XCTAssertFalse(remote.isProviderPage(URL(string: "http://chat.example:19231/debug/oauth/authorize")!,
+                                             provider: "github"))
+        XCTAssertTrue(remote.isProviderPage(github, provider: "github"))
+    }
+
+    func testTheDebugSignInFollowsNoRedirectOffLoopback() {
+        let redirects = DebugLoopback.LoopbackRedirects()
+        let task = URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:1/")!)
+        let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1:19231/debug/oauth/authorize")!,
+                                       statusCode: 303, httpVersion: nil, headerFields: nil)!
+        func follow(_ destination: String) -> URLRequest? {
+            var request = URLRequest(url: URL(string: destination)!)
+            request.setValue("s3cret", forHTTPHeaderField: DebugLoopback.oauthSecretHeader)
+            var followed: URLRequest?
+            redirects.urlSession(URLSession.shared, task: task, willPerformHTTPRedirection: response,
+                                 newRequest: request) { followed = $0 }
+            return followed
+        }
+        let callback = follow("http://127.0.0.1:19231/auth/social/github/callback?state=s&code=c")
+        XCTAssertNotNil(callback)
+        XCTAssertNil(callback?.value(forHTTPHeaderField: DebugLoopback.oauthSecretHeader))
+        XCTAssertNil(follow("http://attacker.example/steal"))
+        XCTAssertNil(follow("https://github.com/login/oauth/authorize"))
+    }
+
+    @MainActor
+    func testWhileOnNothingRealIsLaunched() async throws {
+        XCTAssertNotNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: []))
+        XCTAssertNil(SystemAgentHookInstaller.childEnvironment(["CLAUDE_CONFIG_DIR": "/Users/someone/.claude"]))
+
+        turnOn()
+        XCTAssertNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: ["/opt/homebrew/bin/cowchat-server"]))
+        let environment = SystemAgentHookInstaller.childEnvironment(
+            ["CLAUDE_CONFIG_DIR": "/Users/someone/.claude", "CODEX_HOME": "/Users/someone/.codex",
+             "HOME": home.path, "PATH": "/usr/bin"])
+        XCTAssertEqual(environment, ["HOME": home.path, "PATH": "/usr/bin"])
+
+        // A system folder that holds `claude` is not searched; only the test home's own helpers count.
+        let system = home.appendingPathComponent("system-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: system, withIntermediateDirectories: true)
+        let claude = system.appendingPathComponent("claude")
+        try "#!/bin/sh\nexit 0\n".write(to: claude, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claude.path)
+        let installer = SystemAgentHookInstaller(home: home, systemSearchDirectories: [system])
+        let notInstalled = await installer.state(of: .claudeCode)
+        XCTAssertEqual(notInstalled, .notInstalled)
+        let local = home.appendingPathComponent(".local/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: claude, to: local.appendingPathComponent("claude"))
+        let found = await installer.state(of: .claudeCode)
+        XCTAssertEqual(found, .notConnected)
+    }
+
+    func testTheAppsSettingsAreInTheTestHomeOnlyWhileOn() throws {
+        XCTAssertTrue(AppDefaults.store(for: nil) === UserDefaults.standard)
+        let settings = DebugLoopback.Settings(accountEndpoint: URL(string: "ws://127.0.0.1:19231/ws")!,
+                                              localPort: 19232, home: home)
+        let defaults = AppDefaults.store(for: settings)
+        XCTAssertFalse(defaults === UserDefaults.standard)
+        let key = "CowchatMac.debugLoopbackTest.\(UUID().uuidString)"
+        defaults.set("here", forKey: key)
+        XCTAssertTrue(defaults.synchronize())
+        let file = home.appendingPathComponent(".cowchat/debug-settings.plist")
+        let saved = try XCTUnwrap(NSDictionary(contentsOf: file))
+        XCTAssertEqual(saved[key] as? String, "here")
+        XCTAssertNil(UserDefaults.standard.object(forKey: key))
+        defaults.removePersistentDomain(forName: file.deletingPathExtension().path)
     }
 
     func testTheHooksKeyFileTakesALoopbackAddressOnlyWhileOn() throws {
         let file = HostedAgentCredentialFile(directory: home)
         let loopback = URL(string: "ws://127.0.0.1:19231/ws")!
         XCTAssertThrowsError(try file.save(apiKey: "csoc_key", endpoint: loopback, accountID: "a", agentID: "b"))
+        // As before, only a lowercase wss address is taken.
+        XCTAssertThrowsError(try file.save(apiKey: "csoc_key", endpoint: URL(string: "WSS://chat.example/ws")!,
+                                           accountID: "a", agentID: "b"))
 
         turnOn()
         try file.save(apiKey: "csoc_key", endpoint: loopback, accountID: "a", agentID: "b")
