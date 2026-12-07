@@ -164,6 +164,24 @@ func bounds(_ window: [String: Any]) -> CGRect {
 func number(_ window: [String: Any]) -> Int { window[kCGWindowNumber as String] as? Int ?? 0 }
 func layer(_ window: [String: Any]) -> Int { window[kCGWindowLayer as String] as? Int ?? 0 }
 
+/// The share of an image's pixels that are mostly opaque, from a sample of them.
+func solid(_ image: CGImage) -> Double {
+    let width = image.width, height = image.height
+    guard width > 0, height > 0, let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 4 * width,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+        let data = context.data else { return 0 }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    let bytes = data.bindMemory(to: UInt8.self, capacity: 4 * width * height)
+    var seen = 0, opaque = 0, index = 3
+    while index < 4 * width * height {
+        seen += 1
+        if bytes[index] > 128 { opaque += 1 }
+        index += 4 * 13
+    }
+    return Double(opaque) / Double(max(seen, 1))
+}
+
 func json(_ value: Any) {
     let data = try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
     print(String(data: data, encoding: .utf8)!)
@@ -206,9 +224,13 @@ case "capture":
     // so only windows that capture at their own size (menus, popovers) are drawn over it.
     guard let base = shot(main) else { json(["error": "capture failed"]); exit(1) }
     var images: [(CGRect, CGImage)] = [(mainFrame, base)]
+    // Each window drawn over the main one, with the share of its pixels that are solid. A menu that has closed or
+    // is still fading in has none.
+    var drawn: [[String: Any]] = []
     for window in stack where number(window) != number(main) {
         guard let image = shot(window), image.width != base.width || image.height != base.height else { continue }
         images.append((bounds(window), image))
+        drawn.append(["layer": layer(window), "solid": solid(image)])
     }
     let scale = CGFloat(base.width) / mainFrame.width
     let width = base.width, height = base.height
@@ -236,7 +258,7 @@ case "capture":
     let destination = CGImageDestinationCreateWithURL(output as CFURL, "public.png" as CFString, 1, nil)!
     CGImageDestinationAddImage(destination, result, nil)
     CGImageDestinationFinalize(destination)
-    json(["windows": stack.map(number), "width": width, "height": height, "black": bright < 50])
+    json(["drawn": drawn, "width": width, "height": height, "black": bright < 50])
 case "resize":
     DistributedNotificationCenter.default().postNotificationName(
         Notification.Name("CowchatMac.debugWindowSize"), object: args[2], userInfo: nil, deliverImmediately: true)
@@ -730,7 +752,9 @@ def captured(state: dict, slug: str) -> bool:
     return any(entry["file"][3:-4] == slug for entry in state["captures"])
 
 
-def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str:
+def capture(state: dict, slug: str, shows: str, how: str, note: str = "", menu: bool = False) -> str | None:
+    """Captures the app's window into the next numbered file. With `menu`, a capture with no menu drawn over the
+    window (one that had closed, or was still fading in) is deleted and None is returned, so it can be tried again."""
     number = len(state["captures"]) + 1
     name = f"{number:02d}-{slug}.png"
     result = tool("capture", str(app_pid(state)), str(OUT / name))
@@ -738,6 +762,9 @@ def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str
         raise SystemExit(f"capture {name} failed: {result}")
     if result.get("black"):
         raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
+    if menu and not any(w["layer"] > 0 and w["solid"] > 0.3 for w in result.get("drawn", [])):
+        (OUT / name).unlink(missing_ok=True)
+        return None
     state["captures"].append({"file": name, "shows": shows, "how": how, "note": note,
                               "size": f"{result['width']}x{result['height']} px"})
     save_state(state)
@@ -1261,13 +1288,9 @@ def capture_menu(state: dict, slug: str, shows: str, how: str, note: str = "") -
                 break
             time.sleep(0.2)
         time.sleep(0.4)
-        probe = RUN / "logs" / "menu-probe.png"
-        result = tool("capture", str(pid), str(probe))
-        if isinstance(result, dict) and len(result.get("windows", [])) > 1:
-            probe.unlink(missing_ok=True)
-            capture(state, slug, shows, how, note)
+        if capture(state, slug, shows, how, note, menu=True):
             return
-    raise SystemExit("the New menu never stayed open long enough to capture; see target/msh/logs/app.log")
+    raise SystemExit(f"the New menu never stayed open long enough to capture; see {RUN / 'logs' / 'app.log'}")
 
 
 def new_menu(state: dict) -> None:
