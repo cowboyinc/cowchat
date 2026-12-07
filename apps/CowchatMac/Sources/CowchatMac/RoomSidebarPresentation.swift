@@ -291,6 +291,7 @@ enum SidebarConnection: Equatable {
 enum SidebarPlaceIcon: Equatable {
     case thisMac
     case online
+    case posse
     /// This Mac's server has failed.
     case thisMacFailed
     /// An online room's connection is connecting or disconnected.
@@ -300,10 +301,18 @@ enum SidebarPlaceIcon: Equatable {
 
     /// The icon for a room's place on a server whose connection is as given. A live session's room is on this Mac but
     /// on the account's connection, so its icon swaps as every account room's does when that connection is down.
-    static func icon(place: SidebarPlace, isLocalServer: Bool, connection: SidebarConnection) -> SidebarPlaceIcon {
-        if isLocalServer { return connection == .failed ? .thisMacFailed : .thisMac }
+    /// Posse rooms show the posse glyph while connected.
+    static func icon(
+        place: SidebarPlace,
+        isLocalServer: Bool,
+        connection: SidebarConnection,
+        isPosse: Bool = false
+    ) -> SidebarPlaceIcon {
+        if isLocalServer { return connection == .failed ? .thisMacFailed : (isPosse ? .posse : .thisMac) }
         switch connection {
-        case .up: return place == .thisMac ? .thisMac : .online
+        case .up:
+            if isPosse { return .posse }
+            return place == .thisMac ? .thisMac : .online
         case .connecting, .offline: return .onlineDown
         case .failed: return .onlineFailed
         }
@@ -315,6 +324,7 @@ enum SidebarPlaceIcon: Equatable {
         switch self {
         case .thisMac: return "On this Mac"
         case .online: return "Online"
+        case .posse: return "Posse"
         case .thisMacFailed: return "Can't reach this Mac's server"
         case .onlineDown: return connection == .connecting ? "Connecting…" : "Offline"
         case .onlineFailed: return "Offline"
@@ -336,6 +346,10 @@ struct SidebarRoom: Identifiable, Equatable {
     var isUnread = false
     /// Whether a message in the room matches the search (`ChatStore.messageSearchRoomIDs`).
     var matchesMessages = false
+    /// Whether a posse door presence or forwarded actor message has been observed in this room.
+    var hasPosseDoor = false
+
+    var isPosse: Bool { room.isPosse || hasPosseDoor }
 
     var id: String { Self.id(room.id, on: server) }
 

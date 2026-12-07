@@ -1,45 +1,97 @@
 import SwiftUI
 import CowchatKit
 
-/// Join with invite code (navigation note, section 7.2), from the New menu and the File menu, in place of Settings ›
-/// Connection's invite field and Find a room's token field. One secure field takes the code, since the code grants a
-/// room, and Join redeems it for the API key and opens the room it grants. It uses the starting sheets' frame and
-/// buttons, with nothing under the title.
+/// Redeem an invite code or pasted posse prompt snippet (with optional room key),
+/// reachable from the New menu and File menu even before a global API key is configured.
+typealias RedeemInviteSheet = JoinWithCodeSheet
+
 struct JoinWithCodeSheet: View {
     @ObservedObject var workspace: WorkspaceStore
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
+    @State private var roomKey = ""
     @State private var busy = false
-    @State private var failed = false
+    @State private var errorMessage: String?
 
-    private var canJoin: Bool {
-        !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && workspace.canJoinWithCode && !busy
+    private var canRedeem: Bool {
+        !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && workspace.canRedeemInvite
+            && !busy
     }
 
     var body: some View {
         // copy:
-        SheetFrame(title: "Join with invite code", error: failed ? "That code didn't work." : nil) {
-            // copy:
-            CapsuleField(placeholder: "Invite code", text: $code, isSecure: true, onSubmit: join)
+        SheetFrame(title: "Redeem invite", error: errorMessage) {
+            VStack(alignment: .leading, spacing: 14) {
+                // copy:
+                SheetGroup(label: "Invite code or prompt") {
+                    TextField("cinv_… or paste posse prompt", text: $code, axis: .vertical)
+                        .lineLimit(1...4)
+                        .textFieldStyle(.plain)
+                        .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                        .onSubmit(redeem)
+                        .accessibilityLabel("Invite code or prompt")
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 40)
+                        .background(
+                            SemanticColor.textfieldDefault,
+                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(SemanticColor.borderDefault, lineWidth: 1)
+                        }
+                }
+                // copy:
+                SheetGroup(label: "Room key (optional)") {
+                    CapsuleField(
+                        placeholder: "ck_…",
+                        text: $roomKey,
+                        isSecure: true,
+                        onSubmit: redeem
+                    )
+                }
+            }
         } buttons: {
             // copy:
-            SheetButtons(act: "Join", isEnabled: canJoin, busy: busy, cancel: { dismiss() }, perform: join)
+            SheetButtons(
+                act: "Redeem",
+                isEnabled: canRedeem,
+                busy: busy,
+                cancel: { dismiss() },
+                perform: redeem
+            )
         }
-        .onChange(of: code) { _ in failed = false }
+        .onChange(of: code) { newValue in
+            errorMessage = nil
+            // When the user pastes a multi-line posse prompt, split out the invite token
+            // and room key automatically while keeping single-line edits untouched.
+            if newValue.contains("\n"), let parsed = ParsedInvite.parse(newValue) {
+                if code != parsed.token {
+                    code = parsed.token
+                }
+                if roomKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let extractedKey = parsed.roomKey {
+                    roomKey = extractedKey
+                }
+            }
+        }
+        .onChange(of: roomKey) { _ in errorMessage = nil }
     }
 
-    private func join() {
-        guard canJoin else { return }
+    private func redeem() {
+        guard canRedeem else { return }
         busy = true
-        failed = false
+        errorMessage = nil
         Task {
             do {
-                try await workspace.joinWithCode(code)
+                try await workspace.redeemInvite(code, roomKey: roomKey)
                 busy = false
                 dismiss()
             } catch {
                 busy = false
-                failed = true
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? "That invite didn't work."
             }
         }
     }

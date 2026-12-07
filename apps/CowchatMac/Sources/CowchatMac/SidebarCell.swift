@@ -141,6 +141,9 @@ struct SidebarCell<Menu: View>: View {
         case .online:
             GallopIconView(icon: .network, fallbackSystemName: "globe", size: 16)
                 .foregroundStyle(placeTint)
+        case .posse:
+            GallopIconView(icon: .posse, fallbackSystemName: "person.2", size: 16)
+                .foregroundStyle(placeTint)
         case .onlineDown:
             GallopIconView(icon: .networkDown, fallbackSystemName: "wifi.slash", size: 16)
                 .foregroundStyle(SemanticColor.iconTertiary)
@@ -162,6 +165,7 @@ struct SidebarCell<Menu: View>: View {
         switch placeIcon {
         case .thisMac: place = "on this Mac"
         case .online: place = "online"
+        case .posse: place = "posse"
         case .thisMacFailed, .onlineDown, .onlineFailed: place = placeIcon.help(connection: connection).lowercased()
         }
         let state: String?

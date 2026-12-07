@@ -52,6 +52,12 @@ final class ChatStore: ObservableObject {
     @Published private(set) var readState = RoomReadState()
     /// Rooms whose switch shows every message, agents' unmarked ones included. Kept on this Mac.
     @Published private(set) var showsAllMessagesRoomIDs: Set<String> = []
+    /// Per-room local notification preferences (mode + watched actors). Kept on this Mac.
+    @Published private(set) var roomNotificationPreferences: [String: RoomNotificationPreference] = [:]
+    /// Rooms where a posse door presence or forwarded actor message has been observed.
+    @Published private(set) var posseRoomIDs: Set<String> = []
+    /// Called on every live non-thinking/non-activity message with its decrypted text (if available) and room.
+    var onIncomingMessage: ((ChatMessage, String?, Room) -> Void)?
     @Published private var tagFilterByRoomID: [String: String] = [:]
     @Published private(set) var isSearchingMessages = false
     @Published private(set) var roomMessagePreviews: [String: String] = [:]
@@ -270,6 +276,7 @@ final class ChatStore: ObservableObject {
         setupRoomIDs = localPreferences.pendingSetupRoomIDs
         readState = localPreferences.roomReadState ?? RoomReadState()
         showsAllMessagesRoomIDs = localPreferences.showsAllMessagesRoomIDs
+        roomNotificationPreferences = localPreferences.roomNotifications
         // One-time cleanup: the setup-screen takeover was removed in the
         // onboarding redesign (spec 2026-08-07); stale persisted IDs would
         // otherwise sit orphaned forever.
@@ -618,12 +625,16 @@ final class ChatStore: ObservableObject {
         try await connection.revokeInvite(inviteID: id)
     }
 
-    /// Redeems an invite for THIS store's key and returns the granted room
-    /// once it lands in the refreshed room list.
-    func redeemInvite(token: String) async throws -> Room? {
+    /// Redeems an invite for THIS store's key, optionally saves its room key
+    /// immediately so encrypted messages decrypt on first load, and returns the
+    /// granted room once it lands in the refreshed room list.
+    func redeemInvite(token: String, roomKey: String? = nil) async throws -> Room? {
         let roomID = try await connection.redeemInvite(
             token: token.trimmingCharacters(in: .whitespacesAndNewlines)
         )
+        if let roomKey = ParsedInvite.normalizeRoomKey(roomKey) {
+            try saveRoomSecret(roomKey, forRoomID: roomID)
+        }
         try? await refreshRooms(selectFallbackForMissingSelection: false)
         return rooms.first { $0.id == roomID }
     }
@@ -887,6 +898,7 @@ final class ChatStore: ObservableObject {
         slackRefreshTask?.cancel()
         slackRefreshTask = nil
         slackConnectedRoomIDs = []
+        posseRoomIDs = []
         rooms = []
         selectedRoomID = nil
         messages = []
@@ -922,6 +934,7 @@ final class ChatStore: ObservableObject {
         setupRoomIDs = localPreferences.pendingSetupRoomIDs
         readState = localPreferences.roomReadState ?? RoomReadState()
         showsAllMessagesRoomIDs = localPreferences.showsAllMessagesRoomIDs
+        roomNotificationPreferences = localPreferences.roomNotifications
         connectionStatus = .disconnected
         surfacedSpawnFailureDescription = nil
     }
@@ -1128,6 +1141,9 @@ final class ChatStore: ObservableObject {
                       generation == roomSelectionGeneration,
                       selectedRoomID == room.roomID else { return }
                 recordHistoricalAgentActivity(in: rawHistory, now: Date())
+                if rawHistory.contains(where: \.isFromPosseDoor) {
+                    posseRoomIDs.insert(room.roomID)
+                }
                 let history = Self.visibleMessages(in: rawHistory)
                 messages = Self.merging(history: history, live: messages)
                 if let latest = messages.last(where: showsInFeed) { updateRoomPreview(from: latest) }
@@ -1264,6 +1280,40 @@ final class ChatStore: ObservableObject {
 
     func showsAllMessages(in roomID: String) -> Bool {
         showsAllMessagesRoomIDs.contains(roomID)
+    }
+
+    func isPosse(_ room: Room) -> Bool {
+        room.isPosse || posseRoomIDs.contains(room.id)
+    }
+
+    func notificationPreference(for room: Room) -> RoomNotificationPreference {
+        roomNotificationPreferences[room.id]
+            ?? RoomNotificationPreference.defaultPreference(isPosse: isPosse(room))
+    }
+
+    func setNotificationMode(_ mode: RoomNotificationMode, for room: Room) {
+        var preference = notificationPreference(for: room)
+        guard preference.mode != mode else { return }
+        preference.mode = mode
+        setNotificationPreference(preference, for: room)
+    }
+
+    func setWatchedActors(_ actors: [String], for room: Room) {
+        let normalized = RoomNotificationPreference.normalizeActors(actors)
+        var preference = notificationPreference(for: room)
+        guard preference.watchedActors != normalized else { return }
+        preference.watchedActors = normalized
+        setNotificationPreference(preference, for: room)
+    }
+
+    func setNotificationPreference(_ preference: RoomNotificationPreference, for room: Room) {
+        let normalized = RoomNotificationPreference(
+            mode: preference.mode,
+            watchedActors: preference.watchedActors
+        )
+        guard roomNotificationPreferences[room.id] != normalized else { return }
+        roomNotificationPreferences[room.id] = normalized
+        localPreferences.saveRoomNotifications(roomNotificationPreferences)
     }
 
     /// The room menu's switch: every message in the room, or only what people wrote and what agents marked for people.
@@ -1483,6 +1533,25 @@ final class ChatStore: ObservableObject {
         RenderCaches.clearPlaintext()
     }
 
+    func decryptedContent(for message: ChatMessage) -> String? {
+        guard message.content.hasPrefix("cow1:") else { return message.content }
+        let secret: String?
+        if let cached = roomSecrets[message.roomID] {
+            secret = cached
+        } else {
+            let account = RoomCrypto.credentialAccount(profile: connectionProfile, roomID: message.roomID)
+            if let loaded = try? roomCredentialStore.credential(for: account), !loaded.isEmpty {
+                roomSecrets[message.roomID] = loaded
+                unlockedRoomIDs.insert(message.roomID)
+                secret = loaded
+            } else {
+                secret = nil
+            }
+        }
+        guard let secret else { return nil }
+        return try? RoomCrypto.decrypt(message.content, secret: secret, roomID: message.roomID)
+    }
+
     private func loadRoomSecret(for room: Room) {
         guard room.encrypted else { return }
         do {
@@ -1496,15 +1565,23 @@ final class ChatStore: ObservableObject {
         } catch { present(error) }
     }
 
-    func saveRoomSecret(_ secret: String, for room: Room) throws {
-        guard !secret.isEmpty else { throw RoomCrypto.Failure.invalidText }
-        if let encrypted = messages.first(where: { $0.roomID == room.id && $0.content.hasPrefix("cow1:") }) {
-            _ = try RoomCrypto.decrypt(encrypted.content, secret: secret, roomID: room.id)
+    func saveRoomSecret(_ secret: String, forRoomID roomID: String) throws {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw RoomCrypto.Failure.invalidText }
+        if let encrypted = messages.first(where: { $0.roomID == roomID && $0.content.hasPrefix("cow1:") }) {
+            _ = try RoomCrypto.decrypt(encrypted.content, secret: trimmed, roomID: roomID)
         }
-        try roomCredentialStore.setCredential(secret, for: RoomCrypto.credentialAccount(profile: connectionProfile, roomID: room.id))
+        try roomCredentialStore.setCredential(
+            trimmed,
+            for: RoomCrypto.credentialAccount(profile: connectionProfile, roomID: roomID)
+        )
         clearDisplayedPlaintext()
-        roomSecrets[room.id] = secret
-        unlockedRoomIDs.insert(room.id)
+        roomSecrets[roomID] = trimmed
+        unlockedRoomIDs.insert(roomID)
+    }
+
+    func saveRoomSecret(_ secret: String, for room: Room) throws {
+        try saveRoomSecret(secret, forRoomID: room.id)
     }
 
     /// Export only the selected room's saved secret, over authenticated HTTPS,
@@ -1596,6 +1673,9 @@ final class ChatStore: ObservableObject {
                     updateRoomActivity(from: message)
                     break
                 }
+                if message.isFromPosseDoor {
+                    posseRoomIDs.insert(message.roomID)
+                }
                 if message.agentID != agentID {
                     markSetupRoomReadyIfNeeded(roomID: message.roomID)
                 }
@@ -1608,6 +1688,23 @@ final class ChatStore: ObservableObject {
                     append(message)
                 } else {
                     updateRoomActivity(from: message)
+                }
+                if !message.isActivity, let onIncomingMessage {
+                    let room = rooms.first(where: { $0.id == message.roomID }) ?? Room(
+                        roomID: message.roomID,
+                        name: "Room",
+                        description: nil,
+                        parentID: nil,
+                        createdAt: message.timestamp,
+                        createdBy: nil,
+                        visibility: "private",
+                        lastActivity: message.timestamp,
+                        memberCount: nil,
+                        encrypted: message.content.hasPrefix("cow1:"),
+                        kind: posseRoomIDs.contains(message.roomID) ? "posse" : nil
+                    )
+                    let decrypted = decryptedContent(for: message)
+                    onIncomingMessage(message, decrypted, room)
                 }
             }
         case "room_created":
@@ -1868,6 +1965,9 @@ final class ChatStore: ObservableObject {
         lastAppliedMemberRefreshGeneration = generation
         roomMembers = members.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        if members.contains(where: \.isPosseDoor) {
+            posseRoomIDs.insert(roomID)
         }
         updateRoomMemberCount(
             roomID: roomID,
@@ -2283,6 +2383,10 @@ final class ChatStore: ObservableObject {
         rooms.removeAll { $0.roomID == roomID }
         archivedRoomIDs.remove(roomID)
         setupRoomIDs.remove(roomID)
+        posseRoomIDs.remove(roomID)
+        if roomNotificationPreferences.removeValue(forKey: roomID) != nil {
+            localPreferences.saveRoomNotifications(roomNotificationPreferences)
+        }
         localPreferences.savePendingSetupRoomIDs(setupRoomIDs)
         draftsByRoomID.removeValue(forKey: roomID)
         failedDraftRestorationsByRoomID.removeValue(forKey: roomID)
@@ -2327,7 +2431,8 @@ final class ChatStore: ObservableObject {
             visibility: room.visibility,
             lastActivity: room.lastActivity ?? existing.lastActivity,
             memberCount: room.memberCount ?? existing.memberCount,
-            encrypted: room.encrypted
+            encrypted: room.encrypted,
+            kind: room.kind ?? existing.kind
         )
         rooms[index] = merged
         if joinedRoomID == room.id, room.memberCount != nil {

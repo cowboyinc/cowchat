@@ -715,8 +715,13 @@ private struct SidebarList: View {
                 .padding(.bottom, 2)
         case let .joinable(item):
             let connection = connection(of: item.server)
+            let isPosse: Bool = {
+                if case let .room(joinableRoom) = item.source { return joinableRoom.isPosse }
+                return false
+            }()
             SidebarCell(name: item.name,
-                        placeIcon: SidebarPlaceIcon.icon(place: .online, isLocalServer: false, connection: connection),
+                        placeIcon: SidebarPlaceIcon.icon(place: .online, isLocalServer: false,
+                                                         connection: connection, isPosse: isPosse),
                         connection: connection, time: item.at?.cowchatShortTime(relativeTo: now) ?? "",
                         isSelected: false) {
                 switch item.source {
@@ -731,7 +736,7 @@ private struct SidebarList: View {
         let store = store(for: room.server)
         let connection = connection(of: room.server)
         let placeIcon = SidebarPlaceIcon.icon(place: room.place, isLocalServer: room.server == .local,
-                                              connection: connection)
+                                              connection: connection, isPosse: room.isPosse)
         let mark: SidebarMark? = room.session.flatMap { session in
             switch session.state {
             case .working: return .working
@@ -880,6 +885,7 @@ private struct ChatRoomView: View {
     @State private var isSlackPresented = false
     @State private var isLeasesPresented = false
     @State private var isArtifactPresented = false
+    @State private var isNotificationsPresented = false
     @State private var isMessageListNearBottom = true
     @State private var newMessageCount = 0
     @State private var hasCopiedEmptyRoomPrompt = false
@@ -892,6 +898,16 @@ private struct ChatRoomView: View {
     private var title: String { room.name }
 
     private var isAccountRoom: Bool { workspace.activeServer == .accountGlobal }
+
+    private var offersRoomNotifications: Bool {
+        workspace.activeServer == .global || store.isPosse(room)
+    }
+
+    private var watchedActorsMenuTitle: String {
+        let actors = store.notificationPreference(for: room).watchedActors
+        if actors.isEmpty { return "Watched actors…" }
+        return "Watched actors (\(actors.map { "@\($0)" }.joined(separator: ", ")))…"
+    }
 
     /// Whether the room offers People…, from the ⋯ menu and the header's caption.
     private var offersPeople: Bool {
@@ -987,6 +1003,9 @@ private struct ChatRoomView: View {
             RoomInvitesView(room: room)
                 .environmentObject(store)
         }
+        .sheet(isPresented: $isNotificationsPresented) {
+            RoomNotificationSettingsSheet(room: room, store: store)
+        }
         .alert("Destroy \(room.name)?", isPresented: $isDestroyConfirmationPresented) {
             Button("Cancel", role: .cancel) {}
             Button("Destroy Room", role: .destructive) {
@@ -1023,6 +1042,20 @@ private struct ChatRoomView: View {
                             ForEach(tags, id: \.self) { Text($0).tag(String?.some($0)) }
                         }
                         .pickerStyle(.menu)
+                    }
+                    if offersRoomNotifications {
+                        Divider()
+                        // copy:
+                        Picker("Notifications", selection: Binding(
+                            get: { store.notificationPreference(for: room).mode },
+                            set: { store.setNotificationMode($0, for: room) }
+                        )) {
+                            ForEach(RoomNotificationMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        Button(watchedActorsMenuTitle) { isNotificationsPresented = true }
                     }
                     Divider()
                     Button("Leases…") { isLeasesPresented = true }
@@ -1075,7 +1108,12 @@ private struct ChatRoomView: View {
     private var chatHeader: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(spacing: 6) {
+                    if store.isPosse(room) {
+                        GallopIconView(icon: .posse, fallbackSystemName: "person.2", size: 16)
+                            .foregroundStyle(SemanticColor.iconSecondary)
+                            .help("Posse")
+                    }
                     Text(title)
                         .gallopText(.h4, color: SemanticColor.textPrimary)
                     if room.encrypted {
