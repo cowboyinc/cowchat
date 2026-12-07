@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn the_line_names_the_cli_as_one_shell_word() {
         let room = uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
-        let app = "/Users/p/My Apps/Cowchat.app/Contents/Helpers/cowchat";
+        let app = "/Users/someone/My Apps/Cowchat.app/Contents/Helpers/cowchat";
         let line = queue_line(app, room, 4, 5);
         assert!(line.contains(&format!("`'{app}' session read {room} --since-seq 4`")));
         assert!(line.contains(&format!("`'{app}' session reply {room} \"...\"`")));
