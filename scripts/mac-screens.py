@@ -164,24 +164,6 @@ func bounds(_ window: [String: Any]) -> CGRect {
 func number(_ window: [String: Any]) -> Int { window[kCGWindowNumber as String] as? Int ?? 0 }
 func layer(_ window: [String: Any]) -> Int { window[kCGWindowLayer as String] as? Int ?? 0 }
 
-/// The share of an image's pixels that are mostly opaque, from a sample of them.
-func solid(_ image: CGImage) -> Double {
-    let width = image.width, height = image.height
-    guard width > 0, height > 0, let context = CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 4 * width,
-        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-        let data = context.data else { return 0 }
-    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-    let bytes = data.bindMemory(to: UInt8.self, capacity: 4 * width * height)
-    var seen = 0, opaque = 0, index = 3
-    while index < 4 * width * height {
-        seen += 1
-        if bytes[index] > 128 { opaque += 1 }
-        index += 4 * 13
-    }
-    return Double(opaque) / Double(max(seen, 1))
-}
-
 func json(_ value: Any) {
     let data = try! JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
     print(String(data: data, encoding: .utf8)!)
@@ -199,23 +181,9 @@ case "windows":
 case "capture":
     // The app's main window with everything of the app drawn over it (sheets, popovers, menus), clipped to the
     // window, as a person sees it. Each window is read from its own backing store, so other apps never show.
-    // With a fourth argument `menu`, it first waits up to 6 seconds for a menu window and captures a quarter of a
-    // second after one shows, since a click anywhere on the screen closes it.
     let pid = Int32(args[2])!
     let output = URL(fileURLWithPath: args[3])
-    func visible() -> [[String: Any]] {
-        windows(of: pid).filter { layer($0) >= 0 && bounds($0).width > 30 && bounds($0).height > 30 }
-    }
-    var mine = visible()
-    if args.count > 4 && args[4] == "menu" {
-        let deadline = Date().addingTimeInterval(6)
-        while !mine.contains(where: { layer($0) > 0 }) && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
-            mine = visible()
-        }
-        Thread.sleep(forTimeInterval: 0.25)
-        mine = visible()
-    }
+    let mine = windows(of: pid).filter { layer($0) >= 0 && bounds($0).width > 30 && bounds($0).height > 30 }
     guard let main = mine.filter({ layer($0) == 0 }).max(by: { bounds($0).width * bounds($0).height
         < bounds($1).width * bounds($1).height }) else {
         json(["error": "no window"]); exit(1)
@@ -234,32 +202,15 @@ case "capture":
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
-    // The windows over the main one are read first, since a menu can close at any moment.
-    let over = stack.filter { number($0) != number(main) }.map { ($0, shot($0)) }
+    // The main window's capture already holds its attached sheets, and a sheet's capture is the whole window again,
+    // so only windows that capture at their own size (menus, popovers) are drawn over it.
     guard let base = shot(main) else { json(["error": "capture failed"]); exit(1) }
     var images: [(CGRect, CGImage)] = [(mainFrame, base)]
-    // A window whose image is its own size (a menu or popover) is drawn over the main one. macOS sometimes reads a
-    // menu together with the window under it, as one image covering both; that image, cut to the main window, is
-    // used whole. A sheet's image is the whole window again, already in the main window's image. Each drawn window
-    // is listed with the share of its pixels that are solid, so an empty window can be told from a drawn menu.
+    for window in stack where number(window) != number(main) {
+        guard let image = shot(window), image.width != base.width || image.height != base.height else { continue }
+        images.append((bounds(window), image))
+    }
     let scale = CGFloat(base.width) / mainFrame.width
-    func fits(_ image: CGImage, _ frame: CGRect) -> Bool {
-        abs(CGFloat(image.width) - frame.width * scale) < 3 && abs(CGFloat(image.height) - frame.height * scale) < 3
-    }
-    var drawn: [[String: Any]] = []
-    for (window, image) in over {
-        guard let image else { continue }
-        let frame = bounds(window), both = bounds(window).union(mainFrame)
-        if fits(image, frame) {
-            images.append((frame, image))
-            drawn.append(["layer": layer(window), "solid": solid(image), "with_window": false])
-        } else if layer(window) > 0, fits(image, both), let whole = image.cropping(to: CGRect(
-            x: (mainFrame.minX - both.minX) * scale, y: (mainFrame.minY - both.minY) * scale,
-            width: CGFloat(base.width), height: CGFloat(base.height))) {
-            images = [(mainFrame, whole)]
-            drawn.append(["layer": layer(window), "solid": solid(whole), "with_window": true])
-        }
-    }
     let width = base.width, height = base.height
     let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -267,9 +218,9 @@ case "capture":
     for (frame, image) in images {
         let x = (frame.minX - mainFrame.minX) * scale
         let top = (frame.minY - mainFrame.minY) * scale
-        let place = CGRect(x: x, y: CGFloat(height) - top - CGFloat(image.height),
+        let drawn = CGRect(x: x, y: CGFloat(height) - top - CGFloat(image.height),
                            width: CGFloat(image.width), height: CGFloat(image.height))
-        context.draw(image, in: place)
+        context.draw(image, in: drawn)
     }
     let result = context.makeImage()!
     // A locked screen gives black windows.
@@ -285,7 +236,7 @@ case "capture":
     let destination = CGImageDestinationCreateWithURL(output as CFURL, "public.png" as CFString, 1, nil)!
     CGImageDestinationAddImage(destination, result, nil)
     CGImageDestinationFinalize(destination)
-    json(["drawn": drawn, "width": width, "height": height, "black": bright < 50])
+    json(["windows": stack.map(number), "width": width, "height": height, "black": bright < 50])
 case "resize":
     DistributedNotificationCenter.default().postNotificationName(
         Notification.Name("CowchatMac.debugWindowSize"), object: args[2], userInfo: nil, deliverImmediately: true)
@@ -779,32 +730,14 @@ def captured(state: dict, slug: str) -> bool:
     return any(entry["file"][3:-4] == slug for entry in state["captures"])
 
 
-MENU_NOTES = {
-    False: "The menu was read on its own and drawn over the window. Read alone, its material comes out grey; on "
-           "screen it is lighter glass that blurs the window behind it.",
-    True: "macOS read the menu together with the window under it, so the menu's material blurs the app's own window, "
-          "as on screen.",
-}
-
-
-def capture(state: dict, slug: str, shows: str, how: str, note: str = "", menu: bool = False) -> str | None:
-    """Captures the app's window into the next numbered file. With `menu`, a capture with no menu drawn over the
-    window (it closed before its own window was read) is deleted and None is returned, so it can be tried again. The
-    menu's window is larger than the menu and clear around it, so a drawn New menu read alone has about a fifth of
-    its pixels solid and an empty window has none. The note then says how the menu was read."""
+def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str:
     number = len(state["captures"]) + 1
     name = f"{number:02d}-{slug}.png"
-    result = tool("capture", str(app_pid(state)), str(OUT / name), *(["menu"] if menu else []))
+    result = tool("capture", str(app_pid(state)), str(OUT / name))
     if not isinstance(result, dict) or result.get("error"):
         raise SystemExit(f"capture {name} failed: {result}")
     if result.get("black"):
         raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
-    if menu:
-        menus = [w for w in result.get("drawn", []) if w["layer"] > 0 and w["solid"] > 0.05]
-        if not menus:
-            (OUT / name).unlink(missing_ok=True)
-            return None
-        note = MENU_NOTES[menus[0]["with_window"]]
     state["captures"].append({"file": name, "shows": shows, "how": how, "note": note,
                               "size": f"{result['width']}x{result['height']} px"})
     save_state(state)
@@ -841,8 +774,11 @@ NOT_CAPTURED = [
     "centre off (`SocialNotifications.swift:134`); Settings, Notifications shows Allow notifications for that reason.",
     "First run in dark mode. First run follows the system appearance, not the app's Theme setting, and the system was "
     "in light mode.",
-    "Narrow versions of the New menu, the Codex confirmation, the New bot sheet and the dark captures: the window was "
-    "only captured at its default size for those.",
+    "The toolbar's New menu, with and without the API-key connection. An open menu takes the keyboard from the app "
+    "the person is typing in, even when its own app is in the background, so a run beside the person does not open "
+    "it. `-debugScreen newMenu` still opens it, for a capture by hand when nobody is typing.",
+    "Narrow versions of the Codex confirmation, the New bot sheet and the dark captures: the window was only captured "
+    "at its default size for those.",
 ]
 
 # What was noticed in each capture, by its name without the number, added to the manifest. Written after looking at
@@ -885,11 +821,6 @@ NOTES: dict[str, str] = {
     "every message, because Show all messages was turned on for it in an earlier capture and is kept.",
     "invites": "No invite has been minted for this room.",
     "new-room": "Where is set to Account; Create is disabled until a name is typed.",
-    "new-menu": "Join with invite code is disabled because the API-key connection is off. The sidebar is in name "
-    "order in this capture only. The sidebar freezes its order while the pointer is over it (`frozenActivity`, "
-    "ContentView.swift:645), and for this capture the window took pointer events so the menu could open; that is "
-    "the likely cause.",
-    "new-menu-api-key": "Join with invite code is highlighted because the real pointer passed over the open menu.",
     "settings-agents-new-bot": "The name field is filled with Chad_DePue_bot, the name of the bot the account "
     "already has, and Create is enabled.",
     "settings-connection-api-key": "The API key field is masked. Global rooms · API key now reads Connected; the key "
@@ -939,8 +870,7 @@ def write_manifest(state: dict) -> None:
         if noticed:
             lines.append(f"- Noticed: {noticed}")
         lines.append("")
-    missed = list(state.get("missed", {}).values())
-    lines += ["## Not captured", ""] + [f"- {item}" for item in NOT_CAPTURED + missed] + [""]
+    lines += ["## Not captured", ""] + [f"- {item}" for item in NOT_CAPTURED] + [""]
     (OUT / "manifest.md").write_text("\n".join(lines))
 
 
@@ -1295,7 +1225,6 @@ def phase_capture(state: dict) -> None:
            "sessions in it.")
     screen(state, f"invites:{badges}", "invites", "Invites for a session room Chad owns.")
     screen(state, "newRoom", "new-room", "New room.")
-    new_menu(state)
     screen(state, "friends", "friends", "Friends: Ryan and Cal, with Add by handle and Copy link.")
     screen(state, "team", "team", "Team: the Cowboy team's people and their sessions, with pull requests.")
     for page, shows in (("account", "Settings, Account."), ("connection", "Settings, Connection."),
@@ -1316,30 +1245,6 @@ def phase_capture(state: dict) -> None:
             "kept in a file.")
 
 
-def capture_menu(state: dict, slug: str, shows: str, how: str) -> None:
-    """The toolbar's New menu. The debug build opens it with a click event of its own and closes it after four
-    seconds, so it is captured as soon as it shows. The menu also closes when the person clicks anywhere or switches
-    apps, so a capture without the menu is tried again, and after 20 tries the run goes on without it and the
-    manifest says so."""
-    if captured(state, slug) or slug in state.get("missed", {}):
-        return
-    for _ in range(20):
-        launch(state, "newMenu", wait=0.2)
-        if capture(state, slug, shows, how, menu=True):
-            return
-    state.setdefault("missed", {})[slug] = (
-        f"{shows.split('.')[0]}. The menu closed before each of 20 captures in this run; it closes when the person "
-        "clicks or switches apps while it is open.")
-    log(f"note: {slug} not captured; the menu closed before each of 20 captures")
-    save_state(state)
-    write_manifest(state)
-
-
-def new_menu(state: dict) -> None:
-    capture_menu(state, "new-menu", "The toolbar's New menu, open over the Inbox. Default window size.",
-                 "Launched with `-debugScreen newMenu`, which hands the window a click on the New button.")
-
-
 def phase_join(state: dict) -> None:
     """Join with invite code needs the API-key connection. Settings > Connection sets it up: its Connect, with the
     server's address filled in and no key, has the server mint one."""
@@ -1352,9 +1257,6 @@ def phase_join(state: dict) -> None:
             "then pressed Connect with the address the field offered and no key.")
     screen(state, "joinWithCode", "join-with-code", "Join with invite code, from the New menu, once the API-key "
            "connection is connected.")
-    capture_menu(state, "new-menu-api-key", "The New menu with the API-key connection connected, so Join with "
-                 "invite code is enabled. Default window size.", "Launched with `-debugScreen newMenu` after the step "
-                 "above.")
 
 
 def phase_dark(state: dict) -> None:
