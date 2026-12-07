@@ -410,6 +410,10 @@ impl CowchatServer {
             .as_mut()
             .map(bind_tcp_listener)
             .transpose()?;
+        #[cfg(debug_assertions)]
+        if let Some(address) = http_listener.as_ref().and_then(|l| l.local_addr().ok()) {
+            crate::social::record_debug_http_listener(address);
+        }
 
         let store = Arc::new(Store::open(&config.db_path)?);
         let agents: Arc<DashMap<String, AgentConnection>> = Arc::new(DashMap::new());

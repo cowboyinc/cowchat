@@ -1,32 +1,61 @@
 //! Debug builds only: a stand-in GitHub on loopback, so a debug build of the
 //! Mac app can sign in to a server on this Mac through its real sign-in code.
 //!
-//! `COWCHAT_DEBUG_FAKE_OAUTH=<login>:<display name>` turns it on, together
-//! with `COWCHAT_SOCIAL_PUBLIC_ORIGIN` set to `http://127.0.0.1:<port>/`,
-//! `http://[::1]:<port>/` or `http://localhost:<port>/`. The server then offers
-//! GitHub sign-in whose authorize, token and user endpoints are the routes
-//! below, on the server itself. Authorize signs in the configured person at
-//! once, or the person named by the `login` and `name` query parameters, which
-//! a seed script appends. Any other origin leaves it off. A release build
-//! compiles none of this.
+//! It turns on only when all of these hold:
+//!
+//! - `COWCHAT_DEBUG_FAKE_OAUTH=<login>:<display name>` names the person it
+//!   signs in by default.
+//! - `COWCHAT_DEBUG_FAKE_OAUTH_SECRET` holds a random secret of at least 32
+//!   characters for this run. The authorize request must carry it in the
+//!   `x-cowchat-debug-oauth-secret` header, and every code is signed with it, so
+//!   another account on the same Mac can't sign in.
+//! - `COWCHAT_SOCIAL_PUBLIC_ORIGIN` is `http://127.0.0.1:<port>/`,
+//!   `http://[::1]:<port>/` or `http://localhost:<port>/`.
+//! - The HTTP listener is bound to a loopback address.
+//!
+//! The server then offers GitHub sign-in whose authorize, token and user
+//! endpoints are the routes below, on the server itself. They, and
+//! `/auth/social/start` while the stand-in is on, answer only callers on
+//! loopback whose request no proxy forwarded. Authorize signs in the configured
+//! person at once, or the person named by the `login` and `name` query
+//! parameters, which a seed script appends. A release build compiles none of
+//! this.
 
 use super::{Configuration, Provider};
 use crate::web::AppState;
 use axum::{
-    extract::{Form, Query, State},
+    extract::{ConnectInfo, Form, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
 use base64::Engine;
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::{collections::HashMap, net::SocketAddr, sync::OnceLock};
 
 pub(super) const ENVIRONMENT: &str = "COWCHAT_DEBUG_FAKE_OAUTH";
+pub(super) const SECRET_ENVIRONMENT: &str = "COWCHAT_DEBUG_FAKE_OAUTH_SECRET";
+const SECRET_HEADER: &str = "x-cowchat-debug-oauth-secret";
 const CLIENT_ID: &str = "cowchat-debug";
+
+/// The address the server's HTTP listener is bound to, which the stand-in
+/// needs on loopback.
+static HTTP_LISTENER: OnceLock<SocketAddr> = OnceLock::new();
+
+pub(crate) fn record_http_listener(address: SocketAddr) {
+    let _ = HTTP_LISTENER.set(address);
+}
+
+/// What the stand-in signs in with: its default person and the run's secret.
+#[derive(Clone)]
+pub(crate) struct StandIn {
+    person: Person,
+    secret: String,
+}
 
 /// The person the stand-in signs in.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -56,36 +85,67 @@ impl Person {
             .fold(0u64, |id, byte| (id << 8) | u64::from(*byte))
     }
 
-    fn code(&self) -> String {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(self).expect("person serializes"))
+    /// A code naming the person, signed with the run's secret.
+    fn code(&self, secret: &str) -> String {
+        let body = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(self).expect("person serializes"));
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            signer(secret)
+                .chain_update(body.as_bytes())
+                .finalize()
+                .into_bytes(),
+        );
+        format!("{body}.{signature}")
     }
 
-    fn from_code(code: &str) -> Option<Self> {
+    /// The person a code names, when the run's secret signed it.
+    fn from_code(code: &str, secret: &str) -> Option<Self> {
+        let (body, signature) = code.split_once('.')?;
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(signature)
+            .ok()?;
+        signer(secret)
+            .chain_update(body.as_bytes())
+            .verify_slice(&signature)
+            .ok()?;
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(code)
+            .decode(body)
             .ok()?;
         let person: Self = serde_json::from_slice(&bytes).ok()?;
         Self::new(&person.login, &person.name)
     }
 }
 
+fn signer(secret: &str) -> Hmac<Sha256> {
+    Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length")
+}
+
 /// The configuration the environment asks for, or None when it doesn't ask
-/// for the stand-in or names an origin off loopback.
-pub(super) fn configuration() -> Option<Configuration> {
-    let identity = std::env::var(ENVIRONMENT).ok().filter(|v| !v.is_empty())?;
-    let origin = std::env::var("COWCHAT_SOCIAL_PUBLIC_ORIGIN").unwrap_or_default();
-    let config = configuration_for(&origin, &identity);
+/// for the stand-in or any of its conditions fails.
+pub(super) fn configuration(var: &dyn Fn(&str) -> Option<String>) -> Option<Configuration> {
+    let identity = var(ENVIRONMENT).filter(|v| !v.is_empty())?;
+    let origin = var("COWCHAT_SOCIAL_PUBLIC_ORIGIN").unwrap_or_default();
+    let secret = var(SECRET_ENVIRONMENT).unwrap_or_default();
+    let config = configuration_for(&origin, &identity, &secret, HTTP_LISTENER.get().copied());
     if config.is_none() {
         log::error!(
-            "{ENVIRONMENT} needs <login>:<name> and COWCHAT_SOCIAL_PUBLIC_ORIGIN on loopback \
-             http, such as http://127.0.0.1:19231/; the stand-in sign-in is off"
+            "{ENVIRONMENT} needs <login>:<name>, {SECRET_ENVIRONMENT} of at least 32 characters, \
+             COWCHAT_SOCIAL_PUBLIC_ORIGIN on loopback http such as http://127.0.0.1:19231/, \
+             and --http bound to loopback; the stand-in sign-in is off"
         );
     }
     config
 }
 
-pub(super) fn configuration_for(origin: &str, identity: &str) -> Option<Configuration> {
+pub(super) fn configuration_for(
+    origin: &str,
+    identity: &str,
+    secret: &str,
+    listener: Option<SocketAddr>,
+) -> Option<Configuration> {
+    if !listener.is_some_and(|address| address.ip().is_loopback()) || secret.len() < 32 {
+        return None;
+    }
     let url = url::Url::parse(origin).ok()?;
     let loopback = match url.host()? {
         url::Host::Domain(domain) => domain == "localhost",
@@ -107,7 +167,7 @@ pub(super) fn configuration_for(origin: &str, identity: &str) -> Option<Configur
     let origin = origin.trim_end_matches('/').to_owned();
     let provider = Provider {
         id: CLIENT_ID.into(),
-        secret: CLIENT_ID.into(),
+        secret: secret.into(),
         authorize: format!("{origin}/debug/oauth/authorize"),
         token: format!("{origin}/debug/oauth/token"),
         user: format!("{origin}/debug/oauth/user"),
@@ -116,8 +176,19 @@ pub(super) fn configuration_for(origin: &str, identity: &str) -> Option<Configur
     Some(Configuration {
         origin,
         providers: HashMap::from([("github".to_owned(), provider)]),
-        debug_person: Some(person),
+        debug_stand_in: Some(StandIn {
+            person,
+            secret: secret.into(),
+        }),
     })
+}
+
+/// Whether a request may reach the stand-in: it comes from loopback and no
+/// proxy forwarded it.
+pub(super) fn caller_allowed(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    peer.ip().is_loopback()
+        && !headers.contains_key("x-forwarded-for")
+        && !headers.contains_key("forwarded")
 }
 
 pub(super) fn routes() -> Router<AppState> {
@@ -127,15 +198,19 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/debug/oauth/user", get(user))
 }
 
-/// The stand-in's configuration, when this server runs it.
-fn running(state: &AppState) -> Option<(Configuration, Person)> {
-    let config = super::configuration(state)?;
-    let person = config.debug_person.clone()?;
-    Some((config, person))
-}
-
-fn not_found() -> Response {
-    StatusCode::NOT_FOUND.into_response()
+/// The stand-in's configuration, when this server runs it and the caller may
+/// reach it.
+fn running(
+    state: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(Configuration, StandIn), StatusCode> {
+    let config = super::configuration(state).ok_or(StatusCode::NOT_FOUND)?;
+    let stand_in = config.debug_stand_in.clone().ok_or(StatusCode::NOT_FOUND)?;
+    if !caller_allowed(peer, headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok((config, stand_in))
 }
 
 #[derive(Deserialize)]
@@ -147,12 +222,23 @@ struct Authorize {
     name: Option<String>,
 }
 
-/// GitHub's consent page, answered at once: back to the server's callback
-/// with a code that names the person.
-async fn authorize(State(state): State<AppState>, Query(query): Query<Authorize>) -> Response {
-    let Some((config, default)) = running(&state) else {
-        return not_found();
+/// GitHub's consent page, answered at once for a request that carries the
+/// run's secret: back to the server's callback with a signed code that names
+/// the person.
+async fn authorize(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<Authorize>,
+) -> Response {
+    let (config, stand_in) = match running(&state, peer, &headers) {
+        Ok(running) => running,
+        Err(status) => return status.into_response(),
     };
+    let secret = headers.get(SECRET_HEADER).and_then(|v| v.to_str().ok());
+    if secret != Some(stand_in.secret.as_str()) {
+        return (StatusCode::UNAUTHORIZED, "missing or wrong secret").into_response();
+    }
     if query.client_id != CLIENT_ID
         || query.redirect_uri != format!("{}/auth/social/github/callback", config.origin)
     {
@@ -163,27 +249,37 @@ async fn authorize(State(state): State<AppState>, Query(query): Query<Authorize>
             Some(person) => person,
             None => return (StatusCode::BAD_REQUEST, "invalid login or name").into_response(),
         },
-        None => default,
+        None => stand_in.person,
     };
     let mut target = url::Url::parse(&query.redirect_uri).expect("checked redirect");
     target
         .query_pairs_mut()
         .append_pair("state", &query.state)
-        .append_pair("code", &person.code());
+        .append_pair("code", &person.code(&stand_in.secret));
     Redirect::to(target.as_str()).into_response()
 }
 
 #[derive(Deserialize)]
 struct Token {
     client_id: String,
+    client_secret: String,
     code: String,
 }
 
-async fn token(State(state): State<AppState>, Form(form): Form<Token>) -> Response {
-    if running(&state).is_none() {
-        return not_found();
-    }
-    if form.client_id != CLIENT_ID || Person::from_code(&form.code).is_none() {
+async fn token(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<Token>,
+) -> Response {
+    let stand_in = match running(&state, peer, &headers) {
+        Ok((_, stand_in)) => stand_in,
+        Err(status) => return status.into_response(),
+    };
+    if form.client_id != CLIENT_ID
+        || form.client_secret != stand_in.secret
+        || Person::from_code(&form.code, &stand_in.secret).is_none()
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"bad_verification_code"})),
@@ -193,15 +289,20 @@ async fn token(State(state): State<AppState>, Form(form): Form<Token>) -> Respon
     Json(json!({"access_token":form.code,"token_type":"bearer"})).into_response()
 }
 
-async fn user(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if running(&state).is_none() {
-        return not_found();
-    }
+async fn user(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let stand_in = match running(&state, peer, &headers) {
+        Ok((_, stand_in)) => stand_in,
+        Err(status) => return status.into_response(),
+    };
     let person = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .and_then(Person::from_code);
+        .and_then(|code| Person::from_code(code, &stand_in.secret));
     match person {
         Some(person) => {
             Json(json!({"id":person.id(),"login":person.login,"name":person.name})).into_response()
@@ -214,6 +315,12 @@ async fn user(State(state): State<AppState>, headers: HeaderMap) -> Response {
 mod tests {
     use super::*;
 
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    fn loopback() -> Option<SocketAddr> {
+        Some("127.0.0.1:19231".parse().unwrap())
+    }
+
     #[test]
     fn loopback_http_origins_turn_it_on() {
         for origin in [
@@ -222,7 +329,7 @@ mod tests {
             "http://[::1]:19231/",
             "http://localhost:19231/",
         ] {
-            let config = configuration_for(origin, "chad:Chad DePue")
+            let config = configuration_for(origin, "chad:Chad DePue", SECRET, loopback())
                 .unwrap_or_else(|| panic!("{origin} should be allowed"));
             assert_eq!(config.origin, origin.trim_end_matches('/'));
             let github = &config.providers["github"];
@@ -250,29 +357,107 @@ mod tests {
             "",
         ] {
             assert!(
-                configuration_for(origin, "chad:Chad DePue").is_none(),
+                configuration_for(origin, "chad:Chad DePue", SECRET, loopback()).is_none(),
                 "{origin} should be refused"
             );
         }
     }
 
     #[test]
-    fn identity_must_name_a_login_and_a_name() {
+    fn a_listener_off_loopback_leaves_it_off() {
         let origin = "http://127.0.0.1:19231/";
-        assert!(configuration_for(origin, "chad").is_none());
-        assert!(configuration_for(origin, ":Chad DePue").is_none());
-        assert!(configuration_for(origin, "chad:").is_none());
-        assert!(configuration_for(origin, "chad depue:Chad").is_none());
+        for listener in ["0.0.0.0:19231", "[::]:19231", "192.168.1.20:19231"] {
+            assert!(
+                configuration_for(origin, "chad:Chad DePue", SECRET, listener.parse().ok())
+                    .is_none(),
+                "{listener} should be refused"
+            );
+        }
+        assert!(configuration_for(origin, "chad:Chad DePue", SECRET, None).is_none());
+        assert!(configuration_for(
+            origin,
+            "chad:Chad DePue",
+            SECRET,
+            "[::1]:19231".parse().ok()
+        )
+        .is_some());
     }
 
     #[test]
-    fn a_code_names_one_person_with_a_stable_id() {
+    fn it_needs_a_secret_for_the_run() {
+        let origin = "http://127.0.0.1:19231/";
+        assert!(configuration_for(origin, "chad:Chad DePue", "", loopback()).is_none());
+        assert!(configuration_for(origin, "chad:Chad DePue", "short", loopback()).is_none());
+    }
+
+    #[test]
+    fn identity_must_name_a_login_and_a_name() {
+        let origin = "http://127.0.0.1:19231/";
+        for identity in ["chad", ":Chad DePue", "chad:", "chad depue:Chad"] {
+            assert!(configuration_for(origin, identity, SECRET, loopback()).is_none());
+        }
+    }
+
+    #[test]
+    fn only_loopback_callers_that_no_proxy_forwarded_reach_it() {
+        let empty = HeaderMap::new();
+        for peer in ["127.0.0.1:50000", "[::1]:50000"] {
+            assert!(caller_allowed(peer.parse().unwrap(), &empty), "{peer}");
+        }
+        for peer in ["192.168.1.20:50000", "10.0.0.5:50000", "[fe80::1]:50000"] {
+            assert!(!caller_allowed(peer.parse().unwrap(), &empty), "{peer}");
+        }
+        for header in ["x-forwarded-for", "forwarded"] {
+            let mut forwarded = HeaderMap::new();
+            forwarded.insert(header, "203.0.113.9".parse().unwrap());
+            assert!(!caller_allowed(
+                "127.0.0.1:50000".parse().unwrap(),
+                &forwarded
+            ));
+        }
+    }
+
+    #[test]
+    fn a_code_names_one_person_and_needs_the_secret_that_signed_it() {
         let chad = Person::new("chad", "Chad DePue").unwrap();
-        assert_eq!(Person::from_code(&chad.code()), Some(chad.clone()));
+        assert_eq!(
+            Person::from_code(&chad.code(SECRET), SECRET),
+            Some(chad.clone())
+        );
+        assert!(
+            Person::from_code(&chad.code(SECRET), "another secret of thirty-two chars").is_none()
+        );
+        let unsigned = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&chad).unwrap());
+        assert!(Person::from_code(&unsigned, SECRET).is_none());
+        assert!(Person::from_code(&format!("{unsigned}.AAAA"), SECRET).is_none());
         assert_eq!(chad.id(), Person::new("CHAD", "Chad").unwrap().id());
         assert_ne!(chad.id(), Person::new("ryan", "Ryan Chan").unwrap().id());
         assert!(chad.id() < 1 << 53);
-        assert!(Person::from_code("not-a-code").is_none());
+    }
+
+    #[test]
+    fn the_environment_with_a_bad_origin_offers_no_providers() {
+        let environment = |origin: &'static str| {
+            move |name: &str| -> Option<String> {
+                match name {
+                    ENVIRONMENT => Some("chad:Chad DePue".into()),
+                    SECRET_ENVIRONMENT => Some(SECRET.into()),
+                    "COWCHAT_SOCIAL_PUBLIC_ORIGIN" => Some(origin.into()),
+                    "COWCHAT_GITHUB_CLIENT_ID" | "COWCHAT_GITHUB_CLIENT_SECRET" => {
+                        Some("real".into())
+                    }
+                    _ => None,
+                }
+            }
+        };
+        for origin in ["https://chat.example/", "http://10.0.0.5:19231/", ""] {
+            let config = Configuration::from_env(&environment(origin));
+            assert!(
+                config.is_none_or(|config| config.providers.is_empty()),
+                "{origin} offered providers"
+            );
+        }
     }
 }
 
@@ -282,21 +467,29 @@ mod flow_tests {
     use axum::http::StatusCode;
     use serde_json::Value;
 
-    async fn serve(origin_for: impl FnOnce(&str) -> Option<Configuration>) -> (String, AppState) {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn serve(stand_in: bool) -> (String, AppState) {
         let state = super::super::tests::state();
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", socket.local_addr().unwrap());
-        state
-            .store
-            .social_configuration
-            .set(origin_for(&base))
-            .ok()
-            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let config = stand_in
+            .then(|| {
+                configuration_for(
+                    &format!("{base}/"),
+                    "chad:Chad DePue",
+                    SECRET,
+                    Some(address),
+                )
+            })
+            .flatten();
+        state.store.social_configuration.set(config).ok().unwrap();
         let app = crate::web::router(state.clone());
         tokio::spawn(async move {
             axum::serve(
                 socket,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                app.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await
             .unwrap();
@@ -304,21 +497,32 @@ mod flow_tests {
         (base, state)
     }
 
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
     fn location(response: &reqwest::Response) -> url::Url {
         url::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap()
     }
 
-    /// Signs in as the app does, with the browser's part done by following
-    /// the redirects, and returns the exchange's reply.
-    async fn sign_in(base: &str, person: Option<(&str, &str)>) -> Value {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+    fn pair(url: &url::Url, name: &str) -> String {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .unwrap()
+            .1
+            .into_owned()
+    }
+
+    /// Starts a sign-in as the app does and returns the verifier, the request
+    /// id and the stand-in's authorize URL.
+    async fn start(base: &str) -> (String, Value, url::Url) {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
-        let start: Value = client
+        let start: Value = client()
             .post(format!("{base}/auth/social/start"))
             .json(&json!({"provider":"github","code_challenge":challenge,"callback_port":49233}))
             .send()
@@ -327,7 +531,14 @@ mod flow_tests {
             .json()
             .await
             .unwrap();
-        let mut authorize = url::Url::parse(start["authorization_url"].as_str().unwrap()).unwrap();
+        let authorize = url::Url::parse(start["authorization_url"].as_str().unwrap()).unwrap();
+        (verifier, start, authorize)
+    }
+
+    /// Signs in as the app does, with the browser's part done by following
+    /// the redirects, and returns the exchange's reply.
+    async fn sign_in(base: &str, person: Option<(&str, &str)>) -> Value {
+        let (verifier, start, mut authorize) = start(base).await;
         assert_eq!(
             authorize.as_str().split('?').next().unwrap(),
             format!("{base}/debug/oauth/authorize")
@@ -338,26 +549,28 @@ mod flow_tests {
                 .append_pair("login", login)
                 .append_pair("name", name);
         }
-        let consent = client.get(authorize).send().await.unwrap();
+        let consent = client()
+            .get(authorize)
+            .header(SECRET_HEADER, SECRET)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(consent.status(), StatusCode::SEE_OTHER);
         let callback = location(&consent);
         assert!(callback
             .as_str()
             .starts_with(&format!("{base}/auth/social/github/callback?")));
-        let back = client.get(callback).send().await.unwrap();
+        let back = client().get(callback).send().await.unwrap();
         assert_eq!(back.status(), StatusCode::SEE_OTHER);
         let app = location(&back);
         assert_eq!(app.host_str(), Some("127.0.0.1"));
         assert_eq!(app.port(), Some(49233));
-        let completion = app
-            .query_pairs()
-            .find(|(k, _)| k == "completion_code")
-            .unwrap()
-            .1
-            .into_owned();
-        client
+        client()
             .post(format!("{base}/auth/social/exchange"))
-            .json(&json!({"request_id":start["request_id"],"code_verifier":verifier,"completion_code":completion}))
+            .json(
+                &json!({"request_id":start["request_id"],"code_verifier":verifier,
+                "completion_code":pair(&app, "completion_code")}),
+            )
             .send()
             .await
             .unwrap()
@@ -368,8 +581,7 @@ mod flow_tests {
 
     #[tokio::test]
     async fn sign_in_runs_end_to_end_on_loopback() {
-        let (base, _state) =
-            serve(|base| configuration_for(&format!("{base}/"), "chad:Chad DePue")).await;
+        let (base, _state) = serve(true).await;
         let capabilities: Value = reqwest::get(format!("{base}/social/v1/capabilities"))
             .await
             .unwrap()
@@ -391,23 +603,75 @@ mod flow_tests {
     }
 
     #[tokio::test]
-    async fn the_routes_answer_nothing_without_the_stand_in() {
-        let (base, _state) = serve(|_| None).await;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+    async fn authorize_needs_the_secret() {
+        let (base, _state) = serve(true).await;
+        let (_, _, authorize) = start(&base).await;
+        let missing = client().get(authorize.clone()).send().await.unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let wrong = client()
+            .get(authorize)
+            .header(SECRET_HEADER, "fedcba9876543210fedcba9876543210")
+            .send()
+            .await
             .unwrap();
-        let authorize = client
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_forged_code_never_signs_anyone_in() {
+        let (base, _state) = serve(true).await;
+        let (_, _, authorize) = start(&base).await;
+        let forged = Person::new("ryan", "Ryan Chan")
+            .unwrap()
+            .code("someone else's secret of 32 chars!");
+        let callback = client()
+            .get(format!("{base}/auth/social/github/callback"))
+            .query(&[("state", pair(&authorize, "state")), ("code", forged)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_caller_is_refused() {
+        let (base, _state) = serve(true).await;
+        let (_, _, authorize) = start(&base).await;
+        let consent = client()
+            .get(authorize)
+            .header(SECRET_HEADER, SECRET)
+            .header("x-forwarded-for", "203.0.113.9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(consent.status(), StatusCode::FORBIDDEN);
+        let start = client()
+            .post(format!("{base}/auth/social/start"))
+            .header("x-forwarded-for", "203.0.113.9")
+            .json(
+                &json!({"provider":"github","code_challenge":"x".repeat(43),"callback_port":49233}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_routes_answer_nothing_without_the_stand_in() {
+        let (base, _state) = serve(false).await;
+        let authorize = client()
             .get(format!(
                 "{base}/debug/oauth/authorize?client_id=cowchat-debug&redirect_uri=x&state=s"
             ))
+            .header(SECRET_HEADER, SECRET)
             .send()
             .await
             .unwrap();
         assert_eq!(authorize.status(), StatusCode::NOT_FOUND);
-        let user = client
+        let user = client()
             .get(format!("{base}/debug/oauth/user"))
-            .bearer_auth(Person::new("chad", "Chad").unwrap().code())
+            .bearer_auth(Person::new("chad", "Chad").unwrap().code(SECRET))
             .send()
             .await
             .unwrap();
@@ -416,14 +680,10 @@ mod flow_tests {
 
     #[tokio::test]
     async fn authorize_refuses_another_redirect() {
-        let (base, _state) =
-            serve(|base| configuration_for(&format!("{base}/"), "chad:Chad DePue")).await;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let response = client
+        let (base, _state) = serve(true).await;
+        let response = client()
             .get(format!("{base}/debug/oauth/authorize"))
+            .header(SECRET_HEADER, SECRET)
             .query(&[
                 ("client_id", "cowchat-debug"),
                 (
