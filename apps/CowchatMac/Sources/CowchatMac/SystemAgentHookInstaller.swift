@@ -9,13 +9,21 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     private let home: URL
     private let systemSearchDirectories: [URL]
 
-    init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+    init(home: URL = SystemAgentHookInstaller.defaultHome,
          systemSearchDirectories: [URL] = [URL(fileURLWithPath: "/opt/homebrew/bin"),
                                            URL(fileURLWithPath: "/usr/local/bin"),
                                            URL(fileURLWithPath: "/usr/bin")]) {
         self.home = home
         self.systemSearchDirectories = systemSearchDirectories
         try? configureAppCLI()
+    }
+
+    /// The person's home folder, or a debug build's test home while it runs against servers on this Mac.
+    nonisolated static var defaultHome: URL {
+        #if DEBUG
+        if let home = DebugLoopback.current?.home { return home }
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser
     }
 
     func state(of harness: LiveSession.Harness) async -> AgentHookState {

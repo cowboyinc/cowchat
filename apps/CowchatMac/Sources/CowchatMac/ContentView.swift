@@ -198,6 +198,11 @@ struct ContentView: View {
             guard controlActiveState == .key || controlActiveState == .active else { return }
             isWhatsNewPresented = true
         }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .cowchatDebugOpen)) { note in
+            if note.object as? String == "whatsNew" { isWhatsNewPresented = true }
+        }
+        #endif
         .sheet(isPresented: $isWhatsNewPresented) { WhatsNewView() }
         .sheet(item: $store.roomBeingRenamed) { room in
             RenameRoomView(room: room)
@@ -994,6 +999,11 @@ private struct ChatRoomView: View {
         .sheet(isPresented: $isSlackPresented) {
             SlackRoomView(room: room).environmentObject(store)
         }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .cowchatDebugOpen)) { note in
+            if note.object as? String == "invites" { isInvitesPresented = true }
+        }
+        #endif
         .sheet(isPresented: $isInvitesPresented) {
             RoomInvitesView(room: room)
                 .environmentObject(store)
@@ -2372,6 +2382,25 @@ private struct EmptyChatView: View {
     }
 }
 
+#if DEBUG
+private extension SettingsPage {
+    /// The page `-debugScreen settings:<page>` asks for (`DebugScreens`).
+    static var debugRequested: SettingsPage? {
+        switch DebugScreens.settingsPageName {
+        case "account": return .account
+        case "connection": return .connection
+        case "agents": return .agents
+        case "theme": return .theme
+        case "roomIcons": return .roomIcons
+        case "updates": return .updates
+        case "notifications": return .notifications
+        case "whatsNew": return .whatsNew
+        default: return nil
+        }
+    }
+}
+#endif
+
 private enum SettingsPage {
     case account
     case connection
@@ -2542,6 +2571,9 @@ private struct SettingsView: View {
                 .stroke(SemanticColor.borderDefault, lineWidth: 1)
         }
         .onAppear(perform: loadCloudConfiguration)
+        #if DEBUG
+        .onAppear { if let page = SettingsPage.debugRequested { chosenPage = page } }
+        #endif
     }
 
     private var updateSettings: some View {

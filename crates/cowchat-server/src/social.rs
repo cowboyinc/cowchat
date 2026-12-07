@@ -69,9 +69,16 @@ struct Provider {
 pub(crate) struct Configuration {
     origin: String,
     providers: std::collections::HashMap<String, Provider>,
+    /// Debug builds only: the person the loopback stand-in for GitHub signs in.
+    #[cfg(debug_assertions)]
+    debug_person: Option<debug_oauth::Person>,
 }
 impl Configuration {
     fn environment() -> Option<Self> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os(debug_oauth::ENVIRONMENT).is_some() {
+            return debug_oauth::configuration();
+        }
         let origin = std::env::var("COWCHAT_SOCIAL_PUBLIC_ORIGIN").ok()?;
         let url = url::Url::parse(&origin).ok()?;
         if url.scheme() != "https"
@@ -123,6 +130,8 @@ impl Configuration {
         Some(Self {
             origin: origin.trim_end_matches('/').into(),
             providers,
+            #[cfg(debug_assertions)]
+            debug_person: None,
         })
     }
 }
@@ -138,7 +147,7 @@ fn configuration(state: &AppState) -> Option<Configuration> {
     }
 }
 pub fn routes() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route("/friends/{slug}", get(friend_landing))
         .route("/social/v1/capabilities", get(capabilities))
         .route(
@@ -160,7 +169,10 @@ pub fn routes() -> Router<AppState> {
             post(session_messages).layer(axum::extract::DefaultBodyLimit::max(
                 crate::server::MAX_FRAME_BYTES,
             )),
-        )
+        );
+    #[cfg(debug_assertions)]
+    let router = router.merge(debug_oauth::routes());
+    router
 }
 fn fail(error: anyhow::Error) -> Response {
     let msg = error.to_string();
@@ -713,6 +725,8 @@ async fn complete(
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(debug_assertions)]
+mod debug_oauth;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
@@ -742,7 +756,7 @@ mod tests {
         });
         (format!("http://{addr}"), task)
     }
-    fn state() -> AppState {
+    pub(super) fn state() -> AppState {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let broker = Arc::new(Broker::new(
             Arc::new(DashMap::new()),
@@ -775,6 +789,8 @@ mod tests {
         let mut config = Configuration {
             origin: "https://chat.example".into(),
             providers: HashMap::new(),
+            #[cfg(debug_assertions)]
+            debug_person: None,
         };
         for name in ["github", "google"] {
             config.providers.insert(

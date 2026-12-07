@@ -37,10 +37,10 @@ struct SlackAPI {
 
     static func endpoint(profile: ConnectionProfile, path: [String]) throws -> URL {
         guard profile.kind == .cowchatCloud, let endpoint = profile.endpointURL,
-              endpoint.scheme == "wss", !profile.apiKey.isEmpty,
+              ConnectionProfile.isAccountServerScheme(endpoint.scheme, host: endpoint.host), !profile.apiKey.isEmpty,
               var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
         else { throw CowchatConnectionError.transport("Slack is available only for global rooms.") }
-        components.scheme = "https"
+        components.scheme = ConnectionProfile.httpScheme(for: endpoint)
         components.path = "/integrations/slack"
         components.query = nil
         components.fragment = nil

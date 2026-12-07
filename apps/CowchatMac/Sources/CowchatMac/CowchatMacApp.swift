@@ -50,6 +50,10 @@ final class CowchatAppDelegate: NSObject, NSApplicationDelegate {
                 self?.restoreWindowsToVisibleScreens()
             }
         }
+        #if DEBUG
+        // A capture run keeps the app behind the person's windows.
+        if DebugScreens.keepsInBackground { return }
+        #endif
         DispatchQueue.main.async {
             NSApplication.shared.activate(ignoringOtherApps: true)
             NSApplication.shared.windows.first?.makeKeyAndOrderFront(nil)
@@ -119,7 +123,8 @@ struct CowchatMacApp: App {
     @NSApplicationDelegateAdaptor(CowchatAppDelegate.self) private var appDelegate
     @StateObject private var workspace = WorkspaceStore()
     @StateObject private var softwareUpdater = SoftwareUpdater()
-    @AppStorage(CowchatOnboarding.completedVersionKey) private var completedOnboardingVersion = 0
+    @AppStorage(CowchatOnboarding.completedVersionKey, store: AppDefaults.store)
+    private var completedOnboardingVersion = 0
 
     var body: some Scene {
         WindowGroup {
@@ -134,6 +139,7 @@ struct CowchatMacApp: App {
                     }
                 }
             }
+            .defaultAppStorage(AppDefaults.store)
             .environmentObject(workspace)
             .environmentObject(softwareUpdater)
             .environmentObject(workspace.activeStore)
@@ -155,6 +161,9 @@ struct CowchatMacApp: App {
                 softwareUpdater.start()
                 appDelegate.inboxDockBadge.start(inbox: workspace.inbox)
             }
+            #if DEBUG
+            .modifier(DebugScreenOpener(workspace: workspace))
+            #endif
         }
         .defaultSize(width: 1080, height: 740)
         .windowToolbarStyle(.unified(showsTitle: false))

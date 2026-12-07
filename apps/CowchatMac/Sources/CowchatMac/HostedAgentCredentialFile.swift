@@ -29,7 +29,7 @@ struct HostedAgentCredentialFile {
               previous: [String] = []) throws {
         guard apiKey.hasPrefix("csoc_") else { throw CowchatConnectionError.invalidResponse }
         let components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
-        guard components?.scheme == "wss", components?.host != nil,
+        guard ConnectionProfile.isAccountServerScheme(components?.scheme, host: components?.host), components?.host != nil,
               components?.path == "/ws", components?.user == nil,
               components?.password == nil, components?.query == nil,
               components?.fragment == nil else {

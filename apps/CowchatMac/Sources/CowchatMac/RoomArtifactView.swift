@@ -38,10 +38,10 @@ struct RoomArtifactAPI {
 
     static func baseURL(profile: ConnectionProfile) throws -> URL {
         guard profile.kind == .cowchatCloud, let endpoint = profile.endpointURL,
-              endpoint.scheme == "wss", !profile.apiKey.isEmpty,
+              ConnectionProfile.isAccountServerScheme(endpoint.scheme, host: endpoint.host), !profile.apiKey.isEmpty,
               var parts = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
         else { throw CowchatConnectionError.transport("Artifacts are available for global rooms.") }
-        parts.scheme = "https"
+        parts.scheme = ConnectionProfile.httpScheme(for: endpoint)
         var path = parts.path
         while path.hasSuffix("/") { path.removeLast() }
         if path.hasSuffix("/ws") { path.removeLast(3) }

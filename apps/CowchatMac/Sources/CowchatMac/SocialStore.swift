@@ -199,14 +199,14 @@ final class SocialStore: ObservableObject {
     }
 
     @discardableResult
-    func signIn(provider: String, open: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Task<Void, Never>? {
+    func signIn(provider: String, open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
         guard providers.contains(provider), phase == .signedOut else { return nil }
         signInProvider = provider
         return startOAuth(provider: provider, flow: .signIn, open: open)
     }
 
     @discardableResult
-    func linkProvider(_ provider: String, open: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> Task<Void, Never>? {
+    func linkProvider(_ provider: String, open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
         guard phase == .signedIn, !busy, oauthFlow == nil, let savedSession,
               availableLinkProviders.contains(provider) else { return nil }
         return startOAuth(provider: provider, flow: .link(provider: provider, accountID: savedSession.account.id), open: open)
@@ -230,9 +230,7 @@ final class SocialStore: ObservableObject {
                 let start: SocialOAuthStart = try await boundAPI.request(["auth", "social", "start"], auth: flow != .signIn, method: "POST", body: ["provider": provider, "code_challenge": SocialAPI.challenge(verifier), "callback_port": Int(port)])
                 guard ticket == generation, !Task.isCancelled else { return }
                 callback.expect(requestID: start.requestId)
-                guard start.authorizationUrl.scheme == "https", start.authorizationUrl.user == nil, start.authorizationUrl.password == nil,
-                      start.authorizationUrl.host == (provider == "github" ? "github.com" : "accounts.google.com"),
-                      start.authorizationUrl.port == nil || start.authorizationUrl.port == 443,
+                guard isProviderPage(start.authorizationUrl, provider: provider),
                       open(start.authorizationUrl) else { throw CowchatConnectionError.transport("Could not open secure browser sign-in.") }
                 let completionCode = try await callback.wait(requestID: start.requestId, expiresIn: start.expiresIn)
                 try Task.checkCancellation()
@@ -267,6 +265,33 @@ final class SocialStore: ObservableObject {
         }
         loginTask = task
         return task
+    }
+
+    /// Whether the server sent sign-in to its provider's own page: GitHub's or Google's, over https. A debug build
+    /// against servers on this Mac (`DebugLoopback`) also takes the server's loopback stand-in for GitHub.
+    func isProviderPage(_ url: URL, provider: String) -> Bool {
+        guard url.user == nil, url.password == nil else { return false }
+        #if DEBUG
+        if DebugLoopback.current != nil, provider == "github", url.scheme == "http",
+           url.host == endpoint.host, url.port == endpoint.port, url.path == "/debug/oauth/authorize" {
+            return true
+        }
+        #endif
+        return url.scheme == "https"
+            && url.host == (provider == "github" ? "github.com" : "accounts.google.com")
+            && (url.port == nil || url.port == 443)
+    }
+
+    /// Opens a provider's sign-in page in the browser. A debug build against servers on this Mac opens no browser: the
+    /// stand-in's page is followed to the app's callback after a pause, so the person's browser and focus are untouched.
+    nonisolated static func openSignInPage(_ url: URL) -> Bool {
+        #if DEBUG
+        if DebugLoopback.current != nil {
+            DebugLoopback.followSignInPage(url)
+            return true
+        }
+        #endif
+        return NSWorkspace.shared.open(url)
     }
 
     func cancelSignIn() { cancel(keepingSetup: false) }

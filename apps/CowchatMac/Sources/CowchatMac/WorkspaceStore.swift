@@ -121,7 +121,12 @@ final class WorkspaceStore: ObservableObject {
     private let makeAccountStore: (ConnectionProfile) -> ChatStore
 
     lazy var social: SocialStore = {
-        let endpoint = URL(string: configuredGlobalValues().url) ?? URL(string: ConnectionProfile.defaultGlobalURLString)!
+        #if DEBUG
+        let configured = DebugLoopback.current?.accountEndpoint.absoluteString ?? configuredGlobalValues().url
+        #else
+        let configured = configuredGlobalValues().url
+        #endif
+        let endpoint = URL(string: configured) ?? URL(string: ConnectionProfile.defaultGlobalURLString)!
         let social = SocialStore(endpoint: endpoint, credentials: socialCredentials, session: socialSession,
                                  hostedCredentialFile: hostedCredentialFile)
         social.onSessionChanged = { [weak self] session in
@@ -412,7 +417,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     convenience init() {
-        let defaults = UserDefaults.standard
+        let defaults = AppDefaults.store
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,
             credentialStore: KeychainCowchatCredentialStore()
@@ -422,7 +427,10 @@ final class WorkspaceStore: ObservableObject {
         // Contents/Helpers, so allow the fixed Homebrew install locations as
         // helper fallbacks. Deliberately empty in release: the shipped app
         // only ever spawns the helper it was signed with.
-        let devFallbackServerPaths = [
+        //
+        // Against servers on this Mac (`DebugLoopback`) there is no fallback, so a stopped stand-in for the local server
+        // is never replaced by a Homebrew server on the person's own port and files.
+        let devFallbackServerPaths = DebugLoopback.current != nil ? [] : [
             "/opt/homebrew/bin/cowchat-server",
             "/usr/local/bin/cowchat-server",
         ]
@@ -845,7 +853,7 @@ final class WorkspaceStore: ObservableObject {
         ), let endpointURL = profile.endpointURL,
             var components = URLComponents(url: endpointURL, resolvingAgainstBaseURL: false)
         else { return nil }
-        components.scheme = "https"
+        components.scheme = ConnectionProfile.httpScheme(for: endpointURL)
         components.path = path
         return components.url
     }

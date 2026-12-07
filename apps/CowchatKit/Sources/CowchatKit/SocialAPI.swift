@@ -311,7 +311,8 @@ public struct SocialAPI {
     public var session: URLSession = secureSession
 
     public init(endpoint: URL, key: String? = nil, session: URLSession = secureSession) throws {
-        guard endpoint.scheme == "wss", endpoint.host != nil, endpoint.user == nil,
+        guard ConnectionProfile.isAccountServerScheme(endpoint.scheme, host: endpoint.host), endpoint.host != nil,
+              endpoint.user == nil,
               endpoint.password == nil, endpoint.query == nil, endpoint.fragment == nil else {
             throw ConnectionProfileError.invalidCloudURL
         }
@@ -323,7 +324,7 @@ public struct SocialAPI {
     public func makeRequest(_ path: [String], auth: Bool = true, method: String = "GET", body: [String: Any]? = nil,
                      query: [URLQueryItem] = []) throws -> URLRequest {
         var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)!
-        components.scheme = "https"
+        components.scheme = ConnectionProfile.httpScheme(for: endpoint)
         components.path = ""
         var url = components.url!
         for segment in path { url.appendPathComponent(segment) }
