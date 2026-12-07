@@ -287,6 +287,7 @@ def run(command: list, env: dict | None = None, check: bool = True,
 
 
 def phase_build(state: dict) -> None:
+    own_folder(RUN)  # the window helper is built into it
     log("building cowchat-server and cowchat (debug)")
     cargo = Path.home() / ".cargo" / "bin" / "cargo"
     run([cargo, "build", "-p", "cowchat-server", "-p", "cowchat-cli"], cwd=ROOT)
