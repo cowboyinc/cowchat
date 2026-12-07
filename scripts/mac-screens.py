@@ -224,8 +224,8 @@ case "capture":
     // so only windows that capture at their own size (menus, popovers) are drawn over it.
     guard let base = shot(main) else { json(["error": "capture failed"]); exit(1) }
     var images: [(CGRect, CGImage)] = [(mainFrame, base)]
-    // Each window drawn over the main one, with the share of its pixels that are solid. A menu that has closed or
-    // is still fading in has none.
+    // Each window drawn over the main one, with the share of its pixels that are solid, so an empty window can be
+    // told from a drawn menu.
     var drawn: [[String: Any]] = []
     for window in stack where number(window) != number(main) {
         guard let image = shot(window), image.width != base.width || image.height != base.height else { continue }
@@ -754,7 +754,9 @@ def captured(state: dict, slug: str) -> bool:
 
 def capture(state: dict, slug: str, shows: str, how: str, note: str = "", menu: bool = False) -> str | None:
     """Captures the app's window into the next numbered file. With `menu`, a capture with no menu drawn over the
-    window (one that had closed, or was still fading in) is deleted and None is returned, so it can be tried again."""
+    window (it closed before its own window was read) is deleted and None is returned, so it can be tried again. The
+    menu's glass background is clear in the menu window's own image, so a drawn New menu has about a fifth of its
+    pixels solid (its text and edges) and an empty window has none."""
     number = len(state["captures"]) + 1
     name = f"{number:02d}-{slug}.png"
     result = tool("capture", str(app_pid(state)), str(OUT / name))
@@ -762,7 +764,7 @@ def capture(state: dict, slug: str, shows: str, how: str, note: str = "", menu: 
         raise SystemExit(f"capture {name} failed: {result}")
     if result.get("black"):
         raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
-    if menu and not any(w["layer"] > 0 and w["solid"] > 0.3 for w in result.get("drawn", [])):
+    if menu and not any(w["layer"] > 0 and w["solid"] > 0.05 for w in result.get("drawn", [])):
         (OUT / name).unlink(missing_ok=True)
         return None
     state["captures"].append({"file": name, "shows": shows, "how": how, "note": note,
@@ -1281,7 +1283,7 @@ def capture_menu(state: dict, slug: str, shows: str, how: str, note: str = "") -
     capture without the menu is tried again."""
     if captured(state, slug):
         return
-    for _ in range(4):
+    for _ in range(8):
         pid = launch(state, "newMenu", wait=0.2)
         for _ in range(60):
             if any(w["layer"] > 0 for w in tool("windows", str(pid))):
