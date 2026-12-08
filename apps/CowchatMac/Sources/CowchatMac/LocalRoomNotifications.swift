@@ -18,6 +18,7 @@ final class LocalRoomNotifications {
 
     private let center: UNUserNotificationCenter?
     private let isAppActiveProvider: @MainActor () -> Bool
+    private let deliverPayload: (@MainActor (RoomNotificationPayload, WorkspaceStore.Server) -> Void)?
     private var notifiedMessageIDs: [String] = []
     private var notifiedMessageIDSet: Set<String> = []
     private static let maxTrackedMessageIDs = 500
@@ -25,10 +26,12 @@ final class LocalRoomNotifications {
     init(
         center: UNUserNotificationCenter? = Bundle.main.bundleURL.pathExtension == "app"
             ? UNUserNotificationCenter.current() : nil,
-        isAppActive: @escaping @MainActor () -> Bool = { NSApplication.shared.isActive }
+        isAppActive: @escaping @MainActor () -> Bool = { NSApplication.shared.isActive },
+        onDeliver: (@MainActor (RoomNotificationPayload, WorkspaceStore.Server) -> Void)? = nil
     ) {
         self.center = center
         self.isAppActiveProvider = isAppActive
+        self.deliverPayload = onDeliver
     }
 
     /// Pure decision helper (100% unit-testable without `UNUserNotificationCenter`).
@@ -77,7 +80,9 @@ final class LocalRoomNotifications {
             isAppActive: isAppActiveProvider()
         ) else { return }
 
-        guard recordIfFresh(message.messageID), let center else { return }
+        guard recordIfFresh(message.messageID) else { return }
+        deliverPayload?(payload, server)
+        guard let center else { return }
 
         let content = Self.notificationContent(for: payload, server: server)
         let identifier = "cowchat-room.\(server.rawValue).\(payload.roomID).\(payload.messageID)"

@@ -33,6 +33,9 @@ enum InviteRedeemError: LocalizedError, Equatable {
     case rateLimited
     case malformedResponse
     case serverMismatch
+    case promptServerMismatch(inviteOrigin: String, configuredOrigin: String)
+    case redirectRefused(Int)
+    case guestInviteRequiresNoExistingKey
     case serverError(Int, String?)
 
     var errorDescription: String? {
@@ -45,12 +48,30 @@ enum InviteRedeemError: LocalizedError, Equatable {
             return "The server's invite reply was malformed."
         case .serverMismatch:
             return "Sign out of your Cowchat account before redeeming an invite on another server."
+        case let .promptServerMismatch(inviteOrigin, configuredOrigin):
+            return "This invite is for \(inviteOrigin), but Global is configured for \(configuredOrigin)."
+        case let .redirectRefused(status):
+            return "Refused HTTP \(status) redirect while redeeming invite."
+        case .guestInviteRequiresNoExistingKey:
+            return "Guest invite links can’t be added to an existing API key connection. Open the guest link in the browser or sign in with your Cowboy account."
         case let .serverError(status, detail):
             if let detail, !detail.isEmpty {
                 return "Could not redeem invite (\(detail))."
             }
             return "Could not redeem invite (HTTP \(status))."
         }
+    }
+}
+
+final class InviteRedeemHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 
@@ -352,7 +373,9 @@ final class WorkspaceStore: ObservableObject {
         socialCredentials: any CowchatCredentialStore = KeychainCowchatCredentialStore(),
         roomNotifications: LocalRoomNotifications? = nil,
         requestAPIKey: @escaping (URL) async throws -> String = WorkspaceStore.requestAPIKeyOverHTTP,
-        redeemInviteHTTP: @escaping (URL, String) async throws -> RedeemedInvite = WorkspaceStore.redeemInviteOverHTTP
+        redeemInviteHTTP: @escaping (URL, String) async throws -> RedeemedInvite = {
+            try await WorkspaceStore.redeemInviteOverHTTP($0, token: $1)
+        }
     ) {
         self.local = local
         self.notifications = SocialNotifications(defaults: defaults)
@@ -653,39 +676,136 @@ final class WorkspaceStore: ObservableObject {
         starting = .addPerson(session)
     }
 
+    struct InviteDestination: Equatable, Sendable {
+        let serverURL: URL
+        let displayOrigin: String
+        let mismatchMessage: String?
+    }
+
+    /// Resolves the destination server origin for display in the Redeem Invite sheet
+    /// without touching Keychain, and reports any cross-server conflict before submission.
+    func resolvedInviteDestination(promptServerURL: URL?) -> InviteDestination {
+        let normalizedPrompt = promptServerURL.flatMap(ParsedInvite.normalizeServerURL)
+        let configuredGlobalURL = global?.connectionProfile.endpointURL
+            ?? preferences.loadSavedCloudURL().flatMap(URL.init(string:))
+
+        if let configuredGlobalURL {
+            if let normalizedPrompt, !ParsedInvite.sameOrigin(normalizedPrompt, configuredGlobalURL) {
+                let inviteOrigin = ParsedInvite.displayOrigin(for: normalizedPrompt)
+                let configuredOrigin = ParsedInvite.displayOrigin(for: configuredGlobalURL)
+                return InviteDestination(
+                    serverURL: normalizedPrompt,
+                    displayOrigin: inviteOrigin,
+                    mismatchMessage: InviteRedeemError.promptServerMismatch(
+                        inviteOrigin: inviteOrigin,
+                        configuredOrigin: configuredOrigin
+                    ).errorDescription
+                )
+            }
+            return InviteDestination(
+                serverURL: configuredGlobalURL,
+                displayOrigin: ParsedInvite.displayOrigin(for: configuredGlobalURL),
+                mismatchMessage: nil
+            )
+        }
+
+        if let sessionEndpoint = social.savedSession?.endpoint {
+            if let normalizedPrompt, !ParsedInvite.sameOrigin(normalizedPrompt, sessionEndpoint) {
+                return InviteDestination(
+                    serverURL: normalizedPrompt,
+                    displayOrigin: ParsedInvite.displayOrigin(for: normalizedPrompt),
+                    mismatchMessage: InviteRedeemError.serverMismatch.errorDescription
+                )
+            }
+            return InviteDestination(
+                serverURL: sessionEndpoint,
+                displayOrigin: ParsedInvite.displayOrigin(for: sessionEndpoint),
+                mismatchMessage: nil
+            )
+        }
+
+        let targetURL = normalizedPrompt
+            ?? URL(string: ConnectionProfile.defaultGlobalURLString)!
+        return InviteDestination(
+            serverURL: targetURL,
+            displayOrigin: ParsedInvite.displayOrigin(for: targetURL),
+            mismatchMessage: nil
+        )
+    }
+
     /// Redeems an invite token or multi-line posse prompt snippet (with optional room key).
-    /// - When `.global` already holds a connectable API key, redeems over the authenticated
-    ///   connection so the existing key keeps all its rooms and gains the new one.
-    /// - When no `.global` API key is configured yet, calls `POST <server>/api/invites/redeem`
-    ///   to mint a room-scoped key, stores it in Keychain, saves any parsed/provided room key,
-    ///   connects, and opens the redeemed room.
-    func redeemInvite(_ input: String, roomKey explicitRoomKey: String? = nil) async throws {
-        guard let parsed = ParsedInvite.parse(input, explicitRoomKey: explicitRoomKey) else {
+    /// - When `.global` already holds a connectable API key (or a saved Global profile exists
+    ///   in preferences/Keychain even if Global was temporarily disabled), validates server
+    ///   binding and redeems over the authenticated connection so the existing key is preserved.
+    /// - When no Global profile exists yet, validates any prompt server URL against the signed-in
+    ///   account session (if any), calls `POST <server>/api/invites/redeem` (without following
+    ///   redirects) to mint a room-scoped key, stores it in Keychain, saves any parsed/provided
+    ///   room key, connects, and opens the redeemed room.
+    func redeemInvite(
+        _ input: String,
+        roomKey explicitRoomKey: String? = nil,
+        serverURL explicitServerURL: URL? = nil
+    ) async throws {
+        guard let parsed = ParsedInvite.parse(
+            input,
+            explicitRoomKey: explicitRoomKey,
+            explicitServerURL: explicitServerURL
+        ) else {
             throw InviteRedeemError.invalidInvite
         }
 
         if let store = global, store.connectionProfile.isConnectable {
-            if !store.connectionStatus.isConnected {
-                await store.connect()
-                guard global === store, store.connectionStatus.isConnected else {
-                    throw CowchatConnectionError.notConnected
-                }
-            }
-            guard let room = try await store.redeemInvite(
-                token: parsed.token,
-                roomKey: parsed.roomKey
-            ), global === store else { return }
-            await select(room: room, on: .global)
+            try validateInviteForExistingGlobalProfile(
+                parsed,
+                configuredEndpoint: store.connectionProfile.endpointURL
+            )
+            try await redeemInviteAuthenticated(parsed, on: store)
             return
         }
 
-        let serverURL = social.savedSession?.endpoint.absoluteString ?? savedOrDefaultGlobalURL()
-        guard let redeemURL = Self.inviteRedeemURL(forCloudURLString: serverURL) else {
+        // Before choosing keyless HTTP redemption, check persisted preferences / Keychain for
+        // an existing saved Global profile (for example when Global was disabled in memory or
+        // Keychain was locked at launch). Any credential read error must surface before
+        // consuming the invite so we never wipe or retire the user's saved Global key.
+        if let persistedProfile = try preferences.loadConfiguredCloudProfile() {
+            try validateInviteForExistingGlobalProfile(
+                parsed,
+                configuredEndpoint: persistedProfile.endpointURL
+            )
+            preferences.setGlobalEnabled(true)
+            global?.shutdownForRemoval()
+            attachGlobalStore(profile: persistedProfile, configurationError: nil, autoStart: false)
+            guard let store = global else { return }
+            try await redeemInviteAuthenticated(parsed, on: store)
+            return
+        }
+
+        let targetServerURL: URL
+        if let promptServerURL = parsed.serverURL {
+            if let session = social.savedSession,
+               !ParsedInvite.sameOrigin(promptServerURL, session.endpoint) {
+                throw InviteRedeemError.serverMismatch
+            }
+            targetServerURL = promptServerURL
+        } else {
+            let fallbackURLString = social.savedSession?.endpoint.absoluteString ?? savedOrDefaultGlobalURL()
+            guard let fallbackURL = URL(string: fallbackURLString) else {
+                throw ConnectionProfileError.invalidCloudURL
+            }
+            targetServerURL = fallbackURL
+        }
+
+        guard let redeemURL = Self.inviteRedeemURL(forCloudURLString: targetServerURL.absoluteString) else {
             throw ConnectionProfileError.invalidCloudURL
         }
         let redeemed = try await redeemInviteHTTP(redeemURL, parsed.token)
-        let candidate = try ConnectionProfile.cowchatCloud(urlString: serverURL, apiKey: redeemed.apiKey)
-        if let session = social.savedSession, candidate.endpointURL != session.endpoint {
+        let candidate = try ConnectionProfile.cowchatCloud(
+            urlString: targetServerURL.absoluteString,
+            apiKey: redeemed.apiKey
+        )
+        if let session = social.savedSession,
+           let candidateEndpoint = candidate.endpointURL,
+           !ParsedInvite.sameOrigin(candidateEndpoint, session.endpoint) {
             throw InviteRedeemError.serverMismatch
         }
         let saved = try preferences.save(candidate)
@@ -710,9 +830,47 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    /// Backwards-compatible entry point for `redeemInvite(_:roomKey:)`.
-    func joinWithCode(_ code: String, roomKey: String? = nil) async throws {
-        try await redeemInvite(code, roomKey: roomKey)
+    private func validateInviteForExistingGlobalProfile(
+        _ parsed: ParsedInvite,
+        configuredEndpoint: URL?
+    ) throws {
+        if let promptServerURL = parsed.serverURL,
+           let configuredEndpoint,
+           !ParsedInvite.sameOrigin(promptServerURL, configuredEndpoint) {
+            throw InviteRedeemError.promptServerMismatch(
+                inviteOrigin: ParsedInvite.displayOrigin(for: promptServerURL),
+                configuredOrigin: ParsedInvite.displayOrigin(for: configuredEndpoint)
+            )
+        }
+        if parsed.isGuestInvite {
+            throw InviteRedeemError.guestInviteRequiresNoExistingKey
+        }
+    }
+
+    private func redeemInviteAuthenticated(
+        _ parsed: ParsedInvite,
+        on store: ChatStore
+    ) async throws {
+        if !store.connectionStatus.isConnected {
+            await store.connect()
+            guard global === store, store.connectionStatus.isConnected else {
+                throw CowchatConnectionError.notConnected
+            }
+        }
+        guard let room = try await store.redeemInvite(
+            token: parsed.token,
+            roomKey: parsed.roomKey
+        ), global === store else { return }
+        await select(room: room, on: .global)
+    }
+
+    /// Backwards-compatible entry point for `redeemInvite(_:roomKey:serverURL:)`.
+    func joinWithCode(
+        _ code: String,
+        roomKey: String? = nil,
+        serverURL: URL? = nil
+    ) async throws {
+        try await redeemInvite(code, roomKey: roomKey, serverURL: serverURL)
     }
 
     /// The people of an account room other than the viewer.
@@ -904,13 +1062,29 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    nonisolated static func redeemInviteOverHTTP(_ redeemURL: URL, token: String) async throws -> RedeemedInvite {
+    nonisolated static func makeInviteRedeemSession(
+        configuration: URLSessionConfiguration = .ephemeral
+    ) -> URLSession {
+        URLSession(
+            configuration: configuration,
+            delegate: InviteRedeemHTTPDelegate(),
+            delegateQueue: nil
+        )
+    }
+
+    nonisolated static let inviteRedeemSession: URLSession = makeInviteRedeemSession()
+
+    nonisolated static func redeemInviteOverHTTP(
+        _ redeemURL: URL,
+        token: String,
+        session: URLSession = WorkspaceStore.inviteRedeemSession
+    ) async throws -> RedeemedInvite {
         var request = URLRequest(url: redeemURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["token": token])
         request.timeoutInterval = 15
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         switch status {
@@ -924,6 +1098,8 @@ final class WorkspaceStore: ObservableObject {
                 roomID: roomID,
                 roomName: body?["room_name"] as? String
             )
+        case 300..<400:
+            throw InviteRedeemError.redirectRefused(status)
         case 404:
             throw InviteRedeemError.invalidInvite
         case 429:

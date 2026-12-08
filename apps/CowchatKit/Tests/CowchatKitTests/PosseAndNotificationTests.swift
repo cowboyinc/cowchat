@@ -52,9 +52,90 @@ final class PosseAndNotificationTests: XCTestCase {
 
     func testParsesCurlInvitePromptAndRejectsEmptyOrPlainProse() {
         let curl = #"curl -fsS -X POST https://chat.cowchat.cowboy.inc/api/invites/redeem -d '{"token":"cinv_Ab3-x_9"}'"#
-        XCTAssertEqual(ParsedInvite.parse(curl), ParsedInvite(token: "cinv_Ab3-x_9", roomKey: nil))
+        XCTAssertEqual(
+            ParsedInvite.parse(curl),
+            ParsedInvite(
+                token: "cinv_Ab3-x_9",
+                roomKey: nil,
+                serverURL: URL(string: "wss://chat.cowchat.cowboy.inc/ws")
+            )
+        )
         XCTAssertNil(ParsedInvite.parse("   \n  "))
         XCTAssertNil(ParsedInvite.parse("hello world without an invite token"))
+    }
+
+    func testExtractsServerURLFromConnectPromptAndRejectsInsecureOrConflictingServers() {
+        let connectPrompt = """
+        Read https://cowchat.cowboy.inc/skills.txt and follow its agent collaboration instructions.
+        Join the exact room "Trading desk" and start collaborating now.
+        Server: wss://staging.example.com:8443/ws
+        Redeem this single-use invite for an API key: `curl -fsS -X POST https://staging.example.com:8443/api/invites/redeem -H 'Content-Type: application/json' -d '{"token":"cinv_stage_1"}'`
+        Use `--url wss://staging.example.com:8443/ws --key <api_key>` on every command.
+        """
+        let parsedConnect = ParsedInvite.parse(connectPrompt)
+        XCTAssertEqual(
+            parsedConnect,
+            ParsedInvite(
+                token: "cinv_stage_1",
+                roomKey: nil,
+                serverURL: URL(string: "wss://staging.example.com:8443/ws")
+            )
+        )
+        XCTAssertEqual(parsedConnect?.isGuestInvite, false)
+
+        let cliFlagPrompt = "cowchat --url https://Posse.Example.com:443 invites redeem cinv_flag_2"
+        XCTAssertEqual(
+            ParsedInvite.parse(cliFlagPrompt),
+            ParsedInvite(
+                token: "cinv_flag_2",
+                roomKey: nil,
+                serverURL: URL(string: "wss://posse.example.com/ws")
+            )
+        )
+
+        let envPrompt = """
+        export COWCHAT_URL=https://custom.example.com:9443
+        cowchat invites redeem cguest_invite_guest123
+        """
+        let parsedGuest = ParsedInvite.parse(envPrompt)
+        XCTAssertEqual(
+            parsedGuest,
+            ParsedInvite(
+                token: "cguest_invite_guest123",
+                roomKey: nil,
+                serverURL: URL(string: "wss://custom.example.com:9443/ws")
+            )
+        )
+        XCTAssertEqual(parsedGuest?.isGuestInvite, true)
+
+        // Fail closed on insecure schemes or conflicting origins
+        XCTAssertNil(ParsedInvite.parse("cowchat --url ws://insecure.example/ws invites redeem cinv_1"))
+        XCTAssertNil(ParsedInvite.parse(#"curl -X POST http://insecure.example/api/invites/redeem -d '{"token":"cinv_1"}'"#))
+        XCTAssertNil(ParsedInvite.parse("""
+        Server: wss://server-a.example/ws
+        Use `--url wss://server-b.example/ws` with cinv_conflict
+        """))
+
+        XCTAssertTrue(ParsedInvite.sameOrigin(
+            URL(string: "wss://chat.example.com/ws")!,
+            URL(string: "https://CHAT.EXAMPLE.COM:443/api/invites/redeem")!
+        ))
+        XCTAssertFalse(ParsedInvite.sameOrigin(
+            URL(string: "wss://server-a.example/ws")!,
+            URL(string: "wss://server-b.example/ws")!
+        ))
+        XCTAssertFalse(ParsedInvite.sameOrigin(
+            URL(string: "wss://server-a.example/ws")!,
+            URL(string: "wss://server-a.example:8443/ws")!
+        ))
+        XCTAssertEqual(
+            ParsedInvite.displayOrigin(for: URL(string: "wss://chat.cowchat.cowboy.inc/ws")!),
+            "chat.cowchat.cowboy.inc"
+        )
+        XCTAssertEqual(
+            ParsedInvite.displayOrigin(for: URL(string: "wss://staging.example.com:8443/ws")!),
+            "staging.example.com:8443"
+        )
     }
 
     // MARK: - Posse room detection
