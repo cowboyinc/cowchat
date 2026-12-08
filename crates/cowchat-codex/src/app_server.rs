@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::Message;
-use tokio_tungstenite::{client_async, connect_async, WebSocketStream};
+use tokio_tungstenite::{client_async, connect_async, MaybeTlsStream, WebSocketStream};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WakeReference {
@@ -87,9 +87,88 @@ fn parse_queue_line(line: &str, cli: &str) -> Option<(uuid::Uuid, i64)> {
     (queue_line(cli, room, after, observed) == line).then_some((room, after))
 }
 
+/// An open, introduced connection to the app-server, for a series of requests.
+pub struct AppServerConnection {
+    socket: Socket,
+    next_id: i64,
+    timeout: Duration,
+}
+
+enum Socket {
+    Unix(Box<WebSocketStream<UnixStream>>),
+    Tcp(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+}
+
+impl AppServerConnection {
+    /// Sends one request and returns its result.
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppServerError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        match &mut self.socket {
+            Socket::Unix(websocket) => {
+                send_request(websocket.as_mut(), id, method, params, self.timeout).await
+            }
+            Socket::Tcp(websocket) => {
+                send_request(websocket.as_mut(), id, method, params, self.timeout).await
+            }
+        }
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), AppServerError> {
+        match &mut self.socket {
+            Socket::Unix(websocket) => send_notification(websocket.as_mut(), method, params).await,
+            Socket::Tcp(websocket) => send_notification(websocket.as_mut(), method, params).await,
+        }
+    }
+}
+
 impl CodexAppServerClient {
     pub fn new(config: CodexConfig) -> Self {
         Self { config }
+    }
+
+    /// Connects to the app-server and introduces this client by `name`, for requests sent one after another.
+    pub async fn connect(&self, name: &str) -> Result<AppServerConnection, AppServerError> {
+        let endpoint = &self.config.app_server_endpoint;
+        let socket = if let Some(path) = endpoint.strip_prefix("unix://") {
+            if path.is_empty() {
+                return Err(AppServerError::InvalidEndpoint(
+                    "unix endpoint requires an absolute socket path".into(),
+                ));
+            }
+            // The control socket is a link whose full path may be longer than a Unix socket path can be.
+            let socket_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+            let stream = UnixStream::connect(socket_path)
+                .await
+                .map_err(AppServerError::UnixConnect)?;
+            let request = self.websocket_request("ws://localhost/")?;
+            let (websocket, _) = client_async(request, stream)
+                .await
+                .map_err(websocket_error)?;
+            Socket::Unix(Box::new(websocket))
+        } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+            let request = self.websocket_request(endpoint)?;
+            let (websocket, _) = connect_async(request).await.map_err(websocket_error)?;
+            Socket::Tcp(Box::new(websocket))
+        } else {
+            return Err(AppServerError::InvalidEndpoint(endpoint.clone()));
+        };
+        let mut connection = AppServerConnection {
+            socket,
+            next_id: 1,
+            timeout: Duration::from_secs(self.config.request_timeout_seconds),
+        };
+        connection
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {"name": name, "title": "Cowchat Codex", "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["item/agentMessage/delta"]}
+                }),
+            )
+            .await?;
+        connection.notify("initialized", json!({})).await?;
+        Ok(connection)
     }
 
     /// Queues a reference to a message on a Codex thread. `cli` is the
