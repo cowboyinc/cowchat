@@ -1092,6 +1092,218 @@ mod tests {
         }
     }
 
+    /// A pull request message from session `id`, as `cowchat send --pull-request` sends it.
+    fn pull_request(room_id: &str, number: u64) -> Value {
+        json!({"room_id":room_id,"content":format!("opened #{number}"),"metadata":{"pull_request":{
+            "repository":"cowboyinc/cowchat","number":number,"title":format!("Change {number}"),
+            "address":format!("https://github.com/cowboyinc/cowchat/pull/{number}")}}})
+    }
+
+    /// Starts a session under a new mint-only bot of `owner_key`'s account,
+    /// and returns its ID, token and room.
+    async fn team_session(base: &str, owner_key: &str, bot: &str) -> (String, String, String) {
+        let bot = call(
+            base,
+            owner_key,
+            "POST",
+            "agents",
+            json!({"name":bot,"mint_only":true}),
+        )
+        .await;
+        let id = format!("session:{}", uuid::Uuid::new_v4());
+        let session = call(
+            base,
+            bot["api_key"].as_str().unwrap(),
+            "POST",
+            "sessions",
+            json!({"id":id,"name":"worker","harness":"claude","folder":"repo","branch":"main"}),
+        )
+        .await;
+        (
+            id,
+            session["session_token"].as_str().unwrap().to_owned(),
+            session["room_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// The pull request number Team shows for `account`'s session `id`.
+    fn team_pull_request(team: &Value, account: &Value, id: &str) -> Value {
+        team["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|person| person["account"]["id"] == account["id"])
+            .and_then(|person| {
+                person["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|session| session["id"] == id)
+            })
+            .map(|session| session["pull_request"]["number"].clone())
+            .unwrap_or_else(|| panic!("no session {id} in {team}"))
+    }
+
+    #[tokio::test]
+    async fn team_shows_the_newest_pull_request_not_the_highest_room_sequence() {
+        let (_state, base, tasks) = fixture().await;
+        let owner = login(&base, "github", "9401", None).await;
+        let owner_key = owner["device_key"].as_str().unwrap();
+        let team = call(
+            &base,
+            owner_key,
+            "POST",
+            "rooms",
+            json!({"name":"Cowboy","kind":"team"}),
+        )
+        .await;
+        let team_id = team["room_id"].as_str().unwrap();
+        call(
+            &base,
+            owner_key,
+            "PUT",
+            "team/sharing",
+            json!({"sharing":true}),
+        )
+        .await;
+        let (id, token, session_room) = team_session(&base, owner_key, "Worker").await;
+        let send = |body: Value| {
+            let path = format!("sessions/{id}/messages");
+            let token = token.clone();
+            let base = base.clone();
+            async move { call(&base, &token, "POST", &path, body).await }
+        };
+        // A busy session room: #91 lands at a higher sequence than any
+        // message in the shared room will.
+        for step in 0..5 {
+            send(json!({"room_id":session_room,"content":format!("step {step}")})).await;
+        }
+        let first = send(pull_request(&session_room, 91)).await;
+        let shared = call(
+            &base,
+            owner_key,
+            "POST",
+            "rooms",
+            json!({"name":"shared-work","agent_ids":[id]}),
+        )
+        .await;
+        let shared_id = shared["room_id"].as_str().unwrap();
+        let second = send(pull_request(shared_id, 92)).await;
+        assert!(second["seq"].as_i64().unwrap() < first["seq"].as_i64().unwrap());
+        let shown = call(
+            &base,
+            owner_key,
+            "GET",
+            &format!("team?team_id={team_id}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(team_pull_request(&shown, &owner["account"], &id), 92);
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn team_shows_a_teammates_pull_request_from_a_shared_room() {
+        let (_state, base, tasks) = fixture().await;
+        let chad = login(&base, "github", "9501", None).await;
+        let ryan = login(&base, "github", "9502", None).await;
+        let chad_key = chad["device_key"].as_str().unwrap();
+        let ryan_key = ryan["device_key"].as_str().unwrap();
+        let request = call(
+            &base,
+            chad_key,
+            "POST",
+            "friend-requests",
+            json!({"handle":ryan["account"]["handle"]}),
+        )
+        .await;
+        call(
+            &base,
+            ryan_key,
+            "POST",
+            &format!(
+                "friend-requests/{}/accept",
+                request["request"]["id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+        let team = call(
+            &base,
+            chad_key,
+            "POST",
+            "rooms",
+            json!({"name":"Cowboy","kind":"team","friend_id":ryan["account"]["id"]}),
+        )
+        .await;
+        let team_id = team["room_id"].as_str().unwrap();
+        call(
+            &base,
+            ryan_key,
+            "POST",
+            &format!(
+                "room-invitations/{}/accept",
+                team["invitation"]["id"].as_str().unwrap()
+            ),
+            json!({"agent_ids":[]}),
+        )
+        .await;
+        call(
+            &base,
+            ryan_key,
+            "PUT",
+            "team/sharing",
+            json!({"sharing":true}),
+        )
+        .await;
+
+        // Ryan's session posts its pull request in a room Ryan shares with
+        // Chad, not in its own room, which Chad isn't in.
+        let (id, token, _) = team_session(&base, ryan_key, "Worker").await;
+        let launch = call(
+            &base,
+            ryan_key,
+            "POST",
+            "rooms",
+            json!({"name":"mac-launch","friend_id":chad["account"]["id"],"agent_ids":[id]}),
+        )
+        .await;
+        let launch_id = launch["room_id"].as_str().unwrap();
+        call(
+            &base,
+            chad_key,
+            "POST",
+            &format!(
+                "room-invitations/{}/accept",
+                launch["invitation"]["id"].as_str().unwrap()
+            ),
+            json!({"agent_ids":[]}),
+        )
+        .await;
+        call(
+            &base,
+            &token,
+            "POST",
+            &format!("sessions/{id}/messages"),
+            pull_request(launch_id, 126),
+        )
+        .await;
+        let shown = call(
+            &base,
+            chad_key,
+            "GET",
+            &format!("team?team_id={team_id}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(team_pull_request(&shown, &ryan["account"], &id), 126);
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn owner_receives_session_lifecycle_without_joining_its_room() {
         let (state, base, tasks) = fixture().await;
@@ -1582,8 +1794,23 @@ mod tests {
         .await;
         assert!(!initial.to_string().contains("api_key"));
         assert_eq!(call(&base, ak, "POST", "setup", json!({})).await, initial);
-        let room = initial["setup"]["room_id"].as_str().unwrap();
+        assert_eq!(initial["setup"]["bot_created"], true);
+        assert!(initial["setup"]["room"].is_null());
+        assert_eq!(
+            call(&base, ak, "GET", "rooms", json!({})).await["rooms"],
+            json!([])
+        );
         let agent = initial["setup"]["agent_id"].as_str().unwrap();
+        // Setup makes no room, so Alice makes a private one for her bot.
+        let room = call(
+            &base,
+            ak,
+            "POST",
+            "rooms",
+            json!({"name":"alice-private","agent_ids":[agent]}),
+        )
+        .await;
+        let room = room["room_id"].as_str().unwrap();
         let endpoint = format!("agents/{agent}/credentials");
         let issued = call(&base, ak, "POST", &endpoint, json!({})).await;
         let bot_key = issued["api_key"].as_str().unwrap();
@@ -1627,7 +1854,7 @@ mod tests {
             );
         }
         let visible = frame(&mut stranger, FrameType::ListRooms, json!({})).await;
-        assert!(!visible.payload.to_string().contains("Chad_DePue_Home"));
+        assert!(!visible.payload.to_string().contains("alice-private"));
         let unrelated = call(&base, bk, "POST", "agents", json!({"name":"unrelated"})).await;
         let (mut stranger_bot, ok) = connect(
             &base,
@@ -1678,7 +1905,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(!listed.to_string().contains("Chad_DePue_Home"));
+        assert!(!listed.to_string().contains("alice-private"));
         assert_eq!(
             call(&base, bk, "GET", "rooms", json!({})).await["rooms"],
             json!([])
@@ -1855,7 +2082,7 @@ mod tests {
             }
         }
         let expected_name = format!(
-            "Alice coordinator · @{}",
+            "@{}/Alice coordinator",
             alice["account"]["handle"].as_str().unwrap()
         );
         assert_eq!(

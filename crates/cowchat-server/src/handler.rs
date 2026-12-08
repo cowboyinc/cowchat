@@ -1238,8 +1238,11 @@ pub(crate) async fn handle_send_message(
     };
     let mut metadata = p.metadata.clone();
     if let Some(fields) = metadata.as_object_mut() {
+        // Who sent a message is the server's to say, from the connection.
         fields.remove("mentions");
         fields.remove("sender_kind");
+        fields.remove("sender_account_id");
+        fields.remove("sender_harness");
         if let Some(pr) = fields
             .get_mut("pull_request")
             .and_then(|v| v.as_object_mut())
@@ -1308,6 +1311,15 @@ pub(crate) async fn handle_send_message(
             metadata = serde_json::json!({});
         }
         metadata["sender_kind"] = serde_json::Value::String(kind.into());
+        // The person, or the owner of the bot or session.
+        metadata["sender_account_id"] = serde_json::json!(principal.account_id);
+        if let Some(harness) = principal
+            .session_id
+            .as_deref()
+            .and_then(|session| store.social_session_harness(session))
+        {
+            metadata["sender_harness"] = serde_json::json!(harness);
+        }
     }
     if agent_api_key.starts_with(crate::store::social::GUEST_PREFIX) {
         if !metadata.is_object() {
