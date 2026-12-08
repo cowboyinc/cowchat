@@ -86,7 +86,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     }
 
     private func executable(for harness: LiveSession.Harness) -> URL? {
-        executable(named: harness == .claudeCode ? "claude" : "codex")
+        executable(named: harness.command)
     }
 
     private func executable(named name: String) -> URL? {

@@ -9,6 +9,14 @@ enum AgentHookState: Equatable {
 }
 
 extension LiveSession.Harness {
+    /// The command that starts the agent in a terminal, which is also its executable's name.
+    var command: String {
+        switch self {
+        case .claudeCode: return "claude"
+        case .codex: return "codex"
+        }
+    }
+
     /// Where a person gets the agent when this Mac doesn't have it. Chad confirms these with task 13.
     var installPage: URL {
         switch self {

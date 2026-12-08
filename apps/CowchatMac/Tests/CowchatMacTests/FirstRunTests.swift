@@ -56,27 +56,11 @@ final class FirstRunTests: XCTestCase {
         XCTAssertEqual(firstRun.step, .agents)
         firstRun.agentsDone()
         XCTAssertEqual(firstRun.step, .ready)
-        XCTAssertFalse(firstRun.skippedAgents)
         XCTAssertTrue(firstRun.waitsForFirstSession)
 
         firstRun.reset()
         XCTAssertEqual(firstRun.step, .login, "Signing out goes back to the sign-in step")
         XCTAssertFalse(firstRun.waitsForFirstSession)
-    }
-
-    func testSkipGoesOnToTheWaitAndLeavesBothAgentsUnconnected() async {
-        let installer = RecordingInstaller()
-        let agents = AgentConnections(installer: installer)
-        let firstRun = FirstRun(step: .agents)
-
-        firstRun.skipAgents()
-        XCTAssertEqual(firstRun.step, .ready)
-        XCTAssertTrue(firstRun.skippedAgents)
-        XCTAssertTrue(firstRun.waitsForFirstSession)
-        await agents.refresh()
-        XCTAssertFalse(agents.hasConnected)
-        XCTAssertEqual(AgentConnections.harnesses.map(agents.state(of:)), [.notConnected, .notConnected])
-        XCTAssertTrue(installer.calls.isEmpty)
     }
 
     /// An account that signs in already set up skips first run, and the wizard shows the Inbox. One that was set up in

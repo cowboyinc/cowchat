@@ -9,8 +9,6 @@ import CowchatKit
 @MainActor
 final class FirstRun: ObservableObject {
     @Published var step: WizardStep
-    /// Whether the person skipped the agents step, which leaves both agents unconnected.
-    @Published private(set) var skippedAgents = false
     /// Whether the last step waits for the first session, until the account has joined its room.
     @Published private(set) var waitsForFirstSession = false
     /// Why the first session's room didn't open, which the last step shows under its card until the room opens.
@@ -45,7 +43,6 @@ final class FirstRun: ObservableObject {
     /// Back to the sign-in step, as signing out or into another account does.
     func reset() {
         step = .login
-        skippedAgents = false
         endWait()
     }
 
@@ -64,20 +61,9 @@ final class FirstRun: ObservableObject {
     /// The name step set up the account's bot.
     func setUp() { step = .agents }
 
-    /// Skip on the agents step: neither agent is connected, and the last step or Settings can connect them later.
-    func skipAgents() {
-        skippedAgents = true
-        waitForFirstSession()
-    }
-
-    /// Continue on the agents step, once an agent is connected or waits for the person to trust its hooks.
+    /// Continue on the agents step, once an agent is connected: the last step, which waits for a session that
+    /// registers from now on. Skip there, with nothing connected, ends first run on the Inbox instead.
     func agentsDone() {
-        skippedAgents = false
-        waitForFirstSession()
-    }
-
-    /// The last step, which waits for a session that registers from now on.
-    private func waitForFirstSession() {
         seen = Set(sessions?.sessions.map(\.id) ?? [])
         endWait()
         waitsForFirstSession = true
