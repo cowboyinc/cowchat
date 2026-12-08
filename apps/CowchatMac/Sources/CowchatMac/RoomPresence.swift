@@ -1,0 +1,118 @@
+import Foundation
+import CowchatKit
+
+enum ChatPresencePresentation {
+    static func summary(
+        members: [AgentPresence],
+        currentAgentID: String,
+        fallbackMemberCount: Int?,
+        fallbackMemberCountIncludesCurrentAgent: Bool = false,
+        recentActivityByAgent: [String: Date]? = nil,
+        now: Date = Date(),
+        recentWindow: TimeInterval = 120,
+        connectionStatus: ConnectionStatus = .connected
+    ) -> String {
+        switch connectionStatus {
+        case .connecting:
+            return "Connecting…"
+        case .disconnected, .failed:
+            return "Offline"
+        case .connected:
+            break
+        }
+
+        let collaborators = members.filter { $0.id != currentAgentID }
+        let active = collaborators.filter {
+            guard let status = $0.status?.lowercased() else { return false }
+            return status == "working" || status == "thinking"
+        }
+        if !active.isEmpty {
+            let names = active.prefix(2).map(\.name).joined(separator: ", ")
+            return "\(names) active"
+        }
+
+        let recentCount = recentCollaboratorCount(
+            recentActivityByAgent: recentActivityByAgent,
+            currentAgentID: currentAgentID,
+            now: now,
+            recentWindow: recentWindow
+        )
+        let connectedCount = connectedCollaboratorCount(
+            members: members,
+            currentAgentID: currentAgentID,
+            fallbackMemberCount: fallbackMemberCount,
+            fallbackMemberCountIncludesCurrentAgent: fallbackMemberCountIncludesCurrentAgent
+        )
+        if recentCount > 0 {
+            let recent = recentCount == 1
+                ? "1 agent active recently"
+                : "\(recentCount) agents active recently"
+            guard connectedCount > 0 else { return recent }
+            // copy:
+            return "\(recent), \(connectedCount) connected"
+        }
+
+        return connectedSummary(count: connectedCount)
+    }
+
+    static func hasCollaboratorSignal(
+        members: [AgentPresence],
+        currentAgentID: String,
+        fallbackMemberCount: Int?,
+        fallbackMemberCountIncludesCurrentAgent: Bool = false,
+        recentActivityByAgent: [String: Date]? = nil,
+        now: Date = Date(),
+        recentWindow: TimeInterval = 120
+    ) -> Bool {
+        connectedCollaboratorCount(
+            members: members,
+            currentAgentID: currentAgentID,
+            fallbackMemberCount: fallbackMemberCount,
+            fallbackMemberCountIncludesCurrentAgent: fallbackMemberCountIncludesCurrentAgent
+        ) > 0 || recentCollaboratorCount(
+            recentActivityByAgent: recentActivityByAgent,
+            currentAgentID: currentAgentID,
+            now: now,
+            recentWindow: recentWindow
+        ) > 0
+    }
+
+    private static func connectedCollaboratorCount(
+        members: [AgentPresence],
+        currentAgentID: String,
+        fallbackMemberCount: Int?,
+        fallbackMemberCountIncludesCurrentAgent: Bool
+    ) -> Int {
+        let observedCount = Set(members.lazy.filter { $0.id != currentAgentID }.map(\.id)).count
+        let currentAgentIsIncluded = fallbackMemberCountIncludesCurrentAgent
+            || members.contains { $0.id == currentAgentID }
+        let fallbackCount = max(
+            (fallbackMemberCount ?? 0) - (currentAgentIsIncluded ? 1 : 0),
+            0
+        )
+        return max(observedCount, fallbackCount)
+    }
+
+    private static func recentCollaboratorCount(
+        recentActivityByAgent: [String: Date]?,
+        currentAgentID: String,
+        now: Date,
+        recentWindow: TimeInterval
+    ) -> Int {
+        Set<String>(
+            (recentActivityByAgent ?? [:]).compactMap { agentID, timestamp in
+                guard agentID != currentAgentID,
+                      now.timeIntervalSince(timestamp) < recentWindow else { return nil }
+                return agentID
+            }
+        ).count
+    }
+
+    private static func connectedSummary(count: Int) -> String {
+        switch count {
+        case 0: return "No agents connected"
+        case 1: return "1 agent connected"
+        default: return "\(count) agents connected"
+        }
+    }
+}
