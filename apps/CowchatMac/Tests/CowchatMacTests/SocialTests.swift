@@ -195,7 +195,7 @@ final class SocialTests: XCTestCase {
         let unsupported = fixture.store()
         await unsupported.loadSetup()
         try render(CowchatSetupWizard(social: unsupported, onLocal: {}, onOpenStarter: { _ in false }), name: "mac-wizard-unsupported")
-        let signedOut = SocialStore(endpoint: fixture.endpoint, credentials: SocialMemoryCredentials(), session: fixture.session)
+        let signedOut = SocialStore(endpoint: fixture.endpoint, credentials: SocialMemoryCredentials(), session: fixture.session, hostedCredentialFile: .temporary())
         await signedOut.refresh()
         try render(CowchatSetupWizard(social: signedOut, onLocal: {}, onOpenStarter: { _ in false }), name: "mac-wizard-welcome")
     }
@@ -327,19 +327,19 @@ final class SocialTests: XCTestCase {
             default: throw CowchatConnectionError.invalidResponse
             }
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         var changes = 0
         store.onRoomsChanged = { changes += 1 }
         var draft = SocialRoomDraft(name: "  Solo room  ", agentIDs: ["mine"])
         let soloCreated = await store.createRoom(draft)
-        XCTAssertEqual(soloCreated, "room-1")
+        XCTAssertEqual(soloCreated?.roomID, "room-1")
         XCTAssertEqual(store.rooms.first?.id, "room-1")
         draft.name = "Shared room"
         draft.friendID = "friend"
         draft.proposedAgentIDs = ["theirs"]
         let sharedCreated = await store.createRoom(draft)
-        XCTAssertEqual(sharedCreated, "room-2")
+        XCTAssertEqual(sharedCreated?.roomID, "room-2")
         XCTAssertEqual(store.rooms.count, 2)
         let failed = await store.createRoom(draft)
         XCTAssertNil(failed)
@@ -385,7 +385,7 @@ final class SocialTests: XCTestCase {
             }
             return (200, body)
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         let polled = expectation(description: "App lifetime polling emits complete snapshots")
         var snapshots = 0
         store.onSnapshot = { snapshot in
@@ -419,7 +419,7 @@ final class SocialTests: XCTestCase {
             SocialFixtureProtocol.handler = nil
             SocialFixtureProtocol.contentType = "application/json"
         }
-        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: SocialMemoryCredentials(), session: session)
+        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: SocialMemoryCredentials(), session: session, hostedCredentialFile: .temporary())
         SocialFixtureProtocol.contentType = "text/html; charset=utf-8"
         for status in [200, 404] {
             SocialFixtureProtocol.handler = { request in
@@ -497,7 +497,7 @@ final class SocialTests: XCTestCase {
         let account = SocialAccount(id: UUID().uuidString.lowercased(), handle: "chad", displayName: "Chad")
         let saved = SocialSession(endpoint: URL(string: "wss://protected.example/ws")!, deviceKey: "csoc_device", account: account)
         credentials.value = try JSONEncoder().encode(saved).base64EncodedString()
-        let store = SocialStore(endpoint: URL(string: "wss://changed.example/ws")!, credentials: credentials)
+        let store = SocialStore(endpoint: URL(string: "wss://changed.example/ws")!, credentials: credentials, hostedCredentialFile: .temporary())
         XCTAssertEqual(store.endpoint.host, "changed.example")
         XCTAssertEqual(store.phase, .signedOut)
         XCTAssertNil(store.savedSession)
@@ -532,7 +532,7 @@ final class SocialTests: XCTestCase {
             }
             return (200, value)
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         XCTAssertNil(store.errorMessage)
         XCTAssertEqual(store.friends.first?.account.handle, "renzo")
@@ -567,7 +567,7 @@ final class SocialTests: XCTestCase {
             XCTAssertEqual(request.url?.path, "/social/v1/logout")
             return (200, "{\"ok\":true}")
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         let work = Task { await store.perform { _ in try await Task.sleep(nanoseconds: 50_000_000) } }
         await Task.yield()
         XCTAssertTrue(store.busy)
@@ -591,7 +591,7 @@ final class SocialTests: XCTestCase {
             return (200, "{\"request_id\":\"request\",\"authorization_url\":\"https://attacker.example/login\",\"expires_in\":600}")
         }
         let credentials = SocialMemoryCredentials()
-        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         var opened = false
         store.signIn(provider: "github", open: { _ in opened = true; return true })
@@ -671,7 +671,7 @@ final class SocialTests: XCTestCase {
             }
         }
         let credentials = SocialMemoryCredentials()
-        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         var activated: SocialSession?
         store.onSessionChanged = { activated = $0 }
@@ -840,7 +840,7 @@ final class SocialTests: XCTestCase {
         }
 
         @MainActor
-        func store() -> SocialStore { SocialStore(endpoint: endpoint, credentials: credentials, session: session) }
+        func store() -> SocialStore { SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary()) }
 
         func savedCredential() throws -> SocialSession? {
             guard let value = credentials.value, let data = Data(base64Encoded: value) else { return nil }

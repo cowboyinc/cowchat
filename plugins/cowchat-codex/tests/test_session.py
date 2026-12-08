@@ -1,10 +1,14 @@
+import fcntl
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -78,6 +82,8 @@ class HookTests(unittest.TestCase):
             self.assertEqual(record["id"], calls[0][0][calls[0][0].index("--id") + 1])
             self.assertNotIn(record["id"], context)
             self.assertNotIn(record["session_file"], context)
+            self.assertIn("`cowchat session reply <room> \"...\"`", context)
+            self.assertNotIn("50 messages", context)
             self.assertNotIn(identifier, mappings[0].name)
             self.assertEqual(os.stat(mappings[0]).st_mode & 0o077, 0)
             Path(record["session_file"]).parent.mkdir()
@@ -87,14 +93,173 @@ class HookTests(unittest.TestCase):
                 hook.hook_main("start", payload)
             self.assertEqual(calls[1][1], record["session_file"])
             self.assertEqual(calls[1][0][calls[1][0].index("--id") + 1], record["id"])
-            with patch.object(hook.Path, "home", return_value=home), patch.object(hook, "run", side_effect=fake_run):
+            detached = []
+            with patch.object(hook.Path, "home", return_value=home), \
+                    patch.object(hook, "run", side_effect=fake_run), \
+                    patch.object(hook, "detach", side_effect=lambda commands, file: detached.append((commands, file))):
                 for event in ("working", "prompt", "idle", "end"):
                     hook.hook_main(event, payload)
-            for heartbeat, presence in ((2, 3), (4, 5), (6, 7)):
-                self.assertEqual(calls[heartbeat][0][-3:], ["session", "heartbeat", record["id"]])
-                self.assertEqual(calls[presence][0][-4:-2], ["presence", ("working", "prompt", "idle")[(heartbeat - 2) // 2]])
-            self.assertEqual(calls[8][0][-3:], ["session", "end", record["id"]])
-            self.assertFalse(mappings[0].exists())
+                # After the end, presence does nothing.
+                hook.hook_main("working", payload)
+            self.assertEqual(len(calls), 2)
+            for (commands, file), event in zip(detached, ("working", "prompt", "idle")):
+                self.assertEqual(file, record["session_file"])
+                self.assertEqual(commands[0][-3:], ["session", "heartbeat", record["id"]])
+                self.assertEqual(commands[1][-4:-2], ["presence", event])
+            self.assertEqual(len(detached), 4)
+            self.assertEqual(detached[3][0][0][-3:], ["session", "end", record["id"]])
+            self.assertEqual(detached[3][1], record["session_file"])
+            # The end keeps the mapping, marked ended, for `codex resume`.
+            ended = json.loads(mappings[0].read_text())
+            self.assertTrue(ended["ended"])
+            self.assertIsNone(ended["session_file"])
+            self.assertEqual(ended["id"], record["id"])
+            self.assertEqual(os.stat(mappings[0]).st_mode & 0o077, 0)
+            # Resuming restarts the same ID without the old token file.
+            with patch.object(hook.Path, "home", return_value=home), patch.object(hook, "run", side_effect=fake_run), patch.object(hook, "start_listener"), patch("sys.stdout", new_callable=io.StringIO):
+                hook.hook_main("start", payload)
+            self.assertIsNone(calls[2][1])
+            self.assertEqual(calls[2][0][calls[2][0].index("--id") + 1], record["id"])
+            self.assertFalse(json.loads(mappings[0].read_text())["ended"])
+
+    def test_resume_after_end_starts_a_new_id_only_when_the_restart_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            (home / ".cowchat").mkdir()
+            (home / ".cowchat/hosted-bot.json").write_text(json.dumps({"url": "wss://chat.example/ws"}))
+            payload = {"session_id": str(uuid.uuid4()), "cwd": root}
+            session_file = home / ".cowchat/sessions/private.json"
+            calls = []
+            restart_error = []
+
+            def fake_run(args, session_file_arg=None):
+                calls.append((args[args.index("--id") + 1], session_file_arg))
+                if restart_error:
+                    raise subprocess.CalledProcessError(1, args, "", restart_error[0])
+                return subprocess.CompletedProcess(args, 0, json.dumps({
+                    "room_id": "room-1", "room_name": "test-room", "session_file": str(session_file),
+                }), "")
+
+            def event(name):
+                with patch.object(hook.Path, "home", return_value=home), \
+                        patch.object(hook, "run", side_effect=fake_run), \
+                        patch.object(hook, "detach"), \
+                        patch.object(hook, "start_listener"), \
+                        patch.object(hook, "parent_process", return_value=(1, "now")), \
+                        patch("sys.stdout", new_callable=io.StringIO):
+                    hook.hook_main(name, payload)
+
+            event("start")
+            first = calls[0][0]
+            session_file.parent.mkdir()
+            session_file.write_text("private")
+            os.chmod(session_file, 0o600)
+            event("end")
+            # A server error, a rate limit or a lost connection keeps the ID.
+            restart_error.append(None)
+            for error in ("session creation failed: 503 Service Unavailable",
+                          "session creation failed: 429 Too Many Requests",
+                          "error sending request for url (https://chat.example/social/v1/sessions)"):
+                restart_error[0] = error
+                count = len(calls)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    event("start")
+                self.assertEqual(calls[count:], [(first, None)], error)
+            # A 409 from this server, or the 400 a 0.9.16 server answers for
+            # any ID it has seen, moves on to a new ID, which this fake also
+            # refuses.
+            for error in ("session creation failed: 409 Conflict",
+                          "session creation failed: 400 Bad Request"):
+                restart_error[0] = error
+                count = len(calls)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    event("start")
+                self.assertEqual(calls[count], (first, None), error)
+                self.assertNotEqual(calls[count + 1][0], first, error)
+            restart_error.clear()
+            count = len(calls)
+            event("start")
+            self.assertEqual(calls[count], (first, None))
+
+    def test_presence_returns_before_a_slow_server_answers(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            (home / ".cowchat/codex-sessions").mkdir(parents=True)
+            (home / ".cowchat/hosted-bot.json").write_text(json.dumps({"url": "wss://chat.example/ws"}))
+            calls = home / "calls"
+            binary = home / "cowchat"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,os,sys,time\n"
+                "time.sleep(2)\n"
+                "open(os.environ['CALLS'],'a').write(json.dumps(sys.argv[1:])+'\\n')\n"
+            )
+            binary.chmod(0o755)
+            token = home / "token.json"
+            token.write_text("private")
+            token.chmod(0o600)
+            identifier = str(uuid.uuid4())
+            with patch.object(hook.Path, "home", return_value=home):
+                mapping = hook.private_mapping(home / ".cowchat/codex-sessions", identifier)
+            hook.save(mapping.parent, mapping, {"thread_id": identifier, "id": f"session:{uuid.uuid4()}",
+                                                "name": "Codex · repo", "folder": "repo", "branch": "main",
+                                                "session_file": str(token), "ended": False})
+            env = {**os.environ, "HOME": str(home), "PATH": f"{home}:{os.environ['PATH']}", "CALLS": str(calls)}
+            began = time.time()
+            subprocess.run([sys.executable, str(SCRIPT)], text=True, env=env, check=True, capture_output=True,
+                           input=json.dumps({"session_id": identifier, "hook_event_name": "Stop"}))
+            self.assertLess(time.time() - began, 1.5)
+            deadline = time.time() + 10
+            while (not calls.exists() or len(calls.read_text().splitlines()) < 2) and time.time() < deadline:
+                time.sleep(0.1)
+            heartbeat, presence = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual(heartbeat[-2:-1], ["heartbeat"])
+            self.assertEqual(presence[-4:-2], ["presence", "idle"])
+
+    def test_the_parent_is_found_through_a_wrapping_shell(self):
+        script = (
+            "import importlib.util,json,os,sys\n"
+            f"spec=importlib.util.spec_from_file_location('hook',{str(SCRIPT)!r})\n"
+            "hook=importlib.util.module_from_spec(spec); spec.loader.exec_module(hook)\n"
+            "print(json.dumps(hook.parent_process()))\n"
+        )
+        # `; true` stops the shell from replacing itself with python.
+        output = subprocess.run(["sh", "-c", f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}; true"],
+                                capture_output=True, text=True, check=True).stdout
+        pid, started = json.loads(output)
+        self.assertEqual(pid, os.getpid())
+        self.assertEqual(started, subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())],
+                                                 capture_output=True, text=True).stdout.strip())
+
+    def test_hook_commands_bind_by_the_session_file_alone(self):
+        # At SessionEnd the mapping is already ended, and the CLI refuses a
+        # CODEX_SESSION_ID with no live mapping.
+        with patch.dict(os.environ, {"CODEX_SESSION_ID": str(uuid.uuid4())}):
+            env = hook.command_env("/private/session.json")
+        self.assertNotIn("CODEX_SESSION_ID", env)
+        self.assertEqual(env["COWCHAT_SESSION_FILE"], "/private/session.json")
+
+    def test_a_shell_left_behind_by_codex_is_not_its_parent(self):
+        with patch.object(hook, "process_info", return_value=(1, "sh", "then")):
+            with self.assertRaises(ValueError):
+                hook.parent_process()
+
+    def test_mappings_unused_for_thirty_days_are_removed_unless_listening(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            old = time.time() - 31 * 24 * 3600
+            for name in ("idle", "listening", "recent"):
+                for suffix in (".json", ".lock", ".log", ".cursor.json"):
+                    (directory / f"{name}{suffix}").write_text("{}")
+                if name != "recent":
+                    os.utime(directory / f"{name}.json", (old, old))
+            holder = os.open(directory / "listening.lock", os.O_WRONLY)
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            hook.prune(directory, directory / "recent.json")
+            os.close(holder)
+            self.assertEqual(sorted(path.name for path in directory.iterdir()), sorted(
+                f"{name}{suffix}" for name in ("listening", "recent")
+                for suffix in (".json", ".lock", ".log", ".cursor.json")))
 
     def test_only_a_refused_restart_mints_a_new_identity(self):
         with tempfile.TemporaryDirectory() as root:

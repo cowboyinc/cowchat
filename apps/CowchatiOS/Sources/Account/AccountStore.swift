@@ -270,8 +270,45 @@ final class AccountStore: ObservableObject {
 
     func isAccountRoom(_ roomID: String) -> Bool { rooms.contains { $0.roomId == roomID } }
 
+    /// Whether a room offers Share invite: every room but an account room someone else owns, since only its owner can
+    /// mint the invite.
+    func offersInvite(roomID: String) -> Bool { !isAccountRoom(roomID) || canInvite(roomID: roomID) }
+
     func participants(roomID: String) async -> SocialParticipants? {
         try? await api.participants(roomID: roomID)
+    }
+
+    // MARK: Mentions
+
+    /// The participants of the account rooms opened on this phone, which mentions are resolved against.
+    private(set) lazy var roomParticipants = RoomParticipants { [api] roomID in try await api.participants(roomID: roomID) }
+
+    /// The mentions a draft in an account room makes. When the room's participants haven't loaded and the draft has
+    /// an @, it waits for them.
+    func mentions(in text: String, roomID: String) async -> [String] {
+        guard text.contains("@") else { return [] }
+        let list = await roomParticipants.load(roomID)
+        return MentionResolver(participants: list, viewerID: account?.id, roomSession: roomSession(of: roomID))
+            .mentions(in: text)
+    }
+
+    /// The live session an account room was made for, as an agent named by the room. A session is always admitted to
+    /// its own room, which a 0.9.16 server's participants leave out.
+    func roomSession(of roomID: String) -> SocialAgent? {
+        guard let room = rooms.first(where: { $0.roomId == roomID }), let session = room.session,
+              session.endedAt == nil else { return nil }
+        return SocialAgent(id: session.agentId, ownerId: room.ownerId, name: room.name, discoverable: false)
+    }
+
+    /// What the composer suggests after an @ in an account room: each person by handle, then each session and bot by
+    /// name, as `MentionResolver` reads them. The person's own handle is left out.
+    func mentionSuggestions(roomID: String) -> [RoomMember] {
+        let list = roomParticipants[roomID]
+        let people = (list?.members ?? []).filter { $0.id != account?.id }
+            .map { RoomMember(id: "account:\($0.id)", name: $0.handle) }
+        var agents = list?.agents ?? []
+        if let own = roomSession(of: roomID), !agents.contains(where: { $0.id == own.id }) { agents.append(own) }
+        return people + agents.filter { !$0.name.contains(" ") }.map { RoomMember(id: $0.id, name: $0.name) }
     }
 
     /// The person may take out their own agents, and the room's owner any agent.

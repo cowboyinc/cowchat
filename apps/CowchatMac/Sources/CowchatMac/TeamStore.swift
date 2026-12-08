@@ -1,40 +1,7 @@
 import Foundation
 import CowchatKit
 
-/// `GET /social/v1/team` (Chad's plan, task 12): each teammate who shares their work, with their live sessions, and
-/// whether the person's own work is shared. A session carries its folder, branch and state, the session room it works
-/// in when the person is in that room, and the newest pull request it posted where the person can read it.
-struct TeamReply: Decodable {
-    let sharing: Bool
-    let people: [TeamPerson]
-}
-
-struct TeamPerson: Decodable, Equatable {
-    let account: SocialAccount
-    let sessions: [TeamSession]
-}
-
-struct TeamSession: Decodable, Equatable {
-    struct RoomRef: Decodable, Equatable {
-        let roomId: String
-        let name: String
-    }
-
-    /// The session's agent ID.
-    let id: String
-    let folder: String
-    let branch: String
-    /// Its presence status, as `LiveSession.State(presence:)` reads it.
-    let state: String?
-    let startedAt: String
-    let room: RoomRef?
-    let pullRequest: MessagePullRequest?
-    /// When the message carrying the pull request was sent.
-    let pullRequestAt: String?
-    /// The repository its folder's GitHub remote names, "owner/name" as `MessagePullRequest.repository` names one,
-    /// when the hook sent it (navigation note, section 9.3, a question for Chad).
-    var repository: String?
-
+extension TeamSession {
     /// The session as `LiveSession` holds one, for its name and state.
     var live: LiveSession {
         LiveSession(id: id, harness: .claudeCode, folder: folder, branch: branch, state: LiveSession.State(presence: state),

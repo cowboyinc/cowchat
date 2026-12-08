@@ -78,7 +78,7 @@ final class WorkspaceStoreTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = ConnectionProfilePreferences(defaults: defaults, credentialStore: InMemoryCredentialStore())
         func make() -> WorkspaceStore {
-            WorkspaceStore(local: ChatStore(connection: StubConnection(), defaults: defaults, connectionProfile: .local), preferences: preferences, defaults: defaults, socialCredentials: InMemoryCredentialStore())
+            WorkspaceStore(local: ChatStore(connection: StubConnection(), defaults: defaults, connectionProfile: .local), preferences: preferences, defaults: defaults, socialCredentials: InMemoryCredentialStore(), hostedCredentialFile: .temporary(), agentConnections: AgentConnections(installer: UnavailableAgentHookInstaller()))
         }
         let first = make()
         first.receiveFriendInvitation(URL(string: "cowchat://friend/Chad-DePue")!)
@@ -440,6 +440,8 @@ final class WorkspaceStoreTests: XCTestCase {
                     ChatStore(connection: StubConnection(), defaults: defaults, connectionProfile: profile)
                 },
                 socialCredentials: socialCredentials,
+                hostedCredentialFile: .temporary(),
+                agentConnections: AgentConnections(installer: UnavailableAgentHookInstaller()),
                 requestAPIKey: requestAPIKey
             ),
             preferences,

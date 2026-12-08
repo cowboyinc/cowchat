@@ -16,6 +16,18 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/test-publish-release.sh
+  plugins:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: python3 -W error::ResourceWarning -m unittest discover -s plugins/cowchat-claude/tests -t plugins/cowchat-claude/tests
+      - run: python3 -W error::ResourceWarning -m unittest discover -s plugins/cowchat-codex/tests -t plugins/cowchat-codex/tests
   rust:
     strategy:
       fail-fast: false
@@ -53,6 +65,8 @@ jobs:
           OPENUI_TELEMETRY_DISABLED: '1'
           DO_NOT_TRACK: '1'
       - run: node tools/cowchat-charts/bundle-mac.mjs
+      - if: runner.os == 'macOS'
+        run: bash scripts/test-social-contract.sh
       - if: runner.os == 'macOS'
         working-directory: apps/CowchatMac
         run: swift test && swift build -c release

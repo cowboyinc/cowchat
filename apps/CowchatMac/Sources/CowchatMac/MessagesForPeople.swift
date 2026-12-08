@@ -16,8 +16,14 @@ enum AttachmentPreview {
 }
 
 extension ChatStore {
-    /// The session thumbnails load over. The prototype points it at its simulated server, as it does the download's.
-    static var thumbnailSession: URLSession = .shared
+    /// The session attachments and their thumbnails load over. It is ephemeral, so private blobs aren't cached on
+    /// disk, and it refuses redirects, so the key it sends never reaches another host (`SocialHTTPDelegate`).
+    static var attachmentSession: URLSession = SocialAPI.secureSession
+    /// The prototype points this at its simulated server; it is the attachments' session.
+    static var thumbnailSession: URLSession {
+        get { attachmentSession }
+        set { attachmentSession = newValue }
+    }
     /// Pictures already loaded, by blob ID. Blobs never change once uploaded.
     private static var thumbnailImages: [String: NSImage] = [:]
 
@@ -34,7 +40,7 @@ extension ChatStore {
         var request = URLRequest(url: url)
         request.setValue(connectionProfile.apiKey, forHTTPHeaderField: "x-cowchat-key")
         request.timeoutInterval = 60
-        guard let (data, response) = try? await Self.thumbnailSession.data(for: request),
+        guard let (data, response) = try? await Self.attachmentSession.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let image = NSImage(data: data) else { return nil }
         if Self.thumbnailImages.count >= 200 { Self.thumbnailImages.removeAll() }

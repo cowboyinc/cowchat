@@ -11,6 +11,7 @@ fn append<'a>(id: &'a str, metadata: &'a serde_json::Value) -> MessageAppend<'a>
         reply_to: None,
         metadata,
         mentions: &[],
+        sender_account_id: None,
     }
 }
 fn subscribe(store: &Store) {
