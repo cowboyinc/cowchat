@@ -646,7 +646,7 @@ struct ChatRoomView: View {
                 }.buttonStyle(.plain).padding(.bottom, 8)
             } else if !store.connectionStatus.isConnected {
                 Label {
-                    Text("Offline — reconnect before sending.")
+                    Text("Offline. Reconnect to send.")
                 } icon: {
                     GallopIconView(icon: .networkDown, fallbackSystemName: "wifi.slash", size: 12)
                 }
@@ -1357,7 +1357,7 @@ struct RoomKeySheet: View {
     let cancel: () -> Void
 
     var body: some View {
-        SheetFrame(title: "Room key for \(roomName)", line: "Enter the shared room key. It stays in this Mac’s Keychain.") {
+        SheetFrame(title: "Room key for \(roomName)") {
             VStack(alignment: .leading, spacing: 8) {
                 CapsuleField(placeholder: "Room key", text: $draft, isSecure: true)
                 if let error {
