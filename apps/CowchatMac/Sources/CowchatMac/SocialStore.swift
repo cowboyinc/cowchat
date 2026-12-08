@@ -119,7 +119,8 @@ final class SocialStore: ObservableObject {
     }
 
     /// Refreshes the account every `interval` while the app runs. A handover a renewal couldn't finish is retried
-    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't.
+    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't. Then the
+    /// keys New bot couldn't revoke are revoked again too.
     func startMonitoring(interval: Duration = .seconds(30), handoverRetry: Duration = .seconds(600)) {
         guard monitoringTask == nil else { return }
         monitoringTask = Task { [weak self] in
@@ -127,7 +128,9 @@ final class SocialStore: ObservableObject {
                 if let self, self.savedSession != nil, !self.busy {
                     let reachedBefore = self.reachedServer
                     await self.refresh()
-                    await self.retryHandovers(every: handoverRetry, serverCameBack: !reachedBefore && self.reachedServer)
+                    let serverCameBack = !reachedBefore && self.reachedServer
+                    if serverCameBack { await self.retryRevocations() }
+                    await self.retryHandovers(every: handoverRetry, serverCameBack: serverCameBack)
                 }
                 do { try await Task.sleep(for: interval) } catch { break }
             }
@@ -585,8 +588,9 @@ final class SocialStore: ObservableObject {
     /// keys it replaces are revoked, which ends their sessions. The bot is made first, then its key is saved with the
     /// keys it replaces listed under `revoke`, and only then are they revoked. So a name the server refuses changes
     /// nothing, and a key that can't be saved leaves the saved one as it was, while the key sheet still shows the new
-    /// one. A key whose revoke fails stays listed until the next key check (`ensureHostedBotKey`) revokes it; the
-    /// server limits keys per bot, not per account.
+    /// one. A key whose revoke fails stays listed, and is revoked again on the next signed-in launch, when the server
+    /// answers again, and at the next key check (`ensureHostedBotKey`); the server limits keys per bot, not per
+    /// account.
     func createAgent(name: String) async {
         let ticket = generation
         await perform { api in
@@ -750,6 +754,16 @@ final class SocialStore: ObservableObject {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
         return saved.allKeys
+    }
+
+    /// Revokes the keys New bot replaced that are still listed under `revoke`, whether or not any hooks are connected:
+    /// on a signed-in launch, and when the server answers again.
+    func retryRevocations() async {
+        let ticket = generation
+        guard phase == .signedIn, let accountID = savedSession?.account.id,
+              savedBotKey(accountID: accountID)?.revokeKeys.isEmpty == false,
+              let api = try? boundAPI() else { return }
+        _ = try? await oneKeyChangeAtATime(ticket) { await self.revokeReplacedKeys(using: api, accountID: accountID) }
     }
 
     /// Tries the handovers a renewal left in `previous` again while the app runs: once `interval` has passed since

@@ -602,6 +602,52 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(handovers.count, 2)
     }
 
+    // MARK: Retrying a revoke New bot couldn't finish
+
+    /// The key file after a New bot whose revokes failed: the new bot's key, with the keys it replaced still listed.
+    private func saveKeysStillToRevoke() throws {
+        try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "second",
+                         expiresAt: "2099-01-01T00:00:00+00:00", revoke: ["csoc_older", "csoc_saved"])
+    }
+
+    func testASignedInLaunchRevokesTheKeysNewBotLeftWhateverTheHooksState() async throws {
+        try saveKeysStillToRevoke()
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        workspace.start()
+        defer { workspace.social.stopMonitoring() }
+
+        try await until { (try? self.keyFile.load()?.revoke) == nil }
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"], "No hooks are connected, and the launch revokes them")
+        XCTAssertNil(try keyFile.load()?.revoke)
+        XCTAssertEqual(try saved()["api_key"], "csoc_second", "The hooks' key stays")
+        XCTAssertTrue(mints.isEmpty)
+    }
+
+    func testAKeyNewBotCouldNotRevokeIsRevokedWhenTheServerAnswersAgain() async throws {
+        try saveKeysStillToRevoke()
+        var down = true
+        server.routes["GET /social/v1/capabilities"] = { _ in
+            if down { throw URLError(.notConnectedToInternet) }
+            return (404, #"{"error":"not found"}"#)
+        }
+        server.routes["DELETE /social/v1/credentials"] = { _ in
+            down ? (503, #"{"error":"unavailable"}"#) : (200, #"{"ok":true}"#)
+        }
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        workspace.social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        workspace.start()
+        defer { workspace.social.stopMonitoring() }
+
+        try await until { self.revocations.count == 2 }
+        try await until { self.server.calls("GET", "/social/v1/capabilities").count >= 5 }
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"], "The launch tried once, and nothing since while it's down")
+        XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_older", "csoc_saved"])
+        down = false
+        try await until { (try? self.keyFile.load()?.revoke) == nil }
+        XCTAssertNil(try keyFile.load()?.revoke, "Revoked as soon as the server answered")
+        XCTAssertEqual(revocations.count, 4)
+    }
+
     /// Waits up to two seconds for `condition`.
     private func until(_ condition: @escaping () -> Bool) async throws {
         for _ in 0..<1_000 where !condition() { try await Task.sleep(for: .milliseconds(2)) }
