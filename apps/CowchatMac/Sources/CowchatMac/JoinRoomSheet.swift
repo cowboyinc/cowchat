@@ -10,12 +10,19 @@ struct SocialInvitationReview: View {
     let sessions: [LiveSession]
     let sessionName: (LiveSession) -> String
     @Binding var selectedSession: String?
+    /// Whether any account request is running, this sheet's or another's.
     let busy: Bool
     let error: String?
     let onCancel: () -> Void
-    let onDecline: () -> Void
-    let onAccept: () -> Void
+    /// Decline's request, which the sheet waits for.
+    let onDecline: () async -> Void
+    /// Join's request, which the sheet waits for.
+    let onAccept: () async -> Void
     @State private var showsAllSessions = false
+    /// The request the person started here, which `busy`, shared with every request, can't tell apart.
+    @State private var running: Request?
+
+    private enum Request { case accept, decline }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -89,31 +96,44 @@ struct SocialInvitationReview: View {
         }
     }
 
-    /// Three 36 pills: Decline at the left, Cancel and Join 10 apart at the right. While busy, Join shows a spinner
-    /// before its label in its rest colours, and all three are disabled.
+    /// Three 36 pills: Decline at the left, Cancel and Join 10 apart at the right. While the person's Join runs, Join
+    /// shows a spinner before its label in its rest colours. While Join or Decline runs, or another request does, all
+    /// three are disabled.
     private var buttons: some View {
-        HStack(spacing: 10) {
+        let accepting = running == .accept
+        let unavailable = busy || running != nil
+        return HStack(spacing: 10) {
             // copy:
-            Button("Decline", action: onDecline)
-                .macAccessibleAction(label: "Decline", isEnabled: !busy, action: onDecline)
+            Button("Decline") { start(.decline, onDecline) }
+                .macAccessibleAction(label: "Decline", isEnabled: !unavailable) { start(.decline, onDecline) }
             Spacer(minLength: 0)
             Button("Cancel", action: onCancel)
                 .keyboardShortcut(.cancelAction)
-                .macAccessibleAction(label: "Cancel", isEnabled: !busy, action: onCancel)
-            Button(action: onAccept) {
+                .macAccessibleAction(label: "Cancel", isEnabled: !unavailable, action: onCancel)
+            Button { start(.accept, onAccept) } label: {
                 HStack(spacing: 6) {
-                    if busy {
+                    if accepting {
                         GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16)
                     }
                     // copy:
                     Text("Join")
                 }
             }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: busy))
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: accepting))
             .keyboardShortcut(.defaultAction)
-            .macAccessibleAction(label: "Join", isEnabled: !busy, action: onAccept)
+            .macAccessibleAction(label: "Join", isEnabled: !unavailable) { start(.accept, onAccept) }
         }
         .buttonStyle(CowchatPillButtonStyle())
-        .disabled(busy)
+        .disabled(unavailable)
+    }
+
+    /// Runs Join's or Decline's request, and remembers which until it ends.
+    private func start(_ request: Request, _ perform: @escaping () async -> Void) {
+        guard running == nil, !busy else { return }
+        running = request
+        Task {
+            await perform()
+            running = nil
+        }
     }
 }

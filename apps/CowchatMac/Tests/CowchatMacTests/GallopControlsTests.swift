@@ -111,29 +111,57 @@ final class GallopControlsTests: XCTestCase {
         }
     }
 
-    /// The Join sheet's Join while it works: its spinner in its rest colours, unavailable to a screen reader, as
-    /// SheetButtons' act is.
+    /// The Join sheet's Join while its request runs: its spinner in its rest colours, unavailable to a screen reader,
+    /// as SheetButtons' act is. While Decline's request runs, or another request holds `busy`, all three are
+    /// unavailable and Join shows no spinner. Join's pill is wider by its spinner while it shows one.
     @MainActor
-    func testTheJoinSheetsBusyJoinKeepsItsColours() throws {
+    func testOnlyTheJoinSheetsPressedRequestShowsItIsBusy() throws {
         let owner = SocialAccount(id: "owner", handle: "renzo", displayName: "Renzo Bianchi")
         let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
         let invitation = SocialRoomInvitation(id: "invitation", roomId: "room", roomName: "Release planning", from: owner,
                                               to: me, proposedAgents: [], members: [owner], agents: [],
                                               historyPolicy: "full", encrypted: false, slackConnected: false,
                                               status: "pending")
-        func host(busy: Bool) -> SheetHost<some View> {
+        var waiting: [CheckedContinuation<Void, Never>] = []
+        func host(busy: Bool = false) -> SheetHost<some View> {
             SheetHost(SocialInvitationReview(invitation: invitation, sessions: [], sessionName: { $0.baseName },
                                              selectedSession: .constant(nil), busy: busy, error: nil, onCancel: {},
-                                             onDecline: {}, onAccept: {}),
+                                             onDecline: { await withCheckedContinuation { waiting.append($0) } },
+                                             onAccept: { await withCheckedContinuation { waiting.append($0) } }),
                       size: CGSize(width: 480, height: 150))
         }
-        let ready = host(busy: false), busy = host(busy: true)
-        try busy.snapshot("join-busy")
-        XCTAssertEqual(busy.actions.map(\.isEnabled), [false, false, false], "Decline, Cancel and Join")
+        let ready = host()
+        let join = try ready.action("Join")
+
+        let accepting = host()
+        try accepting.press("Join")
+        accepting.settle()
+        try accepting.snapshot("join-busy")
+        XCTAssertEqual(accepting.actions.map(\.isEnabled), [false, false, false], "Decline, Cancel and Join")
+        XCTAssertGreaterThan(try accepting.action("Join").frame.width, join.frame.width, "Join shows its spinner")
         for dark in [false, true] {
-            XCTAssertEqual(try busy.fill(of: busy.action("Join"), dark: dark), try ready.fill(of: ready.action("Join"),
-                                                                                           dark: dark), "Not dimmed")
+            XCTAssertEqual(try accepting.fill(of: accepting.action("Join"), dark: dark),
+                           try ready.fill(of: join, dark: dark), "Not dimmed")
         }
+
+        let declining = host()
+        try declining.press("Decline")
+        declining.settle()
+        try declining.snapshot("join-declining")
+        XCTAssertEqual(declining.actions.map(\.isEnabled), [false, false, false], "Decline, Cancel and Join")
+        XCTAssertEqual(try declining.action("Join").frame.width, join.frame.width, "No spinner on Join")
+
+        let elsewhere = host(busy: true)
+        XCTAssertEqual(elsewhere.actions.map(\.isEnabled), [false, false, false])
+        XCTAssertEqual(try elsewhere.action("Join").frame.width, join.frame.width, "Another request's isn't Join's")
+
+        XCTAssertEqual(waiting.count, 2, "Join's request and Decline's, each once")
+        waiting.forEach { $0.resume() }
+        accepting.settle()
+        declining.settle()
+        XCTAssertEqual(accepting.actions.map(\.isEnabled), [true, true, true], "Once Join's request ends")
+        XCTAssertEqual(try accepting.action("Join").frame.width, join.frame.width)
+        XCTAssertEqual(declining.actions.map(\.isEnabled), [true, true, true], "Once Decline's request ends")
     }
 
     // MARK: The sheets moved to the starting sheets' frame

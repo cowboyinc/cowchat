@@ -77,6 +77,10 @@ struct RoomParticipantsSheet: View {
     /// The harness of each session the room knows one for (`RoomPeopleList.harnesses(senders:messages:)`).
     var harnesses: [String: LiveSession.Harness] = [:]
     @State private var picked: Set<String> = []
+    /// The request the person started here, which `social.busy`, shared with every request, can't tell apart.
+    @State private var running: Request?
+
+    private enum Request { case add, remove, leave }
 
     var body: some View {
         if let room = participants {
@@ -149,7 +153,8 @@ struct RoomParticipantsSheet: View {
     }
 
     private func buttons(_ list: RoomPeopleList) -> some View {
-        let adding = !picked.isEmpty
+        let ticked = !picked.isEmpty
+        let adding = running == .add
         return HStack(spacing: 10) {
             if list.canLeave {
                 // copy:
@@ -159,16 +164,16 @@ struct RoomParticipantsSheet: View {
                     .macAccessibleAction(label: "Leave", isEnabled: !social.busy) { leave(list.room) }
             }
             Spacer(minLength: 0)
-            SheetDoneButton(prominent: !adding) { participants = nil }
-            if adding {
+            SheetDoneButton(prominent: !ticked) { participants = nil }
+            if ticked {
                 Button { add(to: list.room) } label: {
                     HStack(spacing: 6) {
-                        if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
+                        if adding { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                         // copy:
                         Text("Add")
                     }
                 }
-                .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
+                .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: adding))
                 .keyboardShortcut(.defaultAction)
                 .disabled(social.busy)
                 .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }
@@ -177,34 +182,38 @@ struct RoomParticipantsSheet: View {
     }
 
     private func remove(_ agent: SocialAgent, from room: SocialParticipants) {
-        Task {
-            await social.perform { api in
-                let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents", agent.id],
-                                                                    method: "DELETE")
-                participants = try await api.social(["rooms", room.roomId, "participants"])
-            }
+        start(.remove) { api in
+            let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents", agent.id],
+                                                                method: "DELETE")
+            participants = try await api.social(["rooms", room.roomId, "participants"])
         }
     }
 
     private func add(to room: SocialParticipants) {
         let ids = picked.sorted()
-        Task {
-            await social.perform { api in
-                let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents"], method: "POST",
-                                                                    body: ["agent_ids": ids])
-                picked = []
-                participants = try await api.social(["rooms", room.roomId, "participants"])
-            }
+        start(.add) { api in
+            let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents"], method: "POST",
+                                                                body: ["agent_ids": ids])
+            picked = []
+            participants = try await api.social(["rooms", room.roomId, "participants"])
         }
     }
 
     private func leave(_ room: SocialParticipants) {
+        start(.leave) { api in
+            let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "membership"],
+                                                                method: "DELETE")
+            participants = nil
+        }
+    }
+
+    /// Runs one of the sheet's requests, and remembers which until it ends.
+    private func start(_ request: Request, _ operation: @escaping (SocialAPI) async throws -> Void) {
+        guard running == nil else { return }
+        running = request
         Task {
-            await social.perform { api in
-                let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "membership"],
-                                                                    method: "DELETE")
-                participants = nil
-            }
+            await social.perform(operation)
+            running = nil
         }
     }
 }
