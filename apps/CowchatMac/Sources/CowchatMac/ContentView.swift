@@ -303,8 +303,8 @@ private struct RoomReadyNotice: View {
                         .stroke(SemanticColor.surfaceGlassBorderHighlight, lineWidth: 1)
                 }
         }
-        .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-        .shadow(color: .black.opacity(0.04), radius: 0, y: 0.5)
+        .shadow(color: Palette.black.opacity(0.08), radius: 2, y: 1)
+        .shadow(color: Palette.black.opacity(0.04), radius: 0, y: 0.5)
     }
 }
 

@@ -238,12 +238,13 @@ private struct AccountConnectionRow: View {
 }
 
 /// The harness a session runs in, as a 16-point rounded square: Claude Code's
-/// asterisk on its clay, or Codex's code glyph on near-black. Gallop has no
-/// tokens for other products' marks, so their colours are written here. In
-/// dark mode Codex's mark turns light so it keeps 3:1 on every dark surface.
+/// asterisk on its clay, or Codex's code glyph on Bison/900. Gallop has no
+/// token for Claude's clay, so it is written here. In dark mode Codex's mark
+/// turns to Bison/50 so it keeps 3:1 on every dark surface.
 struct HarnessMark: View {
     let harness: LiveSession.Harness
     var size: CGFloat = 16
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
@@ -260,14 +261,14 @@ struct HarnessMark: View {
     private var background: Color {
         switch harness {
         case .claudeCode: return HexColor.adaptive(light: "#D97757", dark: "#D97757")
-        case .codex: return HexColor.adaptive(light: "#1D1916", dark: "#AEA399")
+        case .codex: return colorScheme == .dark ? Palette.bison50 : Palette.bison900
         }
     }
 
     private var glyph: Color {
         switch harness {
-        case .claudeCode: return .white
-        case .codex: return HexColor.adaptive(light: "#FFFFFF", dark: "#1D1916")
+        case .claudeCode: return Palette.white
+        case .codex: return colorScheme == .dark ? Palette.bison900 : Palette.white
         }
     }
 }
@@ -563,8 +564,8 @@ struct SidebarRowBackground: View {
             shape.fill(SemanticColor.surface600)
         case .hover:
             shape.fill(SemanticColor.surface500)
-                .overlay(shape.strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
-                .shadow(color: Color.black.opacity(0.04), radius: 1.5, x: 0, y: 1)
+                .overlay(shape.strokeBorder(Palette.black.opacity(0.08), lineWidth: 0.5))
+                .shadow(color: Palette.black.opacity(0.04), radius: 1.5, x: 0, y: 1)
         }
     }
 }
