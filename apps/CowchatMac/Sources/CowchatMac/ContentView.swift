@@ -213,7 +213,8 @@ struct ContentView: View {
         guard let room = workspace.roomPeople else { return [:] }
         let sessions = workspace.liveSessions
         let senders = RoomSenders(viewerID: workspace.social.account?.id, participants: room,
-                                  sessions: sessions.sessions, sessionNames: sessions.roomNames)
+                                  sessions: sessions.sessions, sessionNames: sessions.roomNames,
+                                  serverStamps: workspace.social.senderStampsSupported)
         let messages = store.selectedRoomID == room.roomId ? store.messages : []
         return RoomPeopleList.harnesses(senders: senders, messages: messages)
     }

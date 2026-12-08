@@ -1054,7 +1054,7 @@ final class SocialTests: XCTestCase {
         let own = LiveSession(id: "fix", harness: .claudeCode, folder: "cowchat", branch: "chad/fix-reconnect",
                               startedAt: Date(), roomID: "fix-reconnect")
         let senders = RoomSenders(viewerID: "chad", participants: sharedRoom, sessions: [own],
-                                  sessionNames: ["fix": "fix-reconnect"])
+                                  sessionNames: ["fix": "fix-reconnect"], serverStamps: true)
         let wire: [String: Any] = [
             "message_id": "m1", "room_id": "room", "agent_id": "search", "agent_name": "@ryan/sidebar-search",
             "content": "Done.", "timestamp": "2026-12-07T10:00:00Z", "seq": 1,

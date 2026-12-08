@@ -167,7 +167,7 @@ final class RoomSendersTests: XCTestCase {
                                                          state: state))],
                         viewerID: "chad")
         let senders = RoomSenders(viewerID: "chad", participants: nil, sessions: sessions.sessions,
-                                  sessionNames: sessions.roomNames)
+                                  sessionNames: sessions.roomNames, serverStamps: true)
         return ChatPresencePresentation.summary(members: members, currentAgentID: "mac-chad", fallbackMemberCount: nil,
                                                 session: sessions.session(inRoom: "inbox-badges"),
                                                 name: senders.name(of:))
