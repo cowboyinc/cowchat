@@ -33,6 +33,10 @@ final class SocialStore: ObservableObject {
         didSet { onSetupChanged?(setup) }
     }
     @Published private(set) var setupLoaded = false
+    /// The bot setup made, when its reply says it made one: the app keeps its key for the hooks, so Settings and
+    /// People… leave it out. Nil when setup reused the person's own bot of that name, or the server doesn't say, and
+    /// then the bot stays listed.
+    @Published private(set) var managedBotID: String?
     /// Called when the account's setup is loaded or forgotten.
     var onSetupChanged: ((SocialSetup?) -> Void)?
     @Published private(set) var identities: [SocialMe.Identity] = []
@@ -40,6 +44,8 @@ final class SocialStore: ObservableObject {
     @Published private(set) var friends: [SocialFriend] = []
     @Published private(set) var requests: [SocialFriendRequest] = []
     @Published private(set) var agents: [SocialAgent] = []
+    /// The account's bots as Settings › Agents and People…'s "Add an agent" list them: all but `managedBotID`.
+    var listedBots: [SocialAgent] { agents.filter { $0.id != managedBotID } }
     @Published private(set) var invitations: [SocialRoomInvitation] = []
     /// The invitations the person sent that are still open, which keep an ended session's room out of Archived
     /// (navigation note, section 4.4).
@@ -163,7 +169,7 @@ final class SocialStore: ObservableObject {
             guard ticket == generation, !Task.isCancelled else { return }
             let roomList: SocialRooms = try await boundAPI.social(["rooms"])
             guard ticket == generation, !Task.isCancelled else { return }
-            var loadedSetup: SocialSetupReply?
+            var loadedSetup: SetupReply?
             if setupSupported, !setupLoaded {
                 loadedSetup = try await boundAPI.social(["setup"])
                 guard ticket == generation, !Task.isCancelled else { return }
@@ -178,6 +184,7 @@ final class SocialStore: ObservableObject {
             rooms = roomList.rooms
             if let loadedSetup {
                 setup = loadedSetup.setup
+                managedBotID = loadedSetup.managedBotID
                 setupLoaded = true
             }
             errorMessage = nil
@@ -311,6 +318,7 @@ final class SocialStore: ObservableObject {
         busy = false
         if !keepingSetup {
             setup = nil
+            managedBotID = nil
             setupLoaded = false
         }
         friendLinkState = .idle
@@ -405,12 +413,13 @@ final class SocialStore: ObservableObject {
             serverNeedsUpdate = false
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             guard phase == .signedIn, setupSupported else { return }
-            let result: SocialSetupReply = try await api.social(["setup"])
+            let result: SetupReply = try await api.social(["setup"])
             guard ticket == generation, !Task.isCancelled else { return }
             let me: SocialMe = try await api.social(["me"])
             guard ticket == generation, !Task.isCancelled else { return }
             try saveAccount(me.account)
             setup = result.setup
+            managedBotID = result.managedBotID
             setupLoaded = true
             errorMessage = nil
         } catch {
@@ -429,12 +438,13 @@ final class SocialStore: ObservableObject {
         await perform { api in
             var body: [String: Any] = ["display_name": displayName]
             if let handle { body["handle"] = SocialAPI.normalizedHandle(handle) }
-            let reply: SocialSetupReply = try await api.social(["setup"], method: "POST", body: body)
+            let reply: SetupReply = try await api.social(["setup"], method: "POST", body: body)
             guard ticket == self.generation else { return }
             let me: SocialMe = try await api.social(["me"])
             guard ticket == self.generation else { return }
             try self.saveAccount(me.account)
             self.setup = reply.setup
+            self.managedBotID = reply.managedBotID
             self.setupLoaded = true
             succeeded = reply.setup != nil
         }
@@ -571,20 +581,27 @@ final class SocialStore: ObservableObject {
         }
     }
 
-    /// New bot in Settings. A new bot can't take over another bot's key, so the saved key is revoked first, as before.
+    /// New bot in Settings. Its key becomes the hooks' key, and since a session can't move from one bot to another, the
+    /// keys it replaces are revoked, which ends their sessions. The bot is made first, then its key is saved with the
+    /// keys it replaces listed under `revoke`, and only then are they revoked. So a name the server refuses changes
+    /// nothing, and a key that can't be saved leaves the saved one as it was, while the key sheet still shows the new
+    /// one. A key whose revoke fails stays listed until the next key check (`ensureHostedBotKey`) revokes it; the
+    /// server limits keys per bot, not per account.
     func createAgent(name: String) async {
         let ticket = generation
         await perform { api in
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
             _ = try await self.oneKeyChangeAtATime(ticket) {
-                try await self.revokeHostedCredential(using: api, accountID: accountID, ticket: ticket)
-                guard ticket == self.generation else { return }
+                let replaced = try self.replaceableKeys(accountID: accountID)
                 let created: SocialCreatedAgent = try await api.social(["agents"], method: "POST",
                                                                          body: ["name": name, "mint_only": true])
                 guard ticket == self.generation else { return }
-                try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
-                                                   agentID: created.agent.id, expiresAt: created.expiresAt)
                 self.issuedAgent = created
+                try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
+                                                   agentID: created.agent.id, expiresAt: created.expiresAt,
+                                                   revoke: replaced)
+                try self.hostedCredentialFile.removeSessions()
+                await self.revokeReplacedKeys(using: api, accountID: accountID)
             }
         }
     }
@@ -646,6 +663,8 @@ final class SocialStore: ObservableObject {
         guard ticket == generation, phase == .signedIn, let session = savedSession else { return false }
         let accountID = session.account.id
         let api = try boundAPI()
+        await revokeReplacedKeys(using: api, accountID: accountID)
+        guard ticket == generation else { return false }
         let list: SocialAgents = try await api.social(["agents"])
         guard ticket == generation else { return false }
         let active = Set(list.agents.map(\.id))
@@ -660,7 +679,7 @@ final class SocialStore: ObservableObject {
             }
         }
         var setupBot = setup?.agentId
-        if !setupLoaded, let reply: SocialSetupReply = try? await api.social(["setup"]) { setupBot = reply.setup?.agentId }
+        if !setupLoaded, let reply: SetupReply = try? await api.social(["setup"]) { setupBot = reply.setup?.agentId }
         guard ticket == generation else { return false }
         guard let bot = [saved?.agentID, setupBot, list.agents.first?.id].compactMap({ $0 }).first(where: active.contains)
         else { return false }
@@ -683,12 +702,14 @@ final class SocialStore: ObservableObject {
     }
 
     /// Writes a new key for `bot`, reading the file again first. The key it holds for the same bot, and any older
-    /// keys still waiting for their handover, stay in it as `previous`.
+    /// keys still waiting for their handover, stay in it as `previous`, and keys still waiting to be revoked stay in
+    /// `revoke`.
     private func saveRenewal(_ created: SocialCreatedAgent, bot: String, accountID: String) throws {
-        let old = savedBotKey(accountID: accountID).flatMap { $0.agentID == bot ? $0 : nil }
+        let saved = savedBotKey(accountID: accountID)
+        let old = saved.flatMap { $0.agentID == bot ? $0 : nil }
         let previous = old.map { $0.previousKeys + [$0.apiKey] } ?? []
         try hostedCredentialFile.save(apiKey: created.apiKey, endpoint: endpoint, accountID: accountID, agentID: bot,
-                                      expiresAt: created.expiresAt, previous: previous)
+                                      expiresAt: created.expiresAt, previous: previous, revoke: saved?.revokeKeys ?? [])
     }
 
     /// Asks the server to hand each previous key's sessions over to the saved key (`POST credentials/handover`), and
@@ -705,7 +726,30 @@ final class SocialStore: ObservableObject {
             guard ticket == generation else { return }
             if reply != nil { handed.insert(old) }
         }
-        if !handed.isEmpty { try? hostedCredentialFile.dropPrevious(handed, heldBy: saved.apiKey) }
+        if !handed.isEmpty { try? hostedCredentialFile.drop(previous: handed, heldBy: saved.apiKey) }
+    }
+
+    /// Revokes the keys a new bot's key replaced (`revoke` in the key file), and drops from the file each the server
+    /// revoked or no longer knows. A key whose revoke fails stays for the next key check.
+    private func revokeReplacedKeys(using api: SocialAPI, accountID: String) async {
+        guard let saved = savedBotKey(accountID: accountID), !saved.revokeKeys.isEmpty else { return }
+        let ticket = generation
+        var revoked: Set<String> = []
+        for key in saved.revokeKeys {
+            if (try? await revokeOnServer(key, using: api)) != nil { revoked.insert(key) }
+            guard ticket == generation else { return }
+        }
+        if !revoked.isEmpty { try? hostedCredentialFile.drop(revoked: revoked, heldBy: saved.apiKey) }
+    }
+
+    /// The keys in the key file that New bot's key replaces: all of them, when the file is `accountID`'s or names no
+    /// account. Another account's file is an error, since it isn't this account's to replace.
+    private func replaceableKeys(accountID: String) throws -> [String] {
+        guard let saved = try hostedCredentialFile.load() else { return [] }
+        if let owner = saved.accountID, owner != accountID {
+            throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
+        }
+        return saved.allKeys
     }
 
     /// Tries the handovers a renewal left in `previous` again while the app runs: once `interval` has passed since
@@ -757,14 +801,14 @@ final class SocialStore: ObservableObject {
 
     func dismissAgentCredential() { issuedAgent = nil }
 
-    /// Revokes the saved keys and removes the key and session files, for Connect on another bot and New bot. The file
-    /// must be `accountID`'s, the account that asked, and nothing is removed once the generation `ticket` has passed.
+    /// Revokes the saved keys and removes the key and session files, for Connect on another bot. The file must be
+    /// `accountID`'s, the account that asked, and nothing is removed once the generation `ticket` has passed.
     private func revokeHostedCredential(using api: SocialAPI, accountID: String, ticket: UUID) async throws {
         guard let saved = try hostedCredentialFile.load() else { return }
         if let owner = saved.accountID, owner != accountID {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
-        for key in saved.previousKeys + [saved.apiKey] { try await revokeOnServer(key, using: api) }
+        for key in saved.allKeys { try await revokeOnServer(key, using: api) }
         guard ticket == generation else { return }
         try hostedCredentialFile.remove()
         try hostedCredentialFile.removeSessions()
@@ -778,7 +822,7 @@ final class SocialStore: ObservableObject {
         if let owner = saved?.accountID, owner != accountID { return [] }
         try hostedCredentialFile.remove()
         try hostedCredentialFile.removeSessions()
-        return saved.map { $0.previousKeys + [$0.apiKey] } ?? []
+        return saved?.allKeys ?? []
     }
 
     /// Revokes a hooks' key on the server. A key the server no longer knows (HTTP 404) is already revoked.
@@ -786,5 +830,25 @@ final class SocialStore: ObservableObject {
         do {
             let _: SocialAcknowledgement = try await api.social(["credentials"], method: "DELETE", body: ["api_key": key])
         } catch let error where SocialAPI.httpStatus(of: error) == 404 {}
+    }
+}
+
+/// Setup's reply as `SocialStore` reads it: CowchatKit's `SocialSetup`, and `setup.bot_created`, which says whether
+/// setup made the account's bot (true) or reused the person's own bot of that name (false). A server from before it, or
+/// a setup recorded before it, sends none.
+private struct SetupReply: Decodable {
+    let setup: SocialSetup?
+    let botCreated: Bool?
+
+    /// The bot the lists leave out: the one setup made. A reused bot, or one the reply says nothing about, stays.
+    var managedBotID: String? { botCreated == true ? setup?.agentId : nil }
+
+    private enum Keys: String, CodingKey { case setup, botCreated }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: Keys.self)
+        setup = try container.decodeIfPresent(SocialSetup.self, forKey: .setup)
+        let fields = setup == nil ? nil : try? container.nestedContainer(keyedBy: Keys.self, forKey: .setup)
+        botCreated = (try? fields?.decodeIfPresent(Bool.self, forKey: .botCreated)) ?? nil
     }
 }

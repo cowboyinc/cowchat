@@ -331,6 +331,177 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(try saved()["api_key"], "csoc_new1")
     }
 
+    // MARK: New bot (Mac redesign plan, D4)
+
+    private let second = #"{"id":"second","owner_id":"me","name":"Second","discoverable":true}"#
+
+    /// The server makes the bot named Second with a key for it, or refuses the name with `refusal`.
+    private func serveNewBot(refusal: (Int, String)? = nil) {
+        server.routes["POST /social/v1/agents"] = { [second] _ in
+            refusal ?? (200, #"{"agent":\#(second),"api_key":"csoc_second","expires_at":"2099-01-01T00:00:00+00:00"}"#)
+        }
+    }
+
+    /// A key for the setup's bot, with an older one waiting for its handover, and a session registered with them.
+    private func saveTheHooksKey() throws -> URL {
+        try save(key: "csoc_saved", expiresIn: 20, previous: ["csoc_older"])
+        let session = folder.appendingPathComponent("sessions/a.json")
+        try FileManager.default.createDirectory(at: session.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: session)
+        return session
+    }
+
+    private var revoked: [String] { revocations.compactMap { $0.body["api_key"] as? String } }
+
+    func testNewBotMakesTheBotThenSavesItsKeyThenRevokesTheKeysItReplaced() async throws {
+        let session = try saveTheHooksKey()
+        serveNewBot()
+        var savedWhenRevoking: [String?] = []
+        server.routes["DELETE /social/v1/credentials"] = { [unowned self] _ in
+            savedWhenRevoking.append(try? keyFile.load()?.apiKey)
+            return (200, #"{"ok":true}"#)
+        }
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+
+        let order = server.calls.map { "\($0.method) \($0.path)" }
+        XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: "POST /social/v1/agents")),
+                          try XCTUnwrap(order.firstIndex(of: "DELETE /social/v1/credentials")), "The bot is made first")
+        XCTAssertEqual(server.calls("POST", "/social/v1/agents").first?.body["name"] as? String, "Second")
+        XCTAssertEqual(savedWhenRevoking, ["csoc_second", "csoc_second"], "Its key is saved before any revoke")
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"])
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+        XCTAssertEqual(try saved()["agent_id"], "second")
+        XCTAssertNil(try keyFile.load()?.revoke, "The revoked keys leave the file")
+        XCTAssertNil(try previous())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.path), "The replaced key's sessions are gone")
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second", "The key sheet shows the new key")
+        XCTAssertNil(social.errorMessage)
+    }
+
+    func testNewBotWithANameTheServerRefusesChangesNothing() async throws {
+        let session = try saveTheHooksKey()
+        serveNewBot(refusal: (409, #"{"error":"agent name already exists"}"#))
+        let social = try signedInStore()
+        await social.createAgent(name: "Chad_DePue_bot")
+
+        XCTAssertNotNil(social.errorMessage)
+        XCTAssertNil(social.issuedAgent)
+        XCTAssertTrue(revocations.isEmpty, "The hooks' key still works")
+        XCTAssertEqual(try saved()["api_key"], "csoc_saved")
+        XCTAssertEqual(try previous(), ["csoc_older"])
+        XCTAssertNil(try keyFile.load()?.revoke)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.path), "Its sessions keep their files")
+    }
+
+    func testNewBotWhoseKeyCanNotBeSavedKeepsTheOldKeyAndShowsTheNewOne() async throws {
+        let session = try saveTheHooksKey()
+        serveNewBot()
+        // The key file's folder takes no new file, so the save fails.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second", "The key sheet shows the key that wasn't saved")
+        XCTAssertNotNil(social.errorMessage)
+        XCTAssertTrue(revocations.isEmpty, "Nothing is revoked")
+        XCTAssertEqual(try saved()["api_key"], "csoc_saved")
+        XCTAssertEqual(try previous(), ["csoc_older"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.path))
+    }
+
+    func testNewBotWhoseRevokeFailsKeepsTheNewKeyAndTheNextKeyCheckRevokesAgain() async throws {
+        _ = try saveTheHooksKey()
+        serveNewBot()
+        server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second", "The new key stays")
+        XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_older", "csoc_saved"], "Listed for the next try")
+        XCTAssertNil(try previous(), "A key of another bot can't be handed over")
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"])
+
+        server.routes["DELETE /social/v1/credentials"] = { _ in (200, #"{"ok":true}"#) }
+        let bot = #"{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true}"#
+        server.routes["GET /social/v1/agents"] = { [second] _ in (200, #"{"agents":[\#(bot),\#(second)]}"#) }
+        let kept = try await social.ensureHostedBotKey()
+        XCTAssertTrue(kept)
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved", "csoc_older", "csoc_saved"])
+        XCTAssertNil(try keyFile.load()?.revoke)
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+        XCTAssertTrue(mints.isEmpty)
+    }
+
+    func testARenewalKeepsTheKeysStillToRevokeAndSignOutRevokesThem() async throws {
+        try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "bot",
+                         expiresAt: RFC3339.string(Date().addingTimeInterval(3 * 86_400)), revoke: ["csoc_gone"])
+        server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
+        let social = try signedInStore()
+        _ = try await social.ensureHostedBotKey()
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1", "Renewed")
+        XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_gone"], "Still to revoke")
+
+        server.routes["DELETE /social/v1/credentials"] = { _ in (200, #"{"ok":true}"#) }
+        await social.signOut()
+        XCTAssertNil(try keyFile.load())
+        XCTAssertTrue(Set(revoked).isSuperset(of: ["csoc_gone", "csoc_new1"]), "Sign-out revokes every key the file held")
+    }
+
+    func testConnectOnAnotherBotAlsoRevokesTheKeysStillToRevoke() async throws {
+        try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "second",
+                         expiresAt: "2099-01-01T00:00:00+00:00", revoke: ["csoc_gone"])
+        let social = try signedInStore()
+        await social.connectAgent("bot")
+        XCTAssertEqual(revoked, ["csoc_gone", "csoc_second"])
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+        XCTAssertNil(try keyFile.load()?.revoke)
+    }
+
+    /// New bot opens with its name empty, where it offered the setup bot's name, which the server refuses.
+    func testNewBotOpensEmpty() throws {
+        let host = SheetHost(NewBotSheet(social: try signedInStore(), cancel: {}), size: CGSize(width: 480, height: 300))
+        XCTAssertEqual(try host.action("Create bot").isEnabled, false)
+    }
+
+    /// Settings › Agents and People…'s "Add an agent" leave out the bot setup made, whose key the app keeps for the
+    /// hooks. A bot setup reused, and any bot when the server doesn't say, stays listed.
+    func testTheBotSetupMadeIsLeftOutOfTheListsAndAReusedBotStaysListed() async throws {
+        let bot = #"{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true}"#
+        let mine = #"{"id":"mine","owner_id":"me","name":"Release bot","discoverable":true}"#
+        server.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[\#(bot),\#(mine)]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"],"setup_version":1}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        func setup(_ field: String) -> String {
+            #"{"setup":{"agent_id":"bot","agent_name":"Chad_DePue_bot","agent":\#(bot),"bot_admitted":false\#(field)}}"#
+        }
+        for (field, listed) in [(#","bot_created":true"#, ["mine"]), (#","bot_created":false"#, ["bot", "mine"]),
+                                ("", ["bot", "mine"])] {
+            server.routes["GET /social/v1/setup"] = { _ in (200, setup(field)) }
+            let social = try signedInStore()
+            await social.refresh()
+            XCTAssertEqual(social.listedBots.map(\.id), listed, "Setup's reply \(field)")
+            XCTAssertEqual(social.agents.count, 2, "The account still has both")
+        }
+
+        // First run's setup, which makes the bot.
+        server.routes["POST /social/v1/setup"] = { _ in (200, setup(#","bot_created":true"#)) }
+        let social = try signedInStore()
+        await social.loadSetup()
+        _ = await social.establishSetup(displayName: "Chad DePue")
+        await social.refresh()
+        XCTAssertEqual(social.listedBots.map(\.id), ["mine"])
+        await social.signOut()
+        XCTAssertNil(social.managedBotID)
+    }
+
     // MARK: One key change at a time
 
     func testAConnectDuringARenewalWaitsForItAndStartsFromTheRenewedKey() async throws {

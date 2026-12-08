@@ -143,8 +143,9 @@ private struct SignInRow<End: View>: View {
     }
 }
 
-/// Settings › Agents' second list: the account's bots, each with Connect, which shows a new credential once, and
-/// Revoke in its ⋯, then a New bot row. The list sits under Claude Code and Codex, in a card of its own.
+/// Settings › Agents' second list: the account's bots, less the one setup made for the hooks (`listedBots`), each with
+/// Connect, which shows a new credential once, and Revoke in its ⋯, then a New bot row. The list sits under Claude
+/// Code and Codex, in a card of its own.
 struct BotSettings: View {
     @ObservedObject var social: SocialStore
     @State private var isCreating = false
@@ -154,7 +155,7 @@ struct BotSettings: View {
             // copy:
             SettingsListHead(title: "Bots")
             VStack(spacing: 0) {
-                ForEach(social.agents) { bot in
+                ForEach(social.listedBots) { bot in
                     BotRow(bot: bot, busy: social.busy, connect: {
                         Task { await social.connectAgent(bot.id) }
                     }, revoke: {
@@ -277,7 +278,8 @@ private struct BotSheetFrame<Content: View, Buttons: View>: View {
     }
 }
 
-/// New bot: its name in a 40 field, then Cancel and Create at the right. Escape is Cancel and Return is Create.
+/// New bot: its name in a 40 field, empty when it opens, then Cancel and Create at the right. Escape is Cancel and
+/// Return is Create.
 struct NewBotSheet: View {
     @ObservedObject var social: SocialStore
     let cancel: () -> Void
@@ -314,7 +316,6 @@ struct NewBotSheet: View {
             .disabled(!canCreate)
             .macAccessibleAction(label: "Create bot", isEnabled: canCreate, action: create)
         }
-        .onAppear { name = SocialStarterNames.bot(social.account?.displayName ?? "Cowboy") }
     }
 
     private var canCreate: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !social.busy }
