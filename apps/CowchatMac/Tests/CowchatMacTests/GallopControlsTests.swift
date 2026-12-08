@@ -308,6 +308,35 @@ final class GallopControlsTests: XCTestCase {
     func testSettingsPagesTakeGallopsGlyphsWhereItHasThem() {
         XCTAssertEqual(SettingsPage.allCases.map(\.icon), [nil, .network, nil, nil, .bell, .cloudDownload])
     }
+
+    // MARK: Team sharing
+
+    /// Settings › Agents' team switch is a switch row in a card, as the other pages' are, on or off as the server says
+    /// and disabled until it has said.
+    @MainActor
+    func testTheTeamSharingSwitchIsASettingsSwitchRow() throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = SocialStore(endpoint: server.endpoint, credentials: AccountCredentials(), session: server.session,
+                                 hostedCredentialFile: .temporary())
+        let unknown = TeamStore()
+        let waiting = SheetHost(TeamSharingSettings(team: unknown, social: social).frame(width: 470),
+                                size: CGSize(width: 470, height: 90))
+        XCTAssertEqual(waiting.actions.map(\.label), ["Show my live sessions on Team"])
+        XCTAssertEqual(waiting.actions.map(\.isEnabled), [false], "Until the server says where the person stands")
+
+        let team = TeamStore()
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        team.receive(try decoder.decode(TeamReply.self, from: Data(#"{"sharing":true,"people":[]}"#.utf8)))
+        let host = SheetHost(TeamSharingSettings(team: team, social: social).padding(20).frame(width: 510)
+            .background(SemanticColor.surface600), size: CGSize(width: 510, height: 130))
+        try host.snapshot("settings-team-sharing")
+        let element = try XCTUnwrap(Self.actionViews(in: host.view).first)
+        XCTAssertTrue(host.actions[0].isEnabled)
+        XCTAssertEqual(element.accessibilitySubrole(), .switch)
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "On, as the server said")
+    }
 }
 
 /// A Settings switch row holding its own setting, as a page's store holds it.
