@@ -104,27 +104,10 @@ struct ChatRoomView: View {
             if isAccountRoom { await workspace.participants.load(room.id) }
         }
         .sheet(isPresented: $isRoomKeyPresented) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Room key for \(room.name)").font(.headline)
-                Text("Enter the shared room key. It stays in this Mac’s Keychain.").font(.callout)
-                CapsuleField(placeholder: "Room key", text: $roomKeyDraft, isSecure: true)
-                if let error = roomKeyError { Text(error).foregroundStyle(.red).font(.caption) }
-                HStack {
-                    if store.unlockedRoomIDs.contains(room.id) {
-                        Button("Forget key", role: .destructive) {
-                            do { try store.forgetRoomSecret(for: room); isRoomKeyPresented = false }
-                            catch { roomKeyError = error.localizedDescription }
-                        }
-                    }
-                    Spacer()
-                    Button("Cancel") { isRoomKeyPresented = false }
-                    Button("Save key") {
-                        do { try store.saveRoomSecret(roomKeyDraft, for: room); isRoomKeyPresented = false }
-                        catch { roomKeyError = "Could not save the key. Check that it matches this room and Keychain is available." }
-                    }.disabled(roomKeyDraft.isEmpty).keyboardShortcut(.defaultAction)
-                }
+            RoomKeySheet(roomName: room.name, isUnlocked: store.unlockedRoomIDs.contains(room.id),
+                         draft: $roomKeyDraft, error: roomKeyError, save: saveRoomKey, forget: forgetRoomKey) {
+                isRoomKeyPresented = false
             }
-            .padding(24).frame(width: 420)
             .onDisappear { roomKeyDraft = ""; roomKeyError = nil }
         }
         .sheet(isPresented: $isLeasesPresented) {
@@ -230,6 +213,16 @@ struct ChatRoomView: View {
                 .accessibilityLabel("Room actions")
             }
         }
+    }
+
+    private func saveRoomKey() {
+        do { try store.saveRoomSecret(roomKeyDraft, for: room); isRoomKeyPresented = false }
+        catch { roomKeyError = "Could not save the key. Check that it matches this room and Keychain is available." }
+    }
+
+    private func forgetRoomKey() {
+        do { try store.forgetRoomSecret(for: room); isRoomKeyPresented = false }
+        catch { roomKeyError = error.localizedDescription }
     }
 
     private var chatHeader: some View {
@@ -481,22 +474,17 @@ struct ChatRoomView: View {
                     .animation(.easeOut(duration: 0.15), value: hasPositionedInitialScroll)
 
                     if newMessageCount > 0 {
-                        Button(newMessageCount == 1 ? "1 new message" : "\(newMessageCount) new messages") {
-                            withAnimation(.easeOut(duration: 0.2)) {
+                        NewMessagesPill(count: newMessageCount) { animated in
+                            if animated {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo("message-list-bottom", anchor: .bottom)
+                                }
+                            } else {
                                 proxy.scrollTo("message-list-bottom", anchor: .bottom)
                             }
                             newMessageCount = 0
                         }
-                        .buttonStyle(.plain)
-                        .gallopText(.bodySStrong, color: SemanticColor.buttonPrimaryTextDefault)
-                        .padding(.horizontal, 14)
-                        .frame(height: 34)
-                        .background(SemanticColor.buttonPrimaryDefault, in: Capsule())
                         .padding(.bottom, isComposerExpanded ? 92 : 78)
-                        .macAccessibleAction(label: "Show new messages") {
-                            proxy.scrollTo("message-list-bottom", anchor: .bottom)
-                            newMessageCount = 0
-                        }
                     }
                 }
                 .onChange(of: MessageArrivalIdentity.latest(in: store.messages)) { _ in
@@ -1353,6 +1341,58 @@ struct ExpandableMessageText: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(source.isEmpty ? "Empty" : source)
+    }
+}
+
+/// The room key sheet, in the starting sheets' frame: the key in a secure 40 field, then Forget key at the left while
+/// the room has a key saved, and Cancel and Save key at the right. Escape is Cancel and Return is Save key. An error is
+/// Caption in Text/Error 8 under the field, wrapping, since saving's runs to two lines.
+struct RoomKeySheet: View {
+    let roomName: String
+    let isUnlocked: Bool
+    @Binding var draft: String
+    let error: String?
+    let save: () -> Void
+    let forget: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        SheetFrame(title: "Room key for \(roomName)", line: "Enter the shared room key. It stays in this Mac’s Keychain.") {
+            VStack(alignment: .leading, spacing: 8) {
+                CapsuleField(placeholder: "Room key", text: $draft, isSecure: true)
+                if let error {
+                    Text(error)
+                        .gallopText(.caption, color: SemanticColor.textError)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } buttons: {
+            HStack(spacing: 10) {
+                if isUnlocked {
+                    Button("Forget key", role: .destructive, action: forget)
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .macAccessibleAction(label: "Forget key", action: forget)
+                }
+                SheetButtons(act: "Save key", isEnabled: !draft.isEmpty, cancel: cancel, perform: save)
+            }
+        }
+    }
+}
+
+/// The feed's "N new messages", a prominent 36 pill over the composer while messages have come in below the part of
+/// the feed in view. Pressing it scrolls the feed to its end, animated unless a screen reader pressed it.
+struct NewMessagesPill: View {
+    let count: Int
+    let show: (_ animated: Bool) -> Void
+
+    var body: some View {
+        Button(Self.title(count: count)) { show(true) }
+            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            .macAccessibleAction(label: "Show new messages") { show(false) }
+    }
+
+    static func title(count: Int) -> String {
+        count == 1 ? "1 new message" : "\(count) new messages"
     }
 }
 

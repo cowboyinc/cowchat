@@ -73,6 +73,121 @@ final class GallopControlsTests: XCTestCase {
                              size: CGSize(width: 560, height: 230))
         try host.snapshot("pill-phases")
     }
+
+    // MARK: The sheets moved to the starting sheets' frame
+
+    @MainActor
+    func testTheRoomKeySheetKeepsItsButtonsAndTheirActions() throws {
+        var log: [String] = []
+        let locked = SheetHost(RoomKeyHarness(draft: "", isUnlocked: false) { log.append($0) },
+                               size: CGSize(width: 480, height: 260))
+        try locked.snapshot("room-key")
+        XCTAssertEqual(locked.labels, ["Cancel", "Save key"], "Forget key only while a key is saved")
+        XCTAssertFalse(try locked.action("Save key").isEnabled, "Nothing to save yet")
+        XCTAssertEqual(try locked.action("Save key").frame.height, CowchatPillButtonStyle.height)
+        try locked.press("Cancel")
+        XCTAssertEqual(log, ["cancel"])
+
+        log = []
+        let unlocked = SheetHost(RoomKeyHarness(draft: "s3cret", isUnlocked: true,
+                                                error: "Could not save the key. Check that it matches this room and Keychain is available.") {
+            log.append($0)
+        }, size: CGSize(width: 480, height: 280))
+        try unlocked.snapshot("room-key-unlocked")
+        XCTAssertEqual(unlocked.labels, ["Forget key", "Cancel", "Save key"])
+        let forget = try unlocked.action("Forget key"), save = try unlocked.action("Save key")
+        XCTAssertEqual(forget.frame.minX, 26, accuracy: 1, "Forget key at the left")
+        XCTAssertEqual(save.frame.maxX, 480 - 26, accuracy: 1, "Save key at the right")
+        XCTAssertEqual(forget.frame.height, save.frame.height, "One button size")
+        XCTAssertTrue(save.isEnabled)
+        try unlocked.press("Save key")
+        try unlocked.press("Forget key")
+        XCTAssertEqual(log, ["save:s3cret", "forget"])
+    }
+
+    @MainActor
+    func testRenameKeepsCancelAndRenameAndRenamesTheRoom() throws {
+        let suite = "GallopControlsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("creator-agent", forKey: "CowchatMac.agentID")
+        let connection = MockRoomConnection()
+        let room = Room(roomID: "design", name: "Design", description: nil, parentID: nil,
+                        createdAt: "2026-08-04T12:00:00Z", createdBy: "creator-agent", visibility: "public",
+                        lastActivity: nil, memberCount: nil, encrypted: false)
+        connection.listedRooms = [room]
+        let store = ChatStore(connection: connection, defaults: defaults, roomCredentialStore: AccountCredentials())
+        store.rooms = [room]
+        store.connectionStatus = .connected
+        store.roomBeingRenamed = room
+
+        let host = SheetHost(RenameRoomView(room: room).environmentObject(store), size: CGSize(width: 480, height: 260))
+        try host.snapshot("rename-room")
+        XCTAssertEqual(host.labels, ["Cancel", "Rename room"])
+        XCTAssertFalse(try host.action("Rename room").isEnabled, "The name is unchanged")
+        XCTAssertEqual(try host.action("Rename room").frame.height, CowchatPillButtonStyle.height)
+
+        try type("Product Design", in: host)
+        XCTAssertTrue(try host.action("Rename room").isEnabled)
+        try host.press("Rename room")
+        for _ in 0..<50 where connection.renamedRooms.isEmpty { host.settle(for: 0.02) }
+        XCTAssertEqual(connection.renamedRooms.first?.0, "design")
+        XCTAssertEqual(connection.renamedRooms.first?.1, "Product Design")
+        XCTAssertNil(store.roomBeingRenamed, "Renaming closes the sheet")
+
+        store.roomBeingRenamed = room
+        let empty = SheetHost(RenameRoomView(room: room).environmentObject(store), size: CGSize(width: 480, height: 260))
+        try type("", in: empty)
+        try empty.snapshot("rename-room-empty")
+        XCTAssertFalse(try empty.action("Rename room").isEnabled)
+        try empty.press("Cancel")
+        XCTAssertNil(store.roomBeingRenamed, "Cancel closes the sheet")
+    }
+
+    /// Types into the view's first text field as the keyboard does, through the window's field editor.
+    @MainActor
+    private func type<Content: View>(_ text: String, in host: SheetHost<Content>) throws {
+        let field = try XCTUnwrap(Self.textFields(in: host.view).first)
+        XCTAssertTrue(host.window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(host.window.fieldEditor(false, for: field) as? NSTextView)
+        editor.selectAll(nil)
+        if text.isEmpty { editor.deleteBackward(nil) } else { editor.insertText(text, replacementRange: editor.selectedRange()) }
+        host.settle()
+    }
+
+    private static func textFields(in view: NSView) -> [NSTextField] {
+        (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(textFields(in:))
+    }
+
+    // MARK: The pills moved to the pill style
+
+    @MainActor
+    func testTheNewMessagesPillCountsAndScrolls() throws {
+        XCTAssertEqual(NewMessagesPill.title(count: 1), "1 new message")
+        XCTAssertEqual(NewMessagesPill.title(count: 3), "3 new messages")
+        var scrolls: [Bool] = []
+        let host = SheetHost(NewMessagesPill(count: 3) { scrolls.append($0) }.padding(20)
+            .background(SemanticColor.surface500), size: CGSize(width: 220, height: 80))
+        try host.snapshot("new-messages-pill")
+        let pill = try host.action("Show new messages")
+        XCTAssertEqual(pill.frame.height, CowchatPillButtonStyle.height)
+        try host.press("Show new messages")
+        XCTAssertEqual(scrolls, [false], "A screen reader's press scrolls without the animation")
+    }
+
+}
+
+/// The room key sheet with its draft held as the room holds it, and each act written to `log`.
+private struct RoomKeyHarness: View {
+    @State var draft: String
+    let isUnlocked: Bool
+    var error: String?
+    let log: (String) -> Void
+
+    var body: some View {
+        RoomKeySheet(roomName: "design", isUnlocked: isUnlocked, draft: $draft, error: error,
+                     save: { log("save:\(draft)") }, forget: { log("forget") }, cancel: { log("cancel") })
+    }
 }
 
 /// A grid of the pill's kinds by phase, for looking at.

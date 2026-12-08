@@ -80,6 +80,8 @@ struct ChartMessageView: View {
             Text(chart.title).gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
             if chart.openui != nil {
                 Button("Explore chart", systemImage: "chart.xyaxis.line") { exploring = true }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Explore chart") { exploring = true }
                     .sheet(isPresented: $exploring) { InteractiveChartSheet(chart: chart) }
             }
             if let image = chart.image {
