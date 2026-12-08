@@ -131,7 +131,8 @@ final class SocialStore: ObservableObject {
 
     /// Refreshes the account every `interval` while the app runs. A handover a renewal couldn't finish is retried
     /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't. The keys
-    /// New bot couldn't revoke are revoked again after each refresh that succeeds, and when the server comes back.
+    /// New bot or a sign-out couldn't revoke are revoked again after each refresh that succeeds, and when the server
+    /// comes back.
     func startMonitoring(interval: Duration = .seconds(30), handoverRetry: Duration = .seconds(600)) {
         guard monitoringTask == nil else { return }
         monitoringTask = Task { [weak self] in
@@ -352,10 +353,13 @@ final class SocialStore: ObservableObject {
     /// Sign out. The account's credentials leave this Mac first: the Keychain item, then the hooks' keys and session
     /// files. Only then is the server asked to revoke the hooks' keys, a renewed key's previous ones included, and the
     /// device key, so a server that can't be reached, or that no longer knows a key, never keeps the person signed in.
+    /// A hooks' key the server couldn't revoke waits in `hosted-bot-revoke.json` until this account's next signed-in
+    /// launch or refresh on this server (`retryRevocations`).
     func signOut() async {
         cancelSignIn()
         busy = false
         let oldAPI = try? boundAPI()
+        let oldEndpoint = endpoint
         let accountID = savedSession?.account.id ?? account?.id
         do { try credentials.setCredential(nil, for: Self.credentialAccount) }
         catch { errorMessage = error.localizedDescription; return }
@@ -374,9 +378,16 @@ final class SocialStore: ObservableObject {
         onSessionChanged?(nil)
         errorMessage = localProblem
         guard let oldAPI else { return }
+        var unrevoked: [String] = []
         for key in botKeys {
             do { try await revokeOnServer(key, using: oldAPI) }
-            catch { if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm that the CLI credential was revoked. \(error.localizedDescription)" } }
+            catch {
+                unrevoked.append(key)
+                if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm that the CLI credential was revoked. \(error.localizedDescription)" }
+            }
+        }
+        if let accountID {
+            try? hostedCredentialFile.keepSignedOutKeys(unrevoked, endpoint: oldEndpoint, accountID: accountID)
         }
         do { let _: SocialAcknowledgement = try await oldAPI.social(["logout"], method: "POST") }
         catch { if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm session revocation. \(error.localizedDescription)" } }
@@ -790,14 +801,32 @@ final class SocialStore: ObservableObject {
         return saved.allKeys
     }
 
-    /// Revokes the keys New bot replaced that are still listed under `revoke`, whether or not any hooks are connected:
-    /// on a signed-in launch, after each refresh that succeeds while the app runs, and when the server answers again.
+    /// Revokes the keys New bot replaced that are still listed under `revoke`, and the keys a sign-out of this account
+    /// on this server couldn't revoke, whether or not any hooks are connected: on a signed-in launch, after each
+    /// refresh that succeeds while the app runs, and when the server answers again.
     func retryRevocations() async {
         let ticket = generation
+        let endpoint = endpoint
         guard phase == .signedIn, let accountID = savedSession?.account.id,
-              savedBotKey(accountID: accountID)?.revokeKeys.isEmpty == false,
+              savedBotKey(accountID: accountID)?.revokeKeys.isEmpty == false
+                || !hostedCredentialFile.signedOutKeys(endpoint: endpoint, accountID: accountID).isEmpty,
               let api = try? boundAPI() else { return }
-        _ = try? await oneKeyChangeAtATime(ticket) { await self.revokeReplacedKeys(using: api, accountID: accountID) }
+        _ = try? await oneKeyChangeAtATime(ticket) {
+            await self.revokeReplacedKeys(using: api, accountID: accountID)
+            await self.revokeSignedOutKeys(using: api, endpoint: endpoint, accountID: accountID)
+        }
+    }
+
+    /// Revokes the keys a sign-out of `accountID` on `endpoint` couldn't revoke, and drops each the server revoked or no
+    /// longer knows. The file goes once none is left; a key whose revoke fails stays for the next try.
+    private func revokeSignedOutKeys(using api: SocialAPI, endpoint: URL, accountID: String) async {
+        let ticket = generation
+        var revoked: Set<String> = []
+        for key in hostedCredentialFile.signedOutKeys(endpoint: endpoint, accountID: accountID) {
+            guard ticket == generation else { break }
+            if (try? await revokeOnServer(key, using: api)) != nil { revoked.insert(key) }
+        }
+        if !revoked.isEmpty { try? hostedCredentialFile.dropSignedOutKeys(revoked, endpoint: endpoint, accountID: accountID) }
     }
 
     /// Tries the handovers a renewal left in `previous` again while the app runs: once `interval` has passed since

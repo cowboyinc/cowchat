@@ -478,7 +478,8 @@ final class WorkspaceStore: ObservableObject {
         if let session = social.savedSession {
             useSocialSession(session)
             Task {
-                // Keys New bot couldn't revoke are tried again whatever the hooks' state, so none outlives a failure.
+                // Keys New bot or a sign-out couldn't revoke are tried again whatever the hooks' state, so none
+                // outlives a failure.
                 await social.retryRevocations()
                 await ensureHostedBotKeyIfHooksInstalled()
             }
