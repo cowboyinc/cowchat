@@ -765,13 +765,16 @@ final class SocialStore: ObservableObject {
         if !revoked.isEmpty { try? hostedCredentialFile.drop(revoked: revoked, heldBy: saved.apiKey) }
     }
 
-    /// The keys in the key file that New bot's key replaces: all of them, when the file is `accountID`'s or names no
-    /// account. Another account's file is an error, since it isn't this account's to replace.
+    /// The keys in the key file that New bot's key replaces and revokes: all of them when the file is `accountID`'s on
+    /// this server, which issued them, and none otherwise. A file from another server, or one that names no account,
+    /// is overwritten without sending its keys here. Another account's file is an error, since it isn't this
+    /// account's to replace.
     private func replaceableKeys(accountID: String) throws -> [String] {
         guard let saved = try hostedCredentialFile.load() else { return [] }
         if let owner = saved.accountID, owner != accountID {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
+        guard saved.accountID == accountID, saved.url == endpoint.absoluteString else { return [] }
         return saved.allKeys
     }
 

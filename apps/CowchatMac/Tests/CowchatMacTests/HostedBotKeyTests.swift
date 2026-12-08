@@ -482,6 +482,40 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(try saved()["api_key"], "csoc_second")
     }
 
+    /// A key file that names no account, as an older Cowchat wrote it, isn't known to be this account's: New bot's key
+    /// takes its place, and its key is neither sent to the server nor listed to revoke.
+    func testNewBotLeavesAKeyThatNamesNoAccount() async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let legacy: [String: Any] = ["url": server.endpoint.absoluteString, "api_key": "csoc_legacy", "kind": "mint_only"]
+        try JSONSerialization.data(withJSONObject: legacy).write(to: folder.appendingPathComponent("hosted-bot.json"))
+        XCTAssertNil(try keyFile.load()?.accountID)
+        serveNewBot()
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+
+        XCTAssertNil(social.errorMessage)
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+        XCTAssertTrue(revocations.isEmpty, "Its key isn't sent to the server")
+        XCTAssertNil(try keyFile.load()?.revoke, "Nor listed to revoke")
+    }
+
+    /// The same account's key from another server: this server didn't issue it, so New bot neither sends it here nor
+    /// lists it to revoke here.
+    func testNewBotLeavesTheSameAccountsKeyFromAnotherServer() async throws {
+        try save(key: "csoc_elsewhere", url: "wss://elsewhere.example/ws", expiresIn: 20, previous: ["csoc_elsewhere_old"])
+        serveNewBot()
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+
+        XCTAssertNil(social.errorMessage)
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+        XCTAssertEqual(try saved()["url"], server.endpoint.absoluteString)
+        XCTAssertTrue(revocations.isEmpty, "Neither key is sent to this server")
+        XCTAssertNil(try keyFile.load()?.revoke, "Nor listed to revoke here")
+    }
+
     func testARenewalKeepsTheKeysStillToRevokeAndSignOutRevokesThem() async throws {
         try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "bot",
                          expiresAt: RFC3339.string(Date().addingTimeInterval(3 * 86_400)), revoke: ["csoc_gone"])
