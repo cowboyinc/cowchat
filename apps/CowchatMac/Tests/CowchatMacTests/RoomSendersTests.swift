@@ -110,6 +110,36 @@ final class RoomSendersTests: XCTestCase {
                        "Claude · cowchat · @chad active", "A room off the account")
     }
 
+    /// The header of the viewer's session's own room, with the session's state as the account's room list gives it.
+    /// The session's hooks report it to the server without connecting it to the room, as at the end of first run (the
+    /// final review's capture 13), so the room has no member but the Mac.
+    private func sessionRoomHeader(roomListSays state: String, members: [AgentPresence] = []) -> String {
+        let sessions = LiveSessions()
+        sessions.update(from: [SocialRoom(roomId: "inbox-badges", name: "inbox-badges", ownerId: "chad", kind: "session",
+                                          session: .init(agentId: "s-inbox", harness: "claude-code", folder: "cowchat",
+                                                         branch: "chad/inbox-badges",
+                                                         startedAt: "2026-12-08T01:00:00Z", endedAt: nil,
+                                                         state: state))],
+                        viewerID: "chad")
+        let senders = RoomSenders(viewerID: "chad", participants: nil, sessions: sessions.sessions,
+                                  sessionNames: sessions.roomNames)
+        return ChatPresencePresentation.summary(members: members, currentAgentID: "mac-chad", fallbackMemberCount: nil,
+                                                session: sessions.session(inRoom: "inbox-badges"),
+                                                name: senders.name(of:))
+    }
+
+    func testASessionsRoomNamesItsSessionActiveWhileTheRoomListSaysItWorksOrWaits() {
+        XCTAssertEqual(sessionRoomHeader(roomListSays: "working"), "inbox-badges active")
+        XCTAssertEqual(sessionRoomHeader(roomListSays: "prompt"), "inbox-badges active", "Stopped at a prompt")
+        XCTAssertEqual(sessionRoomHeader(roomListSays: "working", members: [working("s-inbox", "@chad/inbox-badges")]),
+                       "inbox-badges active", "Named once when it is connected too")
+        XCTAssertEqual(sessionRoomHeader(roomListSays: "idle"), "No agents connected", "An idle session isn't active")
+    }
+
+    func testARoomWithNoAgentSaysSo() {
+        XCTAssertEqual(header([], senders: senders), "No agents connected")
+    }
+
     // MARK: The harness and Open in
 
     func testTheHarnessComesFromTheStampOrTheViewersSessionNeverTheName() throws {
