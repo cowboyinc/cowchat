@@ -112,6 +112,43 @@ final class MessageFeedScrollTests: XCTestCase {
         XCTAssertTrue(fields.first?.isEditable == true)
     }
 
+    /// Sending scrolls the feed to the person's new message wherever the feed was (Patrick, 8 Dec).
+    func testSendingScrollsAFeedScrolledUpToTheNewMessage() async throws {
+        let scroll = try await hostRoom()
+        let atTheEnd = distanceFromTheEnd(scroll)
+        XCTAssertLessThan(atTheEnd, 120, "A room opens at its newest message")
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 400))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settle()
+        XCTAssertGreaterThan(distanceFromTheEnd(scroll), atTheEnd + 1_000, "Scrolled well up")
+
+        store.draft = "On it."
+        store.sendDraft()
+        for _ in 0..<100 where store.messages.last?.content != "On it." { try await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertEqual(store.messages.last?.agentID, store.agentID, "The person's own message arrived")
+        try await settle()
+        XCTAssertLessThan(distanceFromTheEnd(scroll), atTheEnd + 2, "The feed went to the new message")
+    }
+
+    /// Who sent the newest message, and where the feed was, decide what the feed does (Patrick, 8 Dec).
+    func testTheFeedFollowsThePersonsOwnMessageWhereverItWas() {
+        var asked = 0
+        let isOwnRow = { () -> Bool in asked += 1; return true }
+        XCTAssertEqual(FeedArrival.action(hasPositioned: false, isNearEnd: false, isFromViewer: true, isOwnRow: isOwnRow),
+                       .position, "A room's first messages place the feed")
+        XCTAssertEqual(FeedArrival.action(hasPositioned: true, isNearEnd: false, isFromViewer: true, isOwnRow: isOwnRow),
+                       .follow, "A send follows a feed scrolled up")
+        XCTAssertEqual(FeedArrival.action(hasPositioned: true, isNearEnd: true, isFromViewer: true, isOwnRow: isOwnRow),
+                       .follow)
+        XCTAssertEqual(FeedArrival.action(hasPositioned: true, isNearEnd: true, isFromViewer: false, isOwnRow: isOwnRow),
+                       .follow, "Someone else's message follows a feed at its end")
+        XCTAssertEqual(asked, 0, "A followed arrival needs no feed")
+        XCTAssertEqual(FeedArrival.action(hasPositioned: true, isNearEnd: false, isFromViewer: false, isOwnRow: isOwnRow),
+                       .count, "and counts over a feed scrolled up")
+        XCTAssertEqual(FeedArrival.action(hasPositioned: true, isNearEnd: false, isFromViewer: false,
+                                          isOwnRow: { false }), .stay, "unless it joined a fold")
+    }
+
     func testAFeedScrolledUpStaysPutAfterTheWindowNarrows() async throws {
         let scroll = try await hostRoom()
         let atTheEnd = distanceFromTheEnd(scroll)

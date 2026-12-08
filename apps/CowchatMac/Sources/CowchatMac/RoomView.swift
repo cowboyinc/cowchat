@@ -494,7 +494,12 @@ struct ChatRoomView: View {
                     }
                 }
                 .onChange(of: MessageArrivalIdentity.latest(in: store.messages)) { _ in
-                    if !hasPositionedInitialScroll {
+                    guard let latest = store.messages.last else { return }
+                    switch FeedArrival.action(hasPositioned: hasPositionedInitialScroll,
+                                              isNearEnd: isMessageListNearBottom,
+                                              isFromViewer: latest.agentID == store.agentID,
+                                              isOwnRow: { isOwnRow(latest) }) {
+                    case .position:
                         // First population after a room switch: jump to the
                         // bottom unanimated while the list is still hidden,
                         // then fade it in already in place.
@@ -502,13 +507,15 @@ struct ChatRoomView: View {
                             proxy.scrollTo("message-list-bottom", anchor: .bottom)
                             hasPositionedInitialScroll = true
                         }
-                    } else if isMessageListNearBottom {
+                    case .follow:
+                        newMessageCount = 0
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo("message-list-bottom", anchor: .bottom)
                         }
-                    } else if let latest = store.messages.last, isOwnRow(latest) {
-                        // A hidden arrival that joins a fold has nothing new to read.
+                    case .count:
                         newMessageCount += 1
+                    case .stay:
+                        break
                     }
                 }
                 // The switch adds or takes away messages all through the feed, so a feed at its end stays there.
@@ -723,6 +730,28 @@ private struct FeedBottomOffsetKey: PreferenceKey {
     static func reduce(value: inout FeedBottomMarker, nextValue: () -> FeedBottomMarker) {
         let next = nextValue()
         if next.minY < value.minY { value = next }
+    }
+}
+
+/// What the room's feed does when a message arrives at its end.
+enum FeedArrival: Equatable {
+    /// The room's first messages: the feed jumps to its end unanimated while it is still hidden.
+    case position
+    /// The feed scrolls to the newest message.
+    case follow
+    /// The message counts in "N new messages" over a feed scrolled up.
+    case count
+    /// The feed stays where it is: a hidden message joined a fold, so there is nothing new to read.
+    case stay
+
+    /// A message the person sent always takes the feed to it, wherever the feed was (Patrick, 8 Dec). Another arrival
+    /// is followed only by a feed at its end. `isOwnRow` says whether the feed draws the message as its own row, outside
+    /// a closed fold, and is asked only for an arrival the feed doesn't follow.
+    static func action(hasPositioned: Bool, isNearEnd: Bool, isFromViewer: Bool,
+                       isOwnRow: () -> Bool) -> FeedArrival {
+        guard hasPositioned else { return .position }
+        if isFromViewer || isNearEnd { return .follow }
+        return isOwnRow() ? .count : .stay
     }
 }
 
