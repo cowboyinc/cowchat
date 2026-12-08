@@ -103,7 +103,7 @@ struct SocialInvitationReview: View {
             Button(action: onAccept) {
                 HStack(spacing: 6) {
                     if busy {
-                        ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16)
                     }
                     // copy:
                     Text("Join")
