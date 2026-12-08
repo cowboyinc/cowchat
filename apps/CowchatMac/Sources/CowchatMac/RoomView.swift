@@ -44,11 +44,12 @@ struct ChatRoomView: View {
         return isAccountRoom && owner != nil && owner == social.account?.id
     }
 
-    /// In every account room the person's own sessions are named by their name alone, without the handle the server
-    /// adds. Other senders keep the server's name.
-    private func senderName(of message: ChatMessage) -> String? {
-        guard isAccountRoom, let session = sessions.sessions.first(where: { $0.id == message.agentID }) else { return nil }
-        return sessions.name(of: session)
+    /// Who sent each message and who is active, named for the viewer, in an account room. Other rooms have no accounts,
+    /// so their senders keep the names they were sent with.
+    private var senders: RoomSenders {
+        guard isAccountRoom else { return RoomSenders() }
+        return RoomSenders(viewerID: workspace.social.account?.id, participants: workspace.participants[room.id],
+                           sessions: sessions.sessions, sessionNames: sessions.roomNames)
     }
 
     private var offersConnectPrompt: Bool { workspace.offersConnectPrompt(roomID: room.id, on: workspace.activeServer) }
@@ -325,7 +326,8 @@ struct ChatRoomView: View {
                 store.fallbackMemberCountIncludesCurrentAgent(in: room.id),
             recentActivityByAgent: store.recentAgentActivityAt[room.id],
             now: now,
-            connectionStatus: store.connectionStatus
+            connectionStatus: store.connectionStatus,
+            name: senders.name(of:)
         )
     }
 
@@ -356,6 +358,8 @@ struct ChatRoomView: View {
                             now: timeline.date
                         )
 
+                        let senders = senders
+
                         let feed = MessageFeed.items(
                             store.messages,
                             showsAll: store.showsAllMessages(in: room.id),
@@ -372,7 +376,8 @@ struct ChatRoomView: View {
                                         isMine: message.agentID == store.agentID,
                                         now: timeline.date,
                                         quiet: quiet,
-                                        senderName: senderName(of: message),
+                                        senderName: senders.name(of: message),
+                                        harness: senders.harness(of: message),
                                         onSaveAttachment: room.encrypted ? nil : { saveAttachment($0) },
                                         onOpenAttachment: room.encrypted ? nil : { openAttachment($0) }
                                     )
@@ -723,14 +728,58 @@ private struct FeedBottomOffsetKey: PreferenceKey {
     }
 }
 
+/// How a room names who sent each message and who is active in its header line, by `SenderName`, and which harness a
+/// session's message came from, for its avatar and its Open in chip. The harness is the one the server stamped on the
+/// message, or the viewer's live session's, never one read from a name.
+struct RoomSenders {
+    let names: SenderName
+    /// The room's agents by agent ID, from its participants.
+    let agents: [String: SocialAgent]
+    /// The harness of each of the viewer's live sessions, by agent ID.
+    let harnesses: [String: LiveSession.Harness]
+
+    /// A room off the account, where every sender keeps the name it was sent with.
+    init() {
+        names = SenderName(viewerID: nil, members: [])
+        agents = [:]
+        harnesses = [:]
+    }
+
+    /// An account room: its participants, once they have loaded, and the viewer's live sessions with their rooms'
+    /// names (`LiveSessions.roomNames`).
+    init(viewerID: String?, participants: SocialParticipants?, sessions: [LiveSession], sessionNames: [String: String]) {
+        names = SenderName(viewerID: viewerID, members: participants?.members ?? [], ownAgentNames: sessionNames)
+        agents = Dictionary((participants?.agents ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        harnesses = Dictionary(sessions.map { ($0.id, $0.harness) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// The name over a message.
+    func name(of message: ChatMessage) -> String {
+        names.sender(named: message.agentName, agentID: message.agentID, kind: message.metadata.senderKind,
+                     accountID: message.metadata.senderAccountID)
+    }
+
+    /// A connected member as the header's line names it. Presence carries no account, so the rule names the viewer's
+    /// own sessions and the room's agents from its participants, and anyone else keeps the name they connected with.
+    func name(of member: AgentPresence) -> String {
+        if let agent = agents[member.agentID] { return names.agent(agent) }
+        return names.ownAgentNames[member.agentID] ?? member.name
+    }
+
+    /// The harness of the session that sent a message.
+    func harness(of message: ChatMessage) -> LiveSession.Harness? {
+        message.metadata.senderHarness.flatMap(LiveSession.Harness.init(rawValue:)) ?? harnesses[message.agentID]
+    }
+}
+
 /// Equatable so the feed can skip a row whose message has not changed: the room view redraws on every store change,
 /// and the attachment closures it passes are new each time. Whether each closure is set is all that differs between
 /// them, since the room they act on is the row's own. A skipped row also skips its agent-app lookup, so an app installed
 /// or removed shows on the row at its next change, such as the minute's timestamp tick.
-private struct MessageFeedRow: View, Equatable {
+struct MessageFeedRow: View, Equatable {
     static func == (lhs: MessageFeedRow, rhs: MessageFeedRow) -> Bool {
         lhs.message == rhs.message && lhs.isMine == rhs.isMine && lhs.now == rhs.now && lhs.quiet == rhs.quiet
-            && lhs.senderName == rhs.senderName
+            && lhs.senderName == rhs.senderName && lhs.harness == rhs.harness
             && (lhs.onSaveAttachment == nil) == (rhs.onSaveAttachment == nil)
             && (lhs.onOpenAttachment == nil) == (rhs.onOpenAttachment == nil)
     }
@@ -741,8 +790,10 @@ private struct MessageFeedRow: View, Equatable {
     /// A message the room hides by default, drawn because its run is open or the room's switch is on. Its text takes
     /// Text/Tertiary.
     var quiet = false
-    /// The name over the message when the room names its sender itself, as account rooms do the person's own sessions.
-    var senderName: String?
+    /// The name over the message, from `RoomSenders`.
+    let senderName: String
+    /// The harness of the session that sent it, which names the app its Open in chip opens.
+    var harness: LiveSession.Harness?
     var onSaveAttachment: ((FileAttachment) -> Void)?
     var onOpenAttachment: ((FileAttachment) -> Void)?
     @State private var isHovering = false
@@ -784,16 +835,15 @@ private struct MessageFeedRow: View, Equatable {
             .frame(maxWidth: .infinity)
         } else {
             HStack(alignment: .top, spacing: 11) {
-                AgentAvatar(name: message.agentName, size: 24)
+                AgentAvatar(name: senderName, harness: harness, size: 24)
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
-                        Text(senderName ?? message.agentName)
+                        Text(senderName)
                             .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
                         Text(relativeTimestamp)
                             .gallopText(.caption, color: SemanticColor.textTertiary)
-                        if let app = AgentAppResolver.resolvedApp(forAgentNamed: message.agentName),
-                           AgentAppResolver.applicationURL(for: app) != nil {
-                            OpenInAgentAppChip(app: app, isVisible: isHovering)
+                        if let resolvedApp {
+                            OpenInAgentAppChip(app: resolvedApp, isVisible: isHovering)
                         }
                     }
                     .modifier(OpenInAppAccessibility(label: openInLabel, value: relativeTimestamp, action: openInApp))
@@ -891,16 +941,13 @@ private struct MessageFeedRow: View, Equatable {
     }
 
     private var resolvedApp: AgentAppResolver.ResolvedApp? {
-        guard !isMine,
-              let app = AgentAppResolver.resolvedApp(forAgentNamed: message.agentName),
-              AgentAppResolver.applicationURL(for: app) != nil else { return nil }
-        return app
+        isMine ? nil : AgentAppResolver.installedApp(for: harness)
     }
     private var openInLabel: String? {
-        // Keep the specific agent name in the announcement — several
-        // claude-* agents can share a room, and the overlay replaces the
-        // visual name/timestamp pair for VoiceOver users.
-        resolvedApp.map { "\(senderName ?? message.agentName), open in \($0.displayName)" }
+        // Keep the sender's name in the announcement: several sessions can
+        // share a room, and the overlay replaces the visual name/timestamp
+        // pair for VoiceOver users.
+        resolvedApp.map { "\(senderName), open in \($0.displayName)" }
     }
     private func openInApp() { if let resolvedApp { AgentAppResolver.open(resolvedApp) } }
 }
@@ -1251,8 +1298,11 @@ struct ExpandableMessageText: View {
     }
 }
 
-private struct AgentAvatar: View {
+/// A sender's 24 avatar: the app its session's harness opens in, when that is installed, or else the first letter of
+/// its name on the name's colour.
+struct AgentAvatar: View {
     let name: String
+    var harness: LiveSession.Harness?
     let size: CGFloat
 
     var body: some View {
@@ -1280,7 +1330,7 @@ private struct AgentAvatar: View {
     }
 
     private var appIcon: NSImage? {
-        guard let app = AgentAppResolver.resolvedApp(forAgentNamed: name),
+        guard let app = AgentAppResolver.installedApp(for: harness),
               let appURL = AgentAppResolver.applicationURL(for: app) else { return nil }
         return NSWorkspace.shared.icon(forFile: appURL.path)
     }
