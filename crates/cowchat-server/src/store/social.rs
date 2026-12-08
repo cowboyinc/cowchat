@@ -16,6 +16,14 @@ pub struct Principal {
     pub mint_only: bool,
 }
 
+/// What `Store::social_inbox_mark` changes: whether rows are read, or that
+/// they are done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboxChange {
+    Read,
+    Done,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRoom {
     pub room_id: String,
@@ -580,6 +588,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         super::ensure_column_exists(&conn, "social_admissions", "admitted_seq", "INTEGER")?;
         // Null on setups from before this column, whose reply leaves it out.
         super::ensure_column_exists(&conn, "social_setup", "bot_created", "INTEGER")?;
+        // When the person read an Inbox row, or marked it done. Null on rows
+        // from before these columns: unread and not done.
+        super::ensure_column_exists(&conn, "social_inbox", "read_at", "INTEGER")?;
+        super::ensure_column_exists(&conn, "social_inbox", "done_at", "INTEGER")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS social_sessions_minted_by ON social_sessions(minted_by)",
             [],
@@ -1360,7 +1372,9 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     /// 50), then the person's Inbox rows newest first, 50 a page. Items are
     /// `invitation.<invitation id>` and `message.<message id>`. The cursor is
     /// the last row ID of the previous page. A row shows only while the person
-    /// is in its room and its message exists.
+    /// is in its room and its message exists, and not once it is done. A
+    /// message item says whether it is `read`; an invitation, which has no
+    /// row, waits for an answer instead.
     pub fn social_inbox(&self, key: &str, cursor: Option<&str>) -> anyhow::Result<Value> {
         const PAGE: usize = 50;
         let conn = self.conn.lock().unwrap();
@@ -1408,16 +1422,17 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             String,
             Option<String>,
             Option<String>,
+            bool,
         );
         let mut rows: Vec<Row> = conn
             .prepare(
-                "SELECT i.id,i.message_id,i.kind,i.room_id,COALESCE(x.room_name,r.name),m.created_at,m.content,m.agent_id,m.agent_name,m.metadata,i.sender_account_id \
+                "SELECT i.id,i.message_id,i.kind,i.room_id,COALESCE(x.room_name,r.name),m.created_at,m.content,m.agent_id,m.agent_name,m.metadata,i.sender_account_id,i.read_at IS NOT NULL \
                  FROM social_inbox i \
                  JOIN social_members sm ON sm.room_id=i.room_id AND sm.account_id=i.account_id \
                  JOIN messages m ON m.message_id=i.message_id AND m.room_id=i.room_id \
                  JOIN rooms r ON r.room_id=i.room_id \
                  LEFT JOIN social_sessions x ON x.room_id=i.room_id \
-                 WHERE i.account_id=?1 AND (?2 IS NULL OR i.id<?2) ORDER BY i.id DESC LIMIT ?3",
+                 WHERE i.account_id=?1 AND i.done_at IS NULL AND (?2 IS NULL OR i.id<?2) ORDER BY i.id DESC LIMIT ?3",
             )?
             .query_map(params![p.account_id, before, PAGE as i64 + 1], |r| {
                 Ok((
@@ -1432,6 +1447,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1451,6 +1467,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             agent_name,
             metadata,
             sender,
+            read,
         ) in rows
         {
             let metadata: Value = metadata
@@ -1490,9 +1507,62 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     "name": name,
                 },
                 "invitation": null,
+                "read": read,
             }));
         }
         Ok(json!({"items":items,"next_cursor":next_cursor}))
+    }
+    /// `POST inbox/read` with `{ids, read}` and `POST inbox/done` with `{ids}`:
+    /// marks the person's own Inbox rows read, unread or done. `ids` are item
+    /// IDs as `GET inbox` lists them, at most 100. An ID that names no row of
+    /// the person's that the list shows, such as an invitation's, another
+    /// person's row or a done row, is ignored. Answers `{ids}`, the items whose
+    /// state changed, so a repeated request answers none.
+    pub fn social_inbox_mark(
+        &self,
+        key: &str,
+        change: InboxChange,
+        body: &Value,
+    ) -> anyhow::Result<Value> {
+        const MOST: usize = 100;
+        let mut conn = self.conn.lock().unwrap();
+        let p = principal(&conn, key)?.ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
+        anyhow::ensure!(p.agent_id.is_none(), "human approval required");
+        let ids = body
+            .get("ids")
+            .and_then(Value::as_array)
+            .filter(|ids| ids.len() <= MOST)
+            .ok_or_else(|| anyhow::anyhow!("invalid ids"))?
+            .iter()
+            .map(|id| id.as_str().ok_or_else(|| anyhow::anyhow!("invalid ids")))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let set = match change {
+            InboxChange::Read => match body.get("read").and_then(Value::as_bool) {
+                Some(true) => "read_at=unixepoch() WHERE read_at IS NULL AND",
+                Some(false) => "read_at=NULL WHERE read_at IS NOT NULL AND",
+                None => anyhow::bail!("invalid read"),
+            },
+            InboxChange::Done => "done_at=unixepoch() WHERE",
+        };
+        let tx = conn.transaction()?;
+        let mut changed = Vec::new();
+        {
+            let mut update = tx.prepare(&format!(
+                "UPDATE social_inbox SET {set} done_at IS NULL AND account_id=?1 AND message_id=?2 \
+                 AND EXISTS(SELECT 1 FROM social_members sm WHERE sm.room_id=social_inbox.room_id AND sm.account_id=social_inbox.account_id) \
+                 AND EXISTS(SELECT 1 FROM messages m WHERE m.message_id=social_inbox.message_id AND m.room_id=social_inbox.room_id)"
+            ))?;
+            for id in ids {
+                let Some(message) = id.strip_prefix("message.") else {
+                    continue;
+                };
+                if update.execute(params![p.account_id, message])? > 0 {
+                    changed.push(id);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(json!({"ids":changed}))
     }
     pub fn social_action(
         &self,
@@ -3589,6 +3659,106 @@ mod tests {
                 .unwrap(),
             unavailable
         );
+    }
+    /// An Inbox from before read and done: opening the store adds both
+    /// columns, and its rows list unread until the person reads one.
+    #[test]
+    fn an_older_inbox_gains_read_and_done() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("older-inbox.db");
+        let store = Store::open(&path).unwrap();
+        let (chad_key, chad) = login_named(&store, "chad", "Chad DePue");
+        let (ryan_key, ryan) = login_named(&store, "ryan", "Ryan Chan");
+        let chad_id = chad["id"].as_str().unwrap().to_owned();
+        let ryan_id = ryan["id"].as_str().unwrap().to_owned();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO social_friends(a,b) VALUES(?1,?2),(?2,?1)",
+                params![chad_id, ryan_id],
+            )
+            .unwrap();
+        let room = store
+            .social_action(
+                &chad_key,
+                "POST",
+                "rooms",
+                &json!({"name":"planning","friend_id":ryan_id}),
+            )
+            .unwrap();
+        let room_id = room["room_id"].as_str().unwrap().to_owned();
+        store
+            .social_action(
+                &ryan_key,
+                "POST",
+                &format!(
+                    "room-invitations/{}/accept",
+                    room["invitation"]["id"].as_str().unwrap()
+                ),
+                &json!({}),
+            )
+            .unwrap();
+        for message in ["first", "second"] {
+            store
+                .append_message(&super::super::MessageAppend {
+                    message_id: message,
+                    room_id: &room_id,
+                    agent_id: "chad-mac",
+                    agent_name: "Chad DePue",
+                    content: "Ryan, take a look",
+                    reply_to: None,
+                    metadata: &json!({"sender_kind":"person","sender_account_id":chad_id}),
+                    mentions: &[format!("account:{ryan_id}")],
+                    sender_account_id: Some(&chad_id),
+                })
+                .unwrap();
+        }
+        drop(store);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE social_inbox DROP COLUMN read_at; ALTER TABLE social_inbox DROP COLUMN done_at;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let listed = |store: &Store| -> Vec<(String, Value)> {
+            store.social_inbox(&ryan_key, None).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    (
+                        item["id"].as_str().unwrap().to_owned(),
+                        item["read"].clone(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            listed(&store),
+            [
+                ("message.second".to_owned(), json!(false)),
+                ("message.first".to_owned(), json!(false))
+            ]
+        );
+        store
+            .social_inbox_mark(
+                &ryan_key,
+                InboxChange::Read,
+                &json!({"ids":["message.first"],"read":true}),
+            )
+            .unwrap();
+        store
+            .social_inbox_mark(
+                &ryan_key,
+                InboxChange::Done,
+                &json!({"ids":["message.second"]}),
+            )
+            .unwrap();
+        assert_eq!(listed(&store), [("message.first".to_owned(), json!(true))]);
     }
     /// A setup from before setup stopped making a Home room keeps that room,
     /// and its reply leaves `bot_created` out, since nobody recorded it.

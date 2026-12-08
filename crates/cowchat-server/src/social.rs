@@ -300,6 +300,16 @@ async fn action(
         ("GET", ["inbox"]) => state
             .store
             .social_inbox(&key, query.get("cursor").map(String::as_str)),
+        ("POST", ["inbox", "read"]) => {
+            state
+                .store
+                .social_inbox_mark(&key, crate::store::social::InboxChange::Read, &data)
+        }
+        ("POST", ["inbox", "done"]) => {
+            state
+                .store
+                .social_inbox_mark(&key, crate::store::social::InboxChange::Done, &data)
+        }
         ("GET", ["team"]) => state
             .store
             .social_team(&key, query.get("team_id").map(String::as_str)),
