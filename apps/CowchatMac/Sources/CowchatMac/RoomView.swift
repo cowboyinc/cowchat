@@ -1044,22 +1044,19 @@ enum MessageRenderPlan: Equatable {
     }
 }
 
-/// What a message's text view draws before it is opened: its chart, its collapsed preview and that preview's plan.
-/// Built once per distinct content, since the room view rebuilds every row on each redraw.
+/// What a message's text view draws before it is opened: its chart, or its collapsed preview's plan. Built once per
+/// distinct content, since the room view rebuilds every row on each redraw.
 final class MessageTextLayout {
     static let cache = ParseCache<MessageTextLayout>(countLimit: 2_000, byteLimit: 32 << 20)
 
     let chart: ChartMessage?
-    let collapsedPreview: MessagePreview.CollapsedPreview
     let collapsedPlan: MessageRenderPlan
     let showsResponseControl: Bool
 
     init(content: String, makeRenderPlan: (String) -> MessageRenderPlan) {
         let chart = ChartMessage(content: content)
         self.chart = chart
-        let preview = MessagePreview.collapsedPreview(for: chart?.title ?? content)
-        collapsedPreview = preview
-        collapsedPlan = makeRenderPlan(preview.source)
+        collapsedPlan = makeRenderPlan(MessagePreview.collapsedPreview(for: chart?.title ?? content).source)
         showsResponseControl = MessagePreview.needsDisclosure(for: content)
     }
 
@@ -1122,7 +1119,6 @@ struct ExpandableMessageText: View {
     private let makeRenderPlan: (String) -> MessageRenderPlan
 
     private var chart: ChartMessage? { layout.chart }
-    private var collapsedPreview: MessagePreview.CollapsedPreview { layout.collapsedPreview }
     private var collapsedPlan: MessageRenderPlan { layout.collapsedPlan }
 
     /// `makeRenderPlan` replaces the planner for tests; a message drawn with the default planner shares its layout
@@ -1152,8 +1148,11 @@ struct ExpandableMessageText: View {
         .onChange(of: content) { expansionState.contentChanged(to: $0) }
     }
 
+    /// The text, then "Show full response" under it where it is cut.
     private var textBody: some View {
         VStack(alignment: .leading, spacing: 8) {
+            renderedContent(expansion?.openPlan(for: content) ?? collapsedPlan)
+
             if showsResponseControl {
                 Button {
                     toggleExpansion()
@@ -1178,14 +1177,6 @@ struct ExpandableMessageText: View {
                 ) {
                     toggleExpansion()
                 }
-            }
-
-            renderedContent(expansion?.openPlan(for: content) ?? collapsedPlan)
-
-            if !isExpanded, collapsedPreview.isTruncated {
-                Text("…")
-                    .gallopText(.bodyL, color: textColor)
-                    .accessibilityLabel("Content continues")
             }
         }
     }
@@ -1298,41 +1289,32 @@ struct ExpandableMessageText: View {
     }
 }
 
-/// A sender's 24 avatar: the app its session's harness opens in, when that is installed, or else the first letter of
-/// its name on the name's colour.
+/// A sender's 24 avatar: a session's harness mark, as first run and Settings draw it, or else the first letter of its
+/// name on the name's colour.
 struct AgentAvatar: View {
     let name: String
     var harness: LiveSession.Harness?
     let size: CGFloat
 
     var body: some View {
-        let swatch = ParticipantColor.swatch(for: name)
-        RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-            .fill(swatch.fill)
-            .overlay {
-                if let appIcon {
-                    Image(nsImage: appIcon)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(size * 0.06)
-                } else {
+        if let harness {
+            HarnessMark(harness: harness, size: size)
+        } else {
+            let swatch = ParticipantColor.swatch(for: name)
+            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .fill(swatch.fill)
+                .overlay {
                     Text(initial)
                         .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
                         .foregroundStyle(swatch.text)
                 }
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-            }
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
-    }
-
-    private var appIcon: NSImage? {
-        guard let app = AgentAppResolver.installedApp(for: harness),
-              let appURL = AgentAppResolver.applicationURL(for: app) else { return nil }
-        return NSWorkspace.shared.icon(forFile: appURL.path)
+                .overlay {
+                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                        .stroke(SemanticColor.borderDefault, lineWidth: 0.5)
+                }
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
     }
 
     private var initial: String {

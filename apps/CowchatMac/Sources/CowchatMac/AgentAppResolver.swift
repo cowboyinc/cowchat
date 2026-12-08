@@ -1,7 +1,7 @@
 import AppKit
 import CowchatKit
 
-/// The app each harness opens in, for a message's avatar and Open in chip, and the agent rows' Open buttons.
+/// The app each harness opens in, for a message's Open in chip and the agent rows' Open buttons.
 enum AgentAppResolver {
     struct ResolvedApp: Equatable {
         let displayName: String
