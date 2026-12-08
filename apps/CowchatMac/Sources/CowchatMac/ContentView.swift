@@ -389,8 +389,7 @@ struct RenameRoomView: View {
 
     var body: some View {
         // copy:
-        SheetFrame(title: "Rename room", line: "The new name is shared with everyone who can see this room.",
-                   error: validationMessage) {
+        SheetFrame(title: "Rename room", error: validationMessage) {
             // copy:
             CapsuleField(placeholder: "Room name", text: $name, onSubmit: renameRoom)
         } buttons: {

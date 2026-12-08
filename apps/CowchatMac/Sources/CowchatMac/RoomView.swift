@@ -1213,7 +1213,9 @@ struct ExpandableMessageText: View {
                     toggleExpansion()
                 } label: {
                     HStack(spacing: 6) {
-                        GallopIconView(icon: .message, fallbackSystemName: "bubble.left", size: 10)
+                        // Gallop has no speech bubble; its `message` glyph is an envelope.
+                        Image(systemName: "bubble.left")
+                            .font(.system(size: 10, weight: .medium))
                         Text(isExpanded ? "Hide full response" : "Show full response")
                             .gallopText(.caption)
                         GallopIconView(

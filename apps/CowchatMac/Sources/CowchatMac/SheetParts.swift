@@ -4,14 +4,12 @@ import CowchatKit
 /// The frame of the sheets that start something, New room, Join with invite code and Add person
 /// (add-new-company note, section 0), drawn from the Join sheet's: 480 wide on Surface/600 with 26 padding and its
 /// parts 20 apart, its height fitting its content. The title is Heading 4 on one line, truncated at the tail, with
-/// nothing under it but an optional `line` 3 under it in Body M Text/Tertiary, as the bot sheets draw theirs. An error
-/// is one Caption line in Text/Error 8 above the buttons.
+/// nothing under it. An error is one Caption line in Text/Error 8 above the buttons.
 ///
 /// A sheet never grows past the window's height under the toolbar (`sheetHeightLimit`). When it would, its list of
 /// people gives way and scrolls, so the buttons stay in the window at its smallest size.
 struct SheetFrame<Content: View, Buttons: View>: View {
     let title: String
-    var line: String?
     var error: String?
     @ViewBuilder let content: () -> Content
     @ViewBuilder let buttons: () -> Buttons
@@ -19,17 +17,10 @@ struct SheetFrame<Content: View, Buttons: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .gallopText(.h4, color: SemanticColor.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if let line {
-                    Text(line)
-                        .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            Text(title)
+                .gallopText(.h4, color: SemanticColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
             content()
             VStack(alignment: .leading, spacing: 8) {
                 if let error {
@@ -830,7 +821,9 @@ struct SlackBridgeIllustration: View {
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(SemanticColor.iconTertiary)
             endpoint(title: "Cowchat", detail: "Your global room") {
-                GallopIconView(icon: .message, fallbackSystemName: "bubble.left.and.bubble.right", size: 24)
+                // Gallop has no speech bubble; its `message` glyph is an envelope.
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 23, weight: .medium))
             }
         }
         .frame(maxWidth: .infinity)
