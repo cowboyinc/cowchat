@@ -1,0 +1,620 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import CowchatMac
+@testable import CowchatKit
+
+/// The account server's Inbox for one person, keeping read and done as the server does: `GET inbox` leaves done items
+/// out and says whether each is read, and `inbox/read` and `inbox/done` answer with the IDs they changed. A server
+/// older than read and done sends no `read` (`sendsRead`) and answers both routes 404 (`takesMarks`).
+final class InboxServer: @unchecked Sendable {
+    struct Row {
+        let id: String
+        let room: String
+        let at: String
+        var content = "@chad can you look?"
+        var sender = SocialAccount(id: "renzo", handle: "renzo", displayName: "Renzo Bianchi")
+    }
+
+    var sendsRead = true
+    var takesMarks = true
+    /// The mark requests, counted from 1, that fail as an unreachable server's do.
+    var failing: Set<Int> = []
+    private let lock = NSLock()
+    private var rows: [Row] = []
+    private var invitations: [String] = []
+    private var read: Set<String> = []
+    private var done: Set<String> = []
+    private var requests: [(path: String, ids: [String])] = []
+
+    init(rows: [Row], invitations: [String] = []) {
+        self.rows = rows
+        self.invitations = invitations
+    }
+
+    var readIDs: Set<String> { lock.withLock { read } }
+    /// Marks items read on the server, as another device would.
+    func markRead(_ ids: [String]) { lock.withLock { read.formUnion(ids) } }
+    var doneIDs: Set<String> { lock.withLock { done } }
+    /// Each mark request that reached the server: its path and its IDs.
+    var markRequests: [(path: String, ids: [String])] { lock.withLock { requests } }
+
+    func install(on server: AccountServer) {
+        server.routes["GET /social/v1/inbox"] = { [self] _ in (200, list()) }
+        for path in ["read", "done"] {
+            server.routes["POST /social/v1/inbox/\(path)"] = { [self] body in mark(path, body) }
+        }
+    }
+
+    private func list() -> String {
+        lock.withLock {
+            let messages = rows.filter { !done.contains("message.\($0.id)") }.map { row in
+                let isRead = read.contains("message.\(row.id)")
+                let state = sendsRead ? #","read":\#(isRead)"# : ""
+                return #"""
+                {"id":"message.\#(row.id)","kind":"mention","room_id":"\#(row.room)","room_name":"\#(row.room)",
+                 "at":"\#(row.at)","content":"\#(row.content)","sender":{"kind":"person",
+                 "account":{"id":"\#(row.sender.id)","handle":"\#(row.sender.handle)",
+                 "display_name":"\#(row.sender.displayName)"},"agent_id":null,
+                 "name":"\#(row.sender.displayName)"},"invitation":null\#(state)}
+                """#
+            }
+            return #"{"items":[\#((invitations + messages).joined(separator: ","))],"next_cursor":null}"#
+        }
+    }
+
+    private func mark(_ path: String, _ body: [String: Any]) -> (Int, String) {
+        lock.withLock {
+            guard takesMarks else { return (404, #"{"error":"not found"}"#) }
+            let ids = body["ids"] as? [String] ?? []
+            requests.append((path, ids))
+            if failing.contains(requests.count) { return (500, #"{"error":"Request could not be completed"}"#) }
+            let known = Set(rows.map { "message.\($0.id)" })
+            var changed: [String] = []
+            for id in ids where known.contains(id) && !done.contains(id) {
+                switch (path, body["read"] as? Bool) {
+                case ("done", _): done.insert(id)
+                case (_, true?): guard read.insert(id).inserted else { continue }
+                case (_, false?): guard read.remove(id) != nil else { continue }
+                default: continue
+                }
+                changed.append(id)
+            }
+            let reply = try! JSONSerialization.data(withJSONObject: ["ids": changed])
+            return (200, String(decoding: reply, as: UTF8.self))
+        }
+    }
+}
+
+@MainActor
+final class InboxSelectionTests: XCTestCase {
+    private let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+    private var server: AccountServer!
+    private var suites: [String] = []
+
+    override func setUp() async throws { server = AccountServer() }
+
+    override func tearDown() async throws {
+        server.close()
+        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
+        suites = []
+    }
+
+    private func defaults() throws -> UserDefaults {
+        let suite = "InboxSelectionTests.\(UUID().uuidString)"
+        suites.append(suite)
+        return try XCTUnwrap(UserDefaults(suiteName: suite))
+    }
+
+    private func room(_ id: String) -> Room {
+        Room(roomID: id, name: id, description: nil, parentID: nil, createdAt: "2026-12-08T08:00:00Z", createdBy: nil,
+             visibility: "private", lastActivity: "2026-12-08T09:00:00Z", memberCount: nil, encrypted: false)
+    }
+
+    private func message(_ id: String, in roomID: String, from sender: String = "renzo-mac", name: String = "Renzo",
+                         content: String = "On it.", mentions: [String] = [], seq: Int = 1) throws -> ChatMessage {
+        let wire: [String: Any] = ["message_id": id, "room_id": roomID, "agent_id": sender, "agent_name": name,
+                                   "content": content, "metadata": ["sender_kind": "person", "mentions": mentions],
+                                   "timestamp": "2026-12-08T09:0\(seq):00Z", "seq": seq]
+        return try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: wire))
+    }
+
+    private func invitation(_ id: String) -> String {
+        let me = #"{"id":"me","handle":"chad","display_name":"Chad DePue"}"#
+        let renzo = #"{"id":"renzo","handle":"renzo","display_name":"Renzo Bianchi"}"#
+        return #"""
+        {"id":"invitation.\#(id)","kind":"invitation","room_id":"room-\#(id)","room_name":"launch-plan",
+         "at":"2026-12-08T09:30:00Z","invitation":{"id":"\#(id)","room_id":"room-\#(id)","room_name":"launch-plan",
+         "from":\#(renzo),"to":\#(me),"proposed_agents":[],"members":[\#(renzo)],"agents":[],"history_policy":"full",
+         "encrypted":false,"slack_connected":false,"status":"pending"}}
+        """#
+    }
+
+    /// Two account rooms with a message each, and a community room on the API key with a message mentioning the person.
+    private struct Setup {
+        let workspace: WorkspaceStore
+        let account: ChatStore
+        let accountConnection: MockRoomConnection
+        let community: ChatStore
+        let communityConnection: MockRoomConnection
+        let defaults: UserDefaults
+    }
+
+    private func setUp(_ inbox: InboxServer, defaults given: UserDefaults? = nil) async throws -> Setup {
+        inbox.install(on: server)
+        let defaults = try given ?? defaults()
+        let accountConnection = MockRoomConnection()
+        accountConnection.listedRooms = [room("r1"), room("r2")]
+        accountConnection.historiesByRoom = ["r1": [try message("a1", in: "r1")], "r2": [try message("a2", in: "r2")]]
+        let communityConnection = MockRoomConnection()
+        communityConnection.listedRooms = [room("c1")]
+        communityConnection.historiesByRoom = ["c1": [try message("cm1", in: "c1", from: "renzo-community",
+                                                                  content: "@chad the release notes?",
+                                                                  mentions: ["me"])]]
+        let profile = try ConnectionProfile.cowchatCloud(urlString: "wss://community.example/ws", apiKey: "cagt_shared")
+        let community = ChatStore(connection: communityConnection, defaults: defaults, connectionProfile: profile)
+        let workspace = try AccountWorkspace.make(server: server, accountConnection: accountConnection,
+                                                  global: community, defaults: defaults,
+                                                  credentials: .signedIn(me, endpoint: server.endpoint), test: self)
+        community.start()
+        workspace.useSocialSession(workspace.social.savedSession)
+        let account = try XCTUnwrap(workspace.accountGlobal)
+        try await until("both stores open a room") { account.selectedRoomID != nil && community.selectedRoomID != nil }
+        return Setup(workspace: workspace, account: account, accountConnection: accountConnection,
+                     community: community, communityConnection: communityConnection, defaults: defaults)
+    }
+
+    private func refresh(_ setup: Setup) async {
+        await setup.workspace.inbox.refresh(social: setup.workspace.social, community: setup.community, people: [me],
+                                            owner: { _ in nil })
+        await setup.workspace.inbox.marksSettled()
+    }
+
+    private func until(_ what: String, _ condition: () -> Bool) async throws {
+        for _ in 0..<1_000 where !condition() { try await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertTrue(condition(), what)
+    }
+
+    private func item(_ id: String, in inbox: InboxStore) throws -> InboxItem {
+        try XCTUnwrap(inbox.items.first { $0.id == id }, "\(id) is not in \(inbox.items.map(\.id))")
+    }
+
+    /// What the right side shows, by IDs: "nothing", "invitation <item>", "room <item> <server> <room>",
+    /// "loading <item>" or "unavailable <item>".
+    private func shown(_ workspace: WorkspaceStore) -> String {
+        switch workspace.inboxDetail {
+        case .nothing: return "nothing"
+        case let .invitation(item): return "invitation \(item.id)"
+        case let .room(item, server, roomID): return "room \(item.id) \(server.rawValue) \(roomID)"
+        case let .loading(item): return "loading \(item.id)"
+        case let .unavailable(item, _): return "unavailable \(item.id)"
+        }
+    }
+
+    private var rows: [InboxServer.Row] {
+        [.init(id: "m1", room: "r1", at: "2026-12-08T09:20:00Z"), .init(id: "m2", room: "r2", at: "2026-12-08T09:10:00Z")]
+    }
+
+    // MARK: Selection
+
+    func testSelectingAMessageReadsItAndShowsItsRoomFromItsOwnStore() async throws {
+        let server = InboxServer(rows: rows)
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let second = try item("message.m2", in: inbox)
+        XCTAssertTrue(inbox.isUnread(second))
+        XCTAssertEqual(shown(setup.workspace), "nothing")
+
+        await setup.workspace.selectInInbox(second)
+        XCTAssertEqual(setup.workspace.page, .inbox, "The Inbox stays, with the room beside its list")
+        XCTAssertEqual(setup.account.selectedRoomID, "r2")
+        XCTAssertEqual(setup.workspace.activeServer, .accountGlobal)
+        XCTAssertEqual(shown(setup.workspace), "room message.m2 accountGlobal r2")
+        XCTAssertTrue(setup.account.isOnScreen, "The room beside the list is on screen, so it is read")
+        XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)), "Selecting reads it at once")
+
+        await inbox.marksSettled()
+        XCTAssertEqual(server.readIDs, ["message.m2"], "The server holds the read")
+        XCTAssertFalse(inbox.readIDs.contains("message.m2"), "And this Mac no longer needs to")
+        await refresh(setup)
+        XCTAssertEqual(try item("message.m2", in: inbox).readOnServer, true)
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)))
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "2", "The other message and the community mention")
+    }
+
+    func testAnOpenInvitationShowsItsAnswerNotItsRoomAndStaysUnread() async throws {
+        let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]))
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let invitation = try item("invitation.inv1", in: inbox)
+        let accountRoom = setup.account.selectedRoomID
+        await setup.workspace.selectInInbox(invitation)
+        XCTAssertEqual(shown(setup.workspace), "invitation invitation.inv1")
+        XCTAssertEqual(setup.account.selectedRoomID, accountRoom, "No room is opened for it")
+        XCTAssertTrue(inbox.isUnread(invitation), "It counts until it is answered")
+        await setup.workspace.openInboxSelection()
+        XCTAssertEqual(setup.workspace.page, .inbox, "Return has no room to open")
+    }
+
+    /// The right side's Send reaches the room it shows, after the selection moves between an account item and a
+    /// community item, whose rooms are on different stores.
+    func testASendFromTheRightSideReachesTheShownRoomAcrossAccountAndCommunityItems() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let accountItem = try item("message.m1", in: inbox)
+        let communityItem = try item("community.c1.cm1", in: inbox)
+        XCTAssertEqual(communityItem.server, .global)
+        let host = SheetHost(InboxPage(inbox: inbox, sessions: setup.workspace.liveSessions,
+                                       social: setup.workspace.social, isSidebarVisible: .constant(true))
+                                .environmentObject(setup.workspace)
+                                .environmentObject(setup.workspace.local)
+                                .environmentObject(setup.workspace.liveSessions),
+                             size: CGSize(width: 1000, height: 700))
+
+        func send(_ text: String, through store: ChatStore) async throws {
+            try await until("the room shows") { host.labels.contains("Write a message") || host.labels.contains("Send message") }
+            if host.labels.contains("Write a message") { try host.press("Write a message") }
+            host.settle()
+            store.draft = text
+            host.settle()
+            try host.press("Send message")
+            try await until("the send goes") {
+                (setup.accountConnection.operations + setup.communityConnection.operations).contains { $0.hasSuffix(text) }
+            }
+        }
+
+        await setup.workspace.selectInInbox(accountItem)
+        host.settle()
+        await setup.workspace.selectInInbox(communityItem)
+        host.settle()
+        XCTAssertEqual(shown(setup.workspace), "room community.c1.cm1 global c1")
+        try await send("to the community", through: setup.community)
+        XCTAssertTrue(setup.communityConnection.operations.contains("send:c1:to the community"))
+        XCTAssertFalse(setup.accountConnection.operations.contains { $0.hasPrefix("send:") })
+
+        await setup.workspace.selectInInbox(accountItem)
+        host.settle()
+        XCTAssertEqual(shown(setup.workspace), "room message.m1 accountGlobal r1")
+        try await send("to the account room", through: setup.account)
+        XCTAssertTrue(setup.accountConnection.operations.contains("send:r1:to the account room"))
+        XCTAssertEqual(setup.communityConnection.operations.filter { $0.hasPrefix("send:") }, ["send:c1:to the community"])
+    }
+
+    // MARK: Keys
+
+    /// Presses a key as AppKit hands it on: to the window's key equivalents first, then to whoever has the keyboard.
+    private func key(_ characters: String, code: UInt16, in window: NSWindow) {
+        let arrow = code == 125 || code == 126
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: arrow ? [.numericPad, .function] : [],
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                     context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                                     isARepeat: false, keyCode: code)
+        guard let event, !window.performKeyEquivalent(with: event) else { return }
+        window.firstResponder?.keyDown(with: event)
+    }
+
+    private func composer(in view: NSView) -> ComposerTextView? {
+        (view as? ComposerTextView) ?? view.subviews.lazy.compactMap(composer(in:)).first
+    }
+
+    /// Up, down, Return and E act on the list only while it has the keyboard; typed in the message field they are the
+    /// field's.
+    func testTheListKeysActOnlyWhileTheListHasTheKeyboard() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = SheetHost(InboxPage(inbox: inbox, sessions: setup.workspace.liveSessions,
+                                       social: setup.workspace.social, isSidebarVisible: .constant(true))
+                                .environmentObject(setup.workspace)
+                                .environmentObject(setup.workspace.local)
+                                .environmentObject(setup.workspace.liveSessions),
+                             size: CGSize(width: 1000, height: 700))
+        await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        try await until("the room shows") { host.labels.contains("Write a message") || host.labels.contains("Send message") }
+        if host.labels.contains("Write a message") { try host.press("Write a message") }
+        host.settle()
+        let field = try XCTUnwrap(composer(in: host.view), "The room's message field")
+        XCTAssertFalse(host.window.firstResponder === field, "Beside the list, the field waits for a click")
+        host.window.makeFirstResponder(field)
+
+        key("e", code: 14, in: host.window)
+        key(String(UnicodeScalar(NSDownArrowFunctionKey)!), code: 125, in: host.window)
+        key("\r", code: 36, in: host.window)
+        host.settle()
+        XCTAssertEqual(inbox.selectedID, "message.m1", "Down in the field doesn't move the selection")
+        XCTAssertNotNil(inbox.items.first { $0.id == "message.m1" }, "E in the field doesn't mark it done")
+        XCTAssertEqual(setup.workspace.page, .inbox, "Return in the field doesn't open the room")
+        try await until("Return sends the field's text") { setup.accountConnection.operations.contains("send:r1:e") }
+
+        // A click on a row gives the list the keyboard.
+        let row = try XCTUnwrap(host.actions.first { $0.label.hasPrefix("Renzo Bianchi, r2") }, "\(host.labels)")
+        host.click(at: CGPoint(x: row.frame.minX + 40, y: row.frame.midY))
+        try await until("the click selects the row") { inbox.selectedID == "message.m2" }
+        XCTAssertFalse(host.window.firstResponder === field)
+        key(String(UnicodeScalar(NSUpArrowFunctionKey)!), code: 126, in: host.window)
+        try await until("up moves the selection") { inbox.selectedID == "message.m1" }
+        key("e", code: 14, in: host.window)
+        try await until("E marks it done") { !inbox.items.contains { $0.id == "message.m1" } }
+        XCTAssertNotNil(inbox.selectedID, "The selection moves to the next item")
+        let next = try XCTUnwrap(inbox.selectedID)
+        let nextRoom = try XCTUnwrap(inbox.items.first { $0.id == next }).roomID
+        key("\r", code: 36, in: host.window)
+        try await until("Return opens the room in the main window") { setup.workspace.page == nil }
+        XCTAssertEqual(setup.workspace.store(for: setup.workspace.activeServer)?.selectedRoomID, nextRoom)
+    }
+
+    func testOnlyUnmodifiedListKeysCount() throws {
+        func event(_ characters: String, code: UInt16, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                           windowNumber: 0, context: nil, characters: characters,
+                                           charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+        }
+        XCTAssertEqual(InboxListKeys.key(for: try event("e", code: 14)), .done)
+        XCTAssertEqual(InboxListKeys.key(for: try event("E", code: 14, flags: .capsLock)), .done)
+        XCTAssertNil(InboxListKeys.key(for: try event("e", code: 14, flags: .command)), "⌘E is a menu's")
+        XCTAssertNil(InboxListKeys.key(for: try event("E", code: 14, flags: .shift)))
+        XCTAssertEqual(InboxListKeys.key(for: try event("\r", code: 36)), .open)
+        XCTAssertEqual(InboxListKeys.key(for: try event("\u{F701}", code: 125, flags: [.numericPad, .function])), .down)
+        XCTAssertEqual(InboxListKeys.key(for: try event("\u{F700}", code: 126, flags: [.numericPad, .function])), .up)
+        XCTAssertNil(InboxListKeys.key(for: try event("x", code: 7)))
+    }
+
+    // MARK: Done and Clear all
+
+    func testDoneAndClearAllOnEachKindOfItem() async throws {
+        let server = InboxServer(rows: rows + [.init(id: "m3", room: "r1", at: "2026-12-08T09:05:00Z")],
+                                 invitations: [invitation("inv1")])
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        XCTAssertEqual(Set(inbox.items.map(\.id)),
+                       ["invitation.inv1", "message.m1", "message.m2", "message.m3", "community.c1.cm1"])
+
+        // An account message: gone at once, and done on the server.
+        await setup.workspace.selectInInbox(try item("message.m2", in: inbox))
+        await setup.workspace.markInboxDone([try item("message.m2", in: inbox)])
+        XCTAssertFalse(inbox.items.contains { $0.id == "message.m2" })
+        XCTAssertEqual(inbox.selectedID, "message.m3", "The item after it is selected")
+        await inbox.marksSettled()
+        XCTAssertEqual(server.doneIDs, ["message.m2"])
+        XCTAssertFalse(inbox.doneIDs.contains("message.m2"), "The server holds it now")
+
+        // A community mention: gone, and done on this Mac only.
+        await setup.workspace.markInboxDone([try item("community.c1.cm1", in: inbox)])
+        XCTAssertFalse(inbox.items.contains { $0.id == "community.c1.cm1" })
+        XCTAssertTrue(inbox.doneIDs.contains("community.c1.cm1"))
+        await inbox.marksSettled()
+        XCTAssertFalse(server.markRequests.flatMap(\.ids).contains("community.c1.cm1"))
+
+        // An open invitation has no Done.
+        await setup.workspace.markInboxDone([try item("invitation.inv1", in: inbox)])
+        XCTAssertNotNil(inbox.items.first { $0.id == "invitation.inv1" })
+
+        // Clear all: everything on screen but the open invitation, sending only those IDs.
+        await setup.workspace.clearInbox()
+        XCTAssertEqual(inbox.items.map(\.id), ["invitation.inv1"])
+        XCTAssertFalse(inbox.hasClearable)
+        XCTAssertEqual(inbox.selectedID, nil, "Nothing is left to select")
+        await inbox.marksSettled()
+        XCTAssertEqual(server.doneIDs, ["message.m1", "message.m2", "message.m3"])
+        XCTAssertEqual(server.markRequests.filter { $0.path == "done" }.last?.ids.sorted(), ["message.m1", "message.m3"],
+                       "Clear all sends the IDs it showed")
+        await refresh(setup)
+        XCTAssertEqual(inbox.items.map(\.id), ["invitation.inv1"], "A refresh brings none of them back")
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "1", "The open invitation still counts")
+    }
+
+    func testCommunityItemsStayDoneAfterARefreshAndARelaunch() async throws {
+        let defaults = try defaults()
+        let setup = try await setUp(InboxServer(rows: rows), defaults: defaults)
+        await refresh(setup)
+        let mention = try item("community.c1.cm1", in: setup.workspace.inbox)
+        await setup.workspace.selectInInbox(mention)
+        XCTAssertEqual(shown(setup.workspace), "room community.c1.cm1 global c1")
+        await setup.workspace.markInboxDone([mention])
+        await refresh(setup)
+        XCTAssertFalse(setup.workspace.inbox.items.contains { $0.id == mention.id }, "Still done after a refresh")
+
+        let relaunched = try await setUp(InboxServer(rows: rows), defaults: defaults)
+        await refresh(relaunched)
+        XCTAssertTrue(relaunched.workspace.inbox.isLoaded)
+        XCTAssertFalse(relaunched.workspace.inbox.items.contains { $0.id == mention.id }, "And after a relaunch")
+        XCTAssertNotNil(relaunched.workspace.inbox.items.first { $0.id == "message.m1" })
+    }
+
+    // MARK: An older server
+
+    func testAServerWithoutReadAndDoneKeepsThemOnThisMac() async throws {
+        let defaults = try defaults()
+        let server = InboxServer(rows: rows)
+        server.sendsRead = false
+        server.takesMarks = false
+        let setup = try await setUp(server, defaults: defaults)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        XCTAssertNil(try item("message.m1", in: inbox).readOnServer)
+        await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        await setup.workspace.markInboxDone([try item("message.m2", in: inbox)])
+        await inbox.marksSettled()
+        XCTAssertTrue(self.server.calls.filter { $0.method == "POST" }.isEmpty, "Nothing is sent")
+        XCTAssertEqual(inbox.readIDs, ["message.m1"])
+        XCTAssertEqual(inbox.doneIDs, ["message.m2"])
+        await refresh(setup)
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
+        XCTAssertFalse(inbox.items.contains { $0.id == "message.m2" })
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "1", "The community mention, not the done message")
+
+        let relaunched = try await setUp(server, defaults: defaults)
+        await refresh(relaunched)
+        XCTAssertFalse(relaunched.workspace.inbox.isUnread(try item("message.m1", in: relaunched.workspace.inbox)))
+        XCTAssertFalse(relaunched.workspace.inbox.items.contains { $0.id == "message.m2" })
+    }
+
+    /// A server whose routes answer 404 keeps nothing: read and done stay on this Mac for every item from then on.
+    func testReadAndDoneStayOnThisMacWhenTheRoutesAnswer404() async throws {
+        let server = InboxServer(rows: rows)
+        server.takesMarks = false
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        await inbox.marksSettled()
+        XCTAssertTrue(inbox.serverLacksMarks)
+        XCTAssertEqual(inbox.readIDs, ["message.m1"], "The read stays here")
+        await setup.workspace.markInboxDone([try item("message.m2", in: inbox)])
+        await refresh(setup)
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
+        XCTAssertFalse(inbox.items.contains { $0.id == "message.m2" }, "Done here, though the server lists it")
+        XCTAssertEqual(self.server.calls.filter { $0.method == "POST" }.count, 1, "One 404, then nothing more is sent")
+    }
+
+    // MARK: Moving this Mac's reads
+
+    /// The reads this Mac kept before the server could hold them move in requests of 100, and each leaves this Mac only
+    /// once the server answers with it, so an interrupted move keeps the rest for the next poll.
+    func testAnInterruptedMoveKeepsTheRest() async throws {
+        let defaults = try defaults()
+        let rows = (0..<250).map {
+            InboxServer.Row(id: "n\($0)", room: "r1", at: "2026-12-08T08:\(String(format: "%02d", $0 % 60)):00Z")
+        }
+        let earlier = rows.map { "message.\($0.id)" } + ["community.c1.cm1", "message.gone"]
+        let server = InboxServer(rows: rows)
+        server.failing = [2]
+        let setup = try await setUp(server, defaults: defaults)
+        let inbox = setup.workspace.inbox
+        let scope = try XCTUnwrap(setup.workspace.social.savedSession.map(WorkspaceStore.accountScope))
+        defaults.set(earlier, forKey: InboxStore.readStateKey(accountScope: scope))
+        inbox.use(account: nil, scope: nil)
+        inbox.use(account: me, scope: scope)
+        XCTAssertEqual(inbox.readIDs.count, 252)
+
+        await refresh(setup)
+        XCTAssertEqual(server.markRequests.map(\.ids.count), [100, 100], "The second request failed")
+        XCTAssertEqual(server.readIDs.count, 100)
+        XCTAssertEqual(inbox.readIDs.filter { $0.hasPrefix("message.") }.count, 150, "The rest stays on this Mac")
+        XCTAssertTrue(inbox.readIDs.contains("community.c1.cm1"), "A community read never moves")
+        XCTAssertFalse(inbox.readIDs.contains("message.gone"), "One the server no longer lists needs no move")
+        XCTAssertEqual(inbox.items.filter { inbox.isUnread($0) }.map(\.id), [], "Every item still reads as read")
+        let stored = try XCTUnwrap(defaults.array(forKey: InboxStore.readStateKey(accountScope: scope)) as? [String])
+        XCTAssertEqual(stored.count, 151, "What stays is kept for a relaunch")
+
+        await refresh(setup)
+        XCTAssertEqual(server.markRequests.map(\.ids.count), [100, 100, 100, 50])
+        XCTAssertEqual(server.readIDs.count, 250)
+        XCTAssertEqual(inbox.readIDs, ["community.c1.cm1"])
+        XCTAssertTrue(server.markRequests.allSatisfy { $0.ids.count <= InboxMarkReply.batch })
+    }
+
+    // MARK: Renders
+
+    /// Draws the Inbox with nothing selected, a message selected and an invitation selected, in light and dark, into
+    /// the folder `COWCHAT_SHEET_SNAPSHOTS` names. Without it, nothing is drawn.
+    func testRenderTheInbox() async throws {
+        guard ProcessInfo.processInfo.environment["COWCHAT_SHEET_SNAPSHOTS"] != nil else {
+            throw XCTSkip("Set COWCHAT_SHEET_SNAPSHOTS to a folder for the renders.")
+        }
+        let now = Date()
+        func at(minutesAgo: Double) -> String { RFC3339.string(now.addingTimeInterval(-minutesAgo * 60)) }
+        let theo = SocialAccount(id: "theo", handle: "theo", displayName: "Theo Park")
+        let nico = SocialAccount(id: "nico", handle: "nico", displayName: "Nico Alvarez")
+        let renzo = SocialAccount(id: "renzo", handle: "renzo", displayName: "Renzo Bianchi")
+        let server = InboxServer(rows: [
+            .init(id: "m1", room: "fee-ledger", at: at(minutesAgo: 4),
+                  content: "@chad the ledger rounds to cents now. Can you check the totals before I merge?", sender: nico),
+            .init(id: "m2", room: "district", at: at(minutesAgo: 39),
+                  content: "@chad which price should District use for the annual plan?", sender: theo),
+            .init(id: "m3", room: "hire-fees", at: at(minutesAgo: 95),
+                  content: "@chad the fee table is in the doc, with the two options side by side.", sender: renzo),
+            .init(id: "m4", room: "district", at: at(minutesAgo: 60 * 26),
+                  content: "@chad thanks, shipped.", sender: theo),
+        ], invitations: [invitation("inv1").replacingOccurrences(of: "2026-12-08T09:30:00Z", with: at(minutesAgo: 12))])
+        inboxServerRead(server, ["message.m3", "message.m4"])
+        server.install(on: self.server)
+        let defaults = try defaults()
+        let accountConnection = MockRoomConnection()
+        accountConnection.listedRooms = ["fee-ledger", "district", "hire-fees"].map(room)
+        let feed: [(String, String, String)] = [
+            ("nico-mac", "Nico Alvarez", "I moved the ledger to integer cents, so the totals no longer drift by a cent."),
+            ("chad-mac", "Chad DePue", "Good. Does the export still show dollars?"),
+            ("nico-mac", "Nico Alvarez", "Yes, the export formats them back. The ledger rounds to cents now. "
+                + "Can you check the totals before I merge?"),
+        ]
+        accountConnection.historiesByRoom = [
+            "fee-ledger": try feed.enumerated().map { index, line in
+                try message("f\(index)", in: "fee-ledger", from: line.0, name: line.1, content: line.2, seq: index + 1)
+            },
+            "district": [try message("d1", in: "district")], "hire-fees": [try message("h1", in: "hire-fees")],
+        ]
+        let communityConnection = MockRoomConnection()
+        communityConnection.listedRooms = [room("cowboy-junction")]
+        communityConnection.historiesByRoom = ["cowboy-junction": [
+            try message("cm1", in: "cowboy-junction", from: "logan-community", name: "Logan",
+                        content: "@chad could you review the sign-in field copy?", mentions: ["me"], seq: 8),
+        ]]
+        let profile = try ConnectionProfile.cowchatCloud(urlString: "wss://community.example/ws", apiKey: "cagt_shared")
+        let community = ChatStore(connection: communityConnection, defaults: defaults, connectionProfile: profile)
+        let workspace = try AccountWorkspace.make(server: self.server, accountConnection: accountConnection,
+                                                  global: community, defaults: defaults,
+                                                  credentials: .signedIn(me, endpoint: self.server.endpoint), test: self)
+        community.start()
+        workspace.useSocialSession(workspace.social.savedSession)
+        let account = try XCTUnwrap(workspace.accountGlobal)
+        try await until("both stores open a room") { account.selectedRoomID != nil && community.selectedRoomID != nil }
+        workspace.liveSessions.update(from: [
+            SocialRoom(roomId: "s-room-1", name: "fb-inbox", ownerId: "me", kind: "session",
+                       session: .init(agentId: "s1", harness: "claude-code", folder: "cowchat", branch: "pmandia/fb-inbox",
+                                      startedAt: at(minutesAgo: 50), endedAt: nil, state: "working")),
+            SocialRoom(roomId: "s-room-2", name: "release-notes", ownerId: "me", kind: "session",
+                       session: .init(agentId: "s2", harness: "codex", folder: "cowchat", branch: "pmandia/release-notes",
+                                      startedAt: at(minutesAgo: 20), endedAt: nil, state: "idle")),
+        ], viewerID: "me")
+        await workspace.inbox.refresh(social: workspace.social, community: community, people: [me], owner: { _ in nil })
+        await workspace.inbox.marksSettled()
+
+        let host = SheetHost(InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions,
+                                       social: workspace.social, isSidebarVisible: .constant(true))
+                                .background(SemanticColor.surface500)
+                                .environmentObject(workspace)
+                                .environmentObject(workspace.local)
+                                .environmentObject(workspace.liveSessions),
+                             size: CGSize(width: 800, height: 640))
+        host.settle(for: 0.3)
+        try host.snapshot("inbox-nothing-selected")
+
+        await workspace.selectInInbox(try item("message.m1", in: workspace.inbox))
+        for _ in 0..<6 { host.settle(for: 0.15) }
+        try host.snapshot("inbox-message-selected")
+
+        await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
+        for _ in 0..<3 { host.settle(for: 0.15) }
+        try host.snapshot("inbox-invitation-selected")
+
+        // Rows under the pointer: a message's shows Done in place of its time, selected or not, and an open
+        // invitation's has none.
+        let items = workspace.inbox.items
+        let rows = VStack(spacing: 0) {
+            ForEach(Array(items.prefix(3).enumerated()), id: \.element.id) { index, item in
+                if index > 0 { PageRowSeam() }
+                InboxRowFace(item: item, title: item.title { _ in nil }, room: item.roomName, isUnread: index != 1,
+                             isSelected: index == 1, isHovering: true, now: now, select: {},
+                             done: item.isOpenInvitation ? nil : {})
+            }
+        }
+        .padding(.horizontal, InboxPage.listMargin)
+        .frame(width: InboxPage.listColumnWidth)
+        .background(SemanticColor.surface500)
+        let hovered = SheetHost(rows, size: CGSize(width: InboxPage.listColumnWidth, height: 240))
+        try hovered.snapshot("inbox-rows-hovered")
+
+        await workspace.selectInInbox(nil)
+        await workspace.clearInbox()
+        for _ in 0..<3 { host.settle(for: 0.15) }
+        try host.snapshot("inbox-cleared")
+    }
+
+    private func inboxServerRead(_ server: InboxServer, _ ids: [String]) {
+        server.markRead(ids)
+    }
+}

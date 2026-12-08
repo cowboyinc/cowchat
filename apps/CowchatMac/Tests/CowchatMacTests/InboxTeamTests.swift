@@ -220,7 +220,8 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertNil(inbox.items.first { $0.id == open.id })
     }
 
-    /// The Dock's badge is the unread count, open invitations included, with nothing at zero or while signed out.
+    /// The Dock's badge is the unread count of what is not done, open invitations included, with nothing at zero or
+    /// while signed out.
     func testTheDockBadge() throws {
         let inbox = InboxStore(defaults: defaults())
         XCTAssertNil(InboxDockBadge.label(for: inbox), "Signed out")
@@ -230,6 +231,11 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertEqual(InboxDockBadge.label(for: inbox), "\(inbox.unreadCount)")
         inbox.markAllRead()
         XCTAssertEqual(InboxDockBadge.label(for: inbox), "1", "The open invitation")
+        let message = try XCTUnwrap(inbox.items.first { !$0.isInvitation })
+        inbox.markUnread(message)
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "2")
+        inbox.markDone([message])
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "1", "A done item doesn't count, read or not")
     }
 
     /// A message's notification carries the item's ID, which a click opens, and no section, which would open a page.

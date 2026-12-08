@@ -486,7 +486,7 @@ private struct SidebarList: View {
                         connection: connection, time: item.at?.cowchatShortTime(relativeTo: now) ?? "",
                         isSelected: false) {
                 switch item.source {
-                case let .invitation(itemID): workspace.openInvitation(itemID: itemID)
+                case let .invitation(itemID): Task { await workspace.openInvitation(itemID: itemID) }
                 case let .room(room): Task { await workspace.openJoinable(room) }
                 }
             }

@@ -28,7 +28,8 @@ struct ContentView: View {
             Group {
                 switch MainArea.content(page: workspace.page, selectedRoom: store.selectedRoom) {
                 case .page(.inbox):
-                    InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions, social: workspace.social)
+                    InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions, social: workspace.social,
+                              isSidebarVisible: $isSidebarVisible)
                 case .page(.team):
                     TeamPage(team: workspace.team, account: workspace.accountGlobal ?? workspace.local)
                 case .page(.friends):
