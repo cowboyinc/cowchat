@@ -8,13 +8,19 @@ struct InviteList {
     let invites: [RoomInvite]
     let ownsRoom: Bool
 
-    /// The invites that still work. A spent single-use invite is listed as revoked, so it leaves too.
+    /// The invites that still work. The API-key server lists a spent single-use invite as revoked, so it leaves. The
+    /// account server lists a used one while its guest's access lasts, and removing it ends that access.
     var active: [RoomInvite] { invites.filter { !$0.revoked } }
 
     func canRemove(_ invite: RoomInvite) -> Bool { ownsRoom || invite.mine }
 
-    // copy:
-    static func kind(of invite: RoomInvite) -> String { invite.singleUse ? "Single-use" : "Open" }
+    /// "Single-use" for one no one has used, "Used" once its guest is in (`redeemed_count`), and "Open".
+    static func kind(of invite: RoomInvite) -> String {
+        // copy:
+        guard invite.singleUse else { return "Open" }
+        // copy:
+        return invite.redeemedCount > 0 ? "Used" : "Single-use"
+    }
 
     /// The invite's age as the sidebar writes a time: "now", "9m", "3h".
     static func age(of invite: RoomInvite, now: Date = Date()) -> String {
@@ -40,7 +46,7 @@ struct InviteList {
 }
 
 /// Invites in a room's menu, drawn from Join with invite code and the bot key sheet: "Invites", then a row per active
-/// invite, "Single-use" or "Open" with its age and Remove where the viewer may remove it, or "No invites". A fresh
+/// invite, "Single-use", "Used" or "Open" with its age and Remove where the viewer may remove it, or "No invites". A fresh
 /// invite shows under "New invite": its code cut in the middle, the one line needed to act, and Copy prompt and Copy
 /// code. New invite, and Open invite in an API-key room, sit at the left, and Done at the right. The server keeps only
 /// a hash of each code, so a code that leaves this sheet uncopied is gone.

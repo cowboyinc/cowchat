@@ -52,7 +52,7 @@ struct ChatRoomView: View {
         guard isAccountRoom else { return RoomSenders() }
         return RoomSenders(viewerID: workspace.social.account?.id, participants: workspace.participants[room.id],
                            sessions: sessions.sessions, sessionNames: sessions.roomNames,
-                           serverStamps: workspace.social.senderStampsSupported)
+                           serverStamps: workspace.social.senderStampsSupported, messages: store.messages)
     }
 
     private var offersConnectPrompt: Bool { workspace.offersConnectPrompt(roomID: room.id, on: workspace.activeServer) }
@@ -777,6 +777,9 @@ struct RoomSenders {
     let harnesses: [String: LiveSession.Harness]
     /// Whether a message's `sender_harness` counts.
     private let stampedHarness: Bool
+    /// The newest loaded message with an account stamp from each agent ID, which says whose a connected member is.
+    /// Empty unless the account server stamps senders.
+    private let stamped: [String: ChatMessage]
 
     /// A room off the account, where every sender keeps the name it was sent with.
     init() {
@@ -784,17 +787,23 @@ struct RoomSenders {
         agents = [:]
         harnesses = [:]
         stampedHarness = true
+        stamped = [:]
     }
 
-    /// An account room: its participants, once they have loaded, and the viewer's live sessions with their rooms'
-    /// names (`LiveSessions.roomNames`). `serverStamps` is whether the account server stamps senders.
+    /// An account room: its participants, once they have loaded, the viewer's live sessions with their rooms' names
+    /// (`LiveSessions.roomNames`), and the room's loaded messages. `serverStamps` is whether the account server stamps
+    /// senders.
     init(viewerID: String?, participants: SocialParticipants?, sessions: [LiveSession], sessionNames: [String: String],
-         serverStamps: Bool) {
+         serverStamps: Bool, messages: [ChatMessage] = []) {
         names = SenderName(viewerID: viewerID, members: participants?.members ?? [], ownAgentNames: sessionNames,
                            senderStamps: serverStamps)
         agents = Dictionary((participants?.agents ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         harnesses = Dictionary(sessions.map { ($0.id, $0.harness) }, uniquingKeysWith: { first, _ in first })
         stampedHarness = serverStamps
+        stamped = serverStamps
+            ? Dictionary(messages.filter { $0.metadata.senderAccountID != nil }.map { ($0.agentID, $0) },
+                         uniquingKeysWith: { _, newer in newer })
+            : [:]
     }
 
     /// The name over a message.
@@ -803,10 +812,16 @@ struct RoomSenders {
                      accountID: message.metadata.senderAccountID)
     }
 
-    /// A connected member as the header's line names it. Presence carries no account, so the rule names the viewer's
-    /// own sessions and the room's agents from its participants, and anyone else keeps the name they connected with.
+    /// A connected member as the header's line names it. Presence carries no account, so the rule names the room's
+    /// agents from its participants, and anyone else, such as a person, by the account stamped on their newest loaded
+    /// message, as that message's row names them. A member with no such message is the viewer's session by its room's
+    /// name, or keeps the name they connected with.
     func name(of member: AgentPresence) -> String {
         if let agent = agents[member.agentID] { return names.agent(agent) }
+        if let message = stamped[member.agentID] {
+            return names.sender(named: member.name, agentID: member.agentID, kind: message.metadata.senderKind,
+                                accountID: message.metadata.senderAccountID)
+        }
         return names.ownAgentNames[member.agentID] ?? member.name
     }
 
