@@ -1,122 +1,6 @@
 import Foundation
 import CowchatKit
 
-enum ChatPresencePresentation {
-    static func summary(
-        members: [AgentPresence],
-        currentAgentID: String,
-        fallbackMemberCount: Int?,
-        fallbackMemberCountIncludesCurrentAgent: Bool = false,
-        recentActivityByAgent: [String: Date]? = nil,
-        now: Date = Date(),
-        recentWindow: TimeInterval = 120,
-        connectionStatus: ConnectionStatus = .connected
-    ) -> String {
-        switch connectionStatus {
-        case .connecting:
-            return "Connecting…"
-        case .disconnected, .failed:
-            return "Offline"
-        case .connected:
-            break
-        }
-
-        let collaborators = members.filter { $0.id != currentAgentID }
-        let active = collaborators.filter {
-            guard let status = $0.status?.lowercased() else { return false }
-            return status == "working" || status == "thinking"
-        }
-        if !active.isEmpty {
-            let names = active.prefix(2).map(\.name).joined(separator: ", ")
-            return "\(names) active"
-        }
-
-        let recentCount = recentCollaboratorCount(
-            recentActivityByAgent: recentActivityByAgent,
-            currentAgentID: currentAgentID,
-            now: now,
-            recentWindow: recentWindow
-        )
-        let connectedCount = connectedCollaboratorCount(
-            members: members,
-            currentAgentID: currentAgentID,
-            fallbackMemberCount: fallbackMemberCount,
-            fallbackMemberCountIncludesCurrentAgent: fallbackMemberCountIncludesCurrentAgent
-        )
-        if recentCount > 0 {
-            let recent = recentCount == 1
-                ? "1 agent active recently"
-                : "\(recentCount) agents active recently"
-            guard connectedCount > 0 else { return recent }
-            // copy:
-            return "\(recent), \(connectedCount) connected"
-        }
-
-        return connectedSummary(count: connectedCount)
-    }
-
-    static func hasCollaboratorSignal(
-        members: [AgentPresence],
-        currentAgentID: String,
-        fallbackMemberCount: Int?,
-        fallbackMemberCountIncludesCurrentAgent: Bool = false,
-        recentActivityByAgent: [String: Date]? = nil,
-        now: Date = Date(),
-        recentWindow: TimeInterval = 120
-    ) -> Bool {
-        connectedCollaboratorCount(
-            members: members,
-            currentAgentID: currentAgentID,
-            fallbackMemberCount: fallbackMemberCount,
-            fallbackMemberCountIncludesCurrentAgent: fallbackMemberCountIncludesCurrentAgent
-        ) > 0 || recentCollaboratorCount(
-            recentActivityByAgent: recentActivityByAgent,
-            currentAgentID: currentAgentID,
-            now: now,
-            recentWindow: recentWindow
-        ) > 0
-    }
-
-    private static func connectedCollaboratorCount(
-        members: [AgentPresence],
-        currentAgentID: String,
-        fallbackMemberCount: Int?,
-        fallbackMemberCountIncludesCurrentAgent: Bool
-    ) -> Int {
-        let observedCount = Set(members.lazy.filter { $0.id != currentAgentID }.map(\.id)).count
-        let currentAgentIsIncluded = fallbackMemberCountIncludesCurrentAgent
-            || members.contains { $0.id == currentAgentID }
-        let fallbackCount = max(
-            (fallbackMemberCount ?? 0) - (currentAgentIsIncluded ? 1 : 0),
-            0
-        )
-        return max(observedCount, fallbackCount)
-    }
-
-    private static func recentCollaboratorCount(
-        recentActivityByAgent: [String: Date]?,
-        currentAgentID: String,
-        now: Date,
-        recentWindow: TimeInterval
-    ) -> Int {
-        Set<String>(
-            (recentActivityByAgent ?? [:]).compactMap { agentID, timestamp in
-                guard agentID != currentAgentID,
-                      now.timeIntervalSince(timestamp) < recentWindow else { return nil }
-                return agentID
-            }
-        ).count
-    }
-
-    private static func connectedSummary(count: Int) -> String {
-        switch count {
-        case 0: return "No agents connected"
-        case 1: return "1 agent connected"
-        default: return "\(count) agents connected"
-        }
-    }
-}
-
 enum RoomSidebarPresentation {
     /// The rooms a server's list shows before a search narrows it. The local
     /// lobby is an ordinary room in the This Mac list (Patrick removed the Lobby
@@ -285,6 +169,54 @@ enum SidebarConnection: Equatable {
         case .failed: self = .failed
         }
     }
+
+    /// A server's connection as its store has it.
+    @MainActor init(of store: ChatStore) {
+        self.init(status: store.connectionStatus, isDown: store.isConnectionDown)
+    }
+
+    /// Whether a cell on the server offers Reconnect in its right-click menu: while the connection is down, and on This
+    /// Mac's server once it has failed, as its icon shows.
+    func offersReconnect(on server: WorkspaceStore.Server) -> Bool {
+        server == .local ? self == .failed : self != .up
+    }
+}
+
+/// The row under Team while the account's connection is down (Mac redesign plan, E2): "Offline" with the
+/// network-error glyph, or "Connecting…" with a spinner while the person's press of it is being tried. The store retries
+/// every 2 seconds on its own, and each of those tries reads Offline, so the row doesn't change by itself. It follows
+/// `SidebarConnection`, so it shows only once the connection has been down a while, and nothing while it is up.
+enum SidebarAccountRow: Equatable {
+    case offline
+    case connecting
+
+    init?(connection: SidebarConnection, press: SidebarReconnectPress = SidebarReconnectPress()) {
+        guard connection != .up else { return nil }
+        self = press.isPending ? .connecting : .offline
+    }
+
+    // copy:
+    var title: String {
+        switch self {
+        case .offline: return "Offline"
+        case .connecting: return "Connecting…"
+        }
+    }
+}
+
+/// The person's press of the account's offline row, from the press until that attempt connects or fails. `follow` takes
+/// every status the store publishes; the store's own retries never start one.
+struct SidebarReconnectPress: Equatable {
+    private(set) var isPending = false
+
+    mutating func press() { isPending = true }
+
+    mutating func follow(_ status: ConnectionStatus) {
+        switch status {
+        case .connected, .failed: isPending = false
+        case .connecting, .disconnected: break
+        }
+    }
 }
 
 /// The icon in a cell's place slot (navigation note, sections 3.4 and 3.11).
@@ -293,19 +225,27 @@ enum SidebarPlaceIcon: Equatable {
     case online
     /// This Mac's server has failed.
     case thisMacFailed
-    /// An online room's connection is connecting or disconnected.
+    /// The API key's connection is connecting or disconnected.
     case onlineDown
-    /// An online room's connection has failed.
+    /// The API key's connection has failed.
     case onlineFailed
 
-    /// The icon for a room's place on a server whose connection is as given. A live session's room is on this Mac but
-    /// on the account's connection, so its icon swaps as every account room's does when that connection is down.
-    static func icon(place: SidebarPlace, isLocalServer: Bool, connection: SidebarConnection) -> SidebarPlaceIcon {
-        if isLocalServer { return connection == .failed ? .thisMacFailed : .thisMac }
-        switch connection {
-        case .up: return place == .thisMac ? .thisMac : .online
-        case .connecting, .offline: return .onlineDown
-        case .failed: return .onlineFailed
+    /// The icon for a room's place on a server whose connection is as given. The account's rooms keep theirs while its
+    /// connection is down, since the row under Team says so (`SidebarAccountRow`); a live session's room is on that
+    /// connection, so it keeps its laptop.
+    static func icon(place: SidebarPlace, server: WorkspaceStore.Server,
+                     connection: SidebarConnection) -> SidebarPlaceIcon {
+        switch server {
+        case .local:
+            return connection == .failed ? .thisMacFailed : .thisMac
+        case .accountGlobal:
+            return place == .thisMac ? .thisMac : .online
+        case .global:
+            switch connection {
+            case .up: return place == .thisMac ? .thisMac : .online
+            case .connecting, .offline: return .onlineDown
+            case .failed: return .onlineFailed
+            }
         }
     }
 
@@ -321,8 +261,6 @@ enum SidebarPlaceIcon: Equatable {
         }
     }
 
-    /// Whether the connection the icon stands for is down, which adds Reconnect to the cell's right-click menu.
-    var isDown: Bool { self == .thisMacFailed || self == .onlineDown || self == .onlineFailed }
 }
 
 /// One room as the sidebar's list holds it, on whichever of the three connections it is.
@@ -346,9 +284,24 @@ struct SidebarRoom: Identifiable, Equatable {
 
     /// The time the cell shows and the list orders by: the newest shown message, and for a live session's room also
     /// the session's start and the moment the app saw it stop at a prompt, so a session that starts waiting rises to
-    /// the top.
+    /// the top. A room with no shown message takes its creation, except the lobby (`newestMessage`).
     var activity: Date {
-        [room.activityDate, session?.startedAt, session?.waitingSince].compactMap { $0 }.max() ?? .distantPast
+        [newestMessage, session?.startedAt, session?.waitingSince].compactMap { $0 }.max() ?? .distantPast
+    }
+
+    /// The cell's short time for its activity, or nothing for a room with none.
+    func time(relativeTo now: Date) -> String {
+        activity == .distantPast ? "" : activity.cowchatShortTime(relativeTo: now)
+    }
+
+    /// The room's newest shown message, or its creation while it has none. The local server makes the lobby at
+    /// launch, so the lobby takes its newest message only and an empty one sits last (Mac redesign plan, E1).
+    /// `ChatStore.roomAsShown` gives a room whose feed shows no message its creation as its activity, so that counts as
+    /// none.
+    private var newestMessage: Date? {
+        guard room.name.localizedCaseInsensitiveCompare("lobby") == .orderedSame else { return room.activityDate }
+        guard let newest = room.lastActivity, newest != room.createdAt else { return nil }
+        return newest.cowchatDate
     }
 }
 
@@ -395,6 +348,13 @@ enum SidebarRow: Identifiable, Equatable {
 }
 
 extension RoomSidebarPresentation {
+    /// The time each room orders by. While the pointer is over the list, `frozen` holds each room's `activity` from when
+    /// the pointer came over, so a busy room never moves a cell under a press. A room missing from it, because it was
+    /// listed after that, orders by its own `activity`, which is the time its cell shows.
+    static func orderingActivity(frozen: [String: Date]?) -> (SidebarRoom) -> Date {
+        { room in frozen?[room.id] ?? room.activity }
+    }
+
     /// Rooms newest first by `activity`, then by name.
     static func ordered(_ rooms: [SidebarRoom], activity: (SidebarRoom) -> Date = { $0.activity }) -> [SidebarRoom] {
         rooms.sorted { lhs, rhs in

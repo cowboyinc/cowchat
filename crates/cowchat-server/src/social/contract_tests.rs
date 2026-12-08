@@ -1401,3 +1401,107 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
         task.abort();
     }
 }
+
+/// Reads `socket` until a frame of `kind` arrives.
+async fn event(socket: &mut Socket, kind: FrameType) -> Frame {
+    use futures::StreamExt;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                socket.next().await
+            {
+                let frame = Frame::from_line(&text).unwrap();
+                if frame.frame_type == kind {
+                    break frame;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn another_persons_session_is_stamped_alike_on_messages_thinking_and_decisions() {
+    let (state, base, tasks) = fixture().await;
+    let chad = login(&base, "github", "7701", None).await;
+    let ryan = login(&base, "github", "7702", None).await;
+    befriend(&base, &chad, &ryan).await;
+    let (_, mint) = mint_bot(&base, key(&ryan), "Ryan bot").await;
+    let (session_id, session) = start(&base, &mint, "sidebar-search").await;
+    let room = call(
+        &base,
+        key(&chad),
+        "POST",
+        "rooms",
+        json!({"name":"planning"}),
+    )
+    .await;
+    let room_id = room["room_id"].as_str().unwrap();
+    add_person(&base, &chad, room_id, &ryan, json!([session_id])).await;
+
+    // Chad has the room open.
+    let (mut chads, ok) = connect(&base, key(&chad), "chad-mac").await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    let joined = frame(&mut chads, FrameType::JoinRoom, json!({"room_id":room_id})).await;
+    assert_eq!(joined.frame_type, FrameType::Ok, "{joined:?}");
+
+    // Ryan's session says something, thinks, and decides as the room's leader.
+    let (mut ryans, ok) = session_socket(&base, token(&session), &session_id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    let joined = frame(&mut ryans, FrameType::JoinRoom, json!({"room_id":room_id})).await;
+    assert_eq!(joined.frame_type, FrameType::Ok, "{joined:?}");
+    let said = frame(
+        &mut ryans,
+        FrameType::SendMessage,
+        json!({"room_id":room_id,"content":"Search is in review."}),
+    )
+    .await;
+    assert_eq!(said.frame_type, FrameType::Ok, "{said:?}");
+    let stamps = |metadata: &Value| {
+        ["sender_kind", "sender_account_id", "sender_harness"].map(|field| metadata[field].clone())
+    };
+    let expected = stamps(&said.payload["metadata"]);
+    assert_eq!(
+        expected,
+        [json!("agent"), json!(id(&ryan)), json!("claude")]
+    );
+    let thought = frame(
+        &mut ryans,
+        FrameType::Thinking,
+        json!({"room_id":room_id,"content":"Checking the review."}),
+    )
+    .await;
+    assert_eq!(thought.frame_type, FrameType::Ok, "{thought:?}");
+    assert_eq!(stamps(&thought.payload["metadata"]), expected);
+    state
+        .vote_mgr
+        .room_leaders
+        .insert(room_id.to_owned(), session_id.clone());
+    let decided = frame(
+        &mut ryans,
+        FrameType::Decision,
+        json!({"room_id":room_id,"content":"Ship it Thursday."}),
+    )
+    .await;
+    assert_eq!(decided.frame_type, FrameType::Ok, "{decided:?}");
+
+    // Chad sees the decision live, and reads all three back, with the stamps
+    // of Ryan's session's ordinary message.
+    let made = event(&mut chads, FrameType::DecisionMade).await;
+    assert_eq!(stamps(&made.payload["metadata"]), expected, "{made:?}");
+    let history = frame(
+        &mut chads,
+        FrameType::GetHistory,
+        json!({"room_id":room_id,"limit":10}),
+    )
+    .await;
+    let messages = history.payload["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{history:?}");
+    for message in messages {
+        assert_eq!(stamps(&message["metadata"]), expected, "{message}");
+    }
+    for task in tasks {
+        task.abort();
+    }
+}

@@ -62,16 +62,245 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         claudeState = await installer.state(of: .claudeCode)
         XCTAssertEqual(claudeState, .notConnected)
 
+        // Codex's hooks are only connected once Codex lists them trusted, which a hooks.json entry alone isn't.
         let codex = home.appendingPathComponent(".codex")
         try FileManager.default.createDirectory(at: codex, withIntermediateDirectories: true)
         try "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"command\":\"python3 ~/.cowchat/codex-hook/session.py\"}]}]}}"
             .write(to: codex.appendingPathComponent("hooks.json"), atomically: true, encoding: .utf8)
         codexState = await installer.state(of: .codex)
-        XCTAssertEqual(codexState, .waitingForTrust)
+        XCTAssertEqual(codexState, .notConnected, "Without the bridge nothing can say Codex trusts them")
         let mappings = home.appendingPathComponent(".cowchat/codex-sessions")
         try FileManager.default.createDirectory(at: mappings, withIntermediateDirectories: true)
         try "{}".write(to: mappings.appendingPathComponent("session.json"), atomically: true, encoding: .utf8)
         codexState = await installer.state(of: .codex)
-        XCTAssertEqual(codexState, .connected)
+        XCTAssertEqual(codexState, .notConnected, "A session that once ran doesn't mean Codex trusts the hooks now")
+    }
+
+    // MARK: Codex's Connect (plan B3)
+
+    /// A test home with stand-ins for `codex` and `cowchat-codex` that log each call. The bridge's `trust --check`
+    /// exits with the number in `check-status`, or 2, as when nothing answers at Codex's app-server socket, when there
+    /// is none; `trust` writes 0 there, or fails as Codex does when `trust-fails` holds a reason. While `trust-hangs`
+    /// is there, both write their process ID to it and sleep 20 seconds, then succeed.
+    private struct CodexHome {
+        let home: URL
+        var log: URL { home.appendingPathComponent("calls.txt") }
+        var checkStatus: URL { home.appendingPathComponent("check-status") }
+        var trustFails: URL { home.appendingPathComponent("trust-fails") }
+        var trustHangs: URL { home.appendingPathComponent("trust-hangs") }
+        var record: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
+        var script: URL { home.appendingPathComponent(".cowchat/codex-hook/session.py") }
+        /// `hooks.json` in the Codex home, which is `~/.codex` here, whatever `CODEX_HOME` the tests run with.
+        var hooksFile: URL { home.appendingPathComponent(".codex/hooks.json") }
+        static let events = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd"]
+
+        @MainActor
+        func installer() -> SystemAgentHookInstaller {
+            SystemAgentHookInstaller(home: home, systemSearchDirectories: [],
+                                     environment: ProcessInfo.processInfo.environment.filter { $0.key != "CODEX_HOME" })
+        }
+
+        /// Writes `hooks.json` and the hook script, unless they are there, and the record `trust` writes of `events`
+        /// trusted in it.
+        func writeRecord(_ events: [String] = Self.events, hooksPath: String? = nil) throws {
+            try FileManager.default.createDirectory(at: hooksFile.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: hooksFile.path) {
+                try #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"python3 'x'","timeout":20}]}]}}"#
+                    .write(to: hooksFile, atomically: true, encoding: .utf8)
+            }
+            try FileManager.default.createDirectory(at: record.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: script.path) {
+                try "# the hook\n".write(to: script, atomically: true, encoding: .utf8)
+            }
+            let hash = SystemAgentHookInstaller.sha256(try Data(contentsOf: hooksFile))
+            let hooks = events.map { #"{"event":"\#($0)","key":"k:\#($0):0:0","hash":"sha256:0"}"# }
+            try #"{"hooks_path":"\#(hooksPath ?? hooksFile.path)","hooks_sha256":"\#(hash)","hooks":[\#(hooks.joined(separator: ","))]}"#
+                .write(to: record, atomically: true, encoding: .utf8)
+        }
+
+        init() throws {
+            home = FileManager.default.temporaryDirectory.appendingPathComponent("cowchat-codex-\(UUID().uuidString)")
+            let bin = home.appendingPathComponent(".local/bin")
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let bridge = """
+            #!/bin/sh
+            printf 'bridge %s\\n' "$*" >> '\(log.path)'
+            case "$*" in
+              trust*) [ -f '\(trustHangs.path)' ] && echo $$ >> '\(trustHangs.path)' && exec sleep 20 ;;
+            esac
+            case "$*" in
+              "trust --check") [ -f '\(checkStatus.path)' ] && exit "$(cat '\(checkStatus.path)')"; exit 2 ;;
+              trust)
+                if [ -f '\(trustFails.path)' ]; then cat '\(trustFails.path)' >&2; exit 1; fi
+                echo 0 > '\(checkStatus.path)' ;;
+            esac
+            exit 0
+
+            """
+            try write(bridge, to: bin.appendingPathComponent("cowchat-codex"))
+            try write("#!/bin/sh\nprintf 'codex %s\\n' \"$*\" >> '\(log.path)'\n", to: bin.appendingPathComponent("codex"))
+        }
+
+        private func write(_ script: String, to url: URL) throws {
+            try script.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+
+        func calls() throws -> [String] {
+            let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            return text.split(separator: "\n").map(String.init)
+        }
+
+        func remove() { try? FileManager.default.removeItem(at: home) }
+    }
+
+    @MainActor
+    func testCodexConnectInstallsStartsTheServiceAndTrustsInThatOrderWithNoDialog() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let agents = AgentConnections(installer: SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: []))
+        await agents.refresh()
+        XCTAssertEqual(agents.state(of: .codex), .notConnected)
+
+        await agents.connect(.codex)
+
+        XCTAssertEqual(try codex.calls(), ["bridge trust --check", "bridge install", "codex app-server daemon start",
+                                           "bridge trust"])
+        XCTAssertEqual(agents.state(of: .codex), .connected)
+        XCTAssertNil(agents.errorMessage)
+        await agents.refresh()
+        XCTAssertEqual(agents.state(of: .codex), .connected, "Codex's own listing says so")
+    }
+
+    @MainActor
+    func testAFailedTrustLeavesConnectAndTheError() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        try "Codex doesn't trust Cowchat's Stop hook.\n".write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        let agents = AgentConnections(installer: SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: []))
+
+        await agents.connect(.codex)
+
+        XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust"])
+        XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
+        XCTAssertEqual(agents.errorMessage,
+                       "Codex didn't approve Cowchat's hooks. Codex doesn't trust Cowchat's Stop hook.")
+    }
+
+    @MainActor
+    func testAHelperThatNeverFinishesIsKilledAndConnectShowsTheFailure() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        try "".write(to: codex.trustHangs, atomically: true, encoding: .utf8)
+        let installer = SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: [], helperDeadline: 1)
+        let agents = AgentConnections(installer: installer)
+        let started = Date()
+
+        await agents.connect(.codex)
+        let state = await installer.state(of: .codex)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10, "Neither waits for the helper's 20 seconds")
+        XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust",
+                                           "bridge trust --check"])
+        XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
+        XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Codex didn't answer in time.")
+        XCTAssertEqual(state, .notConnected)
+        let helpers = try String(contentsOf: codex.trustHangs, encoding: .utf8)
+            .split(separator: "\n").compactMap { pid_t($0) }
+        XCTAssertEqual(helpers.count, 2)
+        for helper in helpers {
+            XCTAssertEqual(kill(helper, 0), -1, "Helper \(helper) was killed")
+        }
+    }
+
+    @MainActor
+    func testTrustRevokedAfterConnectingShowsConnectAndPressingItTrustsAgain() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let agents = AgentConnections(installer: SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: []))
+        await agents.connect(.codex)
+        XCTAssertEqual(agents.state(of: .codex), .connected)
+
+        // A person's own SessionStart hook moved Cowchat's to the next index, so Codex lists it untrusted.
+        try "1".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
+        await agents.refresh()
+        XCTAssertEqual(agents.state(of: .codex), .notConnected, "Nothing trusts it again behind the person's back")
+        XCTAssertEqual(try codex.calls().filter { $0 == "bridge trust" }.count, 1)
+
+        await agents.connect(.codex)
+        XCTAssertEqual(agents.state(of: .codex), .connected)
+        XCTAssertEqual(try codex.calls().filter { $0 == "bridge trust" }.count, 2)
+    }
+
+    @MainActor
+    func testTheRecordStandsInOnlyWhileNothingAnswersAtCodexsSocketForTheSameHooksFile() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let installer = codex.installer()
+        var state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "No answer and no record")
+
+        try codex.writeRecord(Array(CodexHome.events.dropLast()))
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "A record missing SessionEnd isn't enough")
+        try codex.writeRecord()
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .connected, "The daemon is down, and the record says all five were trusted in this file")
+
+        try #"{"hooks":{}}"#.write(to: codex.hooksFile, atomically: true, encoding: .utf8)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "hooks.json changed since Codex trusted it")
+        try FileManager.default.removeItem(at: codex.hooksFile)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "hooks.json is gone")
+        try codex.writeRecord(hooksPath: "/Volumes/work/codex/hooks.json")
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "A record from another Codex home")
+
+        try codex.writeRecord()
+        try "3".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "An error Codex answered with never falls back to the record")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: codex.record.path), "Nor does it say trust was revoked")
+
+        try "1".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "Once Codex answers, its listing wins over the record")
+    }
+
+    @MainActor
+    func testTheRecordDoesNotStandInOnceTheHookScriptIsGone() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let installer = codex.installer()
+        try codex.writeRecord()
+        var state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .connected)
+
+        try FileManager.default.removeItem(at: codex.script)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "Codex would run a script that isn't there")
+    }
+
+    @MainActor
+    func testTrustRevokedAndThenTheDaemonStoppedStaysNotConnected() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let agents = AgentConnections(installer: codex.installer())
+        await agents.connect(.codex)
+        try codex.writeRecord()
+        XCTAssertEqual(agents.state(of: .codex), .connected)
+
+        try "1".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
+        await agents.refresh()
+        XCTAssertEqual(agents.state(of: .codex), .notConnected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: codex.record.path),
+                       "Codex answered that it doesn't trust them, so Connect's record goes")
+
+        try FileManager.default.removeItem(at: codex.checkStatus)
+        await agents.refresh()
+        XCTAssertEqual(agents.state(of: .codex), .notConnected, "A stopped daemon doesn't bring the revoked trust back")
     }
 }

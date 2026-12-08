@@ -261,20 +261,41 @@ exit 0
 """
 
 STUB_CODEX = """#!/bin/sh
-# Stands in for Codex in the test home.
+# Stands in for Codex in the test home. Connect runs `codex app-server daemon start`, which starts nothing here.
 exit 0
 """
 
+# The five events `cowchat-codex install` hooks and `trust` must see trusted (crates/cowchat-codex/src/trust.rs).
+CODEX_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd")
+
 STUB_BRIDGE = """#!/bin/sh
-# Stands in for cowchat-codex in the test home: `install` adds the SessionStart hook as the real bridge does. Codex
-# then waits for the person to trust it.
+# Stands in for cowchat-codex in the test home. `install` writes Cowchat's five hooks to hooks.json as the real bridge
+# does. `trust` records them in ~/.cowchat/codex-hook/trusted.json, as the real one does once Codex trusts them, and
+# `trust --check` exits 1 until then and 0 after, as the real one does when Codex's app-server answers.
+record="$HOME/.cowchat/codex-hook/trusted.json"
 if [ "$1" = install ]; then
   mkdir -p "$HOME/.codex"
-  printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"python3 %s/.cowchat/codex-hook/session.py start"}]}]}}' \\
-    "$HOME" > "$HOME/.codex/hooks.json"
+  hooks=''
+  for event in EVENTS; do
+    hook='[{"hooks":[{"type":"command","command":"python3 '"'$HOME/.cowchat/codex-hook/session.py'"'","timeout":20}]}]'
+    hooks="$hooks${hooks:+,}\\"$event\\":$hook"
+  done
+  printf '{"hooks":{%s}}' "$hooks" > "$HOME/.codex/hooks.json"
+elif [ "$1" = trust ] && [ "$2" = --check ]; then
+  [ -f "$record" ] && exit 0
+  exit 1
+elif [ "$1" = trust ]; then
+  mkdir -p "$(dirname "$record")"
+  trusted=''
+  for event in EVENTS; do
+    entry="{\\"event\\":\\"$event\\",\\"key\\":\\"stand-in:$event:0:0\\",\\"hash\\":\\"stand-in\\"}"
+    trusted="$trusted${trusted:+,}$entry"
+  done
+  printf '{"hooks_path":"%s","hooks":[%s]}' "$HOME/.codex/hooks.json" "$trusted" > "$record"
+  chmod 600 "$record"
 fi
 exit 0
-"""
+""".replace("EVENTS", " ".join(CODEX_HOOK_EVENTS))
 
 
 def run(command: list, env: dict | None = None, check: bool = True,
@@ -681,11 +702,13 @@ def tool(*args) -> dict | list:
     return json.loads(result.stdout) if result.stdout.strip() else {}
 
 
-def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wait: float = 6.0) -> int:
+def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wait: float = 6.0,
+           appearance: str = "light") -> int:
     quit_app(state)
     front_before = tool("frontmost")
-    args = [APP, "-debugNoActivate", "-debugWindowSize", size, "-ApplePersistenceIgnoreState", "YES",
-            "-NSAppSleepDisabled", "YES"]
+    # The app is drawn light, or dark for the dark captures, whatever the system's appearance is at the time.
+    args = [APP, "-debugNoActivate", "-debugWindowSize", size, "-debugAppearance", appearance,
+            "-ApplePersistenceIgnoreState", "YES", "-NSAppSleepDisabled", "YES"]
     if screen:
         args += ["-debugScreen", screen]
     logfile = private_log("app.log")
@@ -771,104 +794,129 @@ NOT_CAPTURED = [
     "bot sheet on the same page is captured instead.",
     "GitHub's own consent page. The debug build opens no browser; the server's stand-in answers at once.",
     "Mac notification banners. A bare `swift build` binary is not an app bundle, so the app turns its notification "
-    "centre off (`SocialNotifications.swift:134`); Settings, Notifications shows Allow notifications for that reason.",
-    "First run in dark mode. First run follows the system appearance, not the app's Theme setting, and the system was "
-    "in light mode.",
+    "centre off (`SocialNotifications.swift`); Settings, Notifications shows Allow for that reason.",
+    "First run in dark mode. The run draws the app light with `-debugAppearance light`, and first run follows that, "
+    "not the app's Theme setting.",
     "The toolbar's New menu, with and without the API-key connection. An open menu takes the keyboard from the app "
     "the person is typing in, even when its own app is in the background, so a run beside the person does not open "
     "it. `-debugScreen newMenu` still opens it, for a capture by hand when nobody is typing.",
-    "Narrow versions of the Codex confirmation, the New bot sheet and the dark captures: the window was only captured "
-    "at its default size for those.",
+    "Narrow versions of the New bot sheet, Settings, Connection after Connect, the dark captures and both servers "
+    "stopped: the window was only captured at its default size for those.",
+    "Screens the redesign removed, which the base run captured: Codex's Start Codex service? confirmation (plan B3), "
+    "What's New and Settings, What's new (D6), and Settings, Room icons (D7).",
 ]
 
-# What was noticed in each capture, by its name without the number, added to the manifest. Written after looking at
-# the captures; it describes what shows and does not judge the design.
-NOTES: dict[str, str] = {
-    "first-run-sign-in": "The page offers one door, GitHub, because the server lists only that provider.",
-    "first-run-waiting-for-browser": "The door shows a spinner and Waiting for your browser; no browser opened, "
+# What each capture should show, by its name without the number, from docs/plans/mac-redesign.md and the groups'
+# reports in .superpowers/sdd/mac-redesign/reports/. Written before the run, so it is what to check each image
+# against, not what was seen. A narrow capture without its own entry takes its default-size capture's.
+EXPECTED: dict[str, str] = {
+    "first-run-sign-in": "One door, GitHub, because the server lists only that provider.",
+    "first-run-waiting-for-browser": "The door shows a spinner and Waiting for your browser. No browser opens, "
     "because the debug build follows the stand-in's page itself.",
-    "first-run-name": "The username field is filled with Chad-DePue, which the server made from the GitHub name; the "
-    "tick shows it is available.",
-    "first-run-agents": "Both rows offer Connect because stand-ins for `claude` and `codex` are in the test home's "
-    "`.local/bin`.",
-    "first-run-codex-confirm": "The confirmation is a system alert drawn over a dimmed window. Neither button shows "
-    "as the default one because the window is not key.",
-    "first-run-agents-connected": "Codex reads Trust in Codex with an Open Codex button because Codex.app is "
-    "installed on this Mac; without it the row would say Start Codex to trust.",
-    "first-run-done-session-room": "Six seconds after the session registered, the window showed the Inbox with the "
-    "new session's room inbox-badges in the sidebar, not the room itself. In a rehearsal run of the same script an "
-    "hour earlier, first run ended on the room (No messages yet, Copy connect prompt).",
-    "inbox-empty": "Mark all read is shown, disabled, with nothing to mark.",
-    "inbox": "The sidebar lists General and lobby first: they are the local server's rooms, which it made when it "
-    "started minutes earlier. Session rooms carry a laptop icon and other account rooms a globe; inbox-badges shows a "
-    "spinner (working), tokens-sync a warning triangle (waiting at a prompt), and unread rooms an orange dot. The "
-    "Inbox's mention rows drop the leading @chad from the message.",
-    "session-room": "The session's working messages are folded into 1 agent message and 2 agent messages; only "
-    "Chad's reply and the message the session marked for him show. Messages from the session are named by the "
-    "room, inbox-badges, and the header reads Claude · cowchat · @chad active.",
-    "session-room-all-messages": "With every message shown, the code block sits behind Show full response and an "
-    "ellipsis, and the pull request shows as a card. Agents' messages are in a lighter grey than people's.",
-    "shared-room": "The newest message is at the bottom; the first visible message slides under the header, so its "
-    "name line is cut off.",
-    "shared-room-narrow": "After the window narrowed, the feed no longer reaches the newest message.",
-    "shared-room-all-messages": "The chart and the attached log show in full. The seed has Ryan's session post a CI "
-    "time chart after saying it would show search timing, and Ryan points that out; the mismatch is in the seed "
+    "first-run-name": "The username field holds Chad-DePue, which the server made from the GitHub name.",
+    "first-run-agents": "Claude Code and Codex each end in Connect, since stand-ins for both are in the test home. "
+    'Codex has one meta line, "Approves Cowchat\'s hooks and starts a 400 MB service", and with nothing connected the '
+    "button under the card is Skip (B3, B4).",
+    "first-run-agents-connected": "Both rows read Connected with a tick, the Codex row has no meta line, and the "
+    "button reads Continue. No dialog came up on the way (B3). The base run showed Trust in Codex and Open Codex here.",
+    "first-run-waiting-for-session": 'Titled Start a session, with the line "Run claude or codex in a project '
+    'folder." The card holds only the waiting row, and the button is Skip (B4).',
+    "first-run-done-session-room": "First run ends on the new session's room, inbox-badges, joined and empty, with No "
+    "messages yet (B5). The base run ended on the Inbox.",
+    "inbox-empty": "You're all caught up. The sidebar holds the new session's room and This Mac's lobby, with no "
+    "Chad_DePue_Home and no General (A1, B6), and the empty lobby sits last (E1).",
+    "inbox": 'Ryan\'s last mention reads "Merged. Can you cut the release notes?", with the leading @chad dropped and '
+    "the next word capitalised (C2). The sidebar has no Home room or General, and the empty lobby sits last (A1, B6, "
+    "E1). Session rooms carry a laptop and other account rooms a globe; inbox-badges shows the working spinner and "
+    "tokens-sync the waiting mark.",
+    "session-room": "The header line names Chad's session inbox-badges, and no name or header line holds a middle "
+    "dot or a trailing @handle, such as Claude · cowchat · @chad (C1, A2). The session's avatar is the 24 Claude Code "
+    "mark (C3).",
+    "session-room-all-messages": "Show full response sits under the cut code block, with no lone … line. Inline code "
+    "such as InboxStore.unreadCount is in Gallop's Code style, mono 14 at weight 500, lighter than before. The pull "
+    "request #128 shows as a card (C3).",
+    "shared-room": "People read Chad DePue and Ryan Chan with no trailing @handle (C1, A2), and the sessions' messages "
+    "are folded. The feed's top 16 points fade under the header, so no row is cut there (C4).",
+    "shared-room-narrow": "After the window narrowed to 900, the feed is still at its newest message (C4). In the base "
+    "run it was not.",
+    "shared-room-all-messages": "Ryan's session's messages read Ryan's sidebar-search and Chad's Codex session's read "
+    "fix-reconnect, with one Codex mark as its avatar (C1, C3). The chart has the code block's frame (C3). Ryan's "
+    "session posted pull request #126 near the top of the thread, above this view. The seed has Ryan's session post a "
+    "CI time chart after saying it would show search timing, and Ryan points that out; the mismatch is in the seed "
     "text, not the app.",
     "empty-room": "The header says No agents connected. The room was made three hours ago by the seed's clock.",
     "add-person": "Both friends are listed; Add is disabled until one is picked.",
-    "room-participants": "The sheet lists the bot by its internal name, Chad_DePue_bot, under Approve additional "
-    "agents. Remove agent is offered for Ryan's session sidebar-search as well as Chad's own. The room behind shows "
-    "every message, because Show all messages was turned on for it in an earlier capture and is kept.",
-    "invites": "No invite has been minted for this room.",
-    "new-room": "Where is set to Account; Create is disabled until a name is typed.",
-    "settings-agents-new-bot": "The name field is filled with Chad_DePue_bot, the name of the bot the account "
-    "already has, and Create is enabled.",
-    "settings-connection-api-key": "The API key field is masked. Global rooms · API key now reads Connected; the key "
-    "the server minted gave no extra rooms.",
-    "dark-shared-room": "The chart keeps its light background in dark mode; it is the PNG the session sent.",
-    "friends": "There are no pending friend requests, so the page lists only the two friends.",
-    "team": "Ryan's and Cal's rows show no pull request number, although their sessions sent one; only Chad's own "
-    "rows show #128 and an arrow that opens the room. The ended session release-notes is not listed.",
-    "settings-account": "The name field's text is selected because the field has focus when the sheet opens.",
-    "settings-connection": "The API key field is cut off at the bottom of the page and the Connect button is below "
-    "it, out of view; the page scrolls.",
-    "settings-agents": "The Bots list shows Chad_DePue_bot, the account's bot from setup.",
-    "settings-roomicons": "Initials is chosen, but the sidebar shows laptop and globe marks, not initials.",
-    "settings-notifications": "Allow notifications shows because a bare `swift build` binary has no notification "
-    "centre (see Not captured); an installed app would show its real permission state.",
-    "settings-updates": "The version after Cowchat is empty and both switches are off and disabled, because the "
-    "debug binary has no Info.plist and Sparkle runs only in the installed app.",
-    "settings-whatsnew": "The newest entry is 0.9.13 from 19 October; the app is 0.9.16.",
-    "whats-new": "The same entries as Settings, What's new, in a sheet with its own close button.",
-    "dark-inbox": "The sidebar and toolbar are near black, the Inbox page a dark brown.",
-    "disconnected-account": "With the account server stopped, every account room shows a red globe with a "
-    "disconnected mark and its age; unread dots and session states are gone. The Inbox still shows its four items "
-    "and no banner says the account is offline.",
-    "disconnected-both": "With the local server stopped too, General and lobby show a red laptop with a warning "
-    "mark. Nothing else on the page changes.",
+    "room-participants": "People… as D2 draws it: a sheet titled mac-launch, People with Chad DePue and Ryan Chan "
+    "and their @handles, Agents with fix-reconnect and Ryan's sidebar-search, each with Remove since Chad owns the "
+    "room, and Done at the bottom right. There is no Add an agent, since the bot setup made is left out and Chad has "
+    "no other, and no Leave, since Chad owns the room. The room behind shows every message, because Show all "
+    "messages was turned on for it in an earlier capture and is kept.",
+    "invites": "Invites as D3 draws it: titled Invites, No invites, then New invite at the left and Done at the right.",
+    "new-room": "Where is Account, and the people area is one row tall, as many rows as it shows (D8). Create is "
+    "disabled until a name is typed.",
+    "friends": "There are no pending friend requests, so the page lists the two friends, with no group head above "
+    "them (D8).",
+    "team": "Ryan's sidebar-search row shows #126, which the session posted in mac-launch, a room Chad shares (A3, "
+    "plan F). Cal's rows show no pull request, since Cal's sessions posted theirs only in rooms Chad isn't in. Chad's "
+    "inbox-badges shows #128. The ended session release-notes is not listed.",
+    "settings-account": "The list is headed Settings and holds six pages. No page title has a line under it, nothing "
+    "is focused when Settings opens, so the name field's text is not selected (D5, D8), and Done is a 36 pill at the "
+    "bottom right (D1).",
+    "settings-connection": "One card of rows, This Mac, Account and API key, each ending in its state, with API key "
+    "reading Off; then API key server with its address and key fields and Connect (D5). No paragraph, middle dot or "
+    "em dash.",
+    "settings-connection-api-key": "The API key row reads Connected, and Disconnect sits beside Connect (D5).",
+    "settings-agents": "Claude Code and Codex both read Connected (B3). The Bots card holds only the New bot row, "
+    "since the bot setup made is left out (D4). The Team switch follows.",
+    "settings-agents-new-bot": "New bot's sheet opens with an empty name field and Create disabled (D4). The base run "
+    "filled in Chad_DePue_bot.",
+    "settings-theme": "System, Light and Dark as tick rows, with no preview tiles and no Show onboarding again (D5).",
+    "settings-notifications": "One card of switches: Mac notifications, Messages for you, Room invitations, Friend "
+    "requests and Accepted requests (D5). Allow shows under it, because a bare `swift build` binary has no "
+    "notification centre and its permission stays undecided (see Not captured).",
+    "settings-updates": "The version with Check, then the two switches (D5). The version is empty and both switches "
+    "are off and disabled, because the debug binary has no Info.plist and Sparkle runs only in the installed app.",
+    "dark-inbox": "The Inbox and sidebar as in light mode, in dark colours.",
+    "dark-shared-room": "The chart image keeps its light background, now inside the code block's frame, so it reads "
+    "as an image (C3).",
+    "disconnected-account": "Account rooms keep their laptop or globe icon and their time, and one row under Team "
+    "reads Offline with the network-error glyph (E2). The base run showed a red globe on every account room and "
+    "nothing saying the account was offline.",
+    "disconnected-both": "With the local server stopped too, This Mac's lobby swaps its icon for the down mark, as "
+    "before, and the Offline row stays.",
     "join-with-code": "The sheet has one field and Join, disabled until a code is typed.",
 }
 
 
+def made_from() -> str:
+    """The branch and commit the run builds, for the manifest."""
+    def git(*args: str) -> str:
+        return run(["git", *args], cwd=ROOT, check=False).stdout.strip()
+    return f"`{git('rev-parse', '--abbrev-ref', 'HEAD') or 'unknown'}` at {git('rev-parse', '--short', 'HEAD')}"
+
+
 def write_manifest(state: dict) -> None:
     lines = ["# CowchatMac screens", "",
-             "The real CowchatMac debug build, signed in through its own sign-in code to a `cowchat-server` built "
-             "from `pmandia/mac-ui-audit`, both on this Mac. Captured by `scripts/mac-screens.py`. "
+             "The real CowchatMac debug build, signed in through its own sign-in code to a `cowchat-server`, both "
+             f"built from {made_from()} and run on this Mac. Captured by `scripts/mac-screens.py`. "
              f"The signed-in person is {PEOPLE[SIGNED_IN]} (@{SIGNED_IN}); the other people are "
              "Ryan Chan (@ryan) and Cal Fisher (@cal).", "",
              "Each PNG is one window read from its own backing store with `screencapture -o -x -l<id>`. A sheet, "
              "popover or menu is a separate window, so it is drawn over the main window at its place. The app was "
-             "never brought forward, so the traffic lights are grey and no control shows focus.", ""]
+             "never brought forward, so the traffic lights are grey and no control shows focus.", "",
+             "Expected is what the redesign plan and the groups' reports say the capture should show, written before "
+             "the run. Noticed is what the run itself found.", ""]
     for entry in state["captures"]:
         slug = entry["file"][3:-4]
-        seen = NOTES.get(slug) or NOTES.get(slug.removesuffix("-narrow"))
-        noticed = " ".join(n for n in (entry.get("note"), seen) if n)
+        expected = EXPECTED.get(slug) or EXPECTED.get(slug.removesuffix("-narrow"))
         lines.append(f"## {entry['file']}")
         lines.append("")
         lines.append(f"- Shows: {entry['shows']}")
         lines.append(f"- Reached: {entry['how']}")
-        if noticed:
-            lines.append(f"- Noticed: {noticed}")
+        if expected:
+            lines.append(f"- Expected: {expected}")
+        if entry.get("note"):
+            lines.append(f"- Noticed: {entry['note']}")
         lines.append("")
     lines += ["## Not captured", ""] + [f"- {item}" for item in NOT_CAPTURED] + [""]
     (OUT / "manifest.md").write_text("\n".join(lines))
@@ -931,6 +979,32 @@ def wait_for(pid: int, text: str, timeout: int = 30) -> None:
         raise SystemExit(f"the app never showed {text!r}: {reply.get('error')}")
 
 
+def appears(pid: int, text: str, timeout: int = 30) -> bool:
+    """Whether the app's window shows `text` within `timeout` seconds, for a step whose capture is wanted either way."""
+    return bool(orca("wait", "--app", f"pid:{pid}", "--text", text, "--timeout", str(timeout * 1000)).get("ok"))
+
+
+def gone(pid: int, text: str, timeout: float = 15.0) -> bool:
+    """Whether `text` has left the app's window within `timeout` seconds."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        reply = orca("get-app-state", "--app", f"pid:{pid}", "--query", text, "--no-screenshot")
+        tree = reply.get("result", {}).get("snapshot", {}).get("treeText", "")
+        if reply.get("ok") and text.lower() not in tree.lower():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def wait_for_file(path: Path, what: str, timeout: float) -> None:
+    """Waits for a file the app or a stand-in it runs writes into the test home."""
+    deadline = time.time() + timeout
+    while not path.exists():
+        if time.time() > deadline:
+            raise SystemExit(f"the app never wrote {what} to {path}")
+        time.sleep(0.2)
+
+
 # MARK: Phases
 
 def phase_seed_others(state: dict) -> None:
@@ -971,41 +1045,34 @@ def phase_first_run(state: dict) -> None:
     time.sleep(1.5)
     capture_both(state, "first-run-agents", "Setup: Connect your agents, with Claude Code and Codex installed and "
                  "not connected.", "Pressed Continue on the name step, which set up the account's bot.")
-    click(pid, "Connect", "button")  # Claude Code's row comes first
+    click(pid, "Connect Claude Code", "button")
     wait_for(pid, "Connected", 30)
     time.sleep(1)
-    click(pid, "Connect", "button")  # Codex's
-    wait_for(pid, "Start Codex service", 15)
-    time.sleep(1)
-    capture(state, "first-run-codex-confirm", "Setup: the confirmation Codex's Connect asks for before it installs "
-            "hooks and starts a service.", "Pressed Connect on Claude Code, then on Codex.")
-    # The dialog is a sheet the accessibility tree doesn't list; Return presses its default button, Install hooks
-    # and start service.
-    reply = orca("press-key", "--app", f"pid:{pid}", "--key", "Return", "--no-screenshot")
-    if not reply.get("ok"):
-        raise SystemExit(f"Return on the Codex dialog failed: {reply}")
-    wait_for(pid, "trust", 30)
+    # Codex's Connect asks nothing: it runs the stand-ins' `cowchat-codex install`, `codex app-server daemon start`
+    # and `cowchat-codex trust`, whose record says the row now reads Connected.
+    click(pid, "Connect Codex", "button")
+    wait_for_file(RUN / "app" / ".cowchat" / "codex-hook" / "trusted.json", "Codex's trust record", 30)
+    if not gone(pid, "Approves Cowchat's hooks", 15):
+        log("warning: the Codex row still shows what Connect does")
     time.sleep(1.5)
-    capture_both(state, "first-run-agents-connected", "Setup: Claude Code connected and Codex waiting for the person "
-                 "to trust its hooks.", "Pressed both Connect buttons. Stand-ins for `claude`, `codex` and "
-                 "`cowchat-codex` in the test home record the plugin and the hook as the real ones do.")
+    capture_both(state, "first-run-agents-connected", "Setup: Claude Code and Codex both connected.",
+                 "Pressed both Connect buttons. Stand-ins for `claude`, `codex` and `cowchat-codex` in the test home "
+                 "record the plugin, the hooks and Codex's trust as the real ones do.")
     click(pid, "Continue", "button")
     wait_for(pid, "Waiting for your first session", 30)
     time.sleep(1.5)
-    capture_both(state, "first-run-waiting-for-session", "Setup's last step: Start Claude Code or Codex, waiting for "
-                 "the first session.", "Pressed Continue on the agents step.")
-    hosted = RUN / "app" / ".cowchat" / "hosted-bot.json"
-    for _ in range(50):
-        if hosted.exists():
-            break
-        time.sleep(0.2)
-    else:
-        raise SystemExit("the app never wrote the hooks' key to the test home")
+    capture_both(state, "first-run-waiting-for-session", "Setup's last step, Start a session: the line that says "
+                 "where to run claude or codex, the wait for the first session, and Skip.",
+                 "Pressed Continue on the agents step.")
+    wait_for_file(RUN / "app" / ".cowchat" / "hosted-bot.json", "the hooks' key", 10)
     start_session(state, SIGNED_IN, "chad-badges", "claude", "cowchat", "chad/inbox-badges", "working")
-    time.sleep(6)
-    capture_both(state, "first-run-done-session-room", "The end of first run, six seconds after the first "
-                 "session registered, when the app opens that session's room.", "Started a Claude Code session with "
-                 "the real CLI and the key the app wrote for the hooks.")
+    opened = appears(pid, "No messages yet", 30)
+    time.sleep(1.5)
+    capture_both(state, "first-run-done-session-room", "The end of first run, once the first session registered: "
+                 "the app opens and joins that session's room.", "Started a Claude Code session with the real CLI and "
+                 "the key the app wrote for the hooks, then waited up to 30 seconds for the empty room.",
+                 "" if opened else "The empty room's No messages yet did not show within 30 seconds of the session "
+                 "registering, so this capture shows where first run was instead.")
     quit_app(state)
     screen(state, "inbox", "inbox-empty", "The Inbox of a new account, with nothing in it.")
     save_state(state)
@@ -1067,12 +1134,8 @@ def phase_seed(state: dict) -> None:
     session_says(state, "chad-badges", badges, "Ready for your review: the Dock badge now matches the Inbox, "
                  "including invitations. Screenshot and test log are in the PR.", marked=True)
 
-    # Ryan's and Cal's pull requests, for the Team page.
-    mark(80)
-    session_says(state, "ryan-search", state["sessions"]["ryan-search"]["room"], "Search now matches message text "
-                 "as well as room names.", pull_request={"repository": "cowboyinc/cowchat", "number": 126,
-                                                          "title": "Sidebar search matches messages",
-                                                          "address": "https://github.com/cowboyinc/cowchat/pull/126"})
+    # Cal's pull request, posted in the session's own room, which Chad isn't in, so Team doesn't show it to Chad.
+    # Ryan's session posts its pull request in mac-launch, which Chad shares, below.
     mark(70)
     session_says(state, "cal-pricing", state["sessions"]["cal-pricing"]["room"], "Pricing copy updated to the "
                  "three-tier table.", pull_request={"repository": "cowboyinc/site", "number": 342,
@@ -1089,8 +1152,12 @@ def phase_seed(state: dict) -> None:
     social(state, ryan, "POST", f"room-invitations/{invitation['id']}/accept",
            {"agent_ids": [state["sessions"]["ryan-search"]["id"]]})
     save_state(state)
+    search_pull_request = {"repository": "cowboyinc/cowchat", "number": 126, "title": "Sidebar search matches messages",
+                           "address": "https://github.com/cowboyinc/cowchat/pull/126"}
     thread = [
         (52, "person", SIGNED_IN, "Plan for 0.9.17: reconnect fix, sidebar search, Dock badge. Release Thursday?", []),
+        (50, "session", "ryan-search", "Search now matches message text as well as room names. Opened PR #126.", [],
+         search_pull_request),
         (49, "person", "ryan", "Thursday works. Search is in review, PR 126.", []),
         (47, "session", "chad-reconnect", "Reproduced the reconnect loop: after sleep the socket comes back before "
          "the account refresh, so the first register uses a stale key.", []),
@@ -1125,12 +1192,13 @@ def phase_seed(state: dict) -> None:
                         "Test Case 'testReconnectAfterSleep' passed (0.412 seconds)\n"
                         "Test Case 'testReconnectAfterServerRestart' passed (1.084 seconds)\n"
                         "Executed 2 tests, with 0 failures in 1.496 seconds\n")
-    for minutes, kind, who, text, mentions in thread:
+    for minutes, kind, who, text, mentions, *pull_request in thread:
         mark(minutes)
         if kind == "person":
             person_says(state, who, "mac-launch", text, mentions)
         elif kind == "session":
-            session_says(state, who, "mac-launch", text, mentions)
+            session_says(state, who, "mac-launch", text, mentions,
+                         pull_request=pull_request[0] if pull_request else None)
         elif kind == "chart":
             session = state["sessions"][who]
             cli(state, session["person"], ["send-chart", launch_room, png, "--title", text, "--openui", openui],
@@ -1221,28 +1289,24 @@ def phase_capture(state: dict) -> None:
            "all messages on: mentions, code blocks, a chart and an attached test log, at the newest message.")
     screen(state, "room:standup", "empty-room", "An empty room Chad made.")
     screen(state, f"addPerson:{badges}", "add-person", "Add person on Chad's live session.")
-    screen(state, "people:mac-launch", "room-participants", "The shared room's people: Chad, Ryan and the two "
-           "sessions in it.")
-    screen(state, f"invites:{badges}", "invites", "Invites for a session room Chad owns.")
+    screen(state, "people:mac-launch", "room-participants", "People… for the shared room Chad owns: Chad and Ryan, "
+           "and the two sessions in it.")
+    screen(state, f"invites:{badges}", "invites", "Invites for a session room Chad owns, with no invite made yet.")
     screen(state, "newRoom", "new-room", "New room.")
     screen(state, "friends", "friends", "Friends: Ryan and Cal, with Add by handle and Copy link.")
     screen(state, "team", "team", "Team: the Cowboy team's people and their sessions, with pull requests.")
     for page, shows in (("account", "Settings, Account."), ("connection", "Settings, Connection."),
-                        ("agents", "Settings, Agents, with Claude Code connected and Codex waiting for trust."),
-                        ("theme", "Settings, Theme."), ("roomIcons", "Settings, Room icons."),
-                        ("notifications", "Settings, Notifications."), ("updates", "Settings, Updates."),
-                        ("whatsNew", "Settings, What's new.")):
+                        ("agents", "Settings, Agents, with Claude Code and Codex connected."),
+                        ("theme", "Settings, Theme."), ("notifications", "Settings, Notifications."),
+                        ("updates", "Settings, Updates.")):
         screen(state, f"settings:{page}", f"settings-{page.lower()}", shows)
-    screen(state, "whatsNew", "whats-new", "What's New, from the Help menu's What's New in Cowchat.")
     if captured(state, "settings-agents-new-bot"):
         return
     pid = launch(state, "settings:agents", wait=8)
     click(pid, "New bot")
     time.sleep(2)
     capture(state, "settings-agents-new-bot", "Settings, Agents, with New bot's sheet over it. Default window size.",
-            "Launched with `-debugScreen settings:agents`, then pressed New bot in the background.",
-            "A bot's Connect shows a newly minted key in a sheet like this one; it was not captured, so no key is "
-            "kept in a file.")
+            "Launched with `-debugScreen settings:agents`, then pressed New bot in the background.")
 
 
 def phase_join(state: dict) -> None:
@@ -1250,11 +1314,11 @@ def phase_join(state: dict) -> None:
     server's address filled in and no key, has the server mint one."""
     pid = launch(state, "settings:connection", wait=8)
     click(pid, "Connect", "button")
-    wait_for(pid, "Save and reconnect", 30)
+    wait_for(pid, "Disconnect", 30)  # shown once the API-key connection is on
     time.sleep(3)
-    capture(state, "settings-connection-api-key", "Settings, Connection, after Connect set up the API-key connection "
-            "(Global rooms · API key). Default window size.", "Launched with `-debugScreen settings:connection`, "
-            "then pressed Connect with the address the field offered and no key.")
+    capture(state, "settings-connection-api-key", "Settings, Connection, after Connect set up the API-key "
+            "connection. Default window size.", "Launched with `-debugScreen settings:connection`, then pressed "
+            "Connect with the address the field offered and no key.")
     screen(state, "joinWithCode", "join-with-code", "Join with invite code, from the New menu, once the API-key "
            "connection is connected.")
 
@@ -1270,24 +1334,28 @@ def phase_dark(state: dict) -> None:
                                 ("team", "dark-team", "Dark mode: Team."),
                                 ("newRoom", "dark-new-room", "Dark mode: New room."),
                                 ("settings:account", "dark-settings-account", "Dark mode: Settings, Account.")):
-        launch(state, target, wait=8)
+        launch(state, target, wait=8, appearance="dark")
         capture(state, slug, shows + " Default window size.", f"Set Theme to Dark in the test settings, then "
                 f"launched with `-debugScreen {target}`.")
     run(["defaults", "delete", prefs, "CowchatMac.appearance"], check=False)
 
 
 def phase_disconnected(state: dict) -> None:
-    launch(state, "inbox", wait=8)
+    pid = launch(state, "inbox", wait=8)
     stop_process(state, "account")
     save_state(state)
     time.sleep(12)
+    offline = appears(pid, "Offline", 20)
     capture_both(state, "disconnected-account", "The account server stopped while the app runs: the Inbox and "
-                 "sidebar after the connection drops.", "Launched on the Inbox, then stopped the account server.")
+                 "sidebar after the connection drops.", "Launched on the Inbox, then stopped the account server and "
+                 "waited for the sidebar's Offline row.",
+                 "" if offline else "The sidebar's Offline row did not show within 32 seconds of the account server "
+                 "stopping.")
     stop_process(state, "local")
     save_state(state)
     time.sleep(10)
     capture(state, "disconnected-both", "Both servers stopped: the account server and the stand-in for the local "
-            "server.", "Then stopped the local server too.")
+            "server. Default window size.", "Then stopped the local server too.")
     quit_app(state)
     start_account_server(state)
     start_local_server(state)

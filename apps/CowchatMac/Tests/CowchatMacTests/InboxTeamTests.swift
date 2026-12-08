@@ -93,7 +93,7 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertEqual(invitation.invitationID, "invitation-1")
 
         XCTAssertEqual(items[1].title { _ in nil }, "Theo Park")
-        XCTAssertEqual(items[1].message, "can you confirm which price District should use?")
+        XCTAssertEqual(items[1].message, "Can you confirm which price District should use?")
         XCTAssertEqual(items[2].sender, .ownSession(agentID: "bot-chad.c-store", name: "hire-fees"))
         XCTAssertEqual(items[2].title { $0 == "bot-chad.c-store" ? "hire-fees-2" : nil }, "hire-fees-2",
                        "One of his own sessions, as its room names it")
@@ -123,9 +123,12 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertEqual(items[2].roomColumn(rooms: []), "hire-fees", "A room the account has not listed")
     }
 
-    func testALeadingMentionOfTheViewerIsDropped() {
-        XCTAssertEqual(InboxItem.line(for: "@Chad could you review", viewer: chad), "could you review")
-        XCTAssertEqual(InboxItem.line(for: "@chad-depue, could you", viewer: chad), "could you")
+    func testALeadingMentionOfTheViewerIsDroppedAndWhatFollowsCapitalised() {
+        XCTAssertEqual(InboxItem.line(for: "@chad merged. Can you cut the release notes?", viewer: chad),
+                       "Merged. Can you cut the release notes?")
+        XCTAssertEqual(InboxItem.line(for: "@Chad could you review", viewer: chad), "Could you review")
+        XCTAssertEqual(InboxItem.line(for: "@chad-depue, could you", viewer: chad), "Could you")
+        XCTAssertEqual(InboxItem.line(for: "@chad `make` passes", viewer: chad), "`make` passes")
         XCTAssertEqual(InboxItem.line(for: "@Theo could you", viewer: chad), "@Theo could you")
         XCTAssertEqual(InboxItem.line(for: "  Two\n\nlines  ", viewer: chad), "Two lines")
     }

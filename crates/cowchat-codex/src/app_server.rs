@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UnixStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::Message;
-use tokio_tungstenite::{client_async, connect_async, WebSocketStream};
+use tokio_tungstenite::{client_async, connect_async, MaybeTlsStream, WebSocketStream};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WakeReference {
@@ -87,9 +87,94 @@ fn parse_queue_line(line: &str, cli: &str) -> Option<(uuid::Uuid, i64)> {
     (queue_line(cli, room, after, observed) == line).then_some((room, after))
 }
 
+/// An open, introduced connection to the app-server, for a series of requests.
+pub struct AppServerConnection {
+    socket: Socket,
+    next_id: i64,
+    timeout: Duration,
+}
+
+enum Socket {
+    Unix(Box<WebSocketStream<UnixStream>>),
+    Tcp(Box<WebSocketStream<MaybeTlsStream<TcpStream>>>),
+}
+
+impl AppServerConnection {
+    /// Sends one request and returns its result.
+    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, AppServerError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        match &mut self.socket {
+            Socket::Unix(websocket) => {
+                send_request(websocket.as_mut(), id, method, params, self.timeout).await
+            }
+            Socket::Tcp(websocket) => {
+                send_request(websocket.as_mut(), id, method, params, self.timeout).await
+            }
+        }
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), AppServerError> {
+        match &mut self.socket {
+            Socket::Unix(websocket) => send_notification(websocket.as_mut(), method, params).await,
+            Socket::Tcp(websocket) => send_notification(websocket.as_mut(), method, params).await,
+        }
+    }
+}
+
 impl CodexAppServerClient {
     pub fn new(config: CodexConfig) -> Self {
         Self { config }
+    }
+
+    /// Connects to the app-server and introduces this client by `name`, for requests sent one after another.
+    pub async fn connect(&self, name: &str) -> Result<AppServerConnection, AppServerError> {
+        let endpoint = &self.config.app_server_endpoint;
+        let socket = if let Some(path) = endpoint.strip_prefix("unix://") {
+            if path.is_empty() {
+                return Err(AppServerError::InvalidEndpoint(
+                    "unix endpoint requires an absolute socket path".into(),
+                ));
+            }
+            // The control socket is a link whose full path may be longer than a Unix socket path can be.
+            let socket_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    let stream = UnixStream::connect(socket_path)
+                        .await
+                        .map_err(AppServerError::UnixConnect)?;
+                    let request = self.websocket_request("ws://localhost/")?;
+                    client_async(request, stream).await.map_err(websocket_error)
+                })
+                .await?;
+            Socket::Unix(Box::new(websocket))
+        } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+            let request = self.websocket_request(endpoint)?;
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    connect_async(request).await.map_err(websocket_error)
+                })
+                .await?;
+            Socket::Tcp(Box::new(websocket))
+        } else {
+            return Err(AppServerError::InvalidEndpoint(endpoint.clone()));
+        };
+        let mut connection = AppServerConnection {
+            socket,
+            next_id: 1,
+            timeout: Duration::from_secs(self.config.request_timeout_seconds),
+        };
+        connection
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {"name": name, "title": "Cowchat Codex", "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["item/agentMessage/delta"]}
+                }),
+            )
+            .await?;
+        connection.notify("initialized", json!({})).await?;
+        Ok(connection)
     }
 
     /// Queues a reference to a message on a Codex thread. `cli` is the
@@ -112,18 +197,24 @@ impl CodexAppServerClient {
         let endpoint = &self.config.app_server_endpoint;
         if let Some(path) = endpoint.strip_prefix("unix://") {
             let socket_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-            let stream = UnixStream::connect(socket_path)
-                .await
-                .map_err(AppServerError::UnixConnect)?;
-            let request = self.websocket_request("ws://localhost/")?;
-            let (websocket, _) = client_async(request, stream)
-                .await
-                .map_err(websocket_error)?;
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    let stream = UnixStream::connect(socket_path)
+                        .await
+                        .map_err(AppServerError::UnixConnect)?;
+                    let request = self.websocket_request("ws://localhost/")?;
+                    client_async(request, stream).await.map_err(websocket_error)
+                })
+                .await?;
             self.queue_over_websocket(websocket, thread_id, &text, cli)
                 .await
         } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
             let request = self.websocket_request(endpoint)?;
-            let (websocket, _) = connect_async(request).await.map_err(websocket_error)?;
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    connect_async(request).await.map_err(websocket_error)
+                })
+                .await?;
             self.queue_over_websocket(websocket, thread_id, &text, cli)
                 .await
         } else {
@@ -244,17 +335,23 @@ impl CodexAppServerClient {
         let endpoint = &self.config.app_server_endpoint;
         if let Some(path) = endpoint.strip_prefix("unix://") {
             let socket_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-            let stream = UnixStream::connect(socket_path)
-                .await
-                .map_err(AppServerError::UnixConnect)?;
-            let request = self.websocket_request("ws://localhost/")?;
-            let (websocket, _) = client_async(request, stream)
-                .await
-                .map_err(websocket_error)?;
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    let stream = UnixStream::connect(socket_path)
+                        .await
+                        .map_err(AppServerError::UnixConnect)?;
+                    let request = self.websocket_request("ws://localhost/")?;
+                    client_async(request, stream).await.map_err(websocket_error)
+                })
+                .await?;
             self.read_thread(websocket, thread_id).await
         } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
             let request = self.websocket_request(endpoint)?;
-            let (websocket, _) = connect_async(request).await.map_err(websocket_error)?;
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    connect_async(request).await.map_err(websocket_error)
+                })
+                .await?;
             self.read_thread(websocket, thread_id).await
         } else {
             Err(AppServerError::InvalidEndpoint(endpoint.clone()))
@@ -306,23 +403,50 @@ impl CodexAppServerClient {
                 ));
             }
             let socket_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-            let stream = UnixStream::connect(socket_path)
-                .await
-                .map_err(AppServerError::UnixConnect)?;
-            let request = self.websocket_request("ws://localhost/")?;
-            let (websocket, _) = client_async(request, stream)
-                .await
-                .map_err(websocket_error)?;
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    let stream = UnixStream::connect(socket_path)
+                        .await
+                        .map_err(AppServerError::UnixConnect)?;
+                    let request = self.websocket_request("ws://localhost/")?;
+                    client_async(request, stream).await.map_err(websocket_error)
+                })
+                .await?;
             self.wake_over_websocket(websocket, thread_id, reference)
                 .await
         } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
             let request = self.websocket_request(endpoint)?;
-            let (websocket, _) = connect_async(request).await.map_err(websocket_error)?;
+            let (websocket, _) = self
+                .within_connect_deadline(async {
+                    connect_async(request).await.map_err(websocket_error)
+                })
+                .await?;
             self.wake_over_websocket(websocket, thread_id, reference)
                 .await
         } else {
             Err(AppServerError::InvalidEndpoint(endpoint.clone()))
         }
+    }
+
+    /// How many seconds opening the socket and completing the WebSocket handshake may take: as long as a request may,
+    /// or 10 when requests have no timeout set.
+    fn connect_deadline_seconds(&self) -> u64 {
+        match self.config.request_timeout_seconds {
+            0 => 10,
+            seconds => seconds,
+        }
+    }
+
+    /// Runs `connecting`, which opens the socket and completes the WebSocket handshake, within the connect deadline.
+    /// A daemon that accepts the socket and never answers counts as one that can't be reached.
+    async fn within_connect_deadline<T>(
+        &self,
+        connecting: impl std::future::Future<Output = Result<T, AppServerError>>,
+    ) -> Result<T, AppServerError> {
+        let seconds = self.connect_deadline_seconds();
+        tokio::time::timeout(Duration::from_secs(seconds), connecting)
+            .await
+            .map_err(|_| AppServerError::ConnectTimeout(seconds))?
     }
 
     fn websocket_request(
@@ -545,6 +669,8 @@ pub enum AppServerError {
     ConnectionClosed,
     #[error("Codex app-server request {0} timed out")]
     Timeout(String),
+    #[error("Codex app-server didn't answer the connection within {0} seconds")]
+    ConnectTimeout(u64),
     #[error("invalid Codex app-server JSON: {0}")]
     InvalidJson(String),
     #[error("Codex app-server returned an error: {0}")]
@@ -567,6 +693,20 @@ pub enum AppServerError {
     Serialize(#[from] serde_json::Error),
 }
 
+impl AppServerError {
+    /// Whether nothing answered at the app-server's socket or address, as when its daemon isn't running or stalls
+    /// before the WebSocket handshake ends. Any other error came from an app-server that answered, or from this side.
+    pub fn is_unreachable(&self) -> bool {
+        match self {
+            Self::UnixConnect(_) | Self::ConnectTimeout(_) => true,
+            Self::WebSocket(error) => {
+                matches!(**error, tokio_tungstenite::tungstenite::Error::Io(_))
+            }
+            _ => false,
+        }
+    }
+}
+
 fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> AppServerError {
     AppServerError::WebSocket(Box::new(error))
 }
@@ -576,6 +716,18 @@ mod tests {
     use super::*;
 
     const CLI: &str = "/opt/homebrew/bin/cowchat";
+
+    #[test]
+    fn connecting_has_the_request_timeout_or_10_seconds() {
+        let client = |request_timeout_seconds| {
+            CodexAppServerClient::new(CodexConfig {
+                request_timeout_seconds,
+                ..CodexConfig::default()
+            })
+        };
+        assert_eq!(client(5).connect_deadline_seconds(), 5);
+        assert_eq!(client(0).connect_deadline_seconds(), 10);
+    }
 
     #[test]
     fn only_a_line_this_bridge_wrote_counts_as_a_reference() {

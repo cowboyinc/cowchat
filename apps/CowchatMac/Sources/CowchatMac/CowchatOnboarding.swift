@@ -14,6 +14,14 @@ enum CowchatOnboarding {
               defaults.object(forKey: completedVersionKey) == nil else { return }
         defaults.set(currentVersion, forKey: completedVersionKey)
     }
+
+    /// The line under the wait for the first session: the command of each connected agent, or none when nothing is.
+    static func startLine(connected: [LiveSession.Harness]) -> String? {
+        let commands = AgentConnections.harnesses.filter(connected.contains).map(\.command)
+        guard !commands.isEmpty else { return nil }
+        // copy:
+        return "Run \(commands.joined(separator: " or ")) in a project folder."
+    }
 }
 
 /// First run's steps, in the app's order: sign in, the name (which sets up the account's bot), the agents, and the wait
@@ -50,7 +58,8 @@ struct CowchatOnboardingView: View {
 struct CowchatSetupWizard: View {
     @ObservedObject var social: SocialStore
     let onLocal: () -> Void
-    /// Continue on the last step, or an account that comes back already set up: the Inbox shows.
+    /// Skip, or an account that comes back already set up: first run ends on the Inbox, even when the account's rooms
+    /// can't be listed. False when the account changed meanwhile.
     let onOpenStarter: (SocialSession) async -> Bool
     let onSignOut: () async -> Void
     @ObservedObject private var firstRun: FirstRun
@@ -59,7 +68,6 @@ struct CowchatSetupWizard: View {
     @State private var handle = ""
     @State private var handleCheck: SocialHandleCheck = .idle
     @State private var opening = false
-    @State private var navigationError: String?
 
     /// The workspace passes its own first run and agents; on their own, as in a render, the wizard starts at
     /// `initialStep` with nothing connected.
@@ -94,7 +102,6 @@ struct CowchatSetupWizard: View {
             name = ""
             handle = ""
             handleCheck = .idle
-            navigationError = nil
             opening = false
         }
     }
@@ -129,8 +136,7 @@ struct CowchatSetupWizard: View {
             } else {
                 SetupCard { doors }
             }
-            failure(navigationError ?? social.errorMessage,
-                    retry: navigationError != nil || social.phase == .signedIn ? { Task { await recover() } } : nil)
+            failure(social.errorMessage, retry: social.phase == .signedIn ? { Task { await recover() } } : nil)
             switch social.phase {
             case .signedOut:
                 // copy:
@@ -218,7 +224,7 @@ struct CowchatSetupWizard: View {
                     .padding(.top, 20)
                 }
             }
-            failure(navigationError ?? social.errorMessage)
+            failure(social.errorMessage)
             // copy:
             SetupLink(title: "Use another account") { Task { await onSignOut() } }.padding(.top, 14)
         }
@@ -253,8 +259,9 @@ struct CowchatSetupWizard: View {
 
     // MARK: Agents
 
-    /// Claude Code and Codex, each with its own Connect. Skip leaves both for later; once one is connected, or waits
-    /// for the person to trust its hooks, the button reads Continue.
+    /// Claude Code and Codex, each with its own Connect. Once one is connected the button reads Continue and goes on to
+    /// the wait for the first session. With nothing connected there is no session to wait for, so Skip ends first run
+    /// on the Inbox.
     private var connectAgents: some View {
         VStack(spacing: 0) {
             // copy:
@@ -266,8 +273,7 @@ struct CowchatSetupWizard: View {
                     // copy:
                     Button("Continue") { firstRun.agentsDone() }.buttonStyle(CowchatPillButtonStyle(prominent: true))
                 } else {
-                    // copy:
-                    Button("Skip") { firstRun.skipAgents() }.buttonStyle(CowchatPillButtonStyle())
+                    skip
                 }
             }
             .fixedSize()
@@ -278,34 +284,37 @@ struct CowchatSetupWizard: View {
 
     // MARK: The first session
 
-    /// The agents as they stand, and a last row that waits for the first session to register, whose room then opens
-    /// (`FirstRun.sessionsChanged`). Continue skips the wait and shows the Inbox.
+    /// Where to start a session, naming each connected agent's command, and a card with one row that waits for the
+    /// first session to register, whose room then opens (`FirstRun.sessionsChanged`). Skip ends first run on the Inbox
+    /// without waiting.
     private var waitForSession: some View {
         VStack(spacing: 0) {
             // copy:
-            SetupTitle(title: "Start Claude Code or Codex")
+            SetupTitle(title: "Start a session",
+                       line: CowchatOnboarding.startLine(connected: AgentConnections.harnesses.filter {
+                           agents.state(of: $0) == .connected
+                       }))
             SetupCard(list: true) {
-                VStack(spacing: 0) {
-                    AgentHookList(connections: agents)
-                    AgentHookSeparator()
-                    HStack(spacing: 12) {
-                        // The spinner sits in the marks' column, so the line starts where the agents' names do.
-                        ProgressView().controlSize(.small).frame(width: 24, height: 16)
-                        // copy:
-                        Text("Waiting for your first session").gallopText(.bodyM, color: SemanticColor.textTertiary)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(height: 44)
+                HStack(spacing: 12) {
+                    ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                    // copy:
+                    Text("Waiting for your first session").gallopText(.bodyM, color: SemanticColor.textTertiary)
+                    Spacer(minLength: 0)
                 }
+                .frame(height: 44)
             }
-            failure(navigationError ?? agents.errorMessage)
-            // copy:
-            Button(action: openStarter) { Text("Continue") }
-                .buttonStyle(CowchatPillButtonStyle())
-                .fixedSize()
-                .disabled(opening || social.setup == nil)
-                .padding(.top, 24)
+            failure(firstRun.errorMessage ?? agents.errorMessage)
+            skip.fixedSize().padding(.top, 24)
         }
+    }
+
+    /// Skip, under the agents' card with nothing connected and under the wait: first run ends on the Inbox.
+    private var skip: some View {
+        // copy:
+        Button(action: openStarter) { Text("Skip") }
+            .buttonStyle(CowchatPillButtonStyle())
+            .disabled(opening || social.setup == nil)
+            .macAccessibleAction(label: "Skip", isEnabled: !opening && social.setup != nil, action: openStarter)
     }
 
     // MARK: Shared
@@ -329,14 +338,9 @@ struct CowchatSetupWizard: View {
     private func openStarter() {
         guard social.setup != nil, let session = social.savedSession else { return }
         opening = true
-        navigationError = nil
         Task {
-            let opened = await onOpenStarter(session)
-            if social.savedSession?.scopeId == session.scopeId {
-                opening = false
-                // copy:
-                if !opened { navigationError = "Your rooms could not be opened." }
-            }
+            _ = await onOpenStarter(session)
+            if social.savedSession?.scopeId == session.scopeId { opening = false }
         }
     }
 
@@ -361,7 +365,6 @@ struct CowchatSetupWizard: View {
     /// up skips the rest of first run, and the Inbox shows.
     private func recover() async {
         let scope = social.savedSession?.scopeId
-        navigationError = nil
         await social.loadSetup()
         guard scope == social.savedSession?.scopeId, !Task.isCancelled else { return }
         guard social.phase == .signedIn, social.setupLoaded else { return }
@@ -396,7 +399,8 @@ private struct SetupStage<Content: View>: View {
 }
 
 /// The app's icon at 48, 24, then the step's title in Heading 2, centred, with 28 under them. Only the signed-out page
-/// has a line under its title, 10 below and at most 400 wide, because it is the one screen that needs it to act.
+/// and the wait for the first session have a line under the title, 10 below and at most 400 wide, because each needs
+/// it to act.
 private struct SetupTitle: View {
     let title: String
     var line: String?

@@ -98,7 +98,7 @@ Task 5 runs after all three merge here. Each task checks a review finding in the
 
 **2. Server: sessions and limits** (`crates/cowchat-server`)
 - **Guest connections.** A guest's connection survives other accounts' writes. The check at `social.rs:399` accepts valid guest keys.
-- **Room limit.** Session rooms don't count toward the 100-room limit. Both `POST rooms` and `POST setup` count `room_id NOT IN (SELECT room_id FROM social_sessions)`.
+- **Room limit.** Session rooms don't count toward the 100-room limit. `POST rooms` counts `room_id NOT IN (SELECT room_id FROM social_sessions)`. Since the Mac redesign, `POST setup` makes no room, so it counts nothing.
 - **Restarted sessions.** A session restarted under #101 starts `idle` and can reconnect at once.
   - `AgentConnection` and `StashedAgent` gain an owner identity beside `api_key`.
   - For a session token, the owner identity is the session ID, as `social_identity_allowed` resolves it. Reconnect and takeover accept a key only if it resolves to this same session. Its sibling sessions and its mint-only key are refused.
@@ -239,7 +239,6 @@ Neon reviewed the plan, then checked the revision and approved it after seven mo
   - `CowchatConnection` on the main actor, with its reconnect loop.
 - **Open product decisions:**
   - What a message with no `display_external` flag means.
-  - Whether setup stops making the Home room.
   - How teams get made.
   - Closing prototype-site PRs 412 and 474.
 - **After merge.** Patrick merges the pull request. Cutting 0.9.17 and fixing the tap step's GitHub login come after.

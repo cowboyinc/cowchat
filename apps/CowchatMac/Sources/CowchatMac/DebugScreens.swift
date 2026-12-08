@@ -13,9 +13,11 @@ import CowchatKit
 ///   person's focus, and keeps the window from taking pointer events.
 /// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `team`, `friends`,
 ///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
-///   `addPerson:<room>`, `newRoom`, `joinWithCode`, `whatsNew`,
-///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`, `roomIcons`,
-///   `notifications`, `updates` and `whatsNew`.
+///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
+///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`,
+///   `notifications` and `updates`.
+/// - `-debugAppearance light|dark` draws the whole app, first run included, in that appearance whatever the system's
+///   is, so a run at night still captures the light screens. The Theme setting still applies inside the main window.
 ///
 /// Every one of them is ignored unless the app runs against servers on this Mac (`DebugLoopback`), with its test home,
 /// so a capture argument on an ordinary debug launch never selects a real room or changes real settings.
@@ -23,6 +25,7 @@ enum DebugScreens {
     static let screenArgument = "-debugScreen"
     static let windowSizeArgument = "-debugWindowSize"
     static let noActivateArgument = "-debugNoActivate"
+    static let appearanceArgument = "-debugAppearance"
     static let resizeNotification = Notification.Name("CowchatMac.debugWindowSize")
 
     static func value(after flag: String, in arguments: [String] = ProcessInfo.processInfo.arguments) -> String? {
@@ -47,7 +50,16 @@ enum DebugScreens {
     static var isCapturing: Bool { isCapturing(ProcessInfo.processInfo.arguments, loopbackIsOn: loopbackIsOn) }
 
     static func isCapturing(_ arguments: [String], loopbackIsOn: Bool) -> Bool {
-        loopbackIsOn && [screenArgument, windowSizeArgument, noActivateArgument].contains(where: arguments.contains)
+        loopbackIsOn && [screenArgument, windowSizeArgument, noActivateArgument, appearanceArgument].contains(where: arguments.contains)
+    }
+
+    static func appearance(in arguments: [String], loopbackIsOn: Bool) -> NSAppearance.Name? {
+        guard loopbackIsOn else { return nil }
+        switch value(after: appearanceArgument, in: arguments) {
+        case "light": return .aqua
+        case "dark": return .darkAqua
+        default: return nil
+        }
     }
 
     static func windowSize(_ text: String?) -> CGSize? {
@@ -94,7 +106,7 @@ extension NSWindow {
 }
 
 extension Notification.Name {
-    /// Debug builds only: a screen the window opens itself, as `-debugScreen` asks: `whatsNew` or `invites`.
+    /// Debug builds only: a screen the window opens itself, as `-debugScreen` asks: `invites`.
     static let cowchatDebugOpen = Notification.Name("CowchatMac.debugOpen")
 }
 
@@ -112,7 +124,7 @@ struct DebugScreenOpener: ViewModifier {
     private func open() async {
         guard let screen = DebugScreens.screen else { return }
         let (kind, argument) = split(screen)
-        if kind != "settings" && kind != "whatsNew" {
+        if kind != "settings" {
             // An account screen waits for the account's rooms, and a session's for its live session.
             for _ in 0..<240 where !isReady(for: argument) { try? await Task.sleep(for: .milliseconds(250)) }
         }
@@ -143,7 +155,6 @@ struct DebugScreenOpener: ViewModifier {
             for _ in 0..<80 where !workspace.canJoinWithCode { try? await Task.sleep(for: .milliseconds(250)) }
             workspace.presentJoinWithCode()
         case "settings": NotificationCenter.default.post(name: .cowchatShowSettings, object: nil)
-        case "whatsNew": NotificationCenter.default.post(name: .cowchatDebugOpen, object: "whatsNew")
         case "newMenu": DebugNewMenu.open()
         default: NSLog("Cowchat -debugScreen: unknown screen %@", screen)
         }

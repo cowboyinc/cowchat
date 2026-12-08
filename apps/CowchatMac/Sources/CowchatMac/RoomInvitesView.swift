@@ -2,9 +2,54 @@ import AppKit
 import SwiftUI
 import CowchatKit
 
-/// Invite management for one room: list active invites, mint single-use or
-/// open ones, revoke. Fresh tokens are shown once — the server keeps only
-/// hashes, so a token that leaves this sheet uncopied is gone.
+/// What Invites lists (Mac redesign plan, D3): a room's active invites in the server's order, newest first, and which
+/// of them the viewer may remove. The server lets the room's owner revoke any invite and anyone else only their own.
+struct InviteList {
+    let invites: [RoomInvite]
+    let ownsRoom: Bool
+
+    /// The invites that still work. The API-key server lists a spent single-use invite as revoked, so it leaves. The
+    /// account server lists a used one while its guest's access lasts, and removing it ends that access.
+    var active: [RoomInvite] { invites.filter { !$0.revoked } }
+
+    func canRemove(_ invite: RoomInvite) -> Bool { ownsRoom || invite.mine }
+
+    /// "Single-use" for one no one has used, "Used" once its guest is in (`redeemed_count`), and "Open".
+    static func kind(of invite: RoomInvite) -> String {
+        // copy:
+        guard invite.singleUse else { return "Open" }
+        // copy:
+        return invite.redeemedCount > 0 ? "Used" : "Single-use"
+    }
+
+    /// The invite's age as the sidebar writes a time: "now", "9m", "3h".
+    static func age(of invite: RoomInvite, now: Date = Date()) -> String {
+        createdDate(invite.createdAt)?.cowchatShortTime(relativeTo: now) ?? ""
+    }
+
+    /// When an invite was made. The API-key server sends RFC 3339. The account server sends SQLite's
+    /// `CURRENT_TIMESTAMP`, such as "2026-12-08 01:10:11", which is UTC.
+    static func createdDate(_ text: String) -> Date? {
+        if let date = text.cowchatDate { return date }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: text)
+    }
+
+    /// The list's height: up to five 44 rows with the 8 seams between them, or the one line when there are none.
+    var height: CGFloat {
+        let rows = max(1, min(active.count, PeopleList.limit))
+        return CGFloat(rows) * 44 + CGFloat(rows - 1) * 8
+    }
+}
+
+/// Invites in a room's menu, drawn from Join with invite code and the bot key sheet: "Invites", then a row per active
+/// invite, "Single-use", "Used" or "Open" with its age and Remove where the viewer may remove it, or "No invites". A fresh
+/// invite shows under "New invite": its code cut in the middle, the one line needed to act, and Copy prompt and Copy
+/// code. New invite, and Open invite in an API-key room, sit at the left, and Done at the right. The server keeps only
+/// a hash of each code, so a code that leaves this sheet uncopied is gone.
 struct RoomInvitesView: View {
     @EnvironmentObject private var store: ChatStore
     @Environment(\.dismiss) private var dismiss
@@ -14,244 +59,20 @@ struct RoomInvitesView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var isMinting = false
-    @State private var freshToken: String?
-    @State private var freshTokenIsOpen = false
-    @State private var copiedFreshField: String?
-    @State private var revokingIDs: Set<String> = []
+    @State private var freshCode: String?
+    @State private var removing: Set<String> = []
 
+    /// An account room, whose invites only its owner sees, which mints single-use invites only.
     private var isAccountRoom: Bool { store.connectionProfile.apiKey.hasPrefix("csoc_") }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Invites")
-                        .gallopText(.h4, color: SemanticColor.textPrimary)
-                    Text(isAccountRoom
-                         ? "Invite links expire in 15 minutes. Guests can read this room’s history and send messages for 24 hours."
-                         : "An invite grants access to \(room.name).")
-                        .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    GallopIconView(icon: .dismiss, fallbackSystemName: "xmark", size: 14)
-                        .foregroundStyle(SemanticColor.iconSecondary)
-                        .frame(width: 32, height: 32)
-                        .background(Circle().fill(SemanticColor.surface700))
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Close")
-                .macAccessibleAction(label: "Close invites") { dismiss() }
-            }
-
-            if let freshToken {
-                freshTokenCard(freshToken)
-            }
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .gallopText(.caption, color: SemanticColor.textError)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Group {
-                if isLoading {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if invites.isEmpty {
-                    Text("No active invites. Mint one below, or use Copy connect prompt — every copy carries its own single-use invite.")
-                        .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                } else {
-                    ScrollView {
-                        VStack(spacing: 8) {
-                            ForEach(invites) { invite in
-                                inviteRow(invite)
-                            }
-                        }
-                    }
-                    .scrollIndicators(.hidden)
-                }
-            }
-            .frame(maxHeight: .infinity)
-
-            HStack(spacing: 10) {
-                Spacer()
-                if !isAccountRoom {
-                    mintButton("New open invite", singleUse: false, style: .secondary)
-                }
-                mintButton("New single-use invite", singleUse: true, style: .primary)
-            }
-        }
-        .padding(26)
-        .frame(width: 560, height: 520)
-        .background(SemanticColor.surface600)
-        .task { await reload() }
-    }
-
-    private enum MintButtonStyle { case primary, secondary }
-
-    private func mintButton(
-        _ title: String,
-        singleUse: Bool,
-        style: MintButtonStyle
-    ) -> some View {
-        Button(title) { mint(singleUse: singleUse) }
-            .buttonStyle(.plain)
-            .gallopText(
-                .bodyMStrong,
-                color: style == .primary
-                    ? SemanticColor.buttonPrimaryTextDefault
-                    : SemanticColor.buttonSecondaryTextDefault
-            )
-            .padding(.horizontal, 18)
-            .frame(height: 38)
-            .background(
-                style == .primary
-                    ? SemanticColor.buttonPrimaryDefault
-                    : SemanticColor.buttonSecondaryDefault,
-                in: Capsule()
-            )
-            .overlay {
-                if style == .secondary {
-                    Capsule().stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-                }
-            }
-            .disabled(isMinting || !store.connectionStatus.isConnected)
-            .opacity(isMinting || !store.connectionStatus.isConnected ? 0.45 : 1)
-            .fixedSize()
-            .macAccessibleAction(label: title, isEnabled: !isMinting) {
-                mint(singleUse: singleUse)
-            }
-    }
-
-    private func freshTokenCard(_ token: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(freshTokenIsOpen ? "New open invite — shown once" : "New single-use invite — shown once")
-                .gallopText(.bodySStrong, color: SemanticColor.textPrimary)
-            Text(token)
-                .textSelection(.enabled)
-                .gallopText(.caption, color: SemanticColor.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            HStack(spacing: 10) {
-                freshCopyButton("Copy prompt", field: "prompt") {
-                    store.connectPrompt(for: room, embedding: token)
-                }
-                freshCopyButton("Copy token", field: "token") { token }
-                Spacer()
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(SemanticColor.surfaceGlassOnDefault, in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(SemanticColor.buttonPrimaryDefault, lineWidth: 1)
-        }
-    }
-
-    private func freshCopyButton(
-        _ title: String,
-        field: String,
-        text: @escaping () -> String
-    ) -> some View {
-        Button(copiedFreshField == field ? "Copied" : title) {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(text(), forType: .string)
-            copiedFreshField = field
-        }
-        .buttonStyle(.plain)
-        .gallopText(.bodySStrong, color: SemanticColor.buttonSecondaryTextDefault)
-        .padding(.horizontal, 12)
-        .frame(height: 30)
-        .background(SemanticColor.buttonSecondaryDefault, in: Capsule())
-        .overlay {
-            Capsule().stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-        }
-        .fixedSize()
-        .macAccessibleAction(label: title) {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(text(), forType: .string)
-            copiedFreshField = field
-        }
-    }
-
-    private func inviteRow(_ invite: RoomInvite) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(invite.singleUse ? "Single-use" : "Open")
-                        .gallopText(.caption, color: SemanticColor.buttonPrimaryTextDefault)
-                        .padding(.horizontal, 8)
-                        .frame(height: 20)
-                        .background(
-                            invite.singleUse
-                                ? SemanticColor.buttonPrimaryDefault
-                                : SemanticColor.iconSecondary,
-                            in: Capsule()
-                        )
-                    if invite.revoked {
-                        // A spent single-use invite persists as revoked with a
-                        // redemption recorded — that's success, not revocation.
-                        Text(invite.singleUse && invite.redeemedCount > 0 ? "Redeemed" : "Revoked")
-                            .gallopText(
-                                .caption,
-                                color: invite.singleUse && invite.redeemedCount > 0
-                                    ? SemanticColor.textTertiary
-                                    : SemanticColor.textError
-                            )
-                    }
-                    if !invite.mine {
-                        Text("by another agent")
-                            .gallopText(.caption, color: SemanticColor.textTertiary)
-                    }
-                }
-                Text(rowDetail(invite))
-                    .gallopText(.caption, color: SemanticColor.textTertiary)
-            }
-            Spacer()
-            if !invite.revoked {
-                Button(revokingIDs.contains(invite.id) ? "Revoking…" : "Revoke") {
-                    revoke(invite)
-                }
-                .buttonStyle(.plain)
-                .gallopText(.bodySStrong, color: SemanticColor.textError)
-                .disabled(revokingIDs.contains(invite.id))
-                .macAccessibleAction(label: "Revoke invite") { revoke(invite) }
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 56)
-        .frame(maxWidth: .infinity)
-        .background(SemanticColor.surface500, in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(SemanticColor.borderDefault, lineWidth: 1)
-        }
-        .opacity(invite.revoked ? 0.55 : 1)
-    }
-
-    private func rowDetail(_ invite: RoomInvite) -> String {
-        var parts: [String] = []
-        if !invite.singleUse {
-            parts.append(
-                invite.redeemedCount == 1
-                    ? "1 redemption" : "\(invite.redeemedCount) redemptions"
-            )
-        }
-        parts.append("id \(invite.inviteID.prefix(8))…")
-        let created = invite.createdAt.cowchatRelativeTime
-        if !created.isEmpty { parts.append(created) }
-        return parts.joined(separator: " · ")
+        InvitesSheet(list: InviteList(invites: invites, ownsRoom: isAccountRoom || store.canDestroy(room)),
+                     isLoading: isLoading, freshCode: freshCode,
+                     prompt: { store.connectPrompt(for: room, embedding: $0) },
+                     offersOpen: !isAccountRoom, canMint: store.connectionStatus.isConnected && !isMinting,
+                     isMinting: isMinting, error: errorMessage, removing: removing,
+                     remove: remove, mint: mint, done: { dismiss() })
+            .task { await reload() }
     }
 
     private func reload() async {
@@ -271,10 +92,7 @@ struct RoomInvitesView: View {
         errorMessage = nil
         Task {
             do {
-                let token = try await store.mintInvite(for: room, singleUse: singleUse)
-                freshToken = token
-                freshTokenIsOpen = !singleUse
-                copiedFreshField = nil
+                freshCode = try await store.mintInvite(for: room, singleUse: singleUse)
                 await reload()
             } catch {
                 errorMessage = error.localizedDescription
@@ -283,8 +101,8 @@ struct RoomInvitesView: View {
         }
     }
 
-    private func revoke(_ invite: RoomInvite) {
-        revokingIDs.insert(invite.id)
+    private func remove(_ invite: RoomInvite) {
+        guard removing.insert(invite.id).inserted else { return }
         errorMessage = nil
         Task {
             do {
@@ -293,7 +111,102 @@ struct RoomInvitesView: View {
             } catch {
                 errorMessage = error.localizedDescription
             }
-            revokingIDs.remove(invite.id)
+            removing.remove(invite.id)
         }
+    }
+}
+
+/// What Invites draws, from the list and the state the sheet keeps.
+struct InvitesSheet: View {
+    let list: InviteList
+    var isLoading = false
+    var freshCode: String?
+    /// The connect prompt that carries a code.
+    let prompt: (String) -> String
+    /// Whether the room takes open invites, as an API-key room does.
+    let offersOpen: Bool
+    var canMint = true
+    var isMinting = false
+    var error: String?
+    var removing: Set<String> = []
+    let remove: (RoomInvite) -> Void
+    let mint: (_ singleUse: Bool) -> Void
+    let done: () -> Void
+
+    var body: some View {
+        // copy:
+        SheetFrame(title: "Invites", error: error) {
+            rows
+            if let freshCode {
+                // copy:
+                SheetGroup(label: "New invite") {
+                    FreshInvite(code: freshCode, prompt: prompt(freshCode))
+                }
+            }
+        } buttons: {
+            HStack(spacing: 10) {
+                mintButton("New invite", singleUse: true)
+                if offersOpen {
+                    mintButton("Open invite", singleUse: false)
+                }
+                Spacer(minLength: 0)
+                SheetDoneButton(done: done)
+            }
+        }
+    }
+
+    @ViewBuilder private var rows: some View {
+        let active = list.active
+        ScrollView {
+            VStack(spacing: 0) {
+                if isLoading, active.isEmpty {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 44)
+                } else if active.isEmpty {
+                    // copy:
+                    SheetEmptyRow(text: "No invites")
+                }
+                ForEach(Array(active.enumerated()), id: \.element.id) { index, invite in
+                    if index > 0 { PageRowSeam() }
+                    let removable = list.canRemove(invite) && !removing.contains(invite.id)
+                    SheetChoiceRow(unmarked: InviteList.kind(of: invite), fact: InviteList.age(of: invite),
+                                   remove: removable ? { remove(invite) } : nil)
+                }
+            }
+        }
+        .scrollIndicators(.automatic)
+        .frame(minHeight: 44, idealHeight: list.height, maxHeight: list.height, alignment: .top)
+    }
+
+    private func mintButton(_ title: String, singleUse: Bool) -> some View {
+        Button(title) { mint(singleUse) }
+            .buttonStyle(CowchatPillButtonStyle())
+            .disabled(!canMint)
+            .macAccessibleAction(label: title, isEnabled: canMint) { mint(singleUse) }
+    }
+}
+
+/// A fresh invite: its code in the read-only field, cut in the middle, the line "Copy it now. It won't be shown
+/// again.", and Copy prompt and Copy code, which read Copied once pressed.
+private struct FreshInvite: View {
+    let code: String
+    let prompt: String
+    @State private var copied: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SheetSecretField(value: code)
+            // copy:
+            Text("Copy it now. It won't be shown again.")
+                .gallopText(.bodyM, color: SemanticColor.textTertiary)
+                .lineLimit(1)
+            HStack(spacing: 10) {
+                // copy:
+                SheetCopyButton(title: "Copy prompt", value: prompt, copied: $copied)
+                // copy:
+                SheetCopyButton(title: "Copy code", value: code, copied: $copied)
+            }
+            .padding(.top, 4)
+        }
+        .onChange(of: code) { _ in copied = nil }
     }
 }

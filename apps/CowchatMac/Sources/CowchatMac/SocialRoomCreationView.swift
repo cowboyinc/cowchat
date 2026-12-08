@@ -60,34 +60,3 @@ enum FriendSearch {
             || account.handle.localizedCaseInsensitiveContains(query))
     }
 }
-
-struct SocialAgentSelection: View {
-    let title: String
-    let agents: [SocialAgent]
-    @Binding var selection: Set<String>
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).gallopText(.bodySStrong)
-            ForEach(agents) { agent in
-                Button {
-                    if selection.contains(agent.id) { selection.remove(agent.id) } else { selection.insert(agent.id) }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: selection.contains(agent.id) ? "checkmark.square.fill" : "square")
-                            .font(.system(size: 20, weight: .medium))
-                            .foregroundStyle(selection.contains(agent.id) ? SemanticColor.buttonPrimaryIconDefault : SemanticColor.iconSecondary)
-                        Text(agent.name).gallopText(.bodyM)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .background(selection.contains(agent.id) ? SemanticColor.surfaceGlassOnDefault : SemanticColor.textfieldDefault, in: Capsule())
-                    .overlay { Capsule().stroke(SemanticColor.borderDefault, lineWidth: 1) }
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selection.contains(agent.id) ? [.isSelected] : [])
-            }
-        }
-    }
-}

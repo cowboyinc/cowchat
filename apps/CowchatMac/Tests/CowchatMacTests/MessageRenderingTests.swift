@@ -72,6 +72,64 @@ final class MessageRenderingTests: XCTestCase {
         XCTAssertEqual(plannedSources, [String(content.prefix(MessagePreview.characterLimit))])
         XCTAssertFalse(plannedSources.contains(content))
     }
+
+    /// "Show full response" sits under the text, where it is cut, as the last thing the message draws.
+    @MainActor
+    func testShowFullResponseSitsUnderTheText() throws {
+        let content = (1...12).map { "Line \($0) of the session's report." }.joined(separator: "\n")
+        XCTAssertTrue(MessagePreview.needsDisclosure(for: content))
+        let host = NSHostingView(rootView: ExpandableMessageText(content: content).frame(width: 520, alignment: .leading))
+        host.frame.size = host.fittingSize
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = host
+        window.display()
+        host.layoutSubtreeIfNeeded()
+
+        func controls(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
+            ((view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? []) + view.subviews.flatMap(controls(in:))
+        }
+        let control = try XCTUnwrap(controls(in: host).first { $0.label == "Show full response" })
+        let frame = control.convert(control.bounds, to: host)
+        let top = host.isFlipped ? frame.minY : host.bounds.height - frame.maxY
+        XCTAssertGreaterThan(top, host.bounds.height / 2, "The control is under the text, not over it")
+        XCTAssertEqual(top + frame.height, host.bounds.height, accuracy: 2, "Nothing follows it, such as a lone \"…\"")
+    }
+
+    /// Inline code takes Gallop's Code style, mono 14 at 500, instead of a monospaced copy of Body L's 16 at 550.
+    func testInlineCodeTakesTheCodeFont() {
+        let text = MessageContentParser.cachedInline("Badges read `InboxStore.unreadCount` \(UUID()) now.")
+        let code = text.runs.filter { $0.inlinePresentationIntent?.contains(.code) == true }
+        XCTAssertEqual(code.map { String(text[$0.range].characters) }, ["InboxStore.unreadCount"])
+        XCTAssertEqual(code.map(\.swiftUI.font), [MessageContentParser.inlineCodeFont])
+        XCTAssertTrue(text.runs.filter { $0.inlinePresentationIntent?.contains(.code) != true }
+            .allSatisfy { $0.swiftUI.font == nil }, "The words around it keep the row's Body L")
+        let font = SeasonFontProvider().nativeFont(for: .code)
+        XCTAssertEqual(font.pointSize, 14)
+        XCTAssertTrue(font.isFixedPitch)
+        XCTAssertEqual(GallopTextStyle.code.weight, 500)
+    }
+
+    /// A session's avatar is its harness's mark, even where the harness's own app is installed.
+    @MainActor
+    func testACodexMessageDrawsTheHarnessMark() throws {
+        let saved = AgentAppResolver.findApplication
+        defer { AgentAppResolver.findApplication = saved }
+        AgentAppResolver.findApplication = { $0 == "com.openai.codex" ? URL(fileURLWithPath: "/Applications/Codex.app") : nil }
+        XCTAssertNotNil(AgentAppResolver.installedApp(for: .codex))
+
+        func pixels<V: View>(_ view: V) throws -> Data {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.cgImage)
+            return try XCTUnwrap(image.dataProvider?.data as Data?)
+        }
+        XCTAssertEqual(try pixels(AgentAvatar(name: "fix-reconnect", harness: .codex, size: 24)),
+                       try pixels(HarnessMark(harness: .codex, size: 24)))
+        XCTAssertNotEqual(try pixels(AgentAvatar(name: "Ryan Chan", size: 24)),
+                          try pixels(HarnessMark(harness: .codex, size: 24)), "A person keeps their initial")
+    }
 }
 
 /// A redraw of the room rebuilds every row, so the parsing a message needs must happen once per distinct content.

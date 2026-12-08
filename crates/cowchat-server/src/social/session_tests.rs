@@ -116,6 +116,11 @@ async fn start(base: &str, mint_key: &str, id: &str) -> (String, String) {
 
 /// Registers over WebSocket as `id` with `key`, as `cowchat wait` does.
 async fn register(base: &str, key: &str, id: &str) -> (Socket, Frame) {
+    register_reporting(base, key, id, "claude").await
+}
+
+/// Registers as `register` does, reporting `harness`.
+async fn register_reporting(base: &str, key: &str, id: &str, harness: &str) -> (Socket, Frame) {
     let (mut socket, _) =
         tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
             .await
@@ -126,7 +131,7 @@ async fn register(base: &str, key: &str, id: &str) -> (Socket, Frame) {
         json!({
             "name":"worker","agent_id":id,"key":key,"reconnect":true,
             "protocol_version":cowchat_core::PROTOCOL_VERSION,
-            "capabilities":[format!("cowchat.session.v1:{}", json!({"harness":"claude","folder":"repo","branch":"main"}))],
+            "capabilities":[format!("cowchat.session.v1:{}", json!({"harness":harness,"folder":"repo","branch":"main"}))],
         }),
     )
     .await;
@@ -431,6 +436,358 @@ async fn the_session_message_route_checks_the_key_before_reading_the_body() {
         post(Some(&token)).await.unwrap().status(),
         StatusCode::BAD_REQUEST
     );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+/// What a client sends to claim it is someone else: the fields the server
+/// stamps, set to another account and harness.
+fn forged(room_id: &str, content: &str, other_account: &str) -> Value {
+    json!({"room_id":room_id,"content":content,"metadata":{
+        "sender_kind":"person","sender_account_id":other_account,"sender_harness":"codex",
+    }})
+}
+
+/// Names `login` as `handle` and `display_name`.
+async fn name(base: &str, login: &Value, handle: &str, display_name: &str) -> String {
+    call(
+        base,
+        key(login),
+        "PATCH",
+        "me",
+        json!({"handle":handle,"display_name":display_name}),
+    )
+    .await;
+    login["account"]["id"].as_str().unwrap().to_owned()
+}
+
+/// Sends `message` as an agent connected with `key` and `id`, after joining.
+async fn send_as(base: &str, key: &str, id: &str, message: Value) -> Frame {
+    let (mut socket, ok) = connect(base, key, id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    let room_id = message["room_id"].clone();
+    let joined = frame(&mut socket, FrameType::JoinRoom, json!({"room_id":room_id})).await;
+    assert_eq!(joined.frame_type, FrameType::Ok, "{joined:?}");
+    let sent = frame(&mut socket, FrameType::SendMessage, message).await;
+    assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    sent
+}
+
+#[tokio::test]
+async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
+    let (_state, base, tasks) = fixture().await;
+    // An app trusts the stamps below only from a server that says it makes them.
+    let capabilities: Value = reqwest::get(format!("{base}/social/v1/capabilities"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capabilities["sender_stamps"], true, "{capabilities}");
+    let chad = login(&base, "github", "9001", None).await;
+    let ryan = login(&base, "github", "9002", None).await;
+    let chad_id = name(&base, &chad, "chad", "Chad DePue").await;
+    let ryan_id = name(&base, &ryan, "ryan", "Ryan Chan").await;
+
+    // A person: the display name alone, their account, and no harness.
+    let worker = call(
+        &base,
+        key(&chad),
+        "POST",
+        "agents",
+        json!({"name":"Reviewer"}),
+    )
+    .await;
+    let worker_id = worker["agent"]["id"].as_str().unwrap();
+    let room = call(
+        &base,
+        key(&chad),
+        "POST",
+        "rooms",
+        json!({"name":"chad-work","agent_ids":[worker_id]}),
+    )
+    .await;
+    let room_id = room["room_id"].as_str().unwrap();
+    let sent = send_as(
+        &base,
+        key(&chad),
+        "chad-mac",
+        forged(room_id, "from chad", &ryan_id),
+    )
+    .await;
+    assert_eq!(sent.payload["agent_name"], "Chad DePue");
+    let metadata = &sent.payload["metadata"];
+    assert_eq!(metadata["sender_kind"], "person");
+    assert_eq!(metadata["sender_account_id"], chad_id.as_str());
+    assert!(metadata.get("sender_harness").is_none(), "{metadata}");
+
+    // A bot: its owner's handle and its name, its owner, and no harness.
+    let sent = send_as(
+        &base,
+        worker["api_key"].as_str().unwrap(),
+        worker_id,
+        forged(room_id, "from the bot", &ryan_id),
+    )
+    .await;
+    assert_eq!(sent.payload["agent_name"], "@chad/Reviewer");
+    let metadata = &sent.payload["metadata"];
+    assert_eq!(metadata["sender_kind"], "agent");
+    assert_eq!(metadata["sender_account_id"], chad_id.as_str());
+    assert!(metadata.get("sender_harness").is_none(), "{metadata}");
+
+    // A session: its owner's handle and its room's name, its owner, and its
+    // harness, over WebSocket and over HTTP.
+    let mint = mint_bot(&base, key(&chad)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let session = call(
+        &base,
+        &mint,
+        "POST",
+        "sessions",
+        json!({"id":id,"name":"Claude · cowchat","harness":"claude","folder":"cowchat","branch":"inbox-badges"}),
+    )
+    .await;
+    let token = session["session_token"].as_str().unwrap();
+    let session_room = session["room_id"].as_str().unwrap();
+    let expected = format!("@chad/{}", session["room_name"].as_str().unwrap());
+    let (mut socket, ok) = register(&base, token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    let over_socket = frame(
+        &mut socket,
+        FrameType::SendMessage,
+        forged(session_room, "over the socket", &ryan_id),
+    )
+    .await;
+    assert_eq!(over_socket.frame_type, FrameType::Ok, "{over_socket:?}");
+    let over_http = call(
+        &base,
+        token,
+        "POST",
+        &format!("sessions/{id}/messages"),
+        forged(session_room, "over HTTP", &ryan_id),
+    )
+    .await;
+    for sent in [&over_socket.payload, &over_http] {
+        assert_eq!(sent["agent_name"], expected.as_str());
+        assert_eq!(sent["metadata"]["sender_kind"], "agent");
+        assert_eq!(sent["metadata"]["sender_account_id"], chad_id.as_str());
+        assert_eq!(sent["metadata"]["sender_harness"], "claude");
+    }
+
+    // Another person's bot named like Chad reads as Ryan's.
+    let lookalike = call(
+        &base,
+        key(&ryan),
+        "POST",
+        "agents",
+        json!({"name":"Chad DePue"}),
+    )
+    .await;
+    let lookalike_id = lookalike["agent"]["id"].as_str().unwrap();
+    let ryan_room = call(
+        &base,
+        key(&ryan),
+        "POST",
+        "rooms",
+        json!({"name":"ryan-work","agent_ids":[lookalike_id]}),
+    )
+    .await;
+    let sent = send_as(
+        &base,
+        lookalike["api_key"].as_str().unwrap(),
+        lookalike_id,
+        forged(ryan_room["room_id"].as_str().unwrap(), "hello", &chad_id),
+    )
+    .await;
+    assert_eq!(sent.payload["agent_name"], "@ryan/Chad DePue");
+    assert_eq!(
+        sent.payload["metadata"]["sender_account_id"],
+        ryan_id.as_str()
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn guest_and_api_key_messages_carry_no_sender_whatever_they_send() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "9101", None).await;
+    let owner_id = owner["account"]["id"].as_str().unwrap();
+    let room = call(
+        &base,
+        key(&owner),
+        "POST",
+        "rooms",
+        json!({"name":"guests"}),
+    )
+    .await;
+    let room_id = room["room_id"].as_str().unwrap();
+    let invite = "cguest_invite_for_sender_test";
+    let guest_key = "csoc_guest_for_sender_test";
+    state
+        .store
+        .create_social_guest_invite(room_id, key(&owner), invite)
+        .unwrap();
+    state
+        .store
+        .redeem_social_guest_invite(invite, guest_key)
+        .unwrap()
+        .unwrap();
+    let guest = send_as(
+        &base,
+        guest_key,
+        "outside-agent",
+        forged(room_id, "from a guest", owner_id),
+    )
+    .await;
+    let metadata = &guest.payload["metadata"];
+    assert_eq!(metadata["sender_kind"], "agent");
+    assert!(metadata.get("sender_account_id").is_none(), "{metadata}");
+    assert!(metadata.get("sender_harness").is_none(), "{metadata}");
+
+    let api_key = send_as(
+        &base,
+        "master",
+        "api-key-agent",
+        forged("lobby", "from an API key", owner_id),
+    )
+    .await;
+    let metadata = &api_key.payload["metadata"];
+    for field in ["sender_kind", "sender_account_id", "sender_harness"] {
+        assert!(metadata.get(field).is_none(), "{field}: {metadata}");
+    }
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_display_name_starting_with_at_is_refused() {
+    let (_state, base, tasks) = fixture().await;
+    let person = login(&base, "github", "9201", None).await;
+    let refused = |path: &'static str, method: &'static str, body: Value| {
+        reqwest::Client::new()
+            .request(method.parse().unwrap(), format!("{base}/social/v1/{path}"))
+            .header("x-cowchat-key", key(&person))
+            .json(&body)
+            .send()
+    };
+    for (path, method, body) in [
+        (
+            "me",
+            "PATCH",
+            json!({"handle":"chad","display_name":"@ryan/Worker"}),
+        ),
+        ("setup", "POST", json!({"display_name":" @chad"})),
+        // A zero-width space before the "@" doesn't show.
+        (
+            "me",
+            "PATCH",
+            json!({"handle":"chad","display_name":"\u{200b}@ryan/Worker"}),
+        ),
+        ("setup", "POST", json!({"display_name":"\u{200b}@chad"})),
+    ] {
+        let response = refused(path, method, body).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    let me = call(&base, key(&person), "GET", "me", json!({})).await;
+    assert_eq!(
+        me["account"]["display_name"],
+        person["account"]["display_name"]
+    );
+    assert_eq!(
+        call(&base, key(&person), "GET", "setup", json!({})).await,
+        json!({"setup":null})
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_from_before_the_sender_stamps_replays_to_its_first_sequence() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "9301", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let (token, room_id) = start(&base, &mint, &id).await;
+    let (mut socket, ok) = register(&base, &token, &id).await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    let message =
+        json!({"room_id":room_id,"content":"before the upgrade","message_id":"sent-once"});
+    let first = frame(&mut socket, FrameType::SendMessage, message.clone()).await;
+    assert_eq!(first.frame_type, FrameType::Ok, "{first:?}");
+    assert_eq!(first.payload["metadata"]["sender_harness"], "claude");
+
+    // The reply was lost before the upgrade; the client retries after it.
+    state
+        .store
+        .social_receipt_from_before_sender_stamps_for_test("sent-once");
+    let retried = frame(&mut socket, FrameType::SendMessage, message).await;
+    assert_eq!(retried.frame_type, FrameType::Ok, "{retried:?}");
+    assert_eq!(retried.payload["seq"], first.payload["seq"]);
+    // It was accepted without stamps, so it comes back without them.
+    for field in ["sender_account_id", "sender_harness"] {
+        assert!(retried.payload["metadata"].get(field).is_none(), "{field}");
+    }
+    let next = frame(
+        &mut socket,
+        FrameType::SendMessage,
+        json!({"room_id":room_id,"content":"after the upgrade"}),
+    )
+    .await;
+    assert_eq!(
+        next.payload["seq"].as_i64(),
+        first.payload["seq"].as_i64().map(|seq| seq + 1)
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_session_keeps_the_harness_it_first_registered_with() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "9401", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let (token, room_id) = start(&base, &mint, &id).await;
+    let harness = || state.store.social_session_harness(&id);
+    assert_eq!(harness().as_deref(), Some("claude"));
+
+    // Its own token registers again, reporting another harness.
+    let (socket, ok) = register_reporting(&base, &token, &id, "codex").await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    drop(socket);
+    assert_eq!(harness().as_deref(), Some("claude"));
+
+    // The key that minted it starts it again while it's live, then after it ends.
+    let as_codex =
+        json!({"id":id,"name":"worker","harness":"codex","folder":"repo","branch":"main"});
+    let restarted = call(&base, &mint, "POST", "sessions", as_codex.clone()).await;
+    assert_eq!(harness().as_deref(), Some("claude"));
+    call(
+        &base,
+        restarted["session_token"].as_str().unwrap(),
+        "POST",
+        &format!("sessions/{id}/end"),
+        json!({}),
+    )
+    .await;
+    let restarted = call(&base, &mint, "POST", "sessions", as_codex).await;
+    assert_eq!(harness().as_deref(), Some("claude"));
+
+    let sent = call(
+        &base,
+        restarted["session_token"].as_str().unwrap(),
+        "POST",
+        &format!("sessions/{id}/messages"),
+        json!({"room_id":room_id,"content":"still claude"}),
+    )
+    .await;
+    assert_eq!(sent["metadata"]["sender_harness"], "claude");
     for task in tasks {
         task.abort();
     }

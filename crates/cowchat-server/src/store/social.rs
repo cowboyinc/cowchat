@@ -116,8 +116,25 @@ pub fn room_owner(conn: &Connection, room: &str, key: &str) -> rusqlite::Result<
         None => Ok(key.starts_with(PREFIX).then_some(false)),
     }
 }
+/// A person as every reply shows them. A display name stored before names
+/// reading as an agent's were refused gives way to the handle, as on messages.
 fn account(conn: &Connection, id: &str) -> anyhow::Result<Value> {
-    Ok(conn.query_row("SELECT id,handle,display_name FROM social_accounts WHERE id=?1",[id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"handle":r.get::<_,String>(1)?,"display_name":r.get::<_,String>(2)?})))?)
+    let (id, handle, display): (String, String, String) = conn.query_row(
+        "SELECT id,handle,display_name FROM social_accounts WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let display_name = person_name(&handle, display);
+    Ok(json!({"id":id,"handle":handle,"display_name":display_name}))
+}
+/// A person's name: their display name, or their handle when the stored name
+/// reads as an agent's or shows nothing.
+fn person_name(handle: &str, display: String) -> String {
+    if reads_as_agent(&display) || shows_nothing(&display) {
+        handle.to_owned()
+    } else {
+        display
+    }
 }
 fn valid_handle(handle: &str) -> bool {
     (3..=40).contains(&handle.len())
@@ -139,10 +156,7 @@ fn validate_profile(
     name: &str,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        valid_handle(handle)
-            && !name.is_empty()
-            && name.chars().count() <= 100
-            && name.chars().all(display_char),
+        valid_handle(handle) && valid_display_name(name),
         "invalid profile"
     );
     anyhow::ensure!(
@@ -243,15 +257,20 @@ fn starter_stem(name: &str) -> String {
         stem.to_owned()
     }
 }
+/// `GET setup`: the account's starter bot, and its Home room for a setup from
+/// before setup stopped making one. A newer setup's `room_id` and `room_name`
+/// are empty. `bot_created` says whether setup made the bot or reused the
+/// person's own bot of that name; it is left out for older setups.
 fn setup(conn: &Connection, account: &str) -> anyhow::Result<Value> {
-    let row: Option<(String, String, String, String)> = conn
+    type Row = (String, String, String, String, Option<bool>);
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT agent_id,agent_name,room_id,room_name FROM social_setup WHERE account_id=?1",
+            "SELECT agent_id,agent_name,room_id,room_name,bot_created FROM social_setup WHERE account_id=?1",
             [account],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((agent_id, agent_name, room_id, room_name)) = row else {
+    let Some((agent_id, agent_name, room_id, room_name, bot_created)) = row else {
         return Ok(json!({"setup":null}));
     };
     let agent = agents(conn, Some(account), None)?
@@ -267,9 +286,11 @@ fn setup(conn: &Connection, account: &str) -> anyhow::Result<Value> {
             params![room_id, agent_id],
             |r| r.get::<_, bool>(0),
         )?;
-    Ok(
-        json!({"setup":{"agent_id":agent_id,"agent_name":agent_name,"room_id":room_id,"room_name":room_name,"agent":agent,"room":room,"bot_admitted":admitted}}),
-    )
+    let mut reply = json!({"agent_id":agent_id,"agent_name":agent_name,"room_id":room_id,"room_name":room_name,"agent":agent,"room":room,"bot_admitted":admitted});
+    if let Some(created) = bot_created {
+        reply["bot_created"] = json!(created);
+    }
+    Ok(json!({ "setup": reply }))
 }
 fn agents(
     conn: &Connection,
@@ -557,6 +578,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         )?;
         // Null on rows from before this column: the listener starts at the tip.
         super::ensure_column_exists(&conn, "social_admissions", "admitted_seq", "INTEGER")?;
+        // Null on setups from before this column, whose reply leaves it out.
+        super::ensure_column_exists(&conn, "social_setup", "bot_created", "INTEGER")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS social_sessions_minted_by ON social_sessions(minted_by)",
             [],
@@ -691,6 +714,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     /// Register one stable agent session under a bot credential. A resumed
     /// session keeps its room; a different bot cannot claim its identity.
     /// Registers a new session, or renews a live one with its own token.
+    /// The harness is fixed at the first registration; a later one's is
+    /// ignored, since the server stamps it on the session's messages.
     pub fn social_register_session(
         &self,
         key: &str,
@@ -795,8 +820,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             let room_name = free_room_name(&tx, &p.account_id, &room_name)?;
             let token = session_token();
             tx.execute(
-                "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,room_name=?6,token_digest=?7,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch(),state='idle' WHERE id=?1",
-                params![session_id, name, harness, folder, branch, room_name, hash(&token)],
+                "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,room_name=?5,token_digest=?6,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch(),state='idle' WHERE id=?1",
+                params![session_id, name, folder, branch, room_name, hash(&token)],
             )?;
             tx.commit()?;
             return Ok(SessionRoom {
@@ -817,8 +842,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             {
                 let token = session_token();
                 tx.execute(
-                    "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,token_digest=?6,last_seen=unixepoch(),state='idle' WHERE id=?1 AND ended_at IS NULL",
-                    params![session_id, name, harness, folder, branch, hash(&token)],
+                    "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,token_digest=?5,last_seen=unixepoch(),state='idle' WHERE id=?1 AND ended_at IS NULL",
+                    params![session_id, name, folder, branch, hash(&token)],
                 )?;
                 tx.commit()?;
                 return Ok(SessionRoom {
@@ -837,8 +862,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 "session cannot restart"
             );
             tx.execute(
-                "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,last_seen=unixepoch() WHERE id=?1 AND ended_at IS NULL",
-                params![session_id, name, harness, folder, branch],
+                "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,last_seen=unixepoch() WHERE id=?1 AND ended_at IS NULL",
+                params![session_id, name, folder, branch],
             )?;
             tx.commit()?;
             return Ok(SessionRoom {
@@ -1039,10 +1064,12 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             drop(sessions);
             let mut shown = Vec::new();
             for (id, folder, branch, state, started_at, room_id, room_name, room_visible) in rows {
+                // The newest across the viewer's rooms. `seq` counts per room,
+                // so it can't order messages from different rooms.
                 let posted: Option<(String, String)> = conn.query_row(
                     "SELECT metadata,created_at FROM messages WHERE agent_id=?1 AND room_id IN \
                      (SELECT room_id FROM social_members WHERE account_id=?2) AND \
-                     json_extract(metadata,'$.pull_request') IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                     json_extract(metadata,'$.pull_request') IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1",
                     params![id, viewer.account_id], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).optional()?;
                 let pull_request = posted.as_ref().and_then(|(metadata, _)| {
@@ -1282,6 +1309,11 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 ).unwrap_or(true),
         }
     }
+    /// The name a connection's messages and presence carry: a person's display
+    /// name, or `@<owner handle>/<name>` for a bot or a session, a session's
+    /// name being its room's. A display name can't read as starting with "@",
+    /// so a person never reads as an agent; a person whose name was stored
+    /// before that rule and does gets their handle instead.
     pub fn social_display_name(&self, key: &str, agent_id: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         let p = principal(&conn, key).ok().flatten()?;
@@ -1292,25 +1324,37 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok()?;
-        let name = if let Some(bot) = p.agent_id {
-            if agent_id != bot {
-                conn.query_row(
-                    "SELECT name FROM social_sessions WHERE id=?1 AND bot_id=?2 AND ended_at IS NULL",
-                    params![agent_id, bot],
-                    |row| row.get::<_, String>(0),
-                ).ok()?
-            } else {
-                conn.query_row(
-                    "SELECT name FROM social_agents WHERE id=?1 AND revoked=0",
-                    [bot],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()?
-            }
-        } else {
-            display
+        let Some(bot) = p.agent_id else {
+            return Some(person_name(&handle, display));
         };
-        Some(format!("{name} · @{handle}"))
+        let name = if agent_id != bot {
+            conn.query_row(
+                "SELECT room_name FROM social_sessions WHERE id=?1 AND bot_id=?2 AND ended_at IS NULL",
+                params![agent_id, bot],
+                |row| row.get::<_, String>(0),
+            ).ok()?
+        } else {
+            conn.query_row(
+                "SELECT name FROM social_agents WHERE id=?1 AND revoked=0",
+                [bot],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?
+        };
+        Some(format!("@{handle}/{name}"))
+    }
+    /// A session's harness, such as "claude" or "codex", which the server
+    /// stamps on its messages as `sender_harness`.
+    pub fn social_session_harness(&self, session_id: &str) -> Option<String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT harness FROM social_sessions WHERE id=?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .ok()
     }
     /// `GET inbox`: on the first page, open invitations to the person (at most
     /// 50), then the person's Inbox rows newest first, 50 a page. Items are
@@ -1513,12 +1557,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 let established = setup(&tx, a)?;
                 if established["setup"].is_null() {
                     let name = string(body, "display_name")?.trim();
-                    anyhow::ensure!(
-                        !name.is_empty()
-                            && name.chars().count() <= 100
-                            && name.chars().all(display_char),
-                        "invalid display_name"
-                    );
+                    anyhow::ensure!(valid_display_name(name), "invalid display_name");
                     if body.get("handle").is_some() {
                         let handle = string(body, "handle")?.trim();
                         validate_profile(&tx, a, handle, name)?;
@@ -1527,21 +1566,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                             params![handle, a],
                         )?;
                     }
-                    bounded(&tx, OWNED_ROOMS, a, 100)?;
                     let stem = starter_stem(name);
                     let agent_name = format!("{stem}_bot");
-                    let base = format!("{stem}_Home");
-                    let mut room_name = base.clone();
-                    let mut suffix = 0u64;
-                    while tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM rooms WHERE name=?1)",
-                        [&room_name],
-                        |r| r.get::<_, bool>(0),
-                    )? {
-                        room_name = format!("{base}_{suffix}");
-                        suffix += 1;
-                    }
                     let existing_agent = named_agent(&tx, a, &agent_name)?;
+                    let bot_created = existing_agent.is_none();
                     let agent = if let Some(id) = existing_agent {
                         id
                     } else {
@@ -1555,23 +1583,13 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                         tx.execute("INSERT INTO social_agents(id,owner_id,name,discoverable) VALUES(?1,?2,?3,1)",params![id,a,agent_name])?;
                         id
                     };
-                    let room = uuid::Uuid::new_v4().to_string();
                     tx.execute(
                         "UPDATE social_accounts SET display_name=?1 WHERE id=?2",
                         params![name, a],
                     )?;
-                    tx.execute("INSERT INTO rooms(room_id,name,visibility,owner_key,encrypted,created_by) VALUES(?1,?2,'private',?3,0,?4)",params![room,room_name,format!("{OWNER_PREFIX}{a}"),a])?;
-                    tx.execute(
-                        "INSERT INTO social_rooms(room_id,owner_id) VALUES(?1,?2)",
-                        params![room, a],
-                    )?;
-                    tx.execute("INSERT INTO persistent_rooms(room_id) VALUES(?1)", [&room])?;
-                    tx.execute(
-                        "INSERT INTO social_members(room_id,account_id) VALUES(?1,?2)",
-                        params![room, a],
-                    )?;
-                    approve(&tx, &room, a, std::slice::from_ref(&agent))?;
-                    tx.execute("INSERT INTO social_setup(account_id,agent_id,agent_name,room_id,room_name) VALUES(?1,?2,?3,?4,?5)",params![a,agent,agent_name,room,room_name])?;
+                    // Every session gets its own room, so setup makes none.
+                    // The room columns are not null, so they hold "".
+                    tx.execute("INSERT INTO social_setup(account_id,agent_id,agent_name,room_id,room_name,bot_created) VALUES(?1,?2,?3,'','',?4)",params![a,agent,agent_name,bot_created])?;
                     setup(&tx, a)?
                 } else {
                     established
@@ -2189,17 +2207,25 @@ impl Store {
             (None, None) => {
                 let id = uuid::Uuid::new_v4().to_string();
                 let handle = default_handle(&tx, label)?;
+                // A display name can't read as an agent's, so a leading "@" goes,
+                // with anything before it that doesn't show.
+                let shown = label
+                    .chars()
+                    .filter(|c| display_char(*c))
+                    .collect::<String>();
+                let name = LEADING_UNSHOWN_OR_AT
+                    .replace(&shown, "")
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+                let name = if name.is_empty() {
+                    handle.clone()
+                } else {
+                    name
+                };
                 tx.execute(
                     "INSERT INTO social_accounts(id,handle,display_name) VALUES(?1,?2,?3)",
-                    params![
-                        id,
-                        handle,
-                        label
-                            .chars()
-                            .filter(|c| display_char(*c))
-                            .take(100)
-                            .collect::<String>()
-                    ],
+                    params![id, handle, name],
                 )?;
                 id
             }
@@ -2242,6 +2268,32 @@ fn bounded(conn: &Connection, sql: &str, account: &str, limit: i64) -> anyhow::R
     let count: i64 = conn.query_row(sql, [account], |r| r.get(0))?;
     anyhow::ensure!(count < limit, "account limit reached");
     Ok(())
+}
+/// A person's display name: 1 to 100 characters, at least one of them shown,
+/// not reading as a bot's or session's `@handle/name`.
+fn valid_display_name(name: &str) -> bool {
+    !shows_nothing(name)
+        && !reads_as_agent(name)
+        && name.chars().count() <= 100
+        && name.chars().all(display_char)
+}
+/// Characters that don't show: whitespace, and format and other
+/// default-ignorable characters such as a zero-width space.
+const UNSHOWN: &str = r"\p{White_Space}\p{Cf}\p{Default_Ignorable_Code_Point}";
+static UNSHOWN_THEN_AT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}]*@")).unwrap());
+static LEADING_UNSHOWN_OR_AT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}@]*")).unwrap());
+static ONLY_UNSHOWN: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}]*$")).unwrap());
+/// Whether a name's first shown character is "@", as in every bot's and
+/// session's name.
+fn reads_as_agent(name: &str) -> bool {
+    UNSHOWN_THEN_AT.is_match(name)
+}
+/// Whether a name has no shown character, as one of only zero-width spaces.
+fn shows_nothing(name: &str) -> bool {
+    ONLY_UNSHOWN.is_match(name)
 }
 fn display_char(c: char) -> bool {
     !c.is_control()
@@ -2339,6 +2391,54 @@ impl Store {
                 params![room, account],
             )
             .unwrap();
+    }
+    /// Rewrites a message without mentions and its receipt as a server from
+    /// before `sender_account_id` and `sender_harness` stored them: the
+    /// message without the two fields, and the receipt without them and with
+    /// its digest over that metadata, by the formula that server used.
+    pub(crate) fn social_receipt_from_before_sender_stamps_for_test(&self, message_id: &str) {
+        let conn = self.conn.lock().unwrap();
+        let (room, agent, content, reply_to, metadata): (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT room_id,agent_id,content,reply_to_message,metadata FROM messages WHERE message_id=?1",
+                [message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        let mut metadata: Value = serde_json::from_str(&metadata).unwrap();
+        let fields = metadata.as_object_mut().unwrap();
+        assert!(fields.remove("sender_account_id").is_some());
+        fields.remove("sender_harness");
+        let mentions: &[String] = &[];
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(
+                "cowchat/legacy-append/1",
+                &room,
+                &agent,
+                &content,
+                reply_to.as_deref(),
+                &metadata,
+                mentions,
+            ))
+            .unwrap(),
+        )
+        .to_vec();
+        conn.execute(
+            "UPDATE messages SET metadata=?2 WHERE message_id=?1",
+            params![message_id, metadata.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE message_appends SET append_digest=?2,sender_account_id=NULL,sender_harness=NULL WHERE message_id=?1",
+            params![message_id, digest],
+        )
+        .unwrap();
     }
     pub(crate) fn social_assert_hash_only(&self) {
         let conn = self.conn.lock().unwrap();
@@ -3182,12 +3282,12 @@ mod tests {
             "reserved"
         );
         let conn = store.conn.lock().unwrap();
-        for table in ["social_agents", "social_rooms"] {
+        for (table, count) in [("social_agents", 1), ("social_rooms", 0)] {
             assert_eq!(
                 conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
                     .get::<_, i64>(0))
                     .unwrap(),
-                1
+                count
             );
         }
     }
@@ -3245,18 +3345,18 @@ mod tests {
             1
         );
         let conn = store.conn.lock().unwrap();
-        for table in [
-            "social_setup",
-            "social_agents",
-            "social_rooms",
-            "social_members",
-            "social_admissions",
+        for (table, count) in [
+            ("social_setup", 1),
+            ("social_agents", 1),
+            ("social_rooms", 0),
+            ("social_members", 0),
+            ("social_admissions", 0),
         ] {
             assert_eq!(
                 conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
                     .get::<_, i64>(0))
                     .unwrap(),
-                1
+                count
             );
         }
     }
@@ -3281,6 +3381,13 @@ mod tests {
             .social_action(&key, "POST", "setup", &json!({"display_name":"Chad DePue"}))
             .unwrap();
         assert_eq!(setup["setup"]["agent_id"], id);
+        assert_eq!(setup["setup"]["bot_created"], false);
+        assert_eq!(
+            store
+                .social_action(&key, "GET", "setup", &json!({}))
+                .unwrap(),
+            setup
+        );
         assert_eq!(
             store
                 .social_action(&key, "GET", "agents", &json!({}))
@@ -3356,17 +3463,18 @@ mod tests {
             .social_action(&key, "POST", "setup", &json!({"display_name":"Éléonore"}))
             .unwrap();
         assert_eq!(setup["setup"]["agent_id"], bot["agent"]["id"]);
+        assert_eq!(setup["setup"]["bot_created"], false);
         assert!(store
             .social_action(&key, "POST", "agents", &json!({"name":"Éléonore_bot"}))
             .is_err());
     }
 
     #[test]
-    fn setup_is_durable_private_credentialless_and_never_repairs_revocation() {
+    fn setup_makes_the_bot_and_no_room_and_never_repairs_revocation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("setup.db");
         let store = Store::open(&path).unwrap();
-        let (key, owner) = login(&store, "owner");
+        let (key, _) = login(&store, "owner");
         let (other, _) = login(&store, "other");
         assert_eq!(
             store
@@ -3384,19 +3492,40 @@ mod tests {
             .unwrap();
         let data = &initial["setup"];
         assert_eq!(data["agent_name"], "Chad_DePue_bot");
-        assert_eq!(data["room_name"], "Chad_DePue_Home");
         assert_eq!(data["agent"]["discoverable"], true);
-        assert_eq!(data["bot_admitted"], true);
+        assert_eq!(data["bot_created"], true);
+        assert_eq!(data["room_id"], "");
+        assert_eq!(data["room_name"], "");
+        assert!(data["room"].is_null());
+        assert_eq!(data["bot_admitted"], false);
         assert!(!initial.to_string().contains("api_key"));
-        let room = data["room_id"].as_str().unwrap();
         let agent = data["agent_id"].as_str().unwrap();
-        assert_eq!(store.social_room_access(room, &other), Some(false));
-        assert_eq!(
-            store
-                .social_action(&other, "GET", "rooms", &json!({}))
-                .unwrap()["rooms"],
-            json!([])
-        );
+        for account in [&key, &other] {
+            assert_eq!(
+                store
+                    .social_action(account, "GET", "rooms", &json!({}))
+                    .unwrap()["rooms"],
+                json!([])
+            );
+        }
+        {
+            let conn = store.conn.lock().unwrap();
+            for table in [
+                "rooms",
+                "social_rooms",
+                "social_members",
+                "social_admissions",
+            ] {
+                let count: i64 = conn
+                    .query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE room_id<>'lobby'"),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0, "setup wrote to {table}");
+            }
+        }
         assert_eq!(
             store.social_action(&key, "GET", "me", &json!({})).unwrap()["account"]["display_name"],
             "Chad DePue"
@@ -3440,44 +3569,18 @@ mod tests {
             .social_action(k1, "POST", &endpoint, &json!({}))
             .is_err());
         store
-            .social_action(
-                &key,
-                "DELETE",
-                &format!("rooms/{room}/agents/{agent}"),
-                &json!({}),
-            )
-            .unwrap();
-        let no_admission = store
-            .social_action(&key, "POST", "setup", &json!({}))
-            .unwrap();
-        assert_eq!(no_admission["setup"]["bot_admitted"], false);
-        store
             .social_action(&key, "DELETE", &format!("agents/{agent}"), &json!({}))
             .unwrap();
         assert!(store
             .social_action(&key, "POST", &endpoint, &json!({}))
             .is_err());
         assert!(store.social_principal(k1).is_none());
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "DELETE FROM social_members WHERE room_id=?1 AND account_id=?2",
-                params![room, owner["id"].as_str().unwrap()],
-            )
-            .unwrap();
         let unavailable = store
             .social_action(&key, "POST", "setup", &json!({}))
             .unwrap();
         assert!(unavailable["setup"]["agent"].is_null());
-        assert!(unavailable["setup"]["room"].is_null());
-        store
-            .conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM rooms WHERE room_id=?1", [room])
-            .unwrap();
+        assert_eq!(unavailable["setup"]["agent_id"], agent);
+        assert_eq!(unavailable["setup"]["bot_created"], true);
         drop(store);
         let reopened = Store::open(&path).unwrap();
         assert_eq!(
@@ -3486,6 +3589,69 @@ mod tests {
                 .unwrap(),
             unavailable
         );
+    }
+    /// A setup from before setup stopped making a Home room keeps that room,
+    /// and its reply leaves `bot_created` out, since nobody recorded it.
+    #[test]
+    fn an_older_setup_keeps_its_home_room_and_leaves_bot_created_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("older.db");
+        let store = Store::open(&path).unwrap();
+        let (key, owner) = login(&store, "owner");
+        let bot = store
+            .social_action(&key, "POST", "agents", &json!({"name":"Chad_DePue_bot"}))
+            .unwrap();
+        let bot = bot["agent"]["id"].as_str().unwrap().to_owned();
+        let home = store
+            .social_action(
+                &key,
+                "POST",
+                "rooms",
+                &json!({"name":"Chad_DePue_Home","agent_ids":[bot]}),
+            )
+            .unwrap();
+        let home = home["room_id"].as_str().unwrap().to_owned();
+        let owner = owner["id"].as_str().unwrap().to_owned();
+        drop(store);
+        {
+            // The table as it was before `bot_created`, with the row setup made.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("ALTER TABLE social_setup DROP COLUMN bot_created")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO social_setup(account_id,agent_id,agent_name,room_id,room_name) VALUES(?1,?2,'Chad_DePue_bot',?3,'Chad_DePue_Home')",
+                params![owner, bot, home],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let older = store
+            .social_action(&key, "POST", "setup", &json!({"display_name":"Chad DePue"}))
+            .unwrap();
+        assert_eq!(older["setup"]["room"]["room_id"], home.as_str());
+        assert_eq!(older["setup"]["bot_admitted"], true);
+        assert!(older["setup"].get("bot_created").is_none(), "{older}");
+        assert_eq!(
+            store
+                .social_action(&key, "GET", "setup", &json!({}))
+                .unwrap(),
+            older
+        );
+        // Setup never restores a Home room's membership.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM social_members WHERE room_id=?1 AND account_id=?2",
+                params![home, owner],
+            )
+            .unwrap();
+        let left = store
+            .social_action(&key, "POST", "setup", &json!({}))
+            .unwrap();
+        assert!(left["setup"]["room"].is_null());
+        assert_eq!(left["setup"]["room_id"], home.as_str());
     }
     #[test]
     fn connect_limits_active_credentials_without_rotating_or_reviving_agents() {
@@ -3600,11 +3766,8 @@ mod tests {
         assert_eq!(
             store
                 .social_action(&key, "GET", "rooms", &json!({}))
-                .unwrap()["rooms"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
+                .unwrap()["rooms"],
+            json!([])
         );
         let (failed, failed_account) = login(&store, "failed");
         store.conn.lock().unwrap().execute_batch("CREATE TRIGGER fail_setup BEFORE INSERT ON social_setup BEGIN SELECT RAISE(ABORT,'injected setup failure'); END;").unwrap();
@@ -3636,36 +3799,28 @@ mod tests {
             failed_account
         );
         let conn = store.conn.lock().unwrap();
-        for table in [
-            "rooms",
-            "social_agents",
-            "social_rooms",
-            "social_members",
-            "social_admissions",
-            "social_setup",
+        for (table, expected) in [
+            ("rooms", 1),
+            ("social_agents", 1),
+            ("social_rooms", 0),
+            ("social_members", 0),
+            ("social_admissions", 0),
+            ("social_setup", 1),
         ] {
             let count: i64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(
-                count,
-                if table == "rooms" { 2 } else { 1 },
-                "partial write in {table}"
-            );
+            assert_eq!(count, expected, "partial write in {table}");
         }
     }
     #[test]
-    fn setup_collision_quota_rollback_and_default_names() {
+    fn setup_quota_rollback_and_default_names() {
         let store = Store::open_in_memory().unwrap();
         let (key, account) = login(&store, "one");
         let (other, _) = login(&store, "two");
         store
-            .social_action(&other, "POST", "rooms", &json!({"name":"Chad_DePue_Home"}))
-            .unwrap();
-        let created = store
             .social_action(&key, "POST", "setup", &json!({"display_name":"Chad DePue"}))
             .unwrap();
-        assert_eq!(created["setup"]["room_name"], "Chad_DePue_Home_0");
         assert!(store
             .social_action(&key, "POST", "agents", &json!({}))
             .is_err());
@@ -3700,6 +3855,7 @@ mod tests {
                 .unwrap()["account"]["display_name"],
             "two"
         );
+        // Setup makes no room, so an account at its room limit can still set up.
         let conn = store.conn.lock().unwrap();
         conn.execute("DELETE FROM social_agents WHERE owner_id=?1", [&other_id])
             .unwrap();
@@ -3711,20 +3867,11 @@ mod tests {
             .unwrap();
         }
         drop(conn);
-        assert!(store
-            .social_action(
-                &other,
-                "POST",
-                "setup",
-                &json!({"display_name":"Should roll back"})
-            )
-            .is_err());
-        assert_eq!(
-            store
-                .social_action(&other, "GET", "agents", &json!({}))
-                .unwrap()["agents"],
-            json!([])
-        );
+        let at_limit = store
+            .social_action(&other, "POST", "setup", &json!({"display_name":"At Limit"}))
+            .unwrap();
+        assert_eq!(at_limit["setup"]["agent_name"], "At_Limit_bot");
+        assert_eq!(at_limit["setup"]["bot_created"], true);
         assert_eq!(
             store.social_action(&key, "GET", "me", &json!({})).unwrap()["account"]["id"],
             account["id"]
@@ -3924,6 +4071,204 @@ mod tests {
             store.social_room_access(room_id, agent["api_key"].as_str().unwrap()),
             Some(true)
         );
+    }
+    #[test]
+    fn account_creation_drops_a_leading_at_from_the_display_name() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, account) = login_named(&store, "at", "@@ Chad DePue");
+        assert_eq!(account["display_name"], "Chad DePue");
+        let (_, account) = login_named(&store, "hidden", "\u{200e}@ryan");
+        assert_eq!(account["display_name"], "ryan");
+        let (_, account) = login_named(&store, "zero-width", "\u{200b}@ryan");
+        assert_eq!(account["display_name"], "ryan");
+        let (_, account) = login_named(&store, "only", "@");
+        assert_eq!(account["display_name"], account["handle"]);
+    }
+    #[test]
+    fn a_stored_display_name_that_reads_as_an_agents_gives_the_handle() {
+        let store = Store::open_in_memory().unwrap();
+        let (key, account) = login_named(&store, "old", "Ryan Chan");
+        let handle = account["handle"].as_str().unwrap();
+        // Names stored before the rule, as a bot's wire name and behind a zero-width space.
+        for (stored, shown) in [
+            ("@chad/Reviewer", handle),
+            ("\u{200b}@chad/Reviewer", handle),
+            ("Ryan @ home", "Ryan @ home"),
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE social_accounts SET display_name=?2 WHERE id=?1",
+                    params![account["id"].as_str().unwrap(), stored],
+                )
+                .unwrap();
+            assert_eq!(
+                store.social_display_name(&key, "ryan-mac").as_deref(),
+                Some(shown),
+                "{stored}"
+            );
+        }
+    }
+    #[test]
+    fn a_display_name_that_shows_nothing_is_refused_and_a_stored_one_gives_the_handle() {
+        let store = Store::open_in_memory().unwrap();
+        let (key, account) = login_named(&store, "blank", "Ryan Chan");
+        let handle = account["handle"].as_str().unwrap();
+        let blank = "\u{200b}\u{200b}\u{200b}";
+        assert!(store
+            .social_action(
+                &key,
+                "PATCH",
+                "me",
+                &json!({"handle":handle,"display_name":blank})
+            )
+            .is_err());
+        assert!(store
+            .social_action(&key, "POST", "setup", &json!({"display_name":blank}))
+            .is_err());
+        let me = store.social_action(&key, "GET", "me", &json!({})).unwrap();
+        assert_eq!(me["account"]["display_name"], "Ryan Chan");
+        assert_eq!(
+            store
+                .social_action(&key, "GET", "setup", &json!({}))
+                .unwrap(),
+            json!({"setup":null})
+        );
+        // A name stored before the rule.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_accounts SET display_name=?2 WHERE id=?1",
+                params![account["id"].as_str().unwrap(), blank],
+            )
+            .unwrap();
+        assert_eq!(
+            store.social_display_name(&key, "ryan-mac").as_deref(),
+            Some(handle)
+        );
+        let me = store.social_action(&key, "GET", "me", &json!({})).unwrap();
+        assert_eq!(me["account"]["display_name"], handle);
+    }
+    #[test]
+    fn every_reply_names_a_person_whose_stored_name_reads_as_an_agents_by_handle() {
+        let store = Store::open_in_memory().unwrap();
+        let (chad_key, chad) = login_named(&store, "chad", "Chad DePue");
+        let (ryan_key, ryan) = login_named(&store, "ryan", "Ryan Chan");
+        let chad_id = chad["id"].as_str().unwrap();
+        let ryan_id = ryan["id"].as_str().unwrap();
+        let handle = chad["handle"].as_str().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO social_friends(a,b) VALUES(?1,?2),(?2,?1)",
+                params![chad_id, ryan_id],
+            )
+            .unwrap();
+        let room = store
+            .social_action(
+                &chad_key,
+                "POST",
+                "rooms",
+                &json!({"name":"planning","friend_id":ryan_id}),
+            )
+            .unwrap();
+        let room_id = room["room_id"].as_str().unwrap();
+        store
+            .social_action(
+                &ryan_key,
+                "POST",
+                &format!(
+                    "room-invitations/{}/accept",
+                    room["invitation"]["id"].as_str().unwrap()
+                ),
+                &json!({}),
+            )
+            .unwrap();
+        // A second invitation stays open in Ryan's Inbox, beside Chad's mention.
+        store
+            .social_action(
+                &chad_key,
+                "POST",
+                "rooms",
+                &json!({"name":"later","friend_id":ryan_id}),
+            )
+            .unwrap();
+        store
+            .append_message(&super::super::MessageAppend {
+                message_id: "mention",
+                room_id,
+                agent_id: "chad-mac",
+                agent_name: "Chad DePue",
+                content: "Ryan, take a look",
+                reply_to: None,
+                metadata: &json!({"sender_kind":"person","sender_account_id":chad_id}),
+                mentions: &[format!("account:{ryan_id}")],
+                sender_account_id: Some(chad_id),
+            })
+            .unwrap();
+        // Chad's name was stored before names reading as an agent's were refused.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_accounts SET display_name='@chad/Reviewer' WHERE id=?1",
+                [chad_id],
+            )
+            .unwrap();
+        let chad_as_shown = json!({"id":chad_id,"handle":handle,"display_name":handle});
+
+        let participants = store
+            .social_action(
+                &ryan_key,
+                "GET",
+                &format!("rooms/{room_id}/participants"),
+                &json!({}),
+            )
+            .unwrap();
+        assert!(
+            participants["members"]
+                .as_array()
+                .unwrap()
+                .contains(&chad_as_shown),
+            "{participants}"
+        );
+        let inbox = store.social_inbox(&ryan_key, None).unwrap();
+        let senders = inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["kind"].as_str().unwrap(), item["sender"].clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            senders,
+            [
+                (
+                    "invitation",
+                    json!({"kind":"person","account":chad_as_shown,"agent_id":null,"name":handle})
+                ),
+                (
+                    "mention",
+                    json!({"kind":"person","account":chad_as_shown,"agent_id":null,"name":handle})
+                ),
+            ],
+            "{inbox}"
+        );
+        let friends = store
+            .social_action(&ryan_key, "GET", "friends", &json!({}))
+            .unwrap();
+        let me = store
+            .social_action(&chad_key, "GET", "me", &json!({}))
+            .unwrap();
+        for reply in [participants, inbox, friends, me] {
+            assert!(!reply.to_string().contains("@chad/Reviewer"), "{reply}");
+        }
     }
     #[test]
     fn name_based_handles_preserve_case_and_disambiguate_from_zero() {

@@ -51,6 +51,10 @@ final class CowchatAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         #if DEBUG
+        if let appearance = DebugScreens.appearance(in: ProcessInfo.processInfo.arguments,
+                                                    loopbackIsOn: DebugScreens.loopbackIsOn) {
+            NSApplication.shared.appearance = NSAppearance(named: appearance)
+        }
         // A capture run keeps the app behind the person's windows.
         if DebugScreens.keepsInBackground { return }
         #endif
@@ -188,11 +192,6 @@ struct CowchatMacApp: App {
                 NewMenuItems(workspace: workspace)
                     .disabled(completedOnboardingVersion < CowchatOnboarding.currentVersion)
             }
-            CommandGroup(after: .help) {
-                Button("What’s New in Cowchat") {
-                    NotificationCenter.default.post(name: .cowchatShowWhatsNew, object: nil)
-                }
-            }
             CommandGroup(after: .sidebar) {
                 Button("Toggle Sidebar") {
                     NotificationCenter.default.post(name: .cowchatToggleSidebar, object: nil)
@@ -211,8 +210,6 @@ enum SettingsCommand {
 }
 
 extension Notification.Name {
-    static let cowchatShowWhatsNew = Notification.Name("CowchatMac.showWhatsNew")
-
     /// ⌘, — the window presents its Settings sheet. The app has no Settings scene.
     static let cowchatShowSettings = Notification.Name("CowchatMac.showSettings")
 

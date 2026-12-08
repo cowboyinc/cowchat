@@ -102,12 +102,74 @@ struct SheetButtons: View {
     }
 }
 
+/// Done, which ends a sheet that shows or changes things rather than starting one: People…, Invites, Settings and the
+/// bot key sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
+/// sheet's only act, and secondary beside an act that is, as in Settings, whose pages hold Save, Connect and Allow.
+struct SheetDoneButton: View {
+    var prominent = true
+    let done: () -> Void
+
+    var body: some View {
+        // copy:
+        Button("Done", action: done)
+            .buttonStyle(CowchatPillButtonStyle(prominent: prominent))
+            .keyboardShortcut(.cancelAction)
+            .macAccessibleAction(label: "Done", action: done)
+    }
+}
+
+/// A code shown once, as a new bot key or invite: the 40 field read-only, Gallop's Code style in Text/Primary on
+/// Textfield/Default with a 1-point Border/Default edge, 13 in, cut in the middle, and selectable.
+struct SheetSecretField: View {
+    let value: String
+
+    var body: some View {
+        Text(verbatim: value)
+            .gallopText(.code, color: SemanticColor.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
+            .padding(.horizontal, 13)
+            .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
+            .background(SemanticColor.textfieldDefault, in: Capsule())
+            .overlay { Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: 1) }
+    }
+}
+
+/// A secondary 36 pill that puts `value` on the pasteboard and reads Copied, keeping its width, until another of the
+/// sheet's copy buttons is pressed.
+struct SheetCopyButton: View {
+    let title: String
+    let value: String
+    @Binding var copied: String?
+
+    var body: some View {
+        Button(action: copy) {
+            // The wider label holds the width, so the button does not move when it reads Copied.
+            ZStack {
+                Text(title).hidden()
+                // copy:
+                Text(copied == title ? "Copied" : title)
+            }
+        }
+        .buttonStyle(CowchatPillButtonStyle())
+        .macAccessibleAction(label: title, action: copy)
+    }
+
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        copied = title
+    }
+}
+
 /// One choice in a sheet's list, the Join sheet's session row made shared: 44 tall, 16 in, a 24 mark slot, 12, the
 /// name in Body M, a 100 fact column in Body S Text/Tertiary aligned right, 12, a 16 slot that holds the tick on a
 /// chosen row, then 16. The hover is the page rows'. Rows are separated by `PageRowSeam`.
 ///
 /// Given `remove` in place of `choose`, the row is not a button and its 16 slot holds Remove (navigation round 2,
-/// section 6.2), as New room's picked people have it.
+/// section 6.2), as New room's picked people have it. Given neither, the row is only read, as People…'s people are.
+/// `endingAtEdge()` drops the 12 and the 16 slot, as People… draws its rows.
 struct SheetChoiceRow<Mark: View>: View {
     /// Where the names start: the 16 in, the 24 mark and the 12 after it.
     static var nameLeading: CGFloat { 16 + 24 + 12 }
@@ -118,6 +180,11 @@ struct SheetChoiceRow<Mark: View>: View {
     var isEnabled = true
     private let choose: (() -> Void)?
     private let remove: (() -> Void)?
+    /// Whether the row keeps the 24 mark slot and the 12 after it. A list none of whose rows has a mark, as Invites',
+    /// starts its names 16 in.
+    private var hasMarkSlot = true
+    /// Whether the row ends at its 16 inset, with no 12 and 16 slot (`endingAtEdge()`).
+    private var endsAtEdge = false
     @ViewBuilder let mark: () -> Mark
 
     init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true,
@@ -131,19 +198,46 @@ struct SheetChoiceRow<Mark: View>: View {
         self.mark = mark
     }
 
-    init(name: String, fact: String? = nil, remove: @escaping () -> Void, @ViewBuilder mark: @escaping () -> Mark) {
+    init(name: String, fact: String? = nil, isEnabled: Bool = true, remove: @escaping () -> Void,
+         @ViewBuilder mark: @escaping () -> Mark) {
         self.name = name
         self.fact = fact
+        self.isEnabled = isEnabled
         choose = nil
         self.remove = remove
         self.mark = mark
     }
 
+    init(name: String, fact: String? = nil, @ViewBuilder mark: @escaping () -> Mark) {
+        self.name = name
+        self.fact = fact
+        choose = nil
+        remove = nil
+        self.mark = mark
+    }
+
+    /// The row without the 12 and the 16 slot at its end. Its fact ends at the row's 16 inset, and so does Remove, as a
+    /// 36 pill the size of the sheet's other buttons. People… draws its rows so, and its @handles, its agents' Remove
+    /// and the right edge of Add an agent's ticks line up.
+    func endingAtEdge() -> Self {
+        var row = self
+        row.endsAtEdge = true
+        return row
+    }
+
     var body: some View {
-        if let remove {
-            row { SheetRemoveButton(name: name, remove: remove) }
-        } else {
-            let choose = choose ?? {}
+        if let remove, endsAtEdge {
+            row {
+                // copy:
+                Button("Remove", action: remove)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(!isEnabled)
+                    .macAccessibleAction(label: "Remove \(name)", isEnabled: isEnabled, action: remove)
+                    .padding(.leading, 12)
+            }
+        } else if let remove {
+            row { SheetRemoveButton(name: name, isEnabled: isEnabled, remove: remove) }
+        } else if let choose {
             Button(action: choose) {
                 row {
                     if isChosen {
@@ -159,14 +253,19 @@ struct SheetChoiceRow<Mark: View>: View {
             // copy:
             .macAccessibleAction(label: [name, fact].compactMap { $0 }.joined(separator: ", "),
                                  value: isChosen ? "chosen" : nil, isEnabled: isEnabled, action: choose)
+        } else {
+            row { EmptyView() }
+                .accessibilityElement(children: .combine)
         }
     }
 
     private func row(@ViewBuilder end: () -> some View) -> some View {
         HStack(spacing: 0) {
-            ZStack { mark() }
-                .frame(width: 24, height: 24)
-            Spacer().frame(width: 12)
+            if hasMarkSlot {
+                ZStack { mark() }
+                    .frame(width: 24, height: 24)
+                Spacer().frame(width: 12)
+            }
             Text(name)
                 .gallopText(.bodyM, color: SemanticColor.textPrimary)
                 .lineLimit(1)
@@ -179,9 +278,13 @@ struct SheetChoiceRow<Mark: View>: View {
                     .truncationMode(.tail)
                     .frame(width: 100, alignment: .trailing)
             }
-            Spacer().frame(width: 12)
-            ZStack { end() }
-                .frame(width: 16, height: 16)
+            if endsAtEdge {
+                end()
+            } else {
+                Spacer().frame(width: 12)
+                ZStack { end() }
+                    .frame(width: 16, height: 16)
+            }
         }
         .padding(.horizontal, 16)
         .frame(height: 44)
@@ -193,12 +296,23 @@ extension SheetChoiceRow where Mark == EmptyView {
     init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true, choose: @escaping () -> Void) {
         self.init(name: name, fact: fact, isChosen: isChosen, isEnabled: isEnabled, choose: choose) { EmptyView() }
     }
+
+    /// A row with no mark slot, its name 16 in, that holds Remove when `remove` is given and is only read otherwise.
+    init(unmarked name: String, fact: String? = nil, remove: (() -> Void)?) {
+        if let remove {
+            self.init(name: name, fact: fact, remove: remove) { EmptyView() }
+        } else {
+            self.init(name: name, fact: fact) { EmptyView() }
+        }
+        hasMarkSlot = false
+    }
 }
 
 /// Remove in a picked person's tick slot: Gallop's `dismiss` at 16 in Icon/Tertiary, Icon/Primary under the pointer,
 /// with a 24 by 24 press area centred on the slot.
 private struct SheetRemoveButton: View {
     let name: String
+    var isEnabled = true
     let remove: () -> Void
     @State private var isHovering = false
 
@@ -211,11 +325,12 @@ private struct SheetRemoveButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
+        .disabled(!isEnabled)
         .onHover { isHovering = $0 }
         // copy:
         .help("Remove")
         // copy:
-        .macAccessibleAction(label: "Remove \(name)", action: remove)
+        .macAccessibleAction(label: "Remove \(name)", isEnabled: isEnabled, action: remove)
     }
 }
 
@@ -431,8 +546,8 @@ struct PeoplePicker: View {
     }
 }
 
-/// New room's People (navigation round 2, section 6.2): the friend search, then 8 under it an area 148 tall, three 44
-/// rows and their two 8 seams, whatever it shows, so the sheet keeps one height while the person types and picks.
+/// New room's People (navigation round 2, section 6.2): the friend search, then 8 under it an area as tall as what it
+/// shows, one to three 44 rows with the 8 seams between them (Mac redesign plan, D8). More than three picks scroll.
 /// When the window is too short for the sheet, the area gives up height first, down to one row.
 ///
 /// With nothing typed the area shows the people picked, newest first, each with Remove, or "No one added". While the
@@ -449,7 +564,21 @@ struct PickedPeople: View {
     @State private var query = ""
     @FocusState private var isFocused: Bool
 
-    static var areaHeight: CGFloat { 3 * 44 + 2 * 8 }
+    /// How many rows the area shows: the suggestions while the person types, else the people picked, and at least
+    /// the one line that says there are none.
+    static func rowsShown(_ people: [SocialAccount], picked: [String], query: String) -> Int {
+        guard !people.isEmpty else { return 1 }
+        let typed = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        let count = typed ? PeopleList.suggestions(people, picked: picked, query: query).count
+            : picked.filter { id in people.contains { $0.id == id } }.count
+        return max(1, count)
+    }
+
+    /// The area's height for `rows` rows, up to three.
+    static func areaHeight(rows: Int) -> CGFloat {
+        let shown = max(1, min(rows, 3))
+        return CGFloat(shown) * 44 + CGFloat(shown - 1) * 8
+    }
 
     private var isTyped: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -480,8 +609,12 @@ struct PickedPeople: View {
                 }
             }
             .scrollIndicators(.automatic)
-            .frame(minHeight: 44, idealHeight: Self.areaHeight, maxHeight: Self.areaHeight, alignment: .top)
+            .frame(minHeight: 44, idealHeight: areaHeight, maxHeight: areaHeight, alignment: .top)
         }
+    }
+
+    private var areaHeight: CGFloat {
+        Self.areaHeight(rows: Self.rowsShown(people, picked: picked, query: query))
     }
 
     @ViewBuilder private var suggestions: some View {
@@ -528,5 +661,117 @@ struct PickedPeople: View {
         case .submitEmpty: submitEmpty()
         case .nothing: break
         }
+    }
+}
+
+/// The 0.9.15 header of the Slack sheet: a Heading 3 title, a line under it and a close button. The sheets this plan
+/// redraws use `SheetFrame` instead.
+struct CowchatSheetHeader: View {
+    let title: String
+    let subtitle: String
+    let close: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).gallopText(.h3, color: SemanticColor.textPrimary)
+                Text(subtitle).gallopText(.bodyM, color: SemanticColor.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(SemanticColor.iconSecondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close \(title)")
+            .help("Close")
+        }
+        .padding(28)
+    }
+}
+
+struct CowchatPillButtonStyle: ButtonStyle {
+    static let height: CGFloat = 36
+    var prominent = false
+    /// A sign-in provider's door, as Cowboy's sign-in draws it: Surface/700 with a 1-point Border/Default edge inside,
+    /// Text/Primary, and Surface/600 on hover. Filled pills stay for Cowchat's own actions.
+    var identity = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        if identity {
+            IdentityPill(configuration: configuration, isEnabled: isEnabled)
+        } else {
+            pill(configuration)
+        }
+    }
+
+    private func pill(_ configuration: Configuration) -> some View {
+        let destructive = configuration.role == .destructive
+        return configuration.label
+            .gallopText(.bodySStrong, color: destructive ? SemanticColor.notificationErrorTextDefault : prominent ? SemanticColor.buttonPrimaryTextDefault : SemanticColor.buttonSecondaryTextDefault)
+            .padding(.horizontal, 18)
+            .frame(height: Self.height)
+            .background(
+                destructive ? SemanticColor.notificationErrorDefault : prominent ? SemanticColor.buttonPrimaryDefault : SemanticColor.buttonSecondaryDefault,
+                in: Capsule()
+            )
+            .overlay(Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: prominent ? 0 : 0.5))
+            .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.75 : 1)
+    }
+
+    private struct IdentityPill: View {
+        let configuration: Configuration
+        let isEnabled: Bool
+        @State private var isHovering = false
+
+        var body: some View {
+            configuration.label
+                .gallopText(.bodySStrong, color: SemanticColor.textPrimary)
+                .padding(.horizontal, 18)
+                .frame(height: 36)
+                .background(isHovering && isEnabled ? SemanticColor.surface600 : SemanticColor.surface700, in: Capsule())
+                .overlay(Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: 1))
+                .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.75 : 1)
+                .contentShape(Capsule())
+                .onHover { isHovering = $0 }
+        }
+    }
+}
+
+/// The picture at the top of the Slack sheet: Slack and Cowchat with an arrow both ways.
+struct SlackBridgeIllustration: View {
+    var body: some View {
+        HStack(spacing: 18) {
+            endpoint("number", title: "Slack", detail: "Your channel")
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(SemanticColor.iconTertiary)
+            endpoint("bubble.left.and.bubble.right", title: "Cowchat", detail: "Your global room")
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+        .background(SemanticColor.surface400, in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Messages flow both ways between your Slack channel and global Cowchat room")
+    }
+
+    private func endpoint(_ icon: String, title: String, detail: String) -> some View {
+        VStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 23, weight: .medium))
+                .foregroundStyle(SemanticColor.textPrimary)
+                .frame(width: 48, height: 48)
+                .background(SemanticColor.surface700, in: RoundedRectangle(cornerRadius: 13))
+            Text(title).gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+            Text(detail).gallopText(.caption, color: SemanticColor.textTertiary)
+        }
+        .frame(width: 160)
     }
 }

@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import os
 import Security
 import CowchatKit
 
@@ -8,12 +10,20 @@ import CowchatKit
 final class SystemAgentHookInstaller: AgentHookInstaller {
     private let home: URL
     private let systemSearchDirectories: [URL]
+    /// The app's environment, which the helpers run with, and whose `CODEX_HOME` names the Codex home they use.
+    private let environment: [String: String]
+    /// How many seconds a run of `cowchat-codex` may take before it is killed and counts as failed.
+    private let helperDeadline: TimeInterval
 
     init(home: URL = SystemAgentHookInstaller.defaultHome,
          systemSearchDirectories: [URL] = [URL(fileURLWithPath: "/opt/homebrew/bin"),
                                            URL(fileURLWithPath: "/usr/local/bin"),
-                                           URL(fileURLWithPath: "/usr/bin")]) {
+                                           URL(fileURLWithPath: "/usr/bin")],
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         helperDeadline: TimeInterval = 30) {
         self.home = home
+        self.environment = environment
+        self.helperDeadline = helperDeadline
         #if DEBUG
         // Against servers on this Mac, Connect runs only the stand-in helpers in the test home.
         self.systemSearchDirectories = DebugLoopback.current == nil ? systemSearchDirectories : []
@@ -47,21 +57,61 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
                enabled["cowchat@cowchat"] == false { return .notConnected }
             return .connected
         case .codex:
-            let hooks = home.appendingPathComponent(".codex/hooks.json")
-            guard let data = try? Data(contentsOf: hooks),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let groups = root["hooks"] as? [String: [[String: Any]]],
-                  let start = groups["SessionStart"],
-                  start.contains(where: { group in
-                      (group["hooks"] as? [[String: Any]])?.contains(where: {
-                          ($0["command"] as? String)?.contains(".cowchat/codex-hook/session.py") == true
-                      }) == true
-                  }) else { return .notConnected }
-            let mappings = home.appendingPathComponent(".cowchat/codex-sessions")
-            let files = (try? FileManager.default.contentsOfDirectory(at: mappings, includingPropertiesForKeys: nil)) ?? []
-            return files.contains { $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix("cursor.json") }
-                ? .connected : .waitingForTrust
+            // Codex's own listing says whether it trusts Cowchat's hooks, which it may stop doing at any time, as when
+            // a person's hook moves Cowchat's to another index. The record of what Connect trusted stands in only
+            // while nothing answers at Codex's app-server socket (exit 2), never for an error Codex answered with.
+            guard let bridge = executable(named: "cowchat-codex") else { return .notConnected }
+            switch try? await exitStatus(bridge, ["trust", "--check"], deadline: helperDeadline) {
+            case 0?: return .connected
+            case 1?:
+                // Codex answered that it doesn't trust them, so the record of an earlier Connect stands for nothing.
+                try? FileManager.default.removeItem(at: trustRecord)
+                return .notConnected
+            case 2?: return recordedTrust() ? .connected : .notConnected
+            default: return .notConnected
+            }
         }
+    }
+
+    /// Install's five Codex events, which `cowchat-codex trust` records once Codex trusts each.
+    nonisolated static let codexHookEvents: Set<String> = [
+        "SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd",
+    ]
+
+    private var trustRecord: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
+    /// The script every one of Cowchat's Codex hooks runs, which `cowchat-codex install` writes.
+    private var hookScript: URL { home.appendingPathComponent(".cowchat/codex-hook/session.py") }
+
+    /// The Codex home the helpers use: `CODEX_HOME` in the environment they run with, or `~/.codex`.
+    nonisolated static func codexHome(home: URL, environment: [String: String]) -> URL {
+        let environment = childEnvironment(environment) ?? environment
+        guard let directory = environment["CODEX_HOME"], !directory.isEmpty else {
+            return home.appendingPathComponent(".codex")
+        }
+        return URL(fileURLWithPath: directory)
+    }
+
+    /// Whether `~/.cowchat/codex-hook/trusted.json` records all five of Cowchat's Codex hooks as trusted, in the
+    /// `hooks.json` of the Codex home the helpers use now, with the same SHA-256 it had when Codex trusted them, and
+    /// the script they run is still there.
+    private func recordedTrust() -> Bool {
+        guard FileManager.default.fileExists(atPath: hookScript.path),
+              let data = try? Data(contentsOf: trustRecord),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = root["hooks"] as? [[String: Any]],
+              let recordedPath = root["hooks_path"] as? String,
+              let recordedHash = root["hooks_sha256"] as? String else { return false }
+        let hooksFile = Self.codexHome(home: home, environment: environment).appendingPathComponent("hooks.json")
+        let resolved = { (url: URL) in url.standardizedFileURL.resolvingSymlinksInPath().path }
+        guard resolved(URL(fileURLWithPath: recordedPath)) == resolved(hooksFile),
+              let current = try? Data(contentsOf: hooksFile),
+              Self.sha256(current) == recordedHash else { return false }
+        return Self.codexHookEvents.isSubset(of: Set(hooks.compactMap { $0["event"] as? String }))
+    }
+
+    /// SHA-256 in lowercase hex, as `cowchat-codex trust` records it.
+    nonisolated static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     func connect(_ harness: LiveSession.Harness) async throws -> AgentHookState {
@@ -77,16 +127,20 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             guard let bridge = executable(named: "cowchat-codex") else {
                 throw CowchatConnectionError.transport("Install the Cowchat Codex bridge before connecting Codex.")
             }
-            try await run(bridge, ["install"])
+            // Install the hooks, start Codex's background service, whose socket the bridge reaches Codex through,
+            // and approve the hooks in Codex, which checks that Codex then lists all five trusted.
+            try await run(bridge, ["install"], deadline: helperDeadline)
             try await run(binary, ["app-server", "daemon", "start"])
-            return await state(of: harness)
+            // copy:
+            try await run(bridge, ["trust"], failure: "Codex didn't approve Cowchat's hooks.", deadline: helperDeadline)
+            return .connected
         }
         try await run(binary, arguments)
         return await state(of: harness)
     }
 
     private func executable(for harness: LiveSession.Harness) -> URL? {
-        executable(named: harness == .claudeCode ? "claude" : "codex")
+        executable(named: harness.command)
     }
 
     private func executable(named name: String) -> URL? {
@@ -163,21 +217,62 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         #endif
     }
 
-    private func run(_ binary: URL, _ arguments: [String]) async throws {
-        let environment = Self.childEnvironment(ProcessInfo.processInfo.environment)
-        let status = try await Task.detached {
+    /// Runs a helper and throws when it fails: with `failure`, that and the last line the helper wrote to its error
+    /// output, and otherwise a general line. Only a helper that starts nothing in the background may be given
+    /// `failure`, since its error output is read to the end, which a background process holding it open would delay.
+    /// A helper still running at `deadline` seconds is killed, and fails.
+    private func run(_ binary: URL, _ arguments: [String], failure: String? = nil,
+                     deadline: TimeInterval? = nil) async throws {
+        let (status, errorOutput) = try await launch(binary, arguments, readsErrors: failure != nil,
+                                                     deadline: deadline)
+        guard status == 0 else {
+            guard let failure else {
+                // copy:
+                throw CowchatConnectionError.transport("Could not connect the agent. Check its installation and try again.")
+            }
+            let reason = errorOutput.split(whereSeparator: \.isNewline).last.map(String.init)
+            throw CowchatConnectionError.transport([failure, reason].compactMap { $0 }.joined(separator: " "))
+        }
+    }
+
+    /// Runs a helper and returns its exit status, which is SIGKILL's when it was still running at `deadline` seconds.
+    private func exitStatus(_ binary: URL, _ arguments: [String], deadline: TimeInterval) async throws -> Int32 {
+        try await launch(binary, arguments, readsErrors: false, deadline: deadline).status
+    }
+
+    private func launch(_ binary: URL, _ arguments: [String], readsErrors: Bool,
+                        deadline: TimeInterval?) async throws -> (status: Int32, errorOutput: String) {
+        let environment = Self.childEnvironment(self.environment)
+        return try await Task.detached {
             let process = Process()
             process.executableURL = binary
             process.arguments = arguments
             if let environment { process.environment = environment }
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+            let errors = readsErrors ? Pipe() : nil
+            if let errors { process.standardError = errors } else { process.standardError = FileHandle.nullDevice }
             try process.run()
+            // A helper still running at the deadline is killed, which also ends its error output.
+            let timedOut = OSAllocatedUnfairLock(initialState: false)
+            let killer = deadline.map { seconds in
+                let item = DispatchWorkItem {
+                    guard process.isRunning else { return }
+                    timedOut.withLock { $0 = true }
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
+                return item
+            }
+            // Read to the end before waiting, so a helper that writes more than the pipe holds still exits.
+            let output = errors?.fileHandleForReading.readDataToEndOfFile() ?? Data()
             process.waitUntilExit()
-            return process.terminationStatus
+            killer?.cancel()
+            var errorOutput = String(decoding: output, as: UTF8.self)
+            if timedOut.withLock({ $0 }) {
+                // copy:
+                errorOutput += "\nCodex didn't answer in time."
+            }
+            return (process.terminationStatus, errorOutput)
         }.value
-        guard status == 0 else {
-            throw CowchatConnectionError.transport("Could not connect the agent. Check its installation and try again.")
-        }
     }
 }

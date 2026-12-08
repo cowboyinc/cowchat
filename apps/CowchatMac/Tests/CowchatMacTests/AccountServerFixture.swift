@@ -174,14 +174,17 @@ final class FixtureAgentHookInstaller: AgentHookInstaller {
     }
 }
 
-/// A workspace on an `AccountServer`, with the hooks' key in `keyFile` and the agents' hooks from `installer`.
+/// A workspace on an `AccountServer`, with the hooks' key in `keyFile` and the agents' hooks from `installer`. The
+/// account store talks over `accountConnection` when one is given, and otherwise lists nothing. The workspace keeps
+/// its settings in `defaults` when given.
 @MainActor
 enum AccountWorkspace {
     static func make(server: AccountServer, keyFile: HostedAgentCredentialFile = .temporary(),
                      installer: (any AgentHookInstaller)? = nil,
+                     accountConnection: (any CowchatConnectionProtocol)? = nil, defaults: UserDefaults? = nil,
                      credentials: AccountCredentials, test: XCTestCase) throws -> WorkspaceStore {
         let suite = "AccountWorkspace.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let defaults = try defaults ?? XCTUnwrap(UserDefaults(suiteName: suite))
         test.addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         let preferences = ConnectionProfilePreferences(defaults: defaults, credentialStore: AccountCredentials())
         let profile = try ConnectionProfile.cowchatCloud(urlString: server.endpoint.absoluteString, apiKey: "cagt_shared")
@@ -189,7 +192,9 @@ enum AccountWorkspace {
         return WorkspaceStore(
             local: ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: .local),
             preferences: preferences, defaults: defaults,
-            makeAccountStore: { ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: $0) },
+            makeAccountStore: {
+                ChatStore(connection: accountConnection ?? QuietConnection(), defaults: defaults, connectionProfile: $0)
+            },
             socialCredentials: credentials, socialSession: server.session, hostedCredentialFile: keyFile,
             agentConnections: AgentConnections(installer: installer ?? UnavailableAgentHookInstaller()))
     }
@@ -229,4 +234,317 @@ final class QuietConnection: CowchatConnectionProtocol {
     func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] { [] }
     func send(roomID: String, content: String, mentions: [String]) async throws -> ChatMessage { throw CancellationError() }
     func disconnect() {}
+}
+
+/// A room connection whose calls a test records, holds and fails, for the room stores of `RoomTransitionTests` and
+/// the account store of a first run.
+@MainActor
+final class MockRoomConnection: CowchatConnectionProtocol {
+    var onEvent: ((String, [String: Any]) -> Void)?
+    var onStatusChange: ((ConnectionStatus) -> Void)?
+    var operations: [String] = []
+    var blockedRoomID: String?
+    var agentsByRoom: [String: [AgentPresence]] = [:]
+    var historiesByRoom: [String: [ChatMessage]] = [:]
+    var historyRequests: [(roomID: String, limit: Int, before: String?)] = []
+    var listedRooms: [Room] = []
+    var roomToCreate: Room?
+    var blocksCreate = false
+    var registration = CowchatRegistration(agentID: "")
+    var registeredAgentIDs: [String] = []
+    var blocksNextRegistration = false
+    var destroyedRoomIDs: [String] = []
+    var blocksDestroy = false
+    var emitsDestroyEventBeforeReply = false
+    var destroyShouldFailAfterEvent = false
+    var renamedRooms: [(String, String)] = []
+    var blocksListRooms = false
+    var blocksListAgents = false
+    var capturesListAgentRequests = false
+    var listAgentRequests: [String] = []
+    var capturesHistoryRequests = false
+    var blockedHistoryLimit: Int?
+    var blocksSend = false
+    var sendShouldFail = false
+    var connectCallCount = 0
+    var connectFailuresRemaining = 0
+    var blocksConnect = false
+    var registrationError: Error?
+    var createRoomError: Error?
+    private var connectContinuation: CheckedContinuation<Void, Never>?
+    private var registrationContinuation: CheckedContinuation<Void, Never>?
+    private var createContinuation: CheckedContinuation<Void, Never>?
+    private var destroyContinuation: CheckedContinuation<Void, Never>?
+    private var joinContinuation: CheckedContinuation<Void, Never>?
+    private var listRoomsContinuation: CheckedContinuation<Void, Never>?
+    private var listAgentsContinuation: CheckedContinuation<Void, Never>?
+    private var capturedListAgentContinuations: [Int: CheckedContinuation<[AgentPresence], Error>] = [:]
+    private var capturedHistoryContinuations: [Int: CheckedContinuation<[ChatMessage], Error>] = [:]
+    private var historyContinuation: CheckedContinuation<Void, Never>?
+    private var sendContinuations: [String: CheckedContinuation<Void, Never>] = [:]
+
+    func connect() async throws {
+        connectCallCount += 1
+        // Production-faithful: CowchatConnection.connect() emits .connecting at
+        // entry, then .failed(<transport message>) on a failed attempt, before
+        // any local-server-supervisor error is ever thrown (CowchatConnection.swift:136,
+        // failConnection). ChatStore must not infer "already surfaced" from
+        // connectionStatus, since this overwrites it mid-attempt.
+        onStatusChange?(.connecting)
+        if blocksConnect {
+            await withCheckedContinuation { connectContinuation = $0 }
+        }
+        if connectFailuresRemaining > 0 {
+            connectFailuresRemaining -= 1
+            let error = CowchatConnectionError.transport("Connection refused")
+            onStatusChange?(.failed(error.localizedDescription))
+            throw error
+        }
+    }
+    var registrationErrors: [Error] = []
+    func register(name: String, agentID: String) async throws -> CowchatRegistration {
+        registeredAgentIDs.append(agentID)
+        if blocksNextRegistration {
+            blocksNextRegistration = false
+            await withCheckedContinuation { registrationContinuation = $0 }
+        }
+        if !registrationErrors.isEmpty { throw registrationErrors.removeFirst() }
+        if let registrationError { throw registrationError }
+        return CowchatRegistration(
+            agentID: registration.agentID.isEmpty ? agentID : registration.agentID,
+            restoredRoomIDs: registration.restoredRoomIDs
+        )
+    }
+    func listRooms() async throws -> [Room] {
+        operations.append("listRooms")
+        if blocksListRooms {
+            await withCheckedContinuation { listRoomsContinuation = $0 }
+        }
+        return listedRooms
+    }
+    func listAgents(roomID: String) async throws -> [AgentPresence] {
+        listAgentRequests.append(roomID)
+        let requestNumber = listAgentRequests.count
+        if capturesListAgentRequests {
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await withCheckedThrowingContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        capturedListAgentContinuations[requestNumber] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.capturedListAgentContinuations
+                        .removeValue(forKey: requestNumber)?
+                        .resume(throwing: CancellationError())
+                }
+            }
+        }
+        if blocksListAgents {
+            await withCheckedContinuation { listAgentsContinuation = $0 }
+        }
+        return agentsByRoom[roomID] ?? []
+    }
+    func createRoom(
+        name: String,
+        description: String?,
+        parentID: String?,
+        isPublic: Bool
+    ) async throws -> Room {
+        operations.append("create:\(name)")
+        if let createRoomError { throw createRoomError }
+        if blocksCreate {
+            await withCheckedContinuation { createContinuation = $0 }
+        }
+        guard let roomToCreate else { fatalError("set roomToCreate before creating") }
+        return roomToCreate
+    }
+    var invitesToVend: [String] = []
+    var listedInvites: [RoomInvite] = []
+    var revokedInviteIDs: [String] = []
+    func createInvite(roomID: String, singleUse: Bool) async throws -> String {
+        operations.append("invite:\(roomID):\(singleUse ? "single" : "open")")
+        guard !invitesToVend.isEmpty else { throw CancellationError() }
+        return invitesToVend.removeFirst()
+    }
+    func listInvites(roomID: String) async throws -> [RoomInvite] {
+        operations.append("invites-list:\(roomID)")
+        return listedInvites
+    }
+    func revokeInvite(inviteID: String) async throws {
+        operations.append("invite-revoke:\(inviteID)")
+        revokedInviteIDs.append(inviteID)
+    }
+    var redeemedRoomID: String?
+    func redeemInvite(token: String) async throws -> String {
+        operations.append("invite-redeem:\(token)")
+        guard let redeemedRoomID else { throw CancellationError() }
+        return redeemedRoomID
+    }
+    func destroy(roomID: String) async throws {
+        operations.append("destroy:\(roomID)")
+        destroyedRoomIDs.append(roomID)
+        if blocksDestroy {
+            await withCheckedContinuation { destroyContinuation = $0 }
+        }
+        if emitsDestroyEventBeforeReply {
+            onEvent?("room_destroyed", ["room_id": roomID])
+        }
+        if destroyShouldFailAfterEvent {
+            throw NSError(domain: "MockRoomConnection.destroy", code: 1)
+        }
+    }
+    func rename(roomID: String, name: String) async throws -> Room {
+        operations.append("rename:\(roomID):\(name)")
+        renamedRooms.append((roomID, name))
+        guard let room = listedRooms.first(where: { $0.id == roomID }) else {
+            fatalError("set listedRooms before renaming")
+        }
+        return Room(
+            roomID: room.roomID,
+            name: name,
+            description: room.description,
+            parentID: room.parentID,
+            createdAt: room.createdAt,
+            createdBy: room.createdBy,
+            visibility: room.visibility,
+            lastActivity: room.lastActivity,
+            memberCount: room.memberCount,
+            encrypted: room.encrypted
+        )
+    }
+    /// What every join throws while it is set.
+    var joinError: Error?
+    func join(roomID: String) async throws {
+        operations.append("join:\(roomID)")
+        if roomID == blockedRoomID {
+            await withCheckedContinuation { joinContinuation = $0 }
+        }
+        if let joinError { throw joinError }
+    }
+    func leave(roomID: String) async throws { operations.append("leave:\(roomID)") }
+    func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] {
+        historyRequests.append((roomID, limit, before))
+        let requestNumber = historyRequests.count
+        if capturesHistoryRequests {
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await withCheckedThrowingContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        capturedHistoryContinuations[requestNumber] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.capturedHistoryContinuations
+                        .removeValue(forKey: requestNumber)?
+                        .resume(throwing: CancellationError())
+                }
+            }
+        }
+        if blockedHistoryLimit == limit {
+            blockedHistoryLimit = nil
+            await withCheckedContinuation { historyContinuation = $0 }
+        }
+        let messages = historiesByRoom[roomID] ?? []
+        let eligible: ArraySlice<ChatMessage>
+        if let before,
+           let cutoff = messages.firstIndex(where: { $0.timestamp == before }) {
+            eligible = messages[..<cutoff]
+        } else {
+            eligible = messages[...]
+        }
+        return Array(eligible.suffix(limit))
+    }
+    func send(roomID: String, content: String, mentions: [String]) async throws -> ChatMessage {
+        operations.append("send:\(roomID):\(content)")
+        if blocksSend {
+            await withCheckedContinuation { sendContinuations[content] = $0 }
+        }
+        if sendShouldFail {
+            throw NSError(domain: "MockRoomConnection", code: 1)
+        }
+        guard let message = historiesByRoom[roomID]?.last else {
+            fatalError("set a response message before sending successfully")
+        }
+        return message
+    }
+    func disconnect() {}
+
+    func resumeBlockedJoin() {
+        blockedRoomID = nil
+        joinContinuation?.resume()
+        joinContinuation = nil
+    }
+
+    func resumeBlockedConnect() {
+        blocksConnect = false
+        connectContinuation?.resume()
+        connectContinuation = nil
+    }
+
+    func resumeBlockedRegistration() {
+        registrationContinuation?.resume()
+        registrationContinuation = nil
+    }
+
+    func resumeBlockedCreate() {
+        blocksCreate = false
+        createContinuation?.resume()
+        createContinuation = nil
+    }
+
+    func resumeBlockedDestroy() {
+        blocksDestroy = false
+        destroyContinuation?.resume()
+        destroyContinuation = nil
+    }
+
+    func resumeBlockedListRooms() {
+        blocksListRooms = false
+        listRoomsContinuation?.resume()
+        listRoomsContinuation = nil
+    }
+
+    func resumeBlockedListAgents() {
+        blocksListAgents = false
+        listAgentsContinuation?.resume()
+        listAgentsContinuation = nil
+    }
+
+    func completeListAgentRequest(
+        _ requestNumber: Int,
+        with result: Result<[AgentPresence], Error>
+    ) {
+        capturedListAgentContinuations.removeValue(forKey: requestNumber)?.resume(with: result)
+    }
+
+    func completeHistoryRequest(
+        _ requestNumber: Int,
+        with result: Result<[ChatMessage], Error>
+    ) {
+        capturedHistoryContinuations.removeValue(forKey: requestNumber)?.resume(with: result)
+    }
+
+    func resumeBlockedHistory() {
+        blockedHistoryLimit = nil
+        historyContinuation?.resume()
+        historyContinuation = nil
+    }
+
+    func resumeBlockedSend(content: String? = nil) {
+        if let content, let continuation = sendContinuations.removeValue(forKey: content) {
+            continuation.resume()
+            return
+        }
+        blocksSend = false
+        let continuations = sendContinuations.values
+        sendContinuations.removeAll()
+        for continuation in continuations { continuation.resume() }
+    }
 }

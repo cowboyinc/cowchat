@@ -87,6 +87,8 @@ final class ChatStore: ObservableObject {
     var onSessionState: ((SessionStateEvent) -> Void)?
     /// Called with a room an agent joined or left, whose participants change.
     var onRoomPeopleChanged: ((String) -> Void)?
+    /// Called each time the connection comes up, once it has listed the rooms and opened one.
+    var onConnected: (() -> Void)?
     /// Whether the window shows this connection's selected room. The workspace says so: a store whose server isn't
     /// the active one, or that sits under the Inbox, Team or Friends, keeps a room selected that no one sees, and that
     /// room is neither read nor counted read until it shows.
@@ -134,11 +136,14 @@ final class ChatStore: ObservableObject {
     private var memberRefreshDelayedRetryAvailable = false
     private var restartSetupReadinessAfterMemberRefresh = false
     private var memberCountIncludesCurrentAgentRoomIDs: Set<String> = []
-    private var joinedRoomID: String?
+    /// The room this connection has joined, which is the selected one once its join succeeds.
+    private(set) var joinedRoomID: String?
     private var roomSelectionGeneration = 0
     private var roomMutationGeneration = 0
     private var roomMutationGenerationByID: [String: Int] = [:]
     private var isRefreshingRooms = false
+    /// Callers waiting for the rooms list that is out now, each to list the rooms again once it is back.
+    private var roomRefreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var pendingDestructionRoomIDs: Set<String> = []
     private var confirmedDestructionRoomIDs: Set<String> = []
     private var destroyedRoomIDs: Set<String> = []
@@ -219,22 +224,6 @@ final class ChatStore: ObservableObject {
         return stableAgentID
     }
 
-    nonisolated static let didCreateDefaultRoomKey = "CowchatMac.didCreateDefaultRoom"
-    nonisolated static let defaultRoomBackfillKey = "CowchatMac.defaultRoomBackfillAttempted"
-
-    /// One-shot: installs already past onboarding v1 never get an unrequested
-    /// auto-created room (spec §2 — retroactive creation was reviewed out).
-    /// Runs after migrateExistingUser so migrated users are stamped by the
-    /// time it reads the completed version.
-    nonisolated static func suppressDefaultRoomForExistingInstalls(defaults: UserDefaults) {
-        guard !defaults.bool(forKey: defaultRoomBackfillKey) else { return }
-        defaults.set(true, forKey: defaultRoomBackfillKey)
-        if defaults.integer(forKey: CowchatOnboarding.completedVersionKey)
-            >= CowchatOnboarding.currentVersion {
-            defaults.set(true, forKey: didCreateDefaultRoomKey)
-        }
-    }
-
     init(
         connection: any CowchatConnectionProtocol,
         defaults: UserDefaults = .standard,
@@ -267,7 +256,6 @@ final class ChatStore: ObservableObject {
             defaults: defaults,
             hadExistingAgentID: hadExistingAgentID
         )
-        Self.suppressDefaultRoomForExistingInstalls(defaults: defaults)
         stableAgentID = Self.resolveAgentID(
             defaults: defaults,
             scope: connectionProfile.persistentIdentityScope
@@ -435,9 +423,8 @@ final class ChatStore: ObservableObject {
                 else { selectedRoomID = nil }
             }
             guard expectedProfileGeneration == profileGeneration else { return }
-            await ensureDefaultRoomIfNeeded()
-            guard expectedProfileGeneration == profileGeneration else { return }
             startSetupReadinessPolling()
+            onConnected?()
         } catch {
             guard expectedProfileGeneration == profileGeneration,
                   connectionProfile == expectedProfile else { return }
@@ -457,57 +444,6 @@ final class ChatStore: ObservableObject {
                 errorMessage = error.localizedDescription
             }
             scheduleReconnect()
-        }
-    }
-
-    private func ensureDefaultRoomIfNeeded() async {
-        guard connectionProfile.kind == .local,
-              !defaults.bool(forKey: Self.didCreateDefaultRoomKey) else { return }
-        let expectedProfileGeneration = profileGeneration
-
-        if let general = rooms.first(where: {
-            $0.name.localizedCaseInsensitiveCompare("General") == .orderedSame
-        }) {
-            defaults.set(true, forKey: Self.didCreateDefaultRoomKey)
-            await select(room: general)
-            return
-        }
-        let hasUserRooms = rooms.contains {
-            $0.name.localizedCaseInsensitiveCompare("lobby") != .orderedSame
-        }
-        guard !hasUserRooms, !rooms.isEmpty else {
-            // CLI-first user (or an anomalous empty list): normal selection
-            // stands. An empty list still sets the flag — the seeded lobby is
-            // always present on a healthy server, so this state is not "fresh".
-            defaults.set(true, forKey: Self.didCreateDefaultRoomKey)
-            return
-        }
-        do {
-            let room = try await connection.createRoom(
-                name: "General",
-                description: "Where your agents meet and work together",
-                parentID: nil,
-                isPublic: true
-            )
-            guard expectedProfileGeneration == profileGeneration else { return }
-            if !rooms.contains(where: { $0.id == room.id }) {
-                rooms.append(room)
-                recordRoomMutation(roomID: room.id)
-            }
-            rooms.sort(by: roomSort)
-            setupRoomIDs.insert(room.id)
-            localPreferences.savePendingSetupRoomIDs(setupRoomIDs)
-            defaults.set(true, forKey: Self.didCreateDefaultRoomKey)
-            await select(room: room)
-        } catch {
-            guard expectedProfileGeneration == profileGeneration else { return }
-            if let connectionError = error as? CowchatConnectionError,
-               case .server(_, .some("room_name_taken")) = connectionError {
-                // The name is squatted by a room this key can't see; retrying
-                // can never succeed. Silent fallback to normal selection.
-                defaults.set(true, forKey: Self.didCreateDefaultRoomKey)
-            }
-            // Transient failure: flag stays unset; the next launch retries once.
         }
     }
 
@@ -708,6 +644,10 @@ final class ChatStore: ObservableObject {
         // profile is unchanged. Fence every operation still awaiting the old
         // connection before either attempt can touch the shared transport.
         profileGeneration += 1
+        // The old connection's room list may never come back: the new connection's lists don't wait for it, and the
+        // callers waiting for it end.
+        isRefreshingRooms = false
+        resumeRoomRefreshWaiters()
         let previousProfile = connectionProfile
         connection.disconnect()
         reloadSelectedProfileForReconnectIfNeeded()
@@ -742,6 +682,8 @@ final class ChatStore: ObservableObject {
         connectionAttemptTask = nil
         connectionAttemptGeneration += 1
         profileGeneration += 1
+        isRefreshingRooms = false
+        resumeRoomRefreshWaiters()
         connection.disconnect()
         connectionStatus = .disconnected
         // A caller still holding this store must find nothing left to decrypt with.
@@ -914,6 +856,7 @@ final class ChatStore: ObservableObject {
         memberCountIncludesCurrentAgentRoomIDs = []
         agentID = ""
         isRefreshingRooms = false
+        resumeRoomRefreshWaiters()
         pendingDestructionRoomIDs = []
         confirmedDestructionRoomIDs = []
         destroyedRoomIDs = []
@@ -972,13 +915,19 @@ final class ChatStore: ObservableObject {
         else { slackConnectedRoomIDs.remove(roomID) }
     }
 
+    /// Lists the rooms again. Asked while another list is out, it waits for that one and then lists again, since the
+    /// list out may have been asked for before what the caller is looking for existed, such as a new session's room.
     func refreshRooms(selectFallbackForMissingSelection: Bool = true) async throws {
-        guard !isRefreshingRooms else { return }
         let expectedProfileGeneration = profileGeneration
+        while isRefreshingRooms {
+            await withCheckedContinuation { roomRefreshWaiters.append($0) }
+            guard expectedProfileGeneration == profileGeneration else { throw CancellationError() }
+        }
         isRefreshingRooms = true
         defer {
             if expectedProfileGeneration == profileGeneration {
                 isRefreshingRooms = false
+                resumeRoomRefreshWaiters()
             }
         }
 
@@ -1042,6 +991,12 @@ final class ChatStore: ObservableObject {
         if selectedRoomID == joinedRoomID {
             await refreshMembers()
         }
+    }
+
+    private func resumeRoomRefreshWaiters() {
+        let waiters = roomRefreshWaiters
+        roomRefreshWaiters = []
+        waiters.forEach { $0.resume() }
     }
 
     /// The agents in a room, as the server lists them, whether or not it is open.

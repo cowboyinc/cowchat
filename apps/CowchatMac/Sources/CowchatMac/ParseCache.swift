@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import CowchatKit
 
 /// A bounded cache of values worked out from a string. The room view rebuilds every message row each time it redraws,
@@ -56,7 +57,22 @@ extension MessageContentParser {
     /// Inline markdown for the Mac feed, cached by text so a redraw doesn't parse every block again.
     static let inlineCache = ParseCache<AttributedString>(countLimit: 4_000, byteLimit: 8 << 20)
 
+    /// Inline code's font: Gallop's Code style, mono 14 at weight 500.
+    static let inlineCodeFont = SeasonFontProvider().font(for: .code)
+
     static func cachedInline(_ source: String) -> AttributedString {
-        inlineCache.value(for: source) { attributedInline($0) }
+        inlineCache.value(for: source) { withCodeFont(attributedInline($0)) }
+    }
+
+    /// Inline code set in `inlineCodeFont`. Left alone, SwiftUI draws it in a monospaced copy of the text's own font,
+    /// which in a message is Body L's 16 at 550.
+    static func withCodeFont(_ text: AttributedString) -> AttributedString {
+        var result = AttributedString()
+        for run in text.runs {
+            var piece = AttributedString(text[run.range])
+            if run.inlinePresentationIntent?.contains(.code) == true { piece.swiftUI.font = inlineCodeFont }
+            result.append(piece)
+        }
+        return result
     }
 }

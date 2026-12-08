@@ -28,6 +28,10 @@ enum FriendsList {
         requests.filter { $0.status == "pending" && $0.from.id == viewer && $0.to.id != viewer }
     }
 
+    /// Whether the groups carry their heads: only when there are two or more, since one group's head repeats the
+    /// page's title (Mac redesign plan, D8).
+    static func showsGroupHeads(_ groups: [Group]) -> Bool { groups.count >= 2 }
+
     /// The groups the page draws, in order, leaving out an empty one.
     static func groups(requests: [SocialFriendRequest], friends: [SocialFriend], viewer: String?) -> [Group] {
         [
@@ -224,18 +228,19 @@ struct FriendsPage: View {
     }
 
     private func list(_ groups: [FriendsList.Group]) -> some View {
-        ScrollView {
+        let heads = FriendsList.showsGroupHeads(groups)
+        return ScrollView {
             VStack(alignment: .leading, spacing: 32) {
                 ForEach(groups, id: \.title) { group in
                     VStack(alignment: .leading, spacing: 0) {
-                        TeamGroupHead(title: group.title)
+                        if heads { TeamGroupHead(title: group.title) }
                         rows(of: group)
                     }
                 }
             }
             .frame(maxWidth: PageLayout.listWidth, alignment: .leading)
             // The header with its count ends a little under it.
-            .padding(.top, PageLayout.listTop(firstTextInset: TeamGroupHead.textInset,
+            .padding(.top, PageLayout.listTop(firstTextInset: heads ? TeamGroupHead.textInset : FriendRow<EmptyView>.textInset,
                                               belowLastText: PageLayout.belowLastText(hasCaption: true)))
             .padding(.bottom, 16)
             .padding(.horizontal, PageLayout.listInset)
@@ -296,6 +301,8 @@ struct FriendRow<End: View>: View {
     @ViewBuilder let end: () -> End
 
     static var height: CGFloat { 52 }
+    /// How far under the row's top its name's line of 20 starts, centred in the row.
+    static var textInset: CGFloat { (height - 20) / 2 }
     static var nameMinWidth: CGFloat { 160 }
     static var handleWidth: CGFloat { 160 }
 
