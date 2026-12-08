@@ -945,6 +945,47 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertTrue(social.errorMessage?.hasPrefix("Signed out on this Mac.") == true)
     }
 
+    /// Sign-out that can't delete the key file still sends its keys to be revoked, since they were read before the file
+    /// was to go, and says which file stayed with the system's reason, without asking the person to delete it.
+    func testSignOutRevokesTheKeysItCouldNotDelete() async throws {
+        try keyFile.save(apiKey: "csoc_saved", endpoint: server.endpoint, accountID: "me", agentID: "bot",
+                         expiresAt: "2099-01-01T00:00:00+00:00", previous: ["csoc_older"])
+        let social = try signedInStore()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+
+        await social.signOut()
+
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_saved", "The file stayed")
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"], "Its keys are revoked all the same")
+        let message = try XCTUnwrap(social.errorMessage)
+        XCTAssertTrue(message.hasPrefix("Signed out on this Mac, but couldn't delete ~/.cowchat/hosted-bot.json. "),
+                      message)
+        XCTAssertGreaterThan(message.count, "Signed out on this Mac, but couldn't delete ~/.cowchat/hosted-bot.json. ".count,
+                             "With the system's reason")
+        XCTAssertFalse(message.contains("Delete"), "The person isn't asked to delete anything")
+    }
+
+    /// Sign-out whose server can't revoke the keys, and which can't keep them for the next sign-in, says the key stops
+    /// working when it expires rather than promising a retry.
+    func testASignOutThatCanNotKeepTheKeysForLaterSaysWhenTheyStopWorking() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
+        let kept = folder.appendingPathComponent("hosted-bot-revoke.json")
+        try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+        let social = try signedInStore()
+
+        await social.signOut()
+
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertNil(try keyFile.load(), "The hooks' key left")
+        XCTAssertEqual(revocations.count, 1)
+        XCTAssertEqual(keyFile.signedOutKeys(endpoint: server.endpoint, accountID: "me"), [], "Nothing was kept")
+        XCTAssertEqual(social.errorMessage, "Signed out on this Mac. The server couldn't revoke your agents' key, and it "
+                       + "stops working within 30 days.")
+    }
+
     /// Sign-out while the server can't revoke the hooks' keys: the key file and the session files still go at once, so
     /// the hooks stop, and the keys wait in a private file of their own, with their account and server, until the
     /// account signs in again on this server and a refresh revokes them (Codex final review 2, finding 2).
@@ -963,7 +1004,8 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertNil(try keyFile.load(), "The hooks' key leaves at once")
         XCTAssertFalse(FileManager.default.fileExists(atPath: sessions.path), "So do the session files")
         XCTAssertEqual(revoked, ["csoc_gone", "csoc_older", "csoc_saved"])
-        XCTAssertTrue(social.errorMessage?.hasPrefix("Signed out on this Mac.") == true)
+        XCTAssertEqual(social.errorMessage, "Signed out on this Mac. The server couldn't revoke your agents' key yet, so "
+                       + "Cowchat will try again when you sign in.", "Once the keys are kept for that")
         let kept = folder.appendingPathComponent("hosted-bot-revoke.json")
         let attributes = try FileManager.default.attributesOfItem(atPath: kept.path)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600, "Private to the user")
