@@ -1292,8 +1292,9 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     }
     /// The name a connection's messages and presence carry: a person's display
     /// name, or `@<owner handle>/<name>` for a bot or a session, a session's
-    /// name being its room's. A display name can't start with "@", so an agent
-    /// never reads as a person.
+    /// name being its room's. A display name can't read as starting with "@",
+    /// so a person never reads as an agent; a person whose name was stored
+    /// before that rule and does gets their handle instead.
     pub fn social_display_name(&self, key: &str, agent_id: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         let p = principal(&conn, key).ok().flatten()?;
@@ -1305,7 +1306,11 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             )
             .ok()?;
         let Some(bot) = p.agent_id else {
-            return Some(display);
+            return Some(if reads_as_agent(&display) {
+                handle
+            } else {
+                display
+            });
         };
         let name = if agent_id != bot {
             conn.query_row(
@@ -2187,13 +2192,14 @@ impl Store {
             (None, None) => {
                 let id = uuid::Uuid::new_v4().to_string();
                 let handle = default_handle(&tx, label)?;
-                // A display name can't start with "@", so a leading one goes.
+                // A display name can't read as an agent's, so a leading "@" goes,
+                // with anything before it that doesn't show.
                 let shown = label
                     .chars()
                     .filter(|c| display_char(*c))
                     .collect::<String>();
-                let name = shown
-                    .trim_start_matches(|c: char| c == '@' || c.is_whitespace())
+                let name = LEADING_UNSHOWN_OR_AT
+                    .replace(&shown, "")
                     .chars()
                     .take(100)
                     .collect::<String>();
@@ -2248,13 +2254,25 @@ fn bounded(conn: &Connection, sql: &str, account: &str, limit: i64) -> anyhow::R
     anyhow::ensure!(count < limit, "account limit reached");
     Ok(())
 }
-/// A person's display name: 1 to 100 shown characters, not starting with "@",
-/// which starts every bot's and session's name.
+/// A person's display name: 1 to 100 shown characters, not reading as a bot's
+/// or session's `@handle/name`.
 fn valid_display_name(name: &str) -> bool {
     !name.is_empty()
-        && !name.starts_with('@')
+        && !reads_as_agent(name)
         && name.chars().count() <= 100
         && name.chars().all(display_char)
+}
+/// Characters that don't show: whitespace, and format and other
+/// default-ignorable characters such as a zero-width space.
+const UNSHOWN: &str = r"\p{White_Space}\p{Cf}\p{Default_Ignorable_Code_Point}";
+static UNSHOWN_THEN_AT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}]*@")).unwrap());
+static LEADING_UNSHOWN_OR_AT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}@]*")).unwrap());
+/// Whether a name's first shown character is "@", as in every bot's and
+/// session's name.
+fn reads_as_agent(name: &str) -> bool {
+    UNSHOWN_THEN_AT.is_match(name)
 }
 fn display_char(c: char) -> bool {
     !c.is_control()
@@ -4040,8 +4058,37 @@ mod tests {
         assert_eq!(account["display_name"], "Chad DePue");
         let (_, account) = login_named(&store, "hidden", "\u{200e}@ryan");
         assert_eq!(account["display_name"], "ryan");
+        let (_, account) = login_named(&store, "zero-width", "\u{200b}@ryan");
+        assert_eq!(account["display_name"], "ryan");
         let (_, account) = login_named(&store, "only", "@");
         assert_eq!(account["display_name"], account["handle"]);
+    }
+    #[test]
+    fn a_stored_display_name_that_reads_as_an_agents_gives_the_handle() {
+        let store = Store::open_in_memory().unwrap();
+        let (key, account) = login_named(&store, "old", "Ryan Chan");
+        let handle = account["handle"].as_str().unwrap();
+        // Names stored before the rule, as a bot's wire name and behind a zero-width space.
+        for (stored, shown) in [
+            ("@chad/Reviewer", handle),
+            ("\u{200b}@chad/Reviewer", handle),
+            ("Ryan @ home", "Ryan @ home"),
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE social_accounts SET display_name=?2 WHERE id=?1",
+                    params![account["id"].as_str().unwrap(), stored],
+                )
+                .unwrap();
+            assert_eq!(
+                store.social_display_name(&key, "ryan-mac").as_deref(),
+                Some(shown),
+                "{stored}"
+            );
+        }
     }
     #[test]
     fn name_based_handles_preserve_case_and_disambiguate_from_zero() {

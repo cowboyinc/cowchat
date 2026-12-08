@@ -668,6 +668,13 @@ async fn a_display_name_starting_with_at_is_refused() {
             json!({"handle":"chad","display_name":"@ryan/Worker"}),
         ),
         ("setup", "POST", json!({"display_name":" @chad"})),
+        // A zero-width space before the "@" doesn't show.
+        (
+            "me",
+            "PATCH",
+            json!({"handle":"chad","display_name":"\u{200b}@ryan/Worker"}),
+        ),
+        ("setup", "POST", json!({"display_name":"\u{200b}@chad"})),
     ] {
         let response = refused(path, method, body).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
