@@ -337,41 +337,16 @@ struct BotCredentialSheet: View {
     var body: some View {
         // copy:
         BotSheetFrame(title: "Connect \(issued.agent.name)", line: "Copy its key now. It won't be shown again.") {
-            Text(verbatim: issued.apiKey)
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundStyle(SemanticColor.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .padding(.horizontal, 13)
-                .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
-                .background(SemanticColor.textfieldDefault, in: Capsule())
-                .overlay { Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: 1) }
+            SheetSecretField(value: issued.apiKey)
         } buttons: {
             // copy:
-            copyButton("Copy command", value: BotCredential.command(for: issued, endpoint: endpoint))
+            SheetCopyButton(title: "Copy command", value: BotCredential.command(for: issued, endpoint: endpoint),
+                            copied: $copied)
             Spacer(minLength: 0)
             // copy:
-            copyButton("Copy key", value: issued.apiKey)
+            SheetCopyButton(title: "Copy key", value: issued.apiKey, copied: $copied)
             SheetDoneButton(done: done)
         }
-    }
-
-    private func copyButton(_ title: String, value: String) -> some View {
-        let copy = {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value, forType: .string)
-            copied = title
-        }
-        return Button(action: copy) {
-            // The wider label holds the width, so the button does not move when it reads Copied.
-            ZStack {
-                Text(title).hidden()
-                // copy:
-                Text(copied == title ? "Copied" : title)
-            }
-        }
-        .macAccessibleAction(label: title, action: copy)
     }
 }
 

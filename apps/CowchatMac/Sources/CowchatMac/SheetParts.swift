@@ -118,6 +118,51 @@ struct SheetDoneButton: View {
     }
 }
 
+/// A code shown once, as a new bot key or invite: the 40 field read-only, Gallop's Code style in Text/Primary on
+/// Textfield/Default with a 1-point Border/Default edge, 13 in, cut in the middle, and selectable.
+struct SheetSecretField: View {
+    let value: String
+
+    var body: some View {
+        Text(verbatim: value)
+            .gallopText(.code, color: SemanticColor.textPrimary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
+            .padding(.horizontal, 13)
+            .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
+            .background(SemanticColor.textfieldDefault, in: Capsule())
+            .overlay { Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: 1) }
+    }
+}
+
+/// A secondary 36 pill that puts `value` on the pasteboard and reads Copied, keeping its width, until another of the
+/// sheet's copy buttons is pressed.
+struct SheetCopyButton: View {
+    let title: String
+    let value: String
+    @Binding var copied: String?
+
+    var body: some View {
+        Button(action: copy) {
+            // The wider label holds the width, so the button does not move when it reads Copied.
+            ZStack {
+                Text(title).hidden()
+                // copy:
+                Text(copied == title ? "Copied" : title)
+            }
+        }
+        .buttonStyle(CowchatPillButtonStyle())
+        .macAccessibleAction(label: title, action: copy)
+    }
+
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        copied = title
+    }
+}
+
 /// One choice in a sheet's list, the Join sheet's session row made shared: 44 tall, 16 in, a 24 mark slot, 12, the
 /// name in Body M, a 100 fact column in Body S Text/Tertiary aligned right, 12, a 16 slot that holds the tick on a
 /// chosen row, then 16. The hover is the page rows'. Rows are separated by `PageRowSeam`.
@@ -134,6 +179,9 @@ struct SheetChoiceRow<Mark: View>: View {
     var isEnabled = true
     private let choose: (() -> Void)?
     private let remove: (() -> Void)?
+    /// Whether the row keeps the 24 mark slot and the 12 after it. A list none of whose rows has a mark, as Invites',
+    /// starts its names 16 in.
+    private var hasMarkSlot = true
     @ViewBuilder let mark: () -> Mark
 
     init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true,
@@ -190,9 +238,11 @@ struct SheetChoiceRow<Mark: View>: View {
 
     private func row(@ViewBuilder end: () -> some View) -> some View {
         HStack(spacing: 0) {
-            ZStack { mark() }
-                .frame(width: 24, height: 24)
-            Spacer().frame(width: 12)
+            if hasMarkSlot {
+                ZStack { mark() }
+                    .frame(width: 24, height: 24)
+                Spacer().frame(width: 12)
+            }
             Text(name)
                 .gallopText(.bodyM, color: SemanticColor.textPrimary)
                 .lineLimit(1)
@@ -218,6 +268,16 @@ extension SheetChoiceRow where Mark == EmptyView {
     /// A row with nothing in its mark slot, as the Join sheet's "No session".
     init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true, choose: @escaping () -> Void) {
         self.init(name: name, fact: fact, isChosen: isChosen, isEnabled: isEnabled, choose: choose) { EmptyView() }
+    }
+
+    /// A row with no mark slot, its name 16 in, that holds Remove when `remove` is given and is only read otherwise.
+    init(unmarked name: String, fact: String? = nil, remove: (() -> Void)?) {
+        if let remove {
+            self.init(name: name, fact: fact, remove: remove) { EmptyView() }
+        } else {
+            self.init(name: name, fact: fact) { EmptyView() }
+        }
+        hasMarkSlot = false
     }
 }
 

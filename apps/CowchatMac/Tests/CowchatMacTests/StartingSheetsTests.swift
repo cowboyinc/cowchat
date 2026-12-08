@@ -116,4 +116,76 @@ final class StartingSheetsTests: XCTestCase {
         try host.press("Done")
         XCTAssertTrue(done)
     }
+
+    // MARK: Invites (Mac redesign plan, D3)
+
+    private func invite(_ id: String, singleUse: Bool = true, mine: Bool = true, revoked: Bool = false,
+                        minutesAgo: Double = 5) -> RoomInvite {
+        RoomInvite(inviteID: id, roomID: "room", singleUse: singleUse, redeemedCount: 0, revoked: revoked,
+                   createdAt: RFC3339.string(Date().addingTimeInterval(-minutesAgo * 60)), mine: mine)
+    }
+
+    func testInvitesListsTheActiveOnesWithTheirKindAndAge() {
+        let list = InviteList(invites: [invite("a"), invite("b", singleUse: false, mine: false, minutesAgo: 180),
+                                        invite("spent", revoked: true)], ownsRoom: false)
+        XCTAssertEqual(list.active.map(\.id), ["a", "b"], "A revoked or spent invite leaves the list")
+        XCTAssertEqual(list.active.map(InviteList.kind(of:)), ["Single-use", "Open"])
+        XCTAssertEqual(list.active.map { InviteList.age(of: $0) }, ["5m", "3h"])
+        XCTAssertEqual(list.active.map(list.canRemove), [true, false], "Without the room, only your own")
+        let owner = InviteList(invites: list.invites, ownsRoom: true)
+        XCTAssertEqual(owner.active.map(owner.canRemove), [true, true], "The owner removes another key's invite")
+        XCTAssertEqual(list.height, 2 * 44 + 8)
+        XCTAssertEqual(InviteList(invites: [], ownsRoom: true).height, 44, "The one line")
+        XCTAssertEqual(InviteList(invites: (0..<8).map { invite("\($0)") }, ownsRoom: true).height, 5 * 44 + 4 * 8)
+    }
+
+    @MainActor
+    private func invitesSheet(_ list: InviteList, offersOpen: Bool = true, freshCode: String? = nil,
+                              removed: @escaping (RoomInvite) -> Void = { _ in },
+                              minted: @escaping (Bool) -> Void = { _ in }) -> SheetHost<InvitesSheet> {
+        SheetHost(InvitesSheet(list: list, freshCode: freshCode, prompt: { "Join with \($0)" }, offersOpen: offersOpen,
+                               remove: removed, mint: minted, done: {}), size: CGSize(width: 480, height: 600))
+    }
+
+    @MainActor
+    func testAnOwnerSeesRemoveOnAnotherKeysInvite() throws {
+        var removed: [String] = []
+        let invites = [invite("mine"), invite("theirs", singleUse: false, mine: false)]
+        let owner = invitesSheet(InviteList(invites: invites, ownsRoom: true)) { removed.append($0.id) }
+        try owner.snapshot("invites-owner")
+        XCTAssertEqual(owner.labels, ["Remove Single-use", "Remove Open", "New invite", "Open invite", "Done"])
+        try owner.press("Remove Open")
+        XCTAssertEqual(removed, ["theirs"])
+
+        let member = invitesSheet(InviteList(invites: invites, ownsRoom: false))
+        XCTAssertEqual(member.labels, ["Remove Single-use", "New invite", "Open invite", "Done"],
+                       "Someone else removes only their own")
+    }
+
+    @MainActor
+    func testInvitesInAnAccountRoomMintsSingleUseOnlyAndEndsInDone() throws {
+        var minted: [Bool] = []
+        let host = invitesSheet(InviteList(invites: [], ownsRoom: true), offersOpen: false) { _ in } minted: {
+            minted.append($0)
+        }
+        try host.snapshot("invites-empty")
+        XCTAssertEqual(host.labels, ["New invite", "Done"])
+        let done = try host.action("Done"), new = try host.action("New invite")
+        XCTAssertEqual(done.frame.maxX, 480 - 26, accuracy: 1, "Done at the right")
+        XCTAssertEqual(new.frame.minX, 26, accuracy: 1, "New invite at the left")
+        XCTAssertEqual(done.frame.minY, new.frame.minY, accuracy: 0.5)
+        XCTAssertEqual(new.frame.height, CowchatPillButtonStyle.height)
+        try host.press("New invite")
+        XCTAssertEqual(minted, [true], "New invite is single-use")
+    }
+
+    @MainActor
+    func testAFreshInviteShowsWithItsCopyButtons() throws {
+        let host = invitesSheet(InviteList(invites: [invite("new", minutesAgo: 0)], ownsRoom: true),
+                                freshCode: "cguest_invite_0123456789abcdef0123456789abcdef")
+        try host.snapshot("invites-fresh")
+        XCTAssertEqual(host.labels, ["Remove Single-use", "Copy prompt", "Copy code", "New invite", "Open invite", "Done"])
+        XCTAssertEqual(try host.action("Copy code").frame.height, CowchatPillButtonStyle.height,
+                       "One button size in the sheet")
+    }
 }
