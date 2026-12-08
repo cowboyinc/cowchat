@@ -54,6 +54,13 @@ final class SocialStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var busy = false
     @Published var issuedAgent: SocialCreatedAgent?
+    /// New bot's key that couldn't be saved for the hooks, which keep the key they had.
+    struct UnsavedBotKey: Equatable {
+        /// The bot whose key the hooks still use, or nil when they have none or its name isn't known.
+        let hooksBot: String?
+    }
+    /// Set when New bot's key couldn't be saved, until its key sheet closes.
+    @Published private(set) var unsavedBotKey: UnsavedBotKey?
     private(set) var savedSession: SocialSession?
     private let credentials: any CowchatCredentialStore
     private let hostedCredentialFile: HostedAgentCredentialFile
@@ -119,7 +126,8 @@ final class SocialStore: ObservableObject {
     }
 
     /// Refreshes the account every `interval` while the app runs. A handover a renewal couldn't finish is retried
-    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't.
+    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't. Then the
+    /// keys New bot couldn't revoke are revoked again too.
     func startMonitoring(interval: Duration = .seconds(30), handoverRetry: Duration = .seconds(600)) {
         guard monitoringTask == nil else { return }
         monitoringTask = Task { [weak self] in
@@ -127,7 +135,9 @@ final class SocialStore: ObservableObject {
                 if let self, self.savedSession != nil, !self.busy {
                     let reachedBefore = self.reachedServer
                     await self.refresh()
-                    await self.retryHandovers(every: handoverRetry, serverCameBack: !reachedBefore && self.reachedServer)
+                    let serverCameBack = !reachedBefore && self.reachedServer
+                    if serverCameBack { await self.retryRevocations() }
+                    await self.retryHandovers(every: handoverRetry, serverCameBack: serverCameBack)
                 }
                 do { try await Task.sleep(for: interval) } catch { break }
             }
@@ -349,6 +359,7 @@ final class SocialStore: ObservableObject {
         account = nil
         identities = []
         friends = []; requests = []; agents = []; invitations = []; sentInvitations = []; rooms = []; issuedAgent = nil
+        unsavedBotKey = nil
         lastHandover = nil
         phase = .signedOut
         let ticket = generation
@@ -585,8 +596,9 @@ final class SocialStore: ObservableObject {
     /// keys it replaces are revoked, which ends their sessions. The bot is made first, then its key is saved with the
     /// keys it replaces listed under `revoke`, and only then are they revoked. So a name the server refuses changes
     /// nothing, and a key that can't be saved leaves the saved one as it was, while the key sheet still shows the new
-    /// one. A key whose revoke fails stays listed until the next key check (`ensureHostedBotKey`) revokes it; the
-    /// server limits keys per bot, not per account.
+    /// one. A key whose revoke fails stays listed, and is revoked again on the next signed-in launch, when the server
+    /// answers again, and at the next key check (`ensureHostedBotKey`); the server limits keys per bot, not per
+    /// account.
     func createAgent(name: String) async {
         let ticket = generation
         await perform { api in
@@ -597,9 +609,14 @@ final class SocialStore: ObservableObject {
                                                                          body: ["name": name, "mint_only": true])
                 guard ticket == self.generation else { return }
                 self.issuedAgent = created
-                try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
-                                                   agentID: created.agent.id, expiresAt: created.expiresAt,
-                                                   revoke: replaced)
+                do {
+                    try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint,
+                                                       accountID: accountID, agentID: created.agent.id,
+                                                       expiresAt: created.expiresAt, revoke: replaced)
+                } catch {
+                    self.unsavedBotKey = UnsavedBotKey(hooksBot: self.hooksBotName(accountID: accountID))
+                    throw error
+                }
                 try self.hostedCredentialFile.removeSessions()
                 await self.revokeReplacedKeys(using: api, accountID: accountID)
             }
@@ -690,6 +707,12 @@ final class SocialStore: ObservableObject {
         return true
     }
 
+    /// The name of the bot whose key the hooks hold for this account, when it is known.
+    private func hooksBotName(accountID: String) -> String? {
+        guard let bot = savedBotKey(accountID: accountID)?.agentID else { return nil }
+        return agents.first { $0.id == bot }?.name ?? (setup?.agentId == bot ? setup?.agentName : nil)
+    }
+
     /// The saved key when it is a mint-only key of this account on this server.
     private func savedBotKey(accountID: String) -> HostedAgentCredentialFile.Record? {
         guard let saved = try? hostedCredentialFile.load(), saved.accountID == accountID,
@@ -752,6 +775,16 @@ final class SocialStore: ObservableObject {
         return saved.allKeys
     }
 
+    /// Revokes the keys New bot replaced that are still listed under `revoke`, whether or not any hooks are connected:
+    /// on a signed-in launch, and when the server answers again.
+    func retryRevocations() async {
+        let ticket = generation
+        guard phase == .signedIn, let accountID = savedSession?.account.id,
+              savedBotKey(accountID: accountID)?.revokeKeys.isEmpty == false,
+              let api = try? boundAPI() else { return }
+        _ = try? await oneKeyChangeAtATime(ticket) { await self.revokeReplacedKeys(using: api, accountID: accountID) }
+    }
+
     /// Tries the handovers a renewal left in `previous` again while the app runs: once `interval` has passed since
     /// the last try, or at once when the server is reachable again.
     private func retryHandovers(every interval: Duration, serverCameBack: Bool) async {
@@ -799,7 +832,10 @@ final class SocialStore: ObservableObject {
         return ticket == generation ? made : nil
     }
 
-    func dismissAgentCredential() { issuedAgent = nil }
+    func dismissAgentCredential() {
+        issuedAgent = nil
+        unsavedBotKey = nil
+    }
 
     /// Revokes the saved keys and removes the key and session files, for Connect on another bot. The file must be
     /// `accountID`'s, the account that asked, and nothing is removed once the generation `ticket` has passed.

@@ -376,6 +376,7 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertNil(try previous())
         XCTAssertFalse(FileManager.default.fileExists(atPath: session.path), "The replaced key's sessions are gone")
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second", "The key sheet shows the new key")
+        XCTAssertNil(social.unsavedBotKey)
         XCTAssertNil(social.errorMessage)
     }
 
@@ -409,6 +410,40 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(try saved()["api_key"], "csoc_saved")
         XCTAssertEqual(try previous(), ["csoc_older"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: session.path))
+    }
+
+    func testNewBotWhoseKeyCanNotBeSavedSaysSoBesideTheKeyAndNamesTheHooksBot() async throws {
+        _ = try saveTheHooksKey()
+        serveNewBot()
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        let social = try signedInStore()
+        await social.refresh()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        await social.createAgent(name: "Second")
+
+        let issued = try XCTUnwrap(social.issuedAgent)
+        let unsaved = try XCTUnwrap(social.unsavedBotKey)
+        XCTAssertEqual(unsaved.hooksBot, "Chad_DePue_bot", "The bot whose key the hooks still hold")
+        XCTAssertEqual(BotCredentialSheet.unsavedLine(unsaved), "Couldn't save this key. The hooks still use Chad_DePue_bot.")
+        XCTAssertEqual(BotCredentialSheet.unsavedLine(.init(hooksBot: nil)), "Couldn't save this key for the hooks.")
+        let host = SheetHost(BotCredentialSheet(issued: issued, endpoint: social.endpoint, unsaved: unsaved, done: {}),
+                             size: CGSize(width: 480, height: 400))
+        let saved = SheetHost(BotCredentialSheet(issued: issued, endpoint: social.endpoint, done: {}),
+                              size: CGSize(width: 480, height: 400))
+        XCTAssertEqual(host.view.fittingSize.height, saved.view.fittingSize.height + 8 + 16, accuracy: 2,
+                       "One Caption line under the key, 8 below it")
+        XCTAssertEqual(host.labels, ["Copy command", "Copy key", "Done"], "The key still copies")
+        try host.snapshot("mac-bot-credential-unsaved")
+
+        social.dismissAgentCredential()
+        XCTAssertNil(social.unsavedBotKey)
     }
 
     func testNewBotWhoseRevokeFailsKeepsTheNewKeyAndTheNextKeyCheckRevokesAgain() async throws {
@@ -600,6 +635,52 @@ final class HostedBotKeyTests: XCTestCase {
         try await until { (try? self.previous()) == nil }
         XCTAssertNil(try previous(), "The handover ran again as soon as the server answered")
         XCTAssertEqual(handovers.count, 2)
+    }
+
+    // MARK: Retrying a revoke New bot couldn't finish
+
+    /// The key file after a New bot whose revokes failed: the new bot's key, with the keys it replaced still listed.
+    private func saveKeysStillToRevoke() throws {
+        try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "second",
+                         expiresAt: "2099-01-01T00:00:00+00:00", revoke: ["csoc_older", "csoc_saved"])
+    }
+
+    func testASignedInLaunchRevokesTheKeysNewBotLeftWhateverTheHooksState() async throws {
+        try saveKeysStillToRevoke()
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        workspace.start()
+        defer { workspace.social.stopMonitoring() }
+
+        try await until { (try? self.keyFile.load()?.revoke) == nil }
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"], "No hooks are connected, and the launch revokes them")
+        XCTAssertNil(try keyFile.load()?.revoke)
+        XCTAssertEqual(try saved()["api_key"], "csoc_second", "The hooks' key stays")
+        XCTAssertTrue(mints.isEmpty)
+    }
+
+    func testAKeyNewBotCouldNotRevokeIsRevokedWhenTheServerAnswersAgain() async throws {
+        try saveKeysStillToRevoke()
+        var down = true
+        server.routes["GET /social/v1/capabilities"] = { _ in
+            if down { throw URLError(.notConnectedToInternet) }
+            return (404, #"{"error":"not found"}"#)
+        }
+        server.routes["DELETE /social/v1/credentials"] = { _ in
+            down ? (503, #"{"error":"unavailable"}"#) : (200, #"{"ok":true}"#)
+        }
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        workspace.social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        workspace.start()
+        defer { workspace.social.stopMonitoring() }
+
+        try await until { self.revocations.count == 2 }
+        try await until { self.server.calls("GET", "/social/v1/capabilities").count >= 5 }
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"], "The launch tried once, and nothing since while it's down")
+        XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_older", "csoc_saved"])
+        down = false
+        try await until { (try? self.keyFile.load()?.revoke) == nil }
+        XCTAssertNil(try keyFile.load()?.revoke, "Revoked as soon as the server answered")
+        XCTAssertEqual(revocations.count, 4)
     }
 
     /// Waits up to two seconds for `condition`.

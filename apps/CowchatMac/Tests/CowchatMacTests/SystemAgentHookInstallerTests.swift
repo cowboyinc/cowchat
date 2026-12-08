@@ -79,14 +79,39 @@ final class SystemAgentHookInstallerTests: XCTestCase {
     // MARK: Codex's Connect (plan B3)
 
     /// A test home with stand-ins for `codex` and `cowchat-codex` that log each call. The bridge's `trust --check`
-    /// exits with the number in `check-status`, or 2, as when Codex's app-server doesn't answer, when there is none;
-    /// `trust` writes 0 there, or fails as Codex does when `trust-fails` holds a reason.
+    /// exits with the number in `check-status`, or 2, as when nothing answers at Codex's app-server socket, when there
+    /// is none; `trust` writes 0 there, or fails as Codex does when `trust-fails` holds a reason.
     private struct CodexHome {
         let home: URL
         var log: URL { home.appendingPathComponent("calls.txt") }
         var checkStatus: URL { home.appendingPathComponent("check-status") }
         var trustFails: URL { home.appendingPathComponent("trust-fails") }
         var record: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
+        /// `hooks.json` in the Codex home, which is `~/.codex` here, whatever `CODEX_HOME` the tests run with.
+        var hooksFile: URL { home.appendingPathComponent(".codex/hooks.json") }
+        static let events = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd"]
+
+        @MainActor
+        func installer() -> SystemAgentHookInstaller {
+            SystemAgentHookInstaller(home: home, systemSearchDirectories: [],
+                                     environment: ProcessInfo.processInfo.environment.filter { $0.key != "CODEX_HOME" })
+        }
+
+        /// Writes `hooks.json`, unless it is there, and the record `trust` writes of `events` trusted in it.
+        func writeRecord(_ events: [String] = Self.events, hooksPath: String? = nil) throws {
+            try FileManager.default.createDirectory(at: hooksFile.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: hooksFile.path) {
+                try #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"python3 'x'","timeout":20}]}]}}"#
+                    .write(to: hooksFile, atomically: true, encoding: .utf8)
+            }
+            let hash = SystemAgentHookInstaller.sha256(try Data(contentsOf: hooksFile))
+            let hooks = events.map { #"{"event":"\#($0)","key":"k:\#($0):0:0","hash":"sha256:0"}"# }
+            try FileManager.default.createDirectory(at: record.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try #"{"hooks_path":"\#(hooksPath ?? hooksFile.path)","hooks_sha256":"\#(hash)","hooks":[\#(hooks.joined(separator: ","))]}"#
+                .write(to: record, atomically: true, encoding: .utf8)
+        }
 
         init() throws {
             home = FileManager.default.temporaryDirectory.appendingPathComponent("cowchat-codex-\(UUID().uuidString)")
@@ -174,30 +199,58 @@ final class SystemAgentHookInstallerTests: XCTestCase {
     }
 
     @MainActor
-    func testTheRecordStandsInOnlyWhileCodexsAppServerDoesntAnswer() async throws {
+    func testTheRecordStandsInOnlyWhileNothingAnswersAtCodexsSocketForTheSameHooksFile() async throws {
         let codex = try CodexHome()
         defer { codex.remove() }
-        let installer = SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: [])
+        let installer = codex.installer()
         var state = await installer.state(of: .codex)
         XCTAssertEqual(state, .notConnected, "No answer and no record")
 
-        try FileManager.default.createDirectory(at: codex.record.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        let events = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd"]
-        func record(_ events: [String]) throws {
-            let hooks = events.map { #"{"event":"\#($0)","key":"/h/.codex/hooks.json:\#($0):0:0","hash":"sha256:0"}"# }
-            try #"{"hooks_path":"/h/.codex/hooks.json","hooks":[\#(hooks.joined(separator: ","))]}"#
-                .write(to: codex.record, atomically: true, encoding: .utf8)
-        }
-        try record(Array(events.dropLast()))
+        try codex.writeRecord(Array(CodexHome.events.dropLast()))
         state = await installer.state(of: .codex)
         XCTAssertEqual(state, .notConnected, "A record missing SessionEnd isn't enough")
-        try record(events)
+        try codex.writeRecord()
         state = await installer.state(of: .codex)
-        XCTAssertEqual(state, .connected, "The daemon is down, and the record says all five were trusted")
+        XCTAssertEqual(state, .connected, "The daemon is down, and the record says all five were trusted in this file")
+
+        try #"{"hooks":{}}"#.write(to: codex.hooksFile, atomically: true, encoding: .utf8)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "hooks.json changed since Codex trusted it")
+        try FileManager.default.removeItem(at: codex.hooksFile)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "hooks.json is gone")
+        try codex.writeRecord(hooksPath: "/Volumes/work/codex/hooks.json")
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "A record from another Codex home")
+
+        try codex.writeRecord()
+        try "3".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "An error Codex answered with never falls back to the record")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: codex.record.path), "Nor does it say trust was revoked")
 
         try "1".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
         state = await installer.state(of: .codex)
         XCTAssertEqual(state, .notConnected, "Once Codex answers, its listing wins over the record")
+    }
+
+    @MainActor
+    func testTrustRevokedAndThenTheDaemonStoppedStaysNotConnected() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let agents = AgentConnections(installer: codex.installer())
+        await agents.connect(.codex)
+        try codex.writeRecord()
+        XCTAssertEqual(agents.state(of: .codex), .connected)
+
+        try "1".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
+        await agents.refresh()
+        XCTAssertEqual(agents.state(of: .codex), .notConnected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: codex.record.path),
+                       "Codex answered that it doesn't trust them, so Connect's record goes")
+
+        try FileManager.default.removeItem(at: codex.checkStatus)
+        await agents.refresh()
+        XCTAssertEqual(agents.state(of: .codex), .notConnected, "A stopped daemon doesn't bring the revoked trust back")
     }
 }

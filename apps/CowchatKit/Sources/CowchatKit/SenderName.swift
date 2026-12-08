@@ -4,7 +4,8 @@ import Foundation
 /// written for the Mac's room and People… sheet (Mac redesign plan, C1 and D2) and for iOS.
 ///
 /// - A person is named by their display name, with their @handle when another member shares that name.
-/// - One of the viewer's own agents is named by its room's name, for a session, or its own name, for a bot.
+/// - One of the viewer's own agents is named by its room's name, for a session, or its own name, for a bot, unless a
+///   member has that name, compared without case: then it keeps `@<handle>/<name>`, so it never reads as that person.
 /// - Another member's agent is named with its owner, "Ryan's sidebar-search": the owner's first name, or their display
 ///   name when another member shares the first name, or their @handle when another shares that too.
 /// - Anything else keeps the name it was sent with.
@@ -30,14 +31,14 @@ public struct SenderName {
     /// `metadata.sender_account_id`.
     public func sender(named sentName: String, agentID: String, kind: MessageSenderKind?,
                        accountID: String?) -> String {
-        if kind != .person, let own = ownAgentNames[agentID] { return own }
+        if kind != .person, let own = ownAgentNames[agentID] { return namesAMember(own) ? sentName : own }
         guard let accountID else { return sentName }
         switch kind {
         case .person:
             return members.first { $0.id == accountID }.map(person) ?? sentName
         case .agent:
             let name = Self.agentName(in: sentName) ?? sentName
-            if accountID == viewerID { return name }
+            if accountID == viewerID { return namesAMember(name) ? sentName : name }
             guard let owner = members.first(where: { $0.id == accountID }) else { return sentName }
             return "\(ownerName(owner))'s \(name)"
         case nil:
@@ -47,7 +48,11 @@ public struct SenderName {
 
     /// An agent among a room's participants: a bot, or a live session named by its room.
     public func agent(_ agent: SocialAgent) -> String {
-        if agent.ownerId == viewerID { return ownAgentNames[agent.id] ?? agent.name }
+        if agent.ownerId == viewerID {
+            let name = ownAgentNames[agent.id] ?? agent.name
+            guard namesAMember(name), let viewer = members.first(where: { $0.id == viewerID }) else { return name }
+            return "@\(viewer.handle)/\(name)"
+        }
         guard let owner = members.first(where: { $0.id == agent.ownerId }) else { return agent.name }
         return "\(ownerName(owner))'s \(agent.name)"
     }
@@ -65,6 +70,12 @@ public struct SenderName {
             return first
         }
         return isShared(owner, by: { $0.displayName }) ? "@\(owner.handle)" : owner.displayName
+    }
+
+    /// Whether a member goes by `name`, compared without case, so one of the viewer's agents named so would read as them.
+    private func namesAMember(_ name: String) -> Bool {
+        let name = name.lowercased()
+        return members.contains { $0.displayName.lowercased() == name || person($0).lowercased() == name }
     }
 
     /// Whether another member has the same value, compared without case.

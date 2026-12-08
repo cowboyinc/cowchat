@@ -53,6 +53,22 @@ final class SenderNameTests: XCTestCase {
                        "A room renamed after the message")
     }
 
+    func testTheViewersOwnAgentNamedLikeAMemberKeepsItsHandle() {
+        let names = names([chad, ryan], own: ["session-1": "ryan chan"])
+        XCTAssertEqual(sender(names, "@chad/RYAN CHAN", .agent, account: "chad"), "@chad/RYAN CHAN",
+                       "A bot named like a member, without case, never reads as them")
+        XCTAssertEqual(sender(names, "@chad/Chad DePue", .agent, account: "chad"), "@chad/Chad DePue",
+                       "Nor as the viewer")
+        XCTAssertEqual(sender(names, "@chad/old-name", .agent, account: "chad", agentID: "session-1"), "@chad/old-name",
+                       "A session whose room is named like a member keeps the name it was sent with")
+        XCTAssertEqual(sender(names, "@chad/Reviewer", .agent, account: "chad"), "Reviewer", "Any other name stays bare")
+        XCTAssertEqual(sender(names, "Ryan Chan", .person, account: "ryan"), "Ryan Chan", "The person keeps theirs")
+        XCTAssertEqual(names.agent(SocialAgent(id: "bot-1", ownerId: "chad", name: "Ryan Chan", discoverable: false)),
+                       "@chad/Ryan Chan")
+        XCTAssertEqual(names.agent(SocialAgent(id: "session-1", ownerId: "chad", name: "x", discoverable: false)),
+                       "@chad/ryan chan")
+    }
+
     // MARK: Another person's agents
 
     func testAnotherMembersAgentIsNamedWithItsOwner() {
