@@ -302,6 +302,69 @@ final class FirstSessionRoomTests: XCTestCase {
         XCTAssertTrue(connection.operations.contains("join:r-badges"))
     }
 
+    /// Reconnect pressed while the account connection's room list is held: the new connection's list doesn't wait for
+    /// the old one, and first run still ends on the session's room (Codex final review 2, finding 1).
+    func testReconnectWhileTheRoomsListIsHeldStillOpensTheSessionsRoom() async throws {
+        let connection = MockRoomConnection()
+        let (workspace, store) = try await waitingWorkspace(connection)
+        connection.blocksListRooms = true
+        server.routes["GET /social/v1/rooms"] = { _ in (200, Self.listedSession) }
+
+        register(connection)
+        // The list for the session's state is held, and first run's own list waits behind it.
+        try await until { connection.operations.filter { $0 == "listRooms" }.count == 2 }
+        try await until { workspace.liveSessions.sessions.map(\.id) == ["s-badges"] }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(firstRunDone)
+
+        // The held list never comes back on the old connection. Reconnect, and the new connection's list answers.
+        connection.blocksListRooms = false
+        connection.listedRooms = [sessionRoom]
+        store.reconnect()
+        try await until { firstRunDone }
+        XCTAssertTrue(firstRunDone)
+        XCTAssertEqual(connection.operations.filter { $0 == "listRooms" }.count, 3, "The new connection listed the rooms")
+        XCTAssertNil(workspace.page, "The room shows, not the Inbox")
+        XCTAssertEqual(store.selectedRoomID, "r-badges")
+        XCTAssertEqual(store.joinedRoomID, "r-badges")
+
+        // The next refresh finishes, and the old list, back late, changes nothing.
+        var refreshed = false
+        Task { try? await store.refreshRooms(); refreshed = true }
+        try await until { refreshed }
+        XCTAssertTrue(refreshed, "A later refresh isn't left waiting for the old connection's list")
+        connection.resumeBlockedListRooms()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(store.rooms.map(\.id), ["r-badges"])
+        XCTAssertEqual(store.joinedRoomID, "r-badges")
+    }
+
+    /// A session registers while Skip's room list is out. Skip's lists then find it and queue the opening of its room,
+    /// which runs after Skip has shown the Inbox and ended the wait: the Inbox stays (Codex final review 2, finding 3).
+    func testASessionThatRegistersWhileSkipListsTheRoomsLeavesTheInboxShowing() async throws {
+        let connection = MockRoomConnection()
+        let (workspace, store) = try await waitingWorkspace(connection)
+        let session = try XCTUnwrap(workspace.social.savedSession)
+        connection.blocksListRooms = true
+        var skipped: Bool?
+        Task { skipped = await workspace.openStarter(session: session) }
+        try await until { connection.operations.filter { $0 == "listRooms" }.count == 2 }
+
+        // The session registers while Skip's list is out, so both of Skip's lists show its room.
+        connection.listedRooms = [sessionRoom]
+        server.routes["GET /social/v1/rooms"] = { _ in (200, Self.listedSession) }
+        connection.resumeBlockedListRooms()
+        try await until { skipped != nil }
+        XCTAssertEqual(skipped, true)
+        XCTAssertEqual(workspace.liveSessions.sessions.map(\.id), ["s-badges"], "Skip's list found the session")
+        XCTAssertFalse(workspace.firstRun.waitsForFirstSession)
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(workspace.page, .inbox, "The Inbox stays")
+        XCTAssertFalse(connection.operations.contains("join:r-badges"), "The session's room didn't open")
+        XCTAssertNil(store.joinedRoomID)
+    }
+
     func testAFailedJoinKeepsTheWaitWithItsErrorAndAReconnectOpensTheRoom() async throws {
         let connection = MockRoomConnection()
         let (workspace, store) = try await waitingWorkspace(connection)

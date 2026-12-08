@@ -913,6 +913,70 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertTrue(social.errorMessage?.hasPrefix("Signed out on this Mac.") == true)
     }
 
+    /// Sign-out while the server can't revoke the hooks' keys: the key file and the session files still go at once, so
+    /// the hooks stop, and the keys wait in a private file of their own, with their account and server, until the
+    /// account signs in again on this server and a refresh revokes them (Codex final review 2, finding 2).
+    func testKeysASignOutCouldNotRevokeAreRevokedWhenTheAccountSignsInAgain() async throws {
+        try keyFile.save(apiKey: "csoc_saved", endpoint: server.endpoint, accountID: "me", agentID: "bot",
+                         expiresAt: "2099-01-01T00:00:00+00:00", previous: ["csoc_older"], revoke: ["csoc_gone"])
+        let sessions = folder.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
+        let social = try signedInStore()
+        await social.loadSetup()
+
+        await social.signOut()
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertNil(try keyFile.load(), "The hooks' key leaves at once")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessions.path), "So do the session files")
+        XCTAssertEqual(revoked, ["csoc_gone", "csoc_older", "csoc_saved"])
+        XCTAssertTrue(social.errorMessage?.hasPrefix("Signed out on this Mac.") == true)
+        let kept = folder.appendingPathComponent("hosted-bot-revoke.json")
+        let attributes = try FileManager.default.attributesOfItem(atPath: kept.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600, "Private to the user")
+        let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: kept)) as? [[String: Any]])
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries.first.map { Set($0.keys) }, ["url", "account_id", "revoke"], "Only the keys to revoke")
+        XCTAssertEqual(entries.first?["url"] as? String, server.endpoint.absoluteString)
+        XCTAssertEqual(entries.first?["account_id"] as? String, "me")
+        XCTAssertEqual(entries.first?["revoke"] as? [String], ["csoc_gone", "csoc_older", "csoc_saved"])
+
+        server.routes["DELETE /social/v1/credentials"] = { _ in (200, #"{"ok":true}"#) }
+        try await signIn(social, as: #"{"id":"me","handle":"chad","display_name":"Chad DePue"}"#)
+        XCTAssertEqual(social.account?.id, "me")
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        defer { social.stopMonitoring() }
+        try await until { !FileManager.default.fileExists(atPath: kept.path) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: kept.path), "The file goes once the server revoked them")
+        XCTAssertEqual(Array(revoked.dropFirst(3)), ["csoc_gone", "csoc_older", "csoc_saved"])
+        XCTAssertTrue(revocations.dropFirst(3).allSatisfy { $0.key == "csoc_other_device" }, "Sent with the new sign-in")
+    }
+
+    /// The keys a sign-out left are revoked only for the account and server they were kept for: a signed-in launch
+    /// revokes this account's on this server, and leaves another account's and this account's on another server.
+    func testASignedInLaunchRevokesOnlyThisAccountsSignedOutKeysOnThisServer() async throws {
+        let entries: [[String: Any]] = [
+            ["url": server.endpoint.absoluteString, "account_id": "someone-else", "revoke": ["csoc_theirs"]],
+            ["url": "wss://elsewhere.example/ws", "account_id": "me", "revoke": ["csoc_elsewhere"]],
+            ["url": server.endpoint.absoluteString, "account_id": "me", "revoke": ["csoc_mine"]],
+        ]
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let kept = folder.appendingPathComponent("hosted-bot-revoke.json")
+        try JSONSerialization.data(withJSONObject: entries).write(to: kept)
+        func left() -> [[String]]? {
+            (try? JSONSerialization.jsonObject(with: Data(contentsOf: kept)) as? [[String: Any]])?
+                .compactMap { $0["revoke"] as? [String] }
+        }
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        workspace.start()
+        defer { workspace.social.stopMonitoring() }
+
+        try await until { left()?.count == 2 }
+        XCTAssertEqual(revoked, ["csoc_mine"])
+        XCTAssertEqual(left(), [["csoc_theirs"], ["csoc_elsewhere"]])
+    }
+
     func testSignOutCountsAnUnknownKeyAsRevoked() async throws {
         try save(key: "csoc_saved", expiresIn: 20)
         server.routes["DELETE /social/v1/credentials"] = { _ in (404, #"{"error":"not found"}"#) }

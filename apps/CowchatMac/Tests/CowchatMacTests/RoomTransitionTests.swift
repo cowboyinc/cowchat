@@ -668,6 +668,28 @@ final class RoomTransitionTests: XCTestCase {
         XCTAssertEqual(store.rooms.map(\.id), ["cloud"])
     }
 
+    /// A store removed while its room list is held: a refresh waiting behind that list ends instead of waiting for a
+    /// list that may never come back (Codex final review 2, finding 1).
+    @MainActor
+    func testRemovingTheStoreEndsARefreshWaitingBehindAHeldList() async throws {
+        let connection = MockRoomConnection()
+        connection.blocksListRooms = true
+        let store = makeStore(connection: connection)
+
+        let held = Task { try? await store.refreshRooms() }
+        while !connection.operations.contains("listRooms") { await Task.yield() }
+        var waitingEnded = false
+        Task { try? await store.refreshRooms(); waitingEnded = true }
+        for _ in 0..<10 { await Task.yield() }
+
+        store.shutdownForRemoval()
+        for _ in 0..<500 where !waitingEnded { try await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertTrue(waitingEnded)
+        XCTAssertEqual(connection.operations.filter { $0 == "listRooms" }.count, 1, "The removed store lists nothing more")
+        connection.resumeBlockedListRooms()
+        await held.value
+    }
+
     @MainActor
     func testRoomRefreshPreservesRoomCreatedWhileRequestIsInFlight() async throws {
         let existingData = Data(#"""

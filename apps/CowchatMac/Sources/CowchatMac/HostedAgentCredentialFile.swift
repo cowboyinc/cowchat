@@ -6,7 +6,8 @@ import CowchatKit
 /// `cowchat` CLI reads (`hosted_credential` in `crates/cowchat-cli/src/main.rs`). The CLI reads `url`, `api_key` and
 /// `kind`, needs the file private to the user, and ignores the other fields. `previous` holds the keys a renewal
 /// replaced until the server hands their sessions over to `api_key`, so sign-out can still revoke them. `revoke` holds
-/// the keys of another bot that New bot's key replaced until the server revokes them.
+/// the keys of another bot that New bot's key replaced until the server revokes them. The keys a sign-out couldn't
+/// revoke wait beside it in `hosted-bot-revoke.json`, which neither the CLI nor the hooks read.
 struct HostedAgentCredentialFile {
     /// How long the server's mint-only keys last, which dates a file 0.9.16 wrote without `expires_at`.
     static let mintOnlyLifetime: TimeInterval = 30 * 86_400
@@ -25,6 +26,7 @@ struct HostedAgentCredentialFile {
     }
 
     private var path: URL { directory.appendingPathComponent("hosted-bot.json") }
+    private var signedOutPath: URL { directory.appendingPathComponent("hosted-bot-revoke.json") }
 
     func save(apiKey: String, endpoint: URL, accountID: String, agentID: String, expiresAt: String? = nil,
               previous: [String] = [], revoke: [String] = []) throws {
@@ -40,9 +42,14 @@ struct HostedAgentCredentialFile {
                                                    agentID: agentID, kind: "mint_only", expiresAt: expiresAt,
                                                    previous: previous.isEmpty ? nil : previous,
                                                    revoke: revoke.isEmpty ? nil : revoke))
+        try writePrivately(data, to: path)
+    }
+
+    /// Writes `data` to `destination` in this folder through a 0600 file renamed into place, so no other user can read
+    /// it at any point.
+    private func writePrivately(_ data: Data, to destination: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let temporary = directory.appendingPathComponent(".hosted-bot-\(UUID().uuidString).tmp")
-        let destination = path
         guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -65,6 +72,46 @@ struct HostedAgentCredentialFile {
                  previous: record.previousKeys.filter { !handed.contains($0) },
                  revoke: record.revokeKeys.filter { !revoked.contains($0) })
         if let written { try FileManager.default.setAttributes([.modificationDate: written], ofItemAtPath: path.path) }
+    }
+
+    /// Keeps the hooks' keys a sign-out of `accountID` couldn't revoke at `endpoint`, with any it kept before, until a
+    /// later signed-in run for that account and server revokes them.
+    func keepSignedOutKeys(_ keys: [String], endpoint: URL, accountID: String) throws {
+        guard !keys.isEmpty else { return }
+        var entries = loadSignedOutKeys()
+        if let index = entries.firstIndex(where: { $0.url == endpoint.absoluteString && $0.accountID == accountID }) {
+            let added = keys.filter { !entries[index].revoke.contains($0) }
+            entries[index].revoke += added
+        } else {
+            entries.append(SignedOutKeys(url: endpoint.absoluteString, accountID: accountID, revoke: keys))
+        }
+        try writePrivately(JSONEncoder().encode(entries), to: signedOutPath)
+    }
+
+    /// The keys a sign-out of `accountID` left to revoke at `endpoint`.
+    func signedOutKeys(endpoint: URL, accountID: String) -> [String] {
+        loadSignedOutKeys().first { $0.url == endpoint.absoluteString && $0.accountID == accountID }?.revoke ?? []
+    }
+
+    /// Drops keys the server has revoked from those a sign-out of `accountID` left at `endpoint`. The file goes once it
+    /// holds no key.
+    func dropSignedOutKeys(_ revoked: Set<String>, endpoint: URL, accountID: String) throws {
+        var entries = loadSignedOutKeys()
+        for index in entries.indices
+        where entries[index].url == endpoint.absoluteString && entries[index].accountID == accountID {
+            entries[index].revoke.removeAll { revoked.contains($0) }
+        }
+        entries.removeAll { $0.revoke.isEmpty }
+        if !entries.isEmpty {
+            try writePrivately(JSONEncoder().encode(entries), to: signedOutPath)
+        } else if FileManager.default.fileExists(atPath: signedOutPath.path) {
+            try FileManager.default.removeItem(at: signedOutPath)
+        }
+    }
+
+    private func loadSignedOutKeys() -> [SignedOutKeys] {
+        guard let data = try? Data(contentsOf: signedOutPath) else { return [] }
+        return (try? JSONDecoder().decode([SignedOutKeys].self, from: data)) ?? []
     }
 
     func remove() throws {
@@ -91,6 +138,19 @@ struct HostedAgentCredentialFile {
         if let expiresAt = record.expiresAt { return expiresAt.cowchatDate }
         let written = (try? FileManager.default.attributesOfItem(atPath: path.path))?[.modificationDate] as? Date
         return written?.addingTimeInterval(Self.mintOnlyLifetime)
+    }
+
+    /// One account's keys on one server that a sign-out couldn't revoke.
+    private struct SignedOutKeys: Codable {
+        let url: String
+        let accountID: String
+        var revoke: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case url
+            case accountID = "account_id"
+            case revoke
+        }
     }
 
     struct Record: Codable {

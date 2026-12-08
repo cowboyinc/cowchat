@@ -105,6 +105,9 @@ final class FirstRun: ObservableObject {
         onFirstSession?(session)
     }
 
+    /// Whether the last step still waits for `session`'s room. Skip, or anything else that ends the wait, makes it false.
+    func isWaiting(for session: LiveSession) -> Bool { waitsForFirstSession && firstSession?.id == session.id }
+
     /// The account has joined the first session's room, which shows: first run is done.
     func opened(_ session: LiveSession) {
         guard waitsForFirstSession, firstSession?.id == session.id else { return }
@@ -141,6 +144,8 @@ extension WorkspaceStore {
             firstRun.couldNotOpen(session, because: nil)
             return
         }
+        // Skip may have ended the wait since this was queued, and then the Inbox it showed stays.
+        guard firstRun.isWaiting(for: session) else { return }
         if !isSelected(room, on: .accountGlobal) || store.joinedRoomID != room.id {
             await select(room: room, on: .accountGlobal)
         }
