@@ -18,9 +18,8 @@ final class FirstRunTests: XCTestCase {
         func connect(_ harness: LiveSession.Harness) async throws -> AgentHookState {
             calls.append("connect \(harness.rawValue)")
             if let connections { whileConnecting.append(connections.state(of: harness)) }
-            let state: AgentHookState = harness == .codex ? .waitingForTrust : .connected
-            states[harness] = state
-            return state
+            states[harness] = .connected
+            return .connected
         }
     }
 
@@ -83,7 +82,7 @@ final class FirstRunTests: XCTestCase {
 
     // MARK: Agents
 
-    func testEachConnectInstallsItsAgentAndCodexWaitsForTrust() async {
+    func testEachConnectConnectsItsAgent() async {
         let installer = RecordingInstaller()
         let agents = AgentConnections(installer: installer)
         installer.connections = agents
@@ -94,15 +93,17 @@ final class FirstRunTests: XCTestCase {
         XCTAssertEqual(installer.calls, ["connect claude-code", "connect codex"])
         XCTAssertEqual(installer.whileConnecting, [.connecting, .connecting])
         XCTAssertEqual(agents.state(of: .claudeCode), .connected)
-        XCTAssertEqual(agents.state(of: .codex), .waitingForTrust)
+        XCTAssertEqual(agents.state(of: .codex), .connected, "Connect approves Codex's hooks itself")
         XCTAssertTrue(agents.hasConnected)
-        XCTAssertTrue(agents.isWaitingForTrust)
 
-        // The person trusts the hooks in Codex, and the list asks again.
-        installer.states[.codex] = .connected
+        // Codex stops trusting the hooks, and the list asks again: Codex alone no longer counts.
+        installer.states[.codex] = .notConnected
+        installer.states[.claudeCode] = .notConnected
         await agents.refresh()
-        XCTAssertEqual(agents.state(of: .codex), .connected)
-        XCTAssertFalse(agents.isWaitingForTrust)
+        XCTAssertEqual(agents.state(of: .codex), .notConnected)
+        XCTAssertFalse(agents.hasConnected)
+        installer.states[.claudeCode] = .connected
+        await agents.refresh()
 
         await agents.connect(.claudeCode)
         XCTAssertEqual(installer.calls.count, 2, "Nothing connected is installed again")
@@ -134,7 +135,7 @@ final class FirstRunTests: XCTestCase {
 
         await agents.connect(.codex)
         XCTAssertEqual(installer.calls, ["connect codex"])
-        XCTAssertEqual(agents.state(of: .codex), .waitingForTrust)
+        XCTAssertEqual(agents.state(of: .codex), .connected)
         XCTAssertEqual(agents.state(of: .claudeCode), .connected)
     }
 
