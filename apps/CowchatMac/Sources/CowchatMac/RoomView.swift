@@ -545,16 +545,13 @@ struct ChatRoomView: View {
         }
     }
 
-    /// A connected room with no messages: the message glyph and "No messages yet", centred in the feed above the
-    /// composer, with Copy connect prompt below it.
+    /// A connected room with no messages: one quiet line, "No messages yet" in Body S and Text/Tertiary with no glyph
+    /// (Patrick, 8 Dec), centred in the feed above the field, with Copy connect prompt below it.
     private var emptyRoom: some View {
         VStack(spacing: 0) {
-            GallopIconView(icon: .message, fallbackSystemName: "bubble.left", size: 24)
-                .foregroundStyle(SemanticColor.iconTertiary)
             // copy:
             Text("No messages yet")
-                .gallopText(.h5, color: SemanticColor.textPrimary)
-                .padding(.top, 10)
+                .gallopText(.bodyS, color: SemanticColor.textTertiary)
             if offersConnectPrompt {
                 emptyRoomPromptButton
                     .padding(.top, 16)
