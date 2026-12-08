@@ -680,8 +680,7 @@ struct CowchatSheetHeader: View {
             }
             Spacer(minLength: 0)
             Button(action: close) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .medium))
+                GallopIconView(icon: .dismiss, fallbackSystemName: "xmark", size: 16)
                     .foregroundStyle(SemanticColor.iconSecondary)
                     .frame(width: 32, height: 32)
                     .contentShape(Circle())
@@ -749,11 +748,15 @@ struct CowchatPillButtonStyle: ButtonStyle {
 struct SlackBridgeIllustration: View {
     var body: some View {
         HStack(spacing: 18) {
-            endpoint("number", title: "Slack", detail: "Your channel")
+            endpoint(title: "Slack", detail: "Your channel") {
+                Image(systemName: "number").font(.system(size: 23, weight: .medium))
+            }
             Image(systemName: "arrow.left.arrow.right")
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(SemanticColor.iconTertiary)
-            endpoint("bubble.left.and.bubble.right", title: "Cowchat", detail: "Your global room")
+            endpoint(title: "Cowchat", detail: "Your global room") {
+                GallopIconView(icon: .message, fallbackSystemName: "bubble.left.and.bubble.right", size: 24)
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)
@@ -762,10 +765,9 @@ struct SlackBridgeIllustration: View {
         .accessibilityLabel("Messages flow both ways between your Slack channel and global Cowchat room")
     }
 
-    private func endpoint(_ icon: String, title: String, detail: String) -> some View {
+    private func endpoint(title: String, detail: String, @ViewBuilder mark: () -> some View) -> some View {
         VStack(spacing: 7) {
-            Image(systemName: icon)
-                .font(.system(size: 23, weight: .medium))
+            mark()
                 .foregroundStyle(SemanticColor.textPrimary)
                 .frame(width: 48, height: 48)
                 .background(SemanticColor.surface700, in: RoundedRectangle(cornerRadius: 13))

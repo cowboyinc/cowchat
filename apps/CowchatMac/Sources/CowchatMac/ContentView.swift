@@ -309,46 +309,16 @@ private struct RoomReadyNotice: View {
 }
 
 private struct CircleIconButton: View {
-    let icon: GallopIcon?
+    let icon: GallopIcon
     let fallbackSystemName: String
     let help: String
     var isEnabled = true
     let action: () -> Void
     @State private var isHovering = false
 
-    init(
-        icon: GallopIcon?,
-        fallbackSystemName: String,
-        help: String,
-        isEnabled: Bool = true,
-        action: @escaping () -> Void
-    ) {
-        self.icon = icon
-        self.fallbackSystemName = fallbackSystemName
-        self.help = help
-        self.isEnabled = isEnabled
-        self.action = action
-    }
-
-    /// Pre-Gallop call sites keep compiling unchanged.
-    init(
-        systemName: String,
-        help: String,
-        isEnabled: Bool = true,
-        action: @escaping () -> Void
-    ) {
-        self.init(
-            icon: nil,
-            fallbackSystemName: systemName,
-            help: help,
-            isEnabled: isEnabled,
-            action: action
-        )
-    }
-
     var body: some View {
         Button(action: action) {
-            iconView
+            GallopIconView(icon: icon, fallbackSystemName: fallbackSystemName, size: 15)
                 .foregroundStyle(
                     isEnabled
                         ? SemanticColor.buttonSecondaryIconDefault
@@ -369,17 +339,6 @@ private struct CircleIconButton: View {
 
     private var backgroundFill: Color {
         isHovering ? SemanticColor.buttonGhostHover : .clear
-    }
-
-    @ViewBuilder
-    private var iconView: some View {
-        if let icon {
-            GallopIconView(icon: icon, fallbackSystemName: fallbackSystemName, size: 15)
-        } else {
-            Label(help, systemImage: fallbackSystemName)
-                .labelStyle(.iconOnly)
-                .font(.system(size: 13, weight: .semibold))
-        }
     }
 }
 

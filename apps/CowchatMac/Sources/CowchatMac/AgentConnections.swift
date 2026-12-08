@@ -135,12 +135,10 @@ struct AgentHookError: View {
     }
 }
 
-/// A done mark at 16 in Notification/Success/Icon/Primary. Gallop's set here has no tick, so the system's is drawn.
+/// A done mark: Gallop's 16 tick in Notification/Success/Icon/Primary.
 struct SuccessTick: View {
     var body: some View {
-        Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .frame(width: 16, height: 16)
+        GallopIconView(icon: .checkmark, fallbackSystemName: "checkmark", size: 16)
             .foregroundStyle(SemanticColor.notificationSuccessIconPrimary)
             .accessibilityHidden(true)
     }

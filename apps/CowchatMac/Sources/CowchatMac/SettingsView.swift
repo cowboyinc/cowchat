@@ -51,7 +51,15 @@ enum SettingsPage: CaseIterable {
         }
     }
 
-    /// The page's mark in the list, an SF Symbol, since Gallop's set has no glyph for most of them.
+    /// The page's mark in the list where Gallop's set has a glyph for it.
+    var icon: GallopIcon? {
+        switch self {
+        case .connection: return .network
+        default: return nil
+        }
+    }
+
+    /// The page's mark in the list as an SF Symbol, drawn where `icon` is nil and as its fallback.
     var systemImage: String {
         switch self {
         case .account: return "person.crop.circle"
@@ -356,9 +364,15 @@ struct SettingsView: View {
     private func settingsNavigationRow(_ page: SettingsPage) -> some View {
         Button { chosenPage = page } label: {
             HStack(spacing: 9) {
-                Image(systemName: page.systemImage)
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 16)
+                Group {
+                    if let icon = page.icon {
+                        GallopIconView(icon: icon, fallbackSystemName: page.systemImage, size: 16)
+                    } else {
+                        Image(systemName: page.systemImage)
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                }
+                .frame(width: 16)
                 Text(page.title)
                     .gallopText(.bodyM)
                     .lineLimit(1)

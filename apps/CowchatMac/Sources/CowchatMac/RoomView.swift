@@ -649,13 +649,21 @@ struct ChatRoomView: View {
                     roomKeyError = nil
                     isRoomKeyPresented = true
                 } label: {
-                    Label(store.unlockedRoomIDs.contains(room.id) ? "Room key saved" : "Add room key to read and send messages", systemImage: "lock.fill")
-                        .font(.caption)
+                    Label {
+                        Text(store.unlockedRoomIDs.contains(room.id) ? "Room key saved" : "Add room key to read and send messages")
+                    } icon: {
+                        GallopIconView(icon: .lock, fallbackSystemName: "lock.fill", size: 12)
+                    }
+                    .gallopText(.caption, color: SemanticColor.textTertiary)
                 }.buttonStyle(.plain).padding(.bottom, 8)
             } else if !store.connectionStatus.isConnected {
-                Label("Offline — reconnect before sending.", systemImage: "wifi.slash")
-                    .gallopText(.caption, color: SemanticColor.textTertiary)
-                    .padding(.bottom, 8)
+                Label {
+                    Text("Offline — reconnect before sending.")
+                } icon: {
+                    GallopIconView(icon: .networkDown, fallbackSystemName: "wifi.slash", size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
             }
 
             ComposerInputRow(
@@ -1218,8 +1226,7 @@ struct ExpandableMessageText: View {
                     toggleExpansion()
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "bubble.left")
-                            .font(.system(size: 10, weight: .medium))
+                        GallopIconView(icon: .message, fallbackSystemName: "bubble.left", size: 10)
                         Text(isExpanded ? "Hide full response" : "Show full response")
                             .gallopText(.caption)
                         GallopIconView(
