@@ -145,11 +145,13 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     }
 }
 
-/// Where a cell says its room is. The room of one of the person's live sessions is on this Mac, since the session runs
-/// there, and so is every room on this Mac's server; every other account room and every API-key room is online.
-enum SidebarPlace: Equatable {
+/// What kind of room a cell holds, which its place slot shows (Patrick, 8 Dec): the room of one of the person's live
+/// sessions, by the session's harness; a room on this Mac's server; or any other room, which people share, on the
+/// account or the API key's server.
+enum SidebarRoomKind: Equatable {
+    case session(LiveSession.Harness)
     case thisMac
-    case online
+    case people
 }
 
 /// What the app knows of a server's connection for its cells, once it has been down for a while
@@ -219,10 +221,13 @@ struct SidebarReconnectPress: Equatable {
     }
 }
 
-/// The icon in a cell's place slot (navigation note, sections 3.4 and 3.11).
+/// The icon in a cell's place slot (navigation note, sections 3.4 and 3.11; Patrick, 8 Dec): a live session's room
+/// draws its harness's mark, a room people share Gallop's people glyph, and a room on this Mac's server the laptop. The
+/// network marks take the place of the people glyph only while the API key's connection is down or has failed.
 enum SidebarPlaceIcon: Equatable {
+    case session(LiveSession.Harness)
+    case people
     case thisMac
-    case online
     /// This Mac's server has failed.
     case thisMacFailed
     /// The API key's connection is connecting or disconnected.
@@ -230,37 +235,44 @@ enum SidebarPlaceIcon: Equatable {
     /// The API key's connection has failed.
     case onlineFailed
 
-    /// The icon for a room's place on a server whose connection is as given. The account's rooms keep theirs while its
-    /// connection is down, since the row under Team says so (`SidebarAccountRow`); a live session's room is on that
-    /// connection, so it keeps its laptop.
-    static func icon(place: SidebarPlace, server: WorkspaceStore.Server,
+    /// The icon for a room of `kind` on a server whose connection is as given. The account's rooms keep theirs while
+    /// its connection is down, since the row under Team says so (`SidebarAccountRow`).
+    static func icon(kind: SidebarRoomKind, server: WorkspaceStore.Server,
                      connection: SidebarConnection) -> SidebarPlaceIcon {
         switch server {
         case .local:
             return connection == .failed ? .thisMacFailed : .thisMac
         case .accountGlobal:
-            return place == .thisMac ? .thisMac : .online
+            return icon(kind)
         case .global:
             switch connection {
-            case .up: return place == .thisMac ? .thisMac : .online
+            case .up: return icon(kind)
             case .connecting, .offline: return .onlineDown
             case .failed: return .onlineFailed
             }
         }
     }
 
+    private static func icon(_ kind: SidebarRoomKind) -> SidebarPlaceIcon {
+        switch kind {
+        case let .session(harness): return .session(harness)
+        case .thisMac: return .thisMac
+        case .people: return .people
+        }
+    }
+
     // copy:
-    /// The slot's help, which says what is wrong while a connection is down.
+    /// The slot's help, which says what kind of room it is, or what is wrong while a connection is down.
     func help(connection: SidebarConnection) -> String {
         switch self {
+        case let .session(harness): return "\(harness.appName) session"
+        case .people: return "Room with people"
         case .thisMac: return "On this Mac"
-        case .online: return "Online"
         case .thisMacFailed: return "Can't reach this Mac's server"
         case .onlineDown: return connection == .connecting ? "Connecting…" : "Offline"
         case .onlineFailed: return "Offline"
         }
     }
-
 }
 
 /// One room as the sidebar's list holds it, on whichever of the three connections it is.
@@ -280,7 +292,10 @@ struct SidebarRoom: Identifiable, Equatable {
     /// A room's ID in the list. Room IDs are each server's own, so the server is part of it.
     static func id(_ roomID: String, on server: WorkspaceStore.Server) -> String { "\(server.rawValue)/\(roomID)" }
 
-    var place: SidebarPlace { server == .local || session != nil ? .thisMac : .online }
+    var kind: SidebarRoomKind {
+        if server == .local { return .thisMac }
+        return session.map { .session($0.harness) } ?? .people
+    }
 
     /// The time the cell shows and the list orders by: the newest shown message, and for a live session's room also
     /// the session's start and the moment the app saw it stop at a prompt, so a session that starts waiting rises to
