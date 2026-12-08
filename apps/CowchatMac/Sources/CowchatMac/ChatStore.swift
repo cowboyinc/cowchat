@@ -644,6 +644,10 @@ final class ChatStore: ObservableObject {
         // profile is unchanged. Fence every operation still awaiting the old
         // connection before either attempt can touch the shared transport.
         profileGeneration += 1
+        // The old connection's room list may never come back: the new connection's lists don't wait for it, and the
+        // callers waiting for it end.
+        isRefreshingRooms = false
+        resumeRoomRefreshWaiters()
         let previousProfile = connectionProfile
         connection.disconnect()
         reloadSelectedProfileForReconnectIfNeeded()
@@ -678,6 +682,8 @@ final class ChatStore: ObservableObject {
         connectionAttemptTask = nil
         connectionAttemptGeneration += 1
         profileGeneration += 1
+        isRefreshingRooms = false
+        resumeRoomRefreshWaiters()
         connection.disconnect()
         connectionStatus = .disconnected
         // A caller still holding this store must find nothing left to decrypt with.
