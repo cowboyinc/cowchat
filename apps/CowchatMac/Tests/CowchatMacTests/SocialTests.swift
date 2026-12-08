@@ -1023,6 +1023,53 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/membership").count, 1)
     }
 
+    /// An agent's row ends in Remove, a 36 pill the size of the sheet's other buttons rather than a bare mark, at the
+    /// rows' 16 inset where the People rows' @handles end. It shows only on an agent the viewer owns, or on every agent
+    /// in a room the viewer owns.
+    @MainActor
+    func testPeopleEndsTheAgentsTheViewerMayRemoveInARemovePill() async throws {
+        for (viewer, removable) in [(chad, ["Remove fix-reconnect", "Remove Ryan's sidebar-search"]),
+                                    (ryan, ["Remove sidebar-search"])] {
+            let server = AccountServer()
+            defer { server.close() }
+            let social = try await peopleStore(viewer, on: server)
+            let host = SheetHost(RoomParticipantsSheet(social: social, participants: .constant(sharedRoom),
+                                                       harnesses: ["fix": .claudeCode, "search": .codex]),
+                                 size: CGSize(width: 480, height: 700))
+            try host.snapshot("people-remove-\(viewer.id)")
+            XCTAssertEqual(host.labels.filter { $0.hasPrefix("Remove") }, removable)
+            for label in removable {
+                let remove = try host.action(label)
+                XCTAssertEqual(remove.frame.height, CowchatPillButtonStyle.height, "\(label) is a pill")
+                XCTAssertGreaterThan(remove.frame.width, remove.frame.height, "\(label) carries its word")
+                XCTAssertEqual(remove.frame.maxX, 480 - 26 - 16, accuracy: 1, "\(label) ends where the @handles end")
+            }
+        }
+    }
+
+    /// People… marks each session as the room marks its messages (C3): with the harness the server stamped on the
+    /// session's messages, or the viewer's live session's. A session the room has no harness for draws its letter.
+    @MainActor
+    func testPeopleMarksSessionsWithTheHarnessTheRoomDrawsThemWith() throws {
+        let own = LiveSession(id: "fix", harness: .claudeCode, folder: "cowchat", branch: "chad/fix-reconnect",
+                              startedAt: Date(), roomID: "fix-reconnect")
+        let senders = RoomSenders(viewerID: "chad", participants: sharedRoom, sessions: [own],
+                                  sessionNames: ["fix": "fix-reconnect"])
+        let wire: [String: Any] = [
+            "message_id": "m1", "room_id": "room", "agent_id": "search", "agent_name": "@ryan/sidebar-search",
+            "content": "Done.", "timestamp": "2026-12-07T10:00:00Z", "seq": 1,
+            "metadata": ["sender_kind": "agent", "sender_account_id": "ryan", "sender_harness": "codex"],
+        ]
+        let stamped = try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: wire))
+
+        let list = RoomPeopleList(room: sharedRoom, viewerID: "chad", bots: [],
+                                  harnesses: RoomPeopleList.harnesses(senders: senders, messages: [stamped]))
+        XCTAssertEqual(list.agents.map(list.harness(of:)), [.claudeCode, .codex])
+        let unseen = RoomPeopleList(room: sharedRoom, viewerID: "chad", bots: [],
+                                    harnesses: RoomPeopleList.harnesses(senders: senders, messages: []))
+        XCTAssertEqual(unseen.agents.map(unseen.harness(of:)), [.claudeCode, nil], "No message of Ryan's loaded")
+    }
+
     @MainActor
     func testServerCallbackContractFixtureAccepted() throws {
         guard let path = ProcessInfo.processInfo.environment["COWCHAT_SOCIAL_CALLBACK_FIXTURE"] else {

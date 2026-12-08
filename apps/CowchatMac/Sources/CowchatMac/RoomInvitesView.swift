@@ -18,7 +18,18 @@ struct InviteList {
 
     /// The invite's age as the sidebar writes a time: "now", "9m", "3h".
     static func age(of invite: RoomInvite, now: Date = Date()) -> String {
-        invite.createdAt.cowchatShortTime(relativeTo: now)
+        createdDate(invite.createdAt)?.cowchatShortTime(relativeTo: now) ?? ""
+    }
+
+    /// When an invite was made. The API-key server sends RFC 3339. The account server sends SQLite's
+    /// `CURRENT_TIMESTAMP`, such as "2026-12-08 01:10:11", which is UTC.
+    static func createdDate(_ text: String) -> Date? {
+        if let date = text.cowchatDate { return date }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.date(from: text)
     }
 
     /// The list's height: up to five 44 rows with the 8 seams between them, or the one line when there are none.

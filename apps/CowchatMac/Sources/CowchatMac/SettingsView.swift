@@ -385,45 +385,39 @@ struct SettingsView: View {
     }
 }
 
-/// Leaves its window with nothing focused when the window first becomes key, so Settings opens without the Account
-/// page's name selected in its field (Mac redesign plan, D8). AppKit puts the first field in focus as a window opens;
-/// this takes it out once, and a click in a field focuses it as usual.
+/// Leaves Settings with nothing focused as it opens, so the Account page's name isn't selected in its field (Mac
+/// redesign plan, D8). AppKit puts the first field in focus when the sheet's window is ordered in, whether or not the
+/// window is key, as it is when the app is in the background. From the moment the sheet is in its window this watches
+/// the window's first responder, takes the first field to get focus out of focus, once, and stops watching, so a field
+/// the person clicks keeps its focus.
 struct NoInitialFocus: NSViewRepresentable {
     final class Clearer: NSView {
-        private var token: NSObjectProtocol?
+        private var watch: NSKeyValueObservation?
+        private var hasCleared = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            stopWatching()
-            guard let window, token == nil else { return }
-            if window.isKeyWindow {
-                Self.clear(window)
-                return
-            }
-            token = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window,
-                                                           queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.stopWatching()
-                    Self.clear(window)
+            watch = nil
+            guard let window, !hasCleared, !clearField(in: window) else { return }
+            watch = window.observe(\.firstResponder) { [weak self] window, _ in
+                // KVO calls back from inside makeFirstResponder, so the clear waits for it to return.
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { _ = self?.clearField(in: window) }
                 }
             }
         }
 
-        private func stopWatching() {
-            if let token { NotificationCenter.default.removeObserver(token) }
-            token = nil
-        }
-
-        /// Takes a field out of focus now, and again once SwiftUI has finished opening the window.
-        private static func clear(_ window: NSWindow) {
-            if window.firstResponder is NSText { window.makeFirstResponder(nil) }
+        /// Takes a field out of focus the first time one has it, and again once SwiftUI has finished opening the
+        /// window. False while no field has focus.
+        private func clearField(in window: NSWindow) -> Bool {
+            guard !hasCleared, window.firstResponder is NSText else { return false }
+            hasCleared = true
+            watch = nil
+            window.makeFirstResponder(nil)
             DispatchQueue.main.async {
                 if window.firstResponder is NSText { window.makeFirstResponder(nil) }
             }
-        }
-
-        deinit {
-            if let token { NotificationCenter.default.removeObserver(token) }
+            return true
         }
     }
 

@@ -161,7 +161,7 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { workspace.roomPeople != nil },
                                     set: { if !$0 { workspace.roomPeople = nil } })) {
             RoomParticipantsSheet(social: workspace.social, participants: $workspace.roomPeople,
-                                  ownAgentNames: workspace.liveSessions.roomNames)
+                                  ownAgentNames: workspace.liveSessions.roomNames, harnesses: peopleHarnesses)
                 .environment(\.sheetHeightLimit, contentHeight.map { $0 - 24 })
         }
         .onReceive(NotificationCenter.default.publisher(for: .cowchatShowSettings)) { _ in
@@ -206,6 +206,16 @@ struct ContentView: View {
         case .friends: return "Friends"
         case nil: return store.selectedRoom?.name ?? "Cowchat"
         }
+    }
+
+    /// The harness of each session People… lists, as the open room draws its senders' marks.
+    private var peopleHarnesses: [String: LiveSession.Harness] {
+        guard let room = workspace.roomPeople else { return [:] }
+        let sessions = workspace.liveSessions
+        let senders = RoomSenders(viewerID: workspace.social.account?.id, participants: room,
+                                  sessions: sessions.sessions, sessionNames: sessions.roomNames)
+        let messages = store.selectedRoomID == room.roomId ? store.messages : []
+        return RoomPeopleList.harnesses(senders: senders, messages: messages)
     }
 }
 
