@@ -295,11 +295,6 @@ struct SheetChoiceRow<Mark: View>: View {
 }
 
 extension SheetChoiceRow where Mark == EmptyView {
-    /// A row with nothing in its mark slot, as the Join sheet's "No session".
-    init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true, choose: @escaping () -> Void) {
-        self.init(name: name, fact: fact, isChosen: isChosen, isEnabled: isEnabled, choose: choose) { EmptyView() }
-    }
-
     /// A row with no mark slot, its name 16 in, that holds Remove when `remove` is given and is only read otherwise.
     init(unmarked name: String, fact: String? = nil, remove: (() -> Void)?) {
         if let remove {
