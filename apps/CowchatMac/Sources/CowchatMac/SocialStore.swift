@@ -19,6 +19,9 @@ final class SocialStore: ObservableObject {
     @Published private(set) var setupSupported = false
     @Published private(set) var handleAvailabilitySupported = false
     @Published private(set) var friendLinksSupported = false
+    /// Whether the account server stamps who sent each message itself (`sender_stamps`), so a room may name a message
+    /// by its `sender_account_id` and `sender_harness`.
+    @Published private(set) var senderStampsSupported = false
     @Published private(set) var friendLinkState: SocialFriendLinkState = .idle
     var friendLink: SocialFriendLink? {
         if case .loaded(let link) = friendLinkState { return link }
@@ -102,6 +105,7 @@ final class SocialStore: ObservableObject {
         providers = []
         serverNeedsUpdate = false
         setupSupported = false
+        senderStampsSupported = false
         errorMessage = nil
     }
 
@@ -165,6 +169,7 @@ final class SocialStore: ObservableObject {
             setupSupported = capabilities.setupVersion == 1
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
+            senderStampsSupported = capabilities.senderStamps == true
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             errorMessage = nil
             guard savedSession != nil else { return }
@@ -209,6 +214,7 @@ final class SocialStore: ObservableObject {
             guard ticket == generation, !Task.isCancelled else { return }
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
+                senderStampsSupported = false
                 providers = []
                 errorMessage = nil
                 return
@@ -423,6 +429,7 @@ final class SocialStore: ObservableObject {
             setupSupported = capabilities.setupVersion == 1
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
+            senderStampsSupported = capabilities.senderStamps == true
             serverNeedsUpdate = false
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             guard phase == .signedIn, setupSupported else { return }
@@ -440,6 +447,7 @@ final class SocialStore: ObservableObject {
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
                 setupSupported = false
+                senderStampsSupported = false
             } else { errorMessage = error.localizedDescription }
         }
     }

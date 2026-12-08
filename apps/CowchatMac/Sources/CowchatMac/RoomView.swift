@@ -51,7 +51,8 @@ struct ChatRoomView: View {
     private var senders: RoomSenders {
         guard isAccountRoom else { return RoomSenders() }
         return RoomSenders(viewerID: workspace.social.account?.id, participants: workspace.participants[room.id],
-                           sessions: sessions.sessions, sessionNames: sessions.roomNames)
+                           sessions: sessions.sessions, sessionNames: sessions.roomNames,
+                           serverStamps: workspace.social.senderStampsSupported)
     }
 
     private var offersConnectPrompt: Bool { workspace.offersConnectPrompt(roomID: room.id, on: workspace.activeServer) }
@@ -765,27 +766,34 @@ private struct FeedBottomOffsetKey: PreferenceKey {
 
 /// How a room names who sent each message and who is active in its header line, by `SenderName`, and which harness a
 /// session's message came from, for its avatar and its Open in chip. The harness is the one the server stamped on the
-/// message, or the viewer's live session's, never one read from a name.
+/// message, or the viewer's live session's, never one read from a name. In an account room the stamped harness counts
+/// only when the account server stamps senders (`sender_stamps`).
 struct RoomSenders {
     let names: SenderName
     /// The room's agents by agent ID, from its participants.
     let agents: [String: SocialAgent]
     /// The harness of each of the viewer's live sessions, by agent ID.
     let harnesses: [String: LiveSession.Harness]
+    /// Whether a message's `sender_harness` counts.
+    private let stampedHarness: Bool
 
     /// A room off the account, where every sender keeps the name it was sent with.
     init() {
         names = SenderName(viewerID: nil, members: [])
         agents = [:]
         harnesses = [:]
+        stampedHarness = true
     }
 
     /// An account room: its participants, once they have loaded, and the viewer's live sessions with their rooms'
-    /// names (`LiveSessions.roomNames`).
-    init(viewerID: String?, participants: SocialParticipants?, sessions: [LiveSession], sessionNames: [String: String]) {
-        names = SenderName(viewerID: viewerID, members: participants?.members ?? [], ownAgentNames: sessionNames)
+    /// names (`LiveSessions.roomNames`). `serverStamps` is whether the account server stamps senders.
+    init(viewerID: String?, participants: SocialParticipants?, sessions: [LiveSession], sessionNames: [String: String],
+         serverStamps: Bool) {
+        names = SenderName(viewerID: viewerID, members: participants?.members ?? [], ownAgentNames: sessionNames,
+                           senderStamps: serverStamps)
         agents = Dictionary((participants?.agents ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         harnesses = Dictionary(sessions.map { ($0.id, $0.harness) }, uniquingKeysWith: { first, _ in first })
+        stampedHarness = serverStamps
     }
 
     /// The name over a message.
@@ -803,7 +811,8 @@ struct RoomSenders {
 
     /// The harness of the session that sent a message.
     func harness(of message: ChatMessage) -> LiveSession.Harness? {
-        message.metadata.senderHarness.flatMap(LiveSession.Harness.init(rawValue:)) ?? harnesses[message.agentID]
+        (stampedHarness ? message.metadata.senderHarness : nil).flatMap(LiveSession.Harness.init(rawValue:))
+            ?? harnesses[message.agentID]
     }
 }
 

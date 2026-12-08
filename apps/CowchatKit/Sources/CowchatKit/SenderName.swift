@@ -10,21 +10,29 @@ import Foundation
 ///   name when another member shares the first name, or their @handle when another shares that too.
 /// - Anything else keeps the name it was sent with.
 ///
-/// Whose a message is comes from the `sender_account_id` the server stamps on it, never from its name. The server sends
-/// a bot's or session's name as `@<owner handle>/<name>`, so its name is what follows the slash. A message without the
-/// stamp, from an older server, a guest or an API key, keeps its sent name unless `ownAgentNames` has its agent.
+/// Whose a message is comes from the `sender_account_id` the server stamps on it, never from its name, and only when the
+/// server said it stamps senders (`senderStamps`). The server sends a bot's or session's name as
+/// `@<owner handle>/<name>`, so its name is what follows the slash. A message without the stamp, from an older server, a
+/// guest or an API key, keeps its sent name unless `ownAgentNames` has its agent.
 public struct SenderName {
     public let viewerID: String?
     public let members: [SocialAccount]
     public let ownAgentNames: [String: String]
+    /// Whether the account server strips a client's own `sender_account_id` and stamps its own (`sender_stamps` in its
+    /// capabilities). Without it, a message's `sender_account_id` may be one a client sent, so it names nothing and the
+    /// message keeps its sent name.
+    public let senderStamps: Bool
 
     /// `members` are the room's people, from its participants. `ownAgentNames` holds the names of the viewer's own
     /// agents by agent ID, such as `LiveSessions.roomNames`; they win over a message's sent name, so a renamed session
-    /// room renames its messages, and an older server's messages get the session's name.
-    public init(viewerID: String?, members: [SocialAccount], ownAgentNames: [String: String] = [:]) {
+    /// room renames its messages, and an older server's messages get the session's name. `senderStamps` is the account
+    /// server's `sender_stamps`.
+    public init(viewerID: String?, members: [SocialAccount], ownAgentNames: [String: String] = [:],
+                senderStamps: Bool = false) {
         self.viewerID = viewerID
         self.members = members
         self.ownAgentNames = ownAgentNames
+        self.senderStamps = senderStamps
     }
 
     /// Who sent a message, from its `agent_name`, `agent_id`, `metadata.sender_kind` and
@@ -32,7 +40,7 @@ public struct SenderName {
     public func sender(named sentName: String, agentID: String, kind: MessageSenderKind?,
                        accountID: String?) -> String {
         if kind != .person, let own = ownAgentNames[agentID] { return namesAMember(own) ? sentName : own }
-        guard let accountID else { return sentName }
+        guard senderStamps, let accountID else { return sentName }
         switch kind {
         case .person:
             return members.first { $0.id == accountID }.map(person) ?? sentName

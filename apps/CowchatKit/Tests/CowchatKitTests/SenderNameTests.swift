@@ -7,8 +7,9 @@ final class SenderNameTests: XCTestCase {
     private let ryan = SocialAccount(id: "ryan", handle: "ryan", displayName: "Ryan Chan")
     private let cal = SocialAccount(id: "cal", handle: "cal", displayName: "Cal Fisher")
 
-    private func names(_ members: [SocialAccount], own: [String: String] = [:]) -> SenderName {
-        SenderName(viewerID: "chad", members: members, ownAgentNames: own)
+    /// The names on a server that stamps senders, unless `senderStamps` says it doesn't.
+    private func names(_ members: [SocialAccount], own: [String: String] = [:], senderStamps: Bool = true) -> SenderName {
+        SenderName(viewerID: "chad", members: members, ownAgentNames: own, senderStamps: senderStamps)
     }
 
     private func sender(_ names: SenderName, _ sentName: String, _ kind: MessageSenderKind?, account: String?,
@@ -107,6 +108,24 @@ final class SenderNameTests: XCTestCase {
                        "An owner who isn't a member")
         XCTAssertEqual(sender(names, "Dana Park", .person, account: "dana"), "Dana Park")
         XCTAssertEqual(sender(names, "Ryan Chan", nil, account: "ryan"), "Ryan Chan", "A kind this app doesn't know")
+    }
+
+    // MARK: A server that doesn't stamp senders
+
+    /// A server that hasn't said it stamps senders may pass on the `sender_account_id` a client sent, so no message is
+    /// named from it. Each keeps the name it was sent with, and the viewer's live session is still named by its room.
+    func testWithoutTheServersStampsEveryMessageKeepsItsSentName() {
+        let names = names([chad, ryan, cal], own: ["session-1": "inbox-badges"], senderStamps: false)
+        XCTAssertEqual(sender(names, "Ryan", .person, account: "ryan"), "Ryan", "Not the member's name")
+        XCTAssertEqual(sender(names, "Chad DePue", .person, account: "chad"), "Chad DePue")
+        XCTAssertEqual(sender(names, "Ryan Chan", .person, account: "cal"), "Ryan Chan",
+                       "A person who claims another's account isn't named as them")
+        XCTAssertEqual(sender(names, "@ryan/sidebar-search", .agent, account: "ryan"), "@ryan/sidebar-search")
+        XCTAssertEqual(sender(names, "@cal/Reviewer", .agent, account: "chad"), "@cal/Reviewer",
+                       "Nor is an agent read as the viewer's own")
+        XCTAssertEqual(sender(names, "Claude · cowchat · @chad", .agent, account: "chad", agentID: "session-1"),
+                       "inbox-badges", "The viewer's live session, by its agent ID")
+        XCTAssertFalse(SenderName(viewerID: "chad", members: [chad]).senderStamps, "Off unless the server said so")
     }
 
     // MARK: The participants' agents
