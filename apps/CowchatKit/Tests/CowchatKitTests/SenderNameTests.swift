@@ -1,0 +1,108 @@
+import XCTest
+import CowchatKit
+
+/// `SenderName`: who sent a message, and a room's agents, as the person viewing the room reads them. Chad views.
+final class SenderNameTests: XCTestCase {
+    private let chad = SocialAccount(id: "chad", handle: "chad", displayName: "Chad DePue")
+    private let ryan = SocialAccount(id: "ryan", handle: "ryan", displayName: "Ryan Chan")
+    private let cal = SocialAccount(id: "cal", handle: "cal", displayName: "Cal Fisher")
+
+    private func names(_ members: [SocialAccount], own: [String: String] = [:]) -> SenderName {
+        SenderName(viewerID: "chad", members: members, ownAgentNames: own)
+    }
+
+    private func sender(_ names: SenderName, _ sentName: String, _ kind: MessageSenderKind?, account: String?,
+                        agentID: String = "agent-1") -> String {
+        names.sender(named: sentName, agentID: agentID, kind: kind, accountID: account)
+    }
+
+    // MARK: People
+
+    func testAPersonIsNamedByTheirDisplayName() {
+        let names = names([chad, ryan, cal])
+        XCTAssertEqual(sender(names, "Ryan Chan", .person, account: "ryan"), "Ryan Chan")
+        XCTAssertEqual(sender(names, "Chad DePue", .person, account: "chad"), "Chad DePue", "The viewer too")
+        XCTAssertEqual(sender(names, "Ryan", .person, account: "ryan"), "Ryan Chan",
+                       "The name the room has now, not the one the message was sent with")
+    }
+
+    func testAPersonTakesTheirHandleWhenAnotherMemberSharesTheirName() {
+        let other = SocialAccount(id: "ryan-2", handle: "ryanc", displayName: "ryan chan")
+        let names = names([chad, ryan, other])
+        XCTAssertEqual(sender(names, "Ryan Chan", .person, account: "ryan"), "Ryan Chan @ryan")
+        XCTAssertEqual(sender(names, "ryan chan", .person, account: "ryan-2"), "ryan chan @ryanc",
+                       "Names compare without case")
+        XCTAssertEqual(sender(names, "Chad DePue", .person, account: "chad"), "Chad DePue")
+        XCTAssertEqual(names.person(ryan), "Ryan Chan @ryan")
+    }
+
+    // MARK: The viewer's own agents
+
+    func testTheViewersOwnAgentIsNamedByItsRoomOrItsBot() {
+        let names = names([chad, ryan])
+        XCTAssertEqual(sender(names, "@chad/inbox-badges", .agent, account: "chad"), "inbox-badges",
+                       "A session, by its room's name")
+        XCTAssertEqual(sender(names, "@chad/Reviewer", .agent, account: "chad"), "Reviewer", "A bot, by its own name")
+    }
+
+    func testALiveSessionTakesItsRoomsNameOverTheSentOne() {
+        let names = names([chad, ryan], own: ["session-1": "inbox-badges"])
+        XCTAssertEqual(sender(names, "Claude · cowchat · @chad", .agent, account: nil, agentID: "session-1"),
+                       "inbox-badges", "An older server's message, without the stamp")
+        XCTAssertEqual(sender(names, "@chad/old-name", .agent, account: "chad", agentID: "session-1"), "inbox-badges",
+                       "A room renamed after the message")
+    }
+
+    // MARK: Another person's agents
+
+    func testAnotherMembersAgentIsNamedWithItsOwner() {
+        let names = names([chad, ryan, cal])
+        XCTAssertEqual(sender(names, "@ryan/sidebar-search", .agent, account: "ryan"), "Ryan's sidebar-search")
+        XCTAssertEqual(sender(names, "@cal/Reviewer", .agent, account: "cal"), "Cal's Reviewer")
+    }
+
+    func testABotNamedLikeAPersonStillReadsAsItsOwners() {
+        XCTAssertEqual(sender(names([chad, ryan]), "@ryan/Chad DePue", .agent, account: "ryan"), "Ryan's Chad DePue")
+    }
+
+    func testAnOwnersFirstNameGivesWayWhenAnotherMemberSharesIt() {
+        let ryanLee = SocialAccount(id: "ryan-lee", handle: "rlee", displayName: "Ryan Lee")
+        XCTAssertEqual(sender(names([chad, ryan, ryanLee]), "@ryan/sidebar-search", .agent, account: "ryan"),
+                       "Ryan Chan's sidebar-search")
+        let twin = SocialAccount(id: "ryan-2", handle: "ryanc", displayName: "Ryan Chan")
+        XCTAssertEqual(sender(names([chad, ryan, twin]), "@ryan/sidebar-search", .agent, account: "ryan"),
+                       "@ryan's sidebar-search")
+    }
+
+    // MARK: Anything else
+
+    func testAMessageWithoutTheStampKeepsItsSentName() {
+        let names = names([chad, ryan])
+        XCTAssertEqual(sender(names, "Chad DePue · @chad", .person, account: nil), "Chad DePue · @chad",
+                       "An older server")
+        XCTAssertEqual(sender(names, "Guest: Dana", .person, account: nil), "Guest: Dana")
+        XCTAssertEqual(sender(names, "@ryan/sidebar-search", .agent, account: nil), "@ryan/sidebar-search",
+                       "A name alone never says whose an agent is")
+    }
+
+    func testASenderTheRoomDoesNotKnowKeepsItsSentName() {
+        let names = names([chad, ryan])
+        XCTAssertEqual(sender(names, "@dana/fix-reconnect", .agent, account: "dana"), "@dana/fix-reconnect",
+                       "An owner who isn't a member")
+        XCTAssertEqual(sender(names, "Dana Park", .person, account: "dana"), "Dana Park")
+        XCTAssertEqual(sender(names, "Ryan Chan", nil, account: "ryan"), "Ryan Chan", "A kind this app doesn't know")
+    }
+
+    // MARK: The participants' agents
+
+    func testTheParticipantsAgentsAreNamedByTheSameRule() {
+        let names = names([chad, ryan], own: ["session-1": "inbox-badges"])
+        func agent(_ id: String, owner: String, _ name: String) -> String {
+            names.agent(SocialAgent(id: id, ownerId: owner, name: name, discoverable: false))
+        }
+        XCTAssertEqual(agent("session-1", owner: "chad", "old-name"), "inbox-badges")
+        XCTAssertEqual(agent("bot-1", owner: "chad", "Reviewer"), "Reviewer")
+        XCTAssertEqual(agent("session-2", owner: "ryan", "sidebar-search"), "Ryan's sidebar-search")
+        XCTAssertEqual(agent("bot-4", owner: "dana", "Helper"), "Helper", "An owner who isn't a member")
+    }
+}
