@@ -1354,8 +1354,10 @@ struct RoomKeySheet: View {
     let cancel: () -> Void
 
     var body: some View {
+        // copy:
         SheetFrame(title: "Room key for \(roomName)") {
             VStack(alignment: .leading, spacing: 8) {
+                // copy:
                 CapsuleField(placeholder: "Room key", text: $draft, isSecure: true)
                 if let error {
                     Text(error)
@@ -1366,10 +1368,12 @@ struct RoomKeySheet: View {
         } buttons: {
             HStack(spacing: 10) {
                 if isUnlocked {
+                    // copy:
                     Button("Forget key", role: .destructive, action: forget)
                         .buttonStyle(CowchatPillButtonStyle())
                         .macAccessibleAction(label: "Forget key", action: forget)
                 }
+                // copy:
                 SheetButtons(act: "Save key", isEnabled: !draft.isEmpty, cancel: cancel, perform: save)
             }
         }
@@ -1385,9 +1389,11 @@ struct NewMessagesPill: View {
     var body: some View {
         Button(Self.title(count: count)) { show(true) }
             .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            // copy:
             .macAccessibleAction(label: "Show new messages") { show(false) }
     }
 
+    // copy:
     static func title(count: Int) -> String {
         count == 1 ? "1 new message" : "\(count) new messages"
     }

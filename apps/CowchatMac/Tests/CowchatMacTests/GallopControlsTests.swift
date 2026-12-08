@@ -176,6 +176,24 @@ final class GallopControlsTests: XCTestCase {
     }
 
 
+    /// A chart's Explore chart is a secondary pill, the size of the app's other buttons.
+    @MainActor
+    func testExploreChartIsAPill() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../test-fixtures/chart-v1.txt")
+        let text = try String(contentsOf: fixture)
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: Data(text.dropFirst(ChartMessage.prefix.count).utf8)) as? [String: String])
+        envelope["openui"] = "root = Card([])"
+        let content = ChartMessage.prefix + String(decoding: try JSONSerialization.data(withJSONObject: envelope),
+                                                   as: UTF8.self)
+        let chart = try XCTUnwrap(ChartMessage(content: content))
+        let host = SheetHost(ChartMessageView(chart: chart).padding(20).frame(width: 520, alignment: .leading)
+            .background(SemanticColor.surface500), size: CGSize(width: 520, height: 420))
+        try host.snapshot("explore-chart")
+        XCTAssertEqual(try host.action("Explore chart").frame.height, CowchatPillButtonStyle.height)
+    }
+
     // MARK: Avatars
 
     /// A lettered avatar's initial is Season Sans built at the avatar's size, as the macos repo's `AccountAvatar` sets

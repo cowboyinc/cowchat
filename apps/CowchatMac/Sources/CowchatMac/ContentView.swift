@@ -261,6 +261,7 @@ private struct RoomReadyNotice: View {
                 Text("You can now begin chatting with your collaborator.")
                     .gallopText(.caption, color: SemanticColor.textTertiary)
             }
+            // copy:
             Button("Open Room") {
                 Task { await store.openRoomReadyNotice() }
             }
@@ -358,6 +359,7 @@ private struct EmptyChatView: View {
                 .gallopText(.caption, color: SemanticColor.textTertiary)
                 .multilineTextAlignment(.center)
 
+            // copy:
             Button("Reconnect") { store.reconnect() }
                 .buttonStyle(CowchatPillButtonStyle(prominent: true))
                 .macAccessibleAction(label: "Reconnect", action: store.reconnect)
@@ -386,10 +388,13 @@ struct RenameRoomView: View {
     }
 
     var body: some View {
+        // copy:
         SheetFrame(title: "Rename room", line: "The new name is shared with everyone who can see this room.",
                    error: validationMessage) {
+            // copy:
             CapsuleField(placeholder: "Room name", text: $name, onSubmit: renameRoom)
         } buttons: {
+            // copy:
             SheetButtons(act: isRenaming ? "Renaming…" : "Rename", actAccessibilityLabel: "Rename room",
                          isEnabled: canRename, busy: isRenaming, cancel: cancel, perform: renameRoom)
         }

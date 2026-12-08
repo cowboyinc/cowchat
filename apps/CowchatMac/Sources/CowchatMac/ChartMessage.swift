@@ -79,6 +79,7 @@ struct ChartMessageView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(chart.title).gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
             if chart.openui != nil {
+                // copy:
                 Button("Explore chart", systemImage: "chart.xyaxis.line") { exploring = true }
                     .buttonStyle(CowchatPillButtonStyle())
                     .macAccessibleAction(label: "Explore chart") { exploring = true }
