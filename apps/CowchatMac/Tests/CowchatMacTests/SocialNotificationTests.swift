@@ -1,4 +1,5 @@
 import Combine
+import UserNotifications
 import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
@@ -152,5 +153,57 @@ final class SocialNotificationTests: XCTestCase {
 
         service.enabled = false
         XCTAssertEqual(poll("muted"), [], "Mac notifications off holds them all")
+    }
+
+    /// The two orders the final review's Codex 6 found. A message that arrives while Messages for you is off, with no
+    /// poll before the switch is back on, counts as seen. And a delivery already queued when the switch goes off adds
+    /// nothing, or takes back the one it was adding.
+    @MainActor
+    func testMessagesForYouOffHoldsAMessageNoPollSawAndADeliveryAlreadyQueued() async throws {
+        let suite = "CowchatInboxNotificationOrders.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = SocialNotifications(defaults: defaults)
+        let session = snapshot().session
+        service.setSession(session)
+        var seen: [InboxItem] = []
+        func poll(_ ids: String..., at: Date = Date().addingTimeInterval(1)) -> [String] {
+            seen += ids.map { InboxItem(id: $0, sender: .person("Ryan Chan"), roomID: "room", roomName: "mac-launch",
+                                        server: .accountGlobal, at: at, message: "Merged.") }
+            return service.inboxNotifications(seen, session: session).map(\.id)
+        }
+        XCTAssertEqual(poll("old"), [], "The first poll only records what is there")
+
+        service.inboxMessages = false
+        let whileOff = Date()
+        service.inboxMessages = true
+        XCTAssertEqual(poll("while-off", at: whileOff), [], "Sent while it was off, though no poll ran then")
+        XCTAssertEqual(poll("after"), ["after"])
+
+        service.enabled = false
+        let whileMuted = Date()
+        service.enabled = true
+        XCTAssertEqual(poll("while-muted", at: whileMuted), [], "The same for Mac notifications")
+
+        let scope = SocialNotificationSnapshot(session: session, requests: [], invitations: []).deliveryScope
+        let requests = poll("queued-1", "queued-2").map { id in
+            UNNotificationRequest(identifier: "\(scope).inbox.\(id)", content: UNMutableNotificationContent(),
+                                  trigger: nil)
+        }
+        XCTAssertEqual(requests.count, 2, "Both were on when the poll queued them")
+        var added: [String] = []
+        var removed: [String] = []
+        service.inboxMessages = false
+        await service.deliverInbox(requests, scope: scope, add: { added.append($0.identifier) },
+                                   remove: { removed += $0 })
+        XCTAssertEqual(added, [], "Queued, then the switch went off")
+
+        service.inboxMessages = true
+        await service.deliverInbox(requests, scope: scope, add: {
+            added.append($0.identifier)
+            service.inboxMessages = false
+        }, remove: { removed += $0 })
+        XCTAssertEqual(added, [requests[0].identifier], "Nothing after the switch went off")
+        XCTAssertEqual(removed, [requests[0].identifier], "The one added as it went off is taken back")
     }
 }

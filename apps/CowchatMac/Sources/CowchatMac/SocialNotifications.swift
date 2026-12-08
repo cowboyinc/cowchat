@@ -106,6 +106,7 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     @Published var enabled: Bool {
         didSet {
             defaults.set(enabled, forKey: Self.enabledKey)
+            if enabled, !oldValue { defaults.set(Date(), forKey: Self.inboxQuietUntilKey) }
             if enabled { Task { await requestPermission() } }
             else { clearNotifications() }
         }
@@ -114,7 +115,12 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     @Published var acceptedRequests: Bool { didSet { defaults.set(acceptedRequests, forKey: Self.acceptedKey) } }
     @Published var roomInvitations: Bool { didSet { defaults.set(roomInvitations, forKey: Self.invitationsKey) } }
     /// Settings' Messages for you: the Inbox's messages, mentions and messages marked for people, which notify most.
-    @Published var inboxMessages: Bool { didSet { defaults.set(inboxMessages, forKey: Self.inboxKey) } }
+    @Published var inboxMessages: Bool {
+        didSet {
+            defaults.set(inboxMessages, forKey: Self.inboxKey)
+            if inboxMessages, !oldValue { defaults.set(Date(), forKey: Self.inboxQuietUntilKey) }
+        }
+    }
     private let defaults: UserDefaults
     private let center: UNUserNotificationCenter?
     private var activeScope: String?
@@ -127,6 +133,8 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     private static let acceptedKey = "CowchatMac.notifications.acceptedRequests"
     private static let invitationsKey = "CowchatMac.notifications.roomInvitations"
     private static let inboxKey = "CowchatMac.notifications.inboxMessages"
+    /// When Mac notifications or Messages for you last came back on. An Inbox message from before it never notifies.
+    private static let inboxQuietUntilKey = "CowchatMac.notifications.inboxQuietUntil"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -201,24 +209,40 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
         let arrived = inboxNotifications(items, session: session)
         guard let center, !arrived.isEmpty else { return }
         let scope = SocialNotificationSnapshot(session: session, requests: [], invitations: []).deliveryScope
-        let contents = arrived.map { item in
-            ("\(scope).inbox.\(item.id)", Self.inboxContent(for: item, title: title(item), scope: scope))
+        let requests = arrived.map { item in
+            UNNotificationRequest(identifier: "\(scope).inbox.\(item.id)",
+                                  content: Self.inboxContent(for: item, title: title(item), scope: scope), trigger: nil)
         }
         Task {
             let status = await center.notificationSettings().authorizationStatus
             authorizationStatus = status
-            guard enabled, activeScope == scope, status == .authorized || status == .provisional else { return }
-            for (id, content) in contents {
-                guard enabled, activeScope == scope else { return }
-                do { try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) }
-                catch { errorMessage = "The notification could not be delivered. \(error.localizedDescription)" }
-            }
+            guard status == .authorized || status == .provisional else { return }
+            await deliverInbox(requests, scope: scope, add: { try await center.add($0) }, remove: { ids in
+                center.removePendingNotificationRequests(withIdentifiers: ids)
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+            })
+        }
+    }
+
+    /// Hands macOS each Inbox notification while Mac notifications and Messages for you are both on for the same
+    /// account. Either switch can go off while a delivery waits, so each is checked before every notification, and one
+    /// added as a switch went off is taken back.
+    func deliverInbox(_ requests: [UNNotificationRequest], scope: String,
+                      add: (UNNotificationRequest) async throws -> Void, remove: ([String]) -> Void) async {
+        let delivers = { self.enabled && self.inboxMessages && self.activeScope == scope }
+        for request in requests {
+            guard delivers() else { return }
+            do {
+                try await add(request)
+                if !delivers() { remove([request.identifier]) }
+            } catch { errorMessage = "The notification could not be delivered. \(error.localizedDescription)" }
         }
     }
 
     /// The Inbox messages that notify: those that arrived since the last poll, while Mac notifications and Messages
-    /// for you are on. Every message is recorded as seen either way, so turning either back on brings nothing that
-    /// arrived while it was off. Invitations notify as room invitations already do, so they are left out here.
+    /// for you are on. Every message is recorded as seen either way, and one sent before either switch last came back
+    /// on never notifies, so turning either back on brings nothing that arrived while it was off, even when no poll
+    /// ran in that time. Invitations notify as room invitations already do, so they are left out here.
     func inboxNotifications(_ items: [InboxItem], session: SocialSession) -> [InboxItem] {
         let snapshot = SocialNotificationSnapshot(session: session, requests: [], invitations: [])
         guard activeScope == snapshot.deliveryScope else { return [] }
@@ -229,7 +253,8 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
         let fresh = Set(ledger.consume(messages.map(\.id)))
         if let data = try? JSONEncoder().encode(ledger) { defaults.set(data, forKey: key) }
         guard enabled, inboxMessages else { return [] }
-        return messages.filter { fresh.contains($0.id) }
+        let quietUntil = defaults.object(forKey: Self.inboxQuietUntilKey) as? Date ?? .distantPast
+        return messages.filter { fresh.contains($0.id) && $0.at > quietUntil }
     }
 
     nonisolated static let inboxItemKey = "inboxItem"
