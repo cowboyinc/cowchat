@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 import CowchatKit
 
@@ -11,14 +12,18 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     private let systemSearchDirectories: [URL]
     /// The app's environment, which the helpers run with, and whose `CODEX_HOME` names the Codex home they use.
     private let environment: [String: String]
+    /// How many seconds a run of `cowchat-codex` may take before it is killed and counts as failed.
+    private let helperDeadline: TimeInterval
 
     init(home: URL = SystemAgentHookInstaller.defaultHome,
          systemSearchDirectories: [URL] = [URL(fileURLWithPath: "/opt/homebrew/bin"),
                                            URL(fileURLWithPath: "/usr/local/bin"),
                                            URL(fileURLWithPath: "/usr/bin")],
-         environment: [String: String] = ProcessInfo.processInfo.environment) {
+         environment: [String: String] = ProcessInfo.processInfo.environment,
+         helperDeadline: TimeInterval = 30) {
         self.home = home
         self.environment = environment
+        self.helperDeadline = helperDeadline
         #if DEBUG
         // Against servers on this Mac, Connect runs only the stand-in helpers in the test home.
         self.systemSearchDirectories = DebugLoopback.current == nil ? systemSearchDirectories : []
@@ -56,7 +61,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             // a person's hook moves Cowchat's to another index. The record of what Connect trusted stands in only
             // while nothing answers at Codex's app-server socket (exit 2), never for an error Codex answered with.
             guard let bridge = executable(named: "cowchat-codex") else { return .notConnected }
-            switch try? await exitStatus(bridge, ["trust", "--check"]) {
+            switch try? await exitStatus(bridge, ["trust", "--check"], deadline: helperDeadline) {
             case 0?: return .connected
             case 1?:
                 // Codex answered that it doesn't trust them, so the record of an earlier Connect stands for nothing.
@@ -74,6 +79,8 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     ]
 
     private var trustRecord: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
+    /// The script every one of Cowchat's Codex hooks runs, which `cowchat-codex install` writes.
+    private var hookScript: URL { home.appendingPathComponent(".cowchat/codex-hook/session.py") }
 
     /// The Codex home the helpers use: `CODEX_HOME` in the environment they run with, or `~/.codex`.
     nonisolated static func codexHome(home: URL, environment: [String: String]) -> URL {
@@ -85,9 +92,11 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     }
 
     /// Whether `~/.cowchat/codex-hook/trusted.json` records all five of Cowchat's Codex hooks as trusted, in the
-    /// `hooks.json` of the Codex home the helpers use now, with the same SHA-256 it had when Codex trusted them.
+    /// `hooks.json` of the Codex home the helpers use now, with the same SHA-256 it had when Codex trusted them, and
+    /// the script they run is still there.
     private func recordedTrust() -> Bool {
-        guard let data = try? Data(contentsOf: trustRecord),
+        guard FileManager.default.fileExists(atPath: hookScript.path),
+              let data = try? Data(contentsOf: trustRecord),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let hooks = root["hooks"] as? [[String: Any]],
               let recordedPath = root["hooks_path"] as? String,
@@ -120,10 +129,10 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             }
             // Install the hooks, start Codex's background service, whose socket the bridge reaches Codex through,
             // and approve the hooks in Codex, which checks that Codex then lists all five trusted.
-            try await run(bridge, ["install"])
+            try await run(bridge, ["install"], deadline: helperDeadline)
             try await run(binary, ["app-server", "daemon", "start"])
             // copy:
-            try await run(bridge, ["trust"], failure: "Codex didn't approve Cowchat's hooks.")
+            try await run(bridge, ["trust"], failure: "Codex didn't approve Cowchat's hooks.", deadline: helperDeadline)
             return .connected
         }
         try await run(binary, arguments)
@@ -211,8 +220,11 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     /// Runs a helper and throws when it fails: with `failure`, that and the last line the helper wrote to its error
     /// output, and otherwise a general line. Only a helper that starts nothing in the background may be given
     /// `failure`, since its error output is read to the end, which a background process holding it open would delay.
-    private func run(_ binary: URL, _ arguments: [String], failure: String? = nil) async throws {
-        let (status, errorOutput) = try await launch(binary, arguments, readsErrors: failure != nil)
+    /// A helper still running at `deadline` seconds is killed, and fails.
+    private func run(_ binary: URL, _ arguments: [String], failure: String? = nil,
+                     deadline: TimeInterval? = nil) async throws {
+        let (status, errorOutput) = try await launch(binary, arguments, readsErrors: failure != nil,
+                                                     deadline: deadline)
         guard status == 0 else {
             guard let failure else {
                 // copy:
@@ -223,13 +235,13 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         }
     }
 
-    /// Runs a helper and returns its exit status.
-    private func exitStatus(_ binary: URL, _ arguments: [String]) async throws -> Int32 {
-        try await launch(binary, arguments, readsErrors: false).status
+    /// Runs a helper and returns its exit status, which is SIGKILL's when it was still running at `deadline` seconds.
+    private func exitStatus(_ binary: URL, _ arguments: [String], deadline: TimeInterval) async throws -> Int32 {
+        try await launch(binary, arguments, readsErrors: false, deadline: deadline).status
     }
 
-    private func launch(_ binary: URL, _ arguments: [String],
-                        readsErrors: Bool) async throws -> (status: Int32, errorOutput: String) {
+    private func launch(_ binary: URL, _ arguments: [String], readsErrors: Bool,
+                        deadline: TimeInterval?) async throws -> (status: Int32, errorOutput: String) {
         let environment = Self.childEnvironment(self.environment)
         return try await Task.detached {
             let process = Process()
@@ -240,10 +252,27 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             let errors = readsErrors ? Pipe() : nil
             if let errors { process.standardError = errors } else { process.standardError = FileHandle.nullDevice }
             try process.run()
+            // A helper still running at the deadline is killed, which also ends its error output.
+            let timedOut = OSAllocatedUnfairLock(initialState: false)
+            let killer = deadline.map { seconds in
+                let item = DispatchWorkItem {
+                    guard process.isRunning else { return }
+                    timedOut.withLock { $0 = true }
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
+                return item
+            }
             // Read to the end before waiting, so a helper that writes more than the pipe holds still exits.
             let output = errors?.fileHandleForReading.readDataToEndOfFile() ?? Data()
             process.waitUntilExit()
-            return (process.terminationStatus, String(decoding: output, as: UTF8.self))
+            killer?.cancel()
+            var errorOutput = String(decoding: output, as: UTF8.self)
+            if timedOut.withLock({ $0 }) {
+                // copy:
+                errorOutput += "\nCodex didn't answer in time."
+            }
+            return (process.terminationStatus, errorOutput)
         }.value
     }
 }

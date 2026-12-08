@@ -128,9 +128,9 @@ fn account(conn: &Connection, id: &str) -> anyhow::Result<Value> {
     Ok(json!({"id":id,"handle":handle,"display_name":display_name}))
 }
 /// A person's name: their display name, or their handle when the stored name
-/// reads as an agent's.
+/// reads as an agent's or shows nothing.
 fn person_name(handle: &str, display: String) -> String {
-    if reads_as_agent(&display) {
+    if reads_as_agent(&display) || shows_nothing(&display) {
         handle.to_owned()
     } else {
         display
@@ -2269,10 +2269,10 @@ fn bounded(conn: &Connection, sql: &str, account: &str, limit: i64) -> anyhow::R
     anyhow::ensure!(count < limit, "account limit reached");
     Ok(())
 }
-/// A person's display name: 1 to 100 shown characters, not reading as a bot's
-/// or session's `@handle/name`.
+/// A person's display name: 1 to 100 characters, at least one of them shown,
+/// not reading as a bot's or session's `@handle/name`.
 fn valid_display_name(name: &str) -> bool {
-    !name.is_empty()
+    !shows_nothing(name)
         && !reads_as_agent(name)
         && name.chars().count() <= 100
         && name.chars().all(display_char)
@@ -2284,10 +2284,16 @@ static UNSHOWN_THEN_AT: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}]*@")).unwrap());
 static LEADING_UNSHOWN_OR_AT: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}@]*")).unwrap());
+static ONLY_UNSHOWN: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(&format!("^[{UNSHOWN}]*$")).unwrap());
 /// Whether a name's first shown character is "@", as in every bot's and
 /// session's name.
 fn reads_as_agent(name: &str) -> bool {
     UNSHOWN_THEN_AT.is_match(name)
+}
+/// Whether a name has no shown character, as one of only zero-width spaces.
+fn shows_nothing(name: &str) -> bool {
+    ONLY_UNSHOWN.is_match(name)
 }
 fn display_char(c: char) -> bool {
     !c.is_control()
@@ -4104,6 +4110,48 @@ mod tests {
                 "{stored}"
             );
         }
+    }
+    #[test]
+    fn a_display_name_that_shows_nothing_is_refused_and_a_stored_one_gives_the_handle() {
+        let store = Store::open_in_memory().unwrap();
+        let (key, account) = login_named(&store, "blank", "Ryan Chan");
+        let handle = account["handle"].as_str().unwrap();
+        let blank = "\u{200b}\u{200b}\u{200b}";
+        assert!(store
+            .social_action(
+                &key,
+                "PATCH",
+                "me",
+                &json!({"handle":handle,"display_name":blank})
+            )
+            .is_err());
+        assert!(store
+            .social_action(&key, "POST", "setup", &json!({"display_name":blank}))
+            .is_err());
+        let me = store.social_action(&key, "GET", "me", &json!({})).unwrap();
+        assert_eq!(me["account"]["display_name"], "Ryan Chan");
+        assert_eq!(
+            store
+                .social_action(&key, "GET", "setup", &json!({}))
+                .unwrap(),
+            json!({"setup":null})
+        );
+        // A name stored before the rule.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_accounts SET display_name=?2 WHERE id=?1",
+                params![account["id"].as_str().unwrap(), blank],
+            )
+            .unwrap();
+        assert_eq!(
+            store.social_display_name(&key, "ryan-mac").as_deref(),
+            Some(handle)
+        );
+        let me = store.social_action(&key, "GET", "me", &json!({})).unwrap();
+        assert_eq!(me["account"]["display_name"], handle);
     }
     #[test]
     fn every_reply_names_a_person_whose_stored_name_reads_as_an_agents_by_handle() {
