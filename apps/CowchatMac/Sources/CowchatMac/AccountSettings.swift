@@ -357,14 +357,15 @@ struct BotCredentialSheet: View {
 }
 
 extension BotCredentialSheet {
-    /// The line under a key New bot couldn't save for the hooks.
+    /// The line under a key New bot couldn't save for the hooks. The sheet's own line already says to copy the key now.
+    /// It doesn't suggest Connect on the new bot later, which would first revoke the key the running agents use.
     static func unsavedLine(_ unsaved: SocialStore.UnsavedBotKey) -> String {
         guard let bot = unsaved.hooksBot else {
             // copy:
-            return "Couldn't save this key for your agents. Copy it above, or press Connect on this bot later."
+            return "Couldn't save this key for your agents."
         }
         // copy:
-        return "Couldn't save this key, so your agents still use \(bot). Copy it above, or press Connect on this bot later."
+        return "Couldn't save this key, so your agents still use \(bot)."
     }
 }
 
