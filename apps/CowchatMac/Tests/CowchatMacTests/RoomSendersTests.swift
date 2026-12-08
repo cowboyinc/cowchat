@@ -155,6 +155,34 @@ final class RoomSendersTests: XCTestCase {
                        "Claude · cowchat · @chad active", "A room off the account")
     }
 
+    /// Two members named Alex (the final review's Codex 9). Presence carries no account, so the header learns whose a
+    /// person's connection is from the account the server stamped on their messages, and names them as their rows do.
+    func testTwoMembersNamedAlexEachShowWithTheirHandleInTheHeader() throws {
+        let alexA = SocialAccount(id: "alex-a", handle: "alexa", displayName: "Alex")
+        let alexB = SocialAccount(id: "alex-b", handle: "alexb", displayName: "Alex")
+        let participants = SocialParticipants(
+            roomId: "mac-launch", name: "mac-launch", ownerId: "chad", historyPolicy: "full", encrypted: false,
+            slackConnected: false, members: [chad, alexA, alexB], agents: [])
+        let messages = [try message("mac-alexa", "Alex", ["sender_kind": "person", "sender_account_id": "alex-a"]),
+                        try message("mac-alexb", "Alex", ["sender_kind": "person", "sender_account_id": "alex-b"])]
+        func senders(serverStamps: Bool = true, messages: [ChatMessage] = messages) -> RoomSenders {
+            RoomSenders(viewerID: "chad", participants: participants, sessions: [], sessionNames: [:],
+                        serverStamps: serverStamps, messages: messages)
+        }
+        let present = { (activeID: String) in
+            [AgentPresence(agentID: "mac-alexa", name: "Alex", status: activeID == "mac-alexa" ? "working" : nil),
+             AgentPresence(agentID: "mac-alexb", name: "Alex", status: activeID == "mac-alexb" ? "working" : nil)]
+        }
+        XCTAssertEqual(messages.map(senders().name(of:)), ["Alex @alexa", "Alex @alexb"], "Their rows")
+        XCTAssertEqual(header(present("mac-alexb"), senders: senders()), "Alex @alexb active")
+        XCTAssertEqual(header(present("mac-alexa"), senders: senders()), "Alex @alexa active")
+
+        XCTAssertEqual(header(present("mac-alexb"), senders: senders(serverStamps: false)), "Alex active",
+                       "A server that doesn't stamp senders says nothing about whose a connection is")
+        XCTAssertEqual(header(present("mac-alexb"), senders: senders(messages: [messages[0]])), "Alex active",
+                       "No loaded message of theirs, so the name they connected with")
+    }
+
     /// The header of the viewer's session's own room, with the session's state as the account's room list gives it.
     /// The session's hooks report it to the server without connecting it to the room, as at the end of first run (the
     /// final review's capture 13), so the room has no member but the Mac.
