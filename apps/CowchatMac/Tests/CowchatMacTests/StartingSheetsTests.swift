@@ -148,6 +148,21 @@ final class StartingSheetsTests: XCTestCase {
         XCTAssertEqual(InviteList(invites: (0..<8).map { invite("\($0)") }, ownsRoom: true).height, 5 * 44 + 4 * 8)
     }
 
+    /// The account server's invites carry SQLite's `CURRENT_TIMESTAMP` (`store/social.rs`, `social_guest_invites`),
+    /// in UTC with a space and no zone, and the API-key server's carry RFC 3339 with milliseconds (`store.rs`,
+    /// `room_invites`). Both show an age.
+    func testInvitesShowAnAgeInBothServersTimeFormats() throws {
+        let made = { (createdAt: String) in
+            RoomInvite(inviteID: "a", roomID: "room", singleUse: true, redeemedCount: 0, revoked: false,
+                       createdAt: createdAt, mine: true)
+        }
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-08T01:19:11Z"))
+        XCTAssertEqual(InviteList.age(of: made("2026-12-08 01:10:11"), now: now), "9m", "The account server's time")
+        XCTAssertEqual(InviteList.age(of: made("2026-12-07 22:19:11"), now: now), "3h")
+        XCTAssertEqual(InviteList.age(of: made("2026-12-08T01:10:11.000Z"), now: now), "9m", "The API-key server's time")
+        XCTAssertEqual(InviteList.age(of: made("not a time"), now: now), "")
+    }
+
     @MainActor
     private func invitesSheet(_ list: InviteList, offersOpen: Bool = true, freshCode: String? = nil,
                               removed: @escaping (RoomInvite) -> Void = { _ in },
