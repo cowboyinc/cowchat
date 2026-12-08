@@ -163,6 +163,38 @@ final class StartingSheetsTests: XCTestCase {
         XCTAssertEqual(InviteList.age(of: made("not a time"), now: now), "")
     }
 
+    /// The account server's `list_invites` reply (`store/social.rs`, `list_social_guest_invites`) keeps a used invite
+    /// while its guest's access lasts, with `redeemed_count` 1, beside an unused one with 0. Removing the one revokes
+    /// the guest and the other cancels the code, so they read apart (the final review's Codex 7). The API-key server's
+    /// open invite counts every use and stays Open.
+    @MainActor
+    func testInvitesTellAUsedSingleUseInviteFromAnUnusedOne() throws {
+        let reply = Data("""
+        {"room_id":"room-9","invites":[
+          {"invite_id":"9f2c1d0e8b7a69584736251403f2e1d0c9b8a7f6e5d4c3b2a1908f7e6d5c4b3a","room_id":"room-9",
+           "single_use":true,"redeemed_count":1,"revoked":false,"created_at":"2026-12-08 01:10:11","mine":true},
+          {"invite_id":"0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9","room_id":"room-9",
+           "single_use":true,"redeemed_count":0,"revoked":false,"created_at":"2026-12-08 01:10:11","mine":true},
+          {"invite_id":"spent","room_id":"room-9",
+           "single_use":true,"redeemed_count":1,"revoked":true,"created_at":"2026-12-07 01:10:11","mine":true}
+        ]}
+        """.utf8)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: reply) as? [String: Any])
+        let invites = try JSONDecoder().decode([RoomInvite].self,
+                                               from: JSONSerialization.data(withJSONObject: payload["invites"] ?? []))
+        let list = InviteList(invites: invites, ownsRoom: true)
+        XCTAssertEqual(list.active.map(InviteList.kind(of:)), ["Used", "Single-use"])
+        XCTAssertEqual(InviteList.kind(of: RoomInvite(inviteID: "o", roomID: "room-9", singleUse: false, redeemedCount: 3,
+                                                      revoked: false, createdAt: "2026-12-08T01:10:11.000Z", mine: true)),
+                       "Open")
+
+        var removed: [String] = []
+        let host = invitesSheet(list, offersOpen: false) { removed.append($0.id) }
+        XCTAssertEqual(host.labels, ["Remove Used", "Remove Single-use", "New invite", "Done"])
+        try host.press("Remove Single-use")
+        XCTAssertEqual(removed, [invites[1].id], "The unused code, not the guest's access")
+    }
+
     @MainActor
     private func invitesSheet(_ list: InviteList, offersOpen: Bool = true, freshCode: String? = nil,
                               removed: @escaping (RoomInvite) -> Void = { _ in },
