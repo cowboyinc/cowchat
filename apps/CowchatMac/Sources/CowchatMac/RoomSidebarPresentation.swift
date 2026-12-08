@@ -230,9 +230,24 @@ struct SidebarRoom: Identifiable, Equatable {
 
     /// The time the cell shows and the list orders by: the newest shown message, and for a live session's room also
     /// the session's start and the moment the app saw it stop at a prompt, so a session that starts waiting rises to
-    /// the top.
+    /// the top. A room with no shown message takes its creation, except the lobby (`newestMessage`).
     var activity: Date {
-        [room.activityDate, session?.startedAt, session?.waitingSince].compactMap { $0 }.max() ?? .distantPast
+        [newestMessage, session?.startedAt, session?.waitingSince].compactMap { $0 }.max() ?? .distantPast
+    }
+
+    /// The cell's short time for its activity, or nothing for a room with none.
+    func time(relativeTo now: Date) -> String {
+        activity == .distantPast ? "" : activity.cowchatShortTime(relativeTo: now)
+    }
+
+    /// The room's newest shown message, or its creation while it has none. The local server makes the lobby at
+    /// launch, so the lobby takes its newest message only and an empty one sits last (Mac redesign plan, E1).
+    /// `ChatStore.roomAsShown` gives a room whose feed shows no message its creation as its activity, so that counts as
+    /// none.
+    private var newestMessage: Date? {
+        guard room.name.localizedCaseInsensitiveCompare("lobby") == .orderedSame else { return room.activityDate }
+        guard let newest = room.lastActivity, newest != room.createdAt else { return nil }
+        return newest.cowchatDate
     }
 }
 

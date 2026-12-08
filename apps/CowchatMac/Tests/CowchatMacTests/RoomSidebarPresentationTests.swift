@@ -84,6 +84,58 @@ final class RoomSidebarPresentationTests: XCTestCase {
         }
     }
 
+    // MARK: The lobby's place in the list
+
+    private let now = Date(timeIntervalSince1970: 1_793_000_000)
+
+    private func stamp(_ minutesAgo: Double) -> String {
+        ISO8601DateFormatter().string(from: now.addingTimeInterval(-minutesAgo * 60))
+    }
+
+    private func sidebarRoom(_ name: String, on server: WorkspaceStore.Server = .local, createdMinutesAgo: Double,
+                             newestMinutesAgo: Double?) -> SidebarRoom {
+        SidebarRoom(server: server,
+                    room: Room(roomID: name, name: name, description: nil, parentID: nil,
+                               createdAt: stamp(createdMinutesAgo), createdBy: nil, visibility: "public",
+                               lastActivity: newestMinutesAgo.map(stamp), memberCount: nil, encrypted: false))
+    }
+
+    private func cellNames(_ rows: [SidebarRow]) -> [String] {
+        rows.compactMap { row in
+            guard case let .cell(room) = row else { return nil }
+            return room.room.name
+        }
+    }
+
+    /// The local server makes the lobby at launch, so its creation would put it above rooms with real work. It sorts
+    /// by its newest message only (Mac redesign plan, E1).
+    func testAnEmptyLobbySitsLast() {
+        let rooms = [
+            sidebarRoom("fee-ledger", on: .accountGlobal, createdMinutesAgo: 9_000, newestMinutesAgo: 2_880),
+            sidebarRoom("lobby", createdMinutesAgo: 1, newestMinutesAgo: nil),
+            sidebarRoom("scratch", createdMinutesAgo: 5, newestMinutesAgo: nil),
+        ]
+        XCTAssertEqual(cellNames(RoomSidebarPresentation.rows(for: .all, rooms: rooms)),
+                       ["scratch", "fee-ledger", "lobby"], "Another empty room still takes its creation")
+        XCTAssertEqual(rooms[1].time(relativeTo: now), "", "An empty lobby has no time to show")
+    }
+
+    func testALobbyWhoseFeedShowsNothingSitsLast() {
+        // `ChatStore.roomAsShown` gives a room whose feed shows no message its creation as its activity.
+        let lobby = sidebarRoom("Lobby", createdMinutesAgo: 1, newestMinutesAgo: 1)
+        let ledger = sidebarRoom("fee-ledger", on: .accountGlobal, createdMinutesAgo: 9_000, newestMinutesAgo: 600)
+        XCTAssertEqual(cellNames(RoomSidebarPresentation.rows(for: .all, rooms: [lobby, ledger])),
+                       ["fee-ledger", "Lobby"])
+    }
+
+    func testALobbyWithAMessageSortsByIt() {
+        let lobby = sidebarRoom("lobby", createdMinutesAgo: 9_000, newestMinutesAgo: 3)
+        let ledger = sidebarRoom("fee-ledger", on: .accountGlobal, createdMinutesAgo: 9_000, newestMinutesAgo: 30)
+        XCTAssertEqual(cellNames(RoomSidebarPresentation.rows(for: .all, rooms: [ledger, lobby])),
+                       ["lobby", "fee-ledger"])
+        XCTAssertEqual(lobby.time(relativeTo: now), "3m")
+    }
+
     func testChatPresenceNamesOnlyActiveCollaboratorsAndNeverThisMacClient() throws {
         func agent(_ id: String, name: String, status: String?) throws -> AgentPresence {
             var json: [String: Any] = [
