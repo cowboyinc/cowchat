@@ -214,11 +214,18 @@ impl InstalledHooks {
                 return Err(TrustError::Altered(event.config_name));
             }
         }
-        let script = read(&self.script_path)?;
+        self.verify_script()?;
+        Ok(sha256(&bytes))
+    }
+
+    /// Checks the hook script that install's command runs is there and is the one install placed.
+    pub fn verify_script(&self) -> Result<(), TrustError> {
+        let script = std::fs::read(&self.script_path)
+            .map_err(|error| TrustError::Read(self.script_path.clone(), error))?;
         if sha256(&script) != sha256(HOOK_SCRIPT.as_bytes()) {
             return Err(TrustError::ScriptChanged);
         }
-        Ok(sha256(&bytes))
+        Ok(())
     }
 
     /// Cowchat's entries in a `hooks/list` result: those from install's `hooks.json`, for one of install's events,
@@ -300,20 +307,24 @@ async fn list(connection: &mut AppServerConnection, cwd: &Path) -> Result<Value,
         .await
 }
 
-/// Reads Codex's listing and says whether Codex trusts every one of Cowchat's hooks. The outer error is the
-/// app-server's, when it can't be reached or answers with an error.
+/// Reads Codex's listing and says whether Codex trusts every one of Cowchat's hooks. Hooks whose script is missing or
+/// changed aren't, whatever Codex lists, since Codex trusts the command and not the script it runs. The outer error is
+/// the app-server's, when it can't be reached or answers with an error.
 pub async fn check_codex(
     client: &CodexAppServerClient,
     installed: &InstalledHooks,
     cwd: &Path,
 ) -> Result<Result<(), TrustError>, AppServerError> {
+    if let Err(error) = installed.verify_script() {
+        return Ok(Err(error));
+    }
     let mut connection = client.connect("cowchat_codex_trust").await?;
     let listing = list(&mut connection, cwd).await?;
     Ok(check(&installed.entries(&listing)))
 }
 
 /// `trust --check`'s exit status for what `check_codex` found: 0 when Codex trusts every one of Cowchat's hooks, 1
-/// when Codex answered and doesn't, 2 when nothing answers at the app-server's socket, the one case in which the app
+/// when the hook script is missing or changed or Codex answered and doesn't, 2 when nothing answers at the app-server's socket, the one case in which the app
 /// may read the record instead, and 3 for any other failure, such as an error the app-server answered with.
 pub fn check_status(checked: &Result<Result<(), TrustError>, AppServerError>) -> i32 {
     match checked {
@@ -890,6 +901,43 @@ mod tests {
         let address = closed.local_addr().unwrap();
         drop(closed);
         assert_eq!(status(at(format!("ws://{address}"))).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_check_says_1_when_the_hook_script_is_missing_or_changed() {
+        let home = Home::new(false);
+        let codex = Arc::new(Mutex::new(Codex::new(&home, home.cowchat_hooks(0))));
+        run(&codex, &home).await.unwrap();
+        let status = |client: CodexAppServerClient| {
+            let installed = home.installed();
+            let cwd = home.path.clone();
+            async move { check_status(&check_codex(&client, &installed, &cwd).await) }
+        };
+        assert_eq!(status(fake_codex(codex.clone()).await).await, 0);
+
+        // Codex still lists the command trusted, but the script it runs is gone.
+        let script = hook_script_path(&home.path);
+        std::fs::remove_file(&script).unwrap();
+        let checked = check_with(&codex, &home).await;
+        assert!(matches!(checked, Err(TrustError::Read(..))), "{checked:?}");
+        assert_eq!(status(fake_codex(codex.clone()).await).await, 1);
+        // With nothing answering at the socket too, the app mustn't fall back to the record.
+        let socket = home.path.join("app-server-control/app-server-control.sock");
+        let unreachable = CodexAppServerClient::new(CodexConfig {
+            app_server_endpoint: format!("unix://{}", socket.display()),
+            bearer_token_env: None,
+            request_timeout_seconds: 2,
+            wake_lease_seconds: 30,
+        });
+        assert_eq!(status(unreachable).await, 1);
+
+        std::fs::write(&script, format!("{HOOK_SCRIPT}\n# edited\n")).unwrap();
+        let checked = check_with(&codex, &home).await;
+        assert!(
+            matches!(checked, Err(TrustError::ScriptChanged)),
+            "{checked:?}"
+        );
+        assert_eq!(status(fake_codex(codex.clone()).await).await, 1);
     }
 
     /// Trust fails with `expected` before writing anything or recording anything.

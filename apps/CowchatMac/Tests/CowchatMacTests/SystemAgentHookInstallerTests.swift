@@ -87,6 +87,7 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         var checkStatus: URL { home.appendingPathComponent("check-status") }
         var trustFails: URL { home.appendingPathComponent("trust-fails") }
         var record: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
+        var script: URL { home.appendingPathComponent(".cowchat/codex-hook/session.py") }
         /// `hooks.json` in the Codex home, which is `~/.codex` here, whatever `CODEX_HOME` the tests run with.
         var hooksFile: URL { home.appendingPathComponent(".codex/hooks.json") }
         static let events = ["SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd"]
@@ -97,7 +98,8 @@ final class SystemAgentHookInstallerTests: XCTestCase {
                                      environment: ProcessInfo.processInfo.environment.filter { $0.key != "CODEX_HOME" })
         }
 
-        /// Writes `hooks.json`, unless it is there, and the record `trust` writes of `events` trusted in it.
+        /// Writes `hooks.json` and the hook script, unless they are there, and the record `trust` writes of `events`
+        /// trusted in it.
         func writeRecord(_ events: [String] = Self.events, hooksPath: String? = nil) throws {
             try FileManager.default.createDirectory(at: hooksFile.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
@@ -105,10 +107,13 @@ final class SystemAgentHookInstallerTests: XCTestCase {
                 try #"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"python3 'x'","timeout":20}]}]}}"#
                     .write(to: hooksFile, atomically: true, encoding: .utf8)
             }
-            let hash = SystemAgentHookInstaller.sha256(try Data(contentsOf: hooksFile))
-            let hooks = events.map { #"{"event":"\#($0)","key":"k:\#($0):0:0","hash":"sha256:0"}"# }
             try FileManager.default.createDirectory(at: record.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: script.path) {
+                try "# the hook\n".write(to: script, atomically: true, encoding: .utf8)
+            }
+            let hash = SystemAgentHookInstaller.sha256(try Data(contentsOf: hooksFile))
+            let hooks = events.map { #"{"event":"\#($0)","key":"k:\#($0):0:0","hash":"sha256:0"}"# }
             try #"{"hooks_path":"\#(hooksPath ?? hooksFile.path)","hooks_sha256":"\#(hash)","hooks":[\#(hooks.joined(separator: ","))]}"#
                 .write(to: record, atomically: true, encoding: .utf8)
         }
@@ -232,6 +237,20 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         try "1".write(to: codex.checkStatus, atomically: true, encoding: .utf8)
         state = await installer.state(of: .codex)
         XCTAssertEqual(state, .notConnected, "Once Codex answers, its listing wins over the record")
+    }
+
+    @MainActor
+    func testTheRecordDoesNotStandInOnceTheHookScriptIsGone() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let installer = codex.installer()
+        try codex.writeRecord()
+        var state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .connected)
+
+        try FileManager.default.removeItem(at: codex.script)
+        state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .notConnected, "Codex would run a script that isn't there")
     }
 
     @MainActor

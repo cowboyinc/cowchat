@@ -74,6 +74,8 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     ]
 
     private var trustRecord: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
+    /// The script every one of Cowchat's Codex hooks runs, which `cowchat-codex install` writes.
+    private var hookScript: URL { home.appendingPathComponent(".cowchat/codex-hook/session.py") }
 
     /// The Codex home the helpers use: `CODEX_HOME` in the environment they run with, or `~/.codex`.
     nonisolated static func codexHome(home: URL, environment: [String: String]) -> URL {
@@ -85,9 +87,11 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     }
 
     /// Whether `~/.cowchat/codex-hook/trusted.json` records all five of Cowchat's Codex hooks as trusted, in the
-    /// `hooks.json` of the Codex home the helpers use now, with the same SHA-256 it had when Codex trusted them.
+    /// `hooks.json` of the Codex home the helpers use now, with the same SHA-256 it had when Codex trusted them, and
+    /// the script they run is still there.
     private func recordedTrust() -> Bool {
-        guard let data = try? Data(contentsOf: trustRecord),
+        guard FileManager.default.fileExists(atPath: hookScript.path),
+              let data = try? Data(contentsOf: trustRecord),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let hooks = root["hooks"] as? [[String: Any]],
               let recordedPath = root["hooks_path"] as? String,
