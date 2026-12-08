@@ -41,7 +41,7 @@ public final class OriginalNativeImageCache: @unchecked Sendable {
 public enum GallopIcon: String, CaseIterable, Sendable {
     case add
     case arrowUpRight = "arrow-up-right"
-    /// From cowboyinc/macos Gallop/Icons/svg at 1f727d9, for Settings' Notifications page.
+    /// From cowboyinc/macos Gallop/Icons/svg at 1f727d9. It is filled, so Settings' outline list draws the SF bell.
     case bell
     /// A run of agent messages a room folds away.
     case chatbot

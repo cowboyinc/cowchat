@@ -51,13 +51,13 @@ enum SettingsPage: CaseIterable {
         }
     }
 
-    /// The page's mark in the list where Gallop's set has a glyph for it.
+    /// The page's mark in the list where Gallop's set has an outline glyph for it. Notifications draws the SF bell,
+    /// since Gallop's `bell` is filled and would stand out among the list's outline marks.
     var icon: GallopIcon? {
         switch self {
         case .connection: return .network
-        case .notifications: return .bell
         case .updates: return .cloudDownload
-        case .account, .agents, .theme: return nil
+        case .account, .agents, .theme, .notifications: return nil
         }
     }
 

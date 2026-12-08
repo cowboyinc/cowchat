@@ -385,9 +385,11 @@ final class GallopControlsTests: XCTestCase {
         try host.snapshot("slack-picture")
     }
 
-    /// Settings' list draws Gallop's glyph for Connection, Notifications and Updates, and SF Symbols for the rest.
+    /// Settings' list draws Gallop's outline glyph for Connection and Updates, and SF Symbols for the rest, the bell
+    /// included, since Gallop's is filled.
     func testSettingsPagesTakeGallopsGlyphsWhereItHasThem() {
-        XCTAssertEqual(SettingsPage.allCases.map(\.icon), [nil, .network, nil, nil, .bell, .cloudDownload])
+        XCTAssertEqual(SettingsPage.allCases.map(\.icon), [nil, .network, nil, nil, nil, .cloudDownload])
+        XCTAssertEqual(SettingsPage.notifications.systemImage, "bell", "The outline bell")
     }
 
     // MARK: Team sharing
