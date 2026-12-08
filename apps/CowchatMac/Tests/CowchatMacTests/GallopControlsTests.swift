@@ -324,12 +324,15 @@ final class GallopControlsTests: XCTestCase {
         Self.assertToken(track(false, false, false, false), "toggleDisabled")
     }
 
-    /// A Settings switch row is one switch to a screen reader, on or off, and pressing it flips the setting.
+    /// A Settings switch row is one switch to a screen reader, on or off, and pressing it flips the setting and tells
+    /// VoiceOver its value changed.
     @MainActor
     func testASwitchRowTurnsOnAndOff() throws {
         let host = SheetHost(SwitchRowHarness(isOn: false).padding(.horizontal, 16).frame(width: 420),
                              size: CGSize(width: 420, height: 60))
         let element = try XCTUnwrap(Self.actionViews(in: host.view).first)
+        var heard: [NSAccessibility.Notification] = []
+        element.postNotification = { _, notification in heard.append(notification) }
         XCTAssertEqual(host.labels, ["Mac notifications"])
         XCTAssertEqual(element.accessibilityRole(), .checkBox)
         XCTAssertEqual(element.accessibilitySubrole(), .switch)
@@ -337,9 +340,11 @@ final class GallopControlsTests: XCTestCase {
         try host.press("Mac notifications")
         host.settle()
         XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "On")
+        XCTAssertEqual(heard, [.valueChanged])
         try host.press("Mac notifications")
         host.settle()
         XCTAssertEqual(element.accessibilityValue() as? NSNumber, 0, "Off again")
+        XCTAssertEqual(heard, [.valueChanged, .valueChanged])
 
         let disabled = SheetHost(SwitchRowHarness(isOn: true, isEnabled: false).frame(width: 420),
                                  size: CGSize(width: 420, height: 60))
@@ -484,6 +489,47 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertTrue(host.actions[0].isEnabled)
         XCTAssertEqual(element.accessibilitySubrole(), .switch)
         XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "On, as the server said")
+    }
+
+    /// Team sharing's switch flips only once the server has answered, after the press is over, and tells VoiceOver
+    /// then.
+    @MainActor
+    func testTheTeamSharingSwitchTellsVoiceOverWhenTheServerAnswers() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+        var sharing = true
+        server.routes["GET /social/v1/team"] = { _ in (200, #"{"sharing":\#(sharing),"people":[]}"#) }
+        server.routes["PUT /social/v1/team/sharing"] = { body in
+            sharing = body["sharing"] as? Bool ?? sharing
+            return (200, #"{"ok":true}"#)
+        }
+        let credentials = try AccountCredentials.signedIn(me, endpoint: server.endpoint)
+        let social = SocialStore(endpoint: server.endpoint, credentials: credentials, session: server.session,
+                                 hostedCredentialFile: .temporary())
+        XCTAssertEqual(social.phase, .signedIn)
+        let team = TeamStore()
+        team.use(accountID: "me")
+        let host = SheetHost(TeamSharingSettings(team: team, social: social).frame(width: 470),
+                             size: CGSize(width: 470, height: 90))
+        for _ in 0..<200 where team.sharing == nil { try await Task.sleep(for: .milliseconds(10)) }
+        host.settle()
+        let element = try XCTUnwrap(Self.actionViews(in: host.view).first)
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "On, as the server said")
+        var heard: [NSAccessibility.Notification] = []
+        element.postNotification = { _, notification in heard.append(notification) }
+
+        server.hold("PUT /social/v1/team/sharing")
+        try host.press("Show my live sessions on Team")
+        host.settle()
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "Still on until the server answers")
+        XCTAssertEqual(heard, [])
+        server.release("PUT /social/v1/team/sharing")
+        for _ in 0..<200 where team.sharing != false { try await Task.sleep(for: .milliseconds(10)) }
+        host.settle()
+
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 0, "Off, as the server now says")
+        XCTAssertEqual(heard, [.valueChanged])
     }
 
     /// Settings › Agents signed in, at the Settings window's size: with no bots the Agents card, the Bots card and the

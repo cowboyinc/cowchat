@@ -44,9 +44,19 @@ struct AccessibleActionOverlay: NSViewRepresentable {
     final class ActionView: NSView {
         var label = ""
         var accessibilityValueText: String?
-        var switchIsOn: Bool?
+        /// A switch's value. When it flips, whether at a press or later, as Team sharing's does once the server
+        /// answers, the element tells VoiceOver its value changed.
+        var switchIsOn: Bool? {
+            didSet {
+                if let oldValue, let switchIsOn, oldValue != switchIsOn { postNotification(self, .valueChanged) }
+            }
+        }
         var actionIsEnabled = true
         var action: () -> Void = {}
+        /// Posts an accessibility notification for this element. A test can replace it to hear what the element posts.
+        var postNotification: (NSView, NSAccessibility.Notification) -> Void = {
+            NSAccessibility.post(element: $0, notification: $1)
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func isAccessibilityElement() -> Bool { true }

@@ -41,6 +41,26 @@ final class AccessibleActionOverlayTests: XCTestCase {
         XCTAssertNil(view.accessibilitySubrole())
     }
 
+    /// A switch whose value flips tells VoiceOver, once per change. A new element, or a value set again unchanged,
+    /// says nothing.
+    @MainActor
+    func testASwitchPostsValueChangedWhenItFlips() {
+        let view = AccessibleActionOverlay.ActionView()
+        var heard: [NSAccessibility.Notification] = []
+        view.postNotification = { element, notification in
+            XCTAssertTrue(element === view)
+            heard.append(notification)
+        }
+        view.switchIsOn = true
+        XCTAssertEqual(heard, [], "Its first value isn't a change")
+        view.switchIsOn = false
+        XCTAssertEqual(heard, [.valueChanged])
+        view.switchIsOn = false
+        XCTAssertEqual(heard, [.valueChanged], "The same value again isn't a change")
+        view.switchIsOn = true
+        XCTAssertEqual(heard, [.valueChanged, .valueChanged])
+    }
+
     @MainActor
     func testDisabledAccessibilityButtonRejectsPress() {
         var didPress = false
