@@ -1045,10 +1045,12 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             drop(sessions);
             let mut shown = Vec::new();
             for (id, folder, branch, state, started_at, room_id, room_name, room_visible) in rows {
+                // The newest across the viewer's rooms. `seq` counts per room,
+                // so it can't order messages from different rooms.
                 let posted: Option<(String, String)> = conn.query_row(
                     "SELECT metadata,created_at FROM messages WHERE agent_id=?1 AND room_id IN \
                      (SELECT room_id FROM social_members WHERE account_id=?2) AND \
-                     json_extract(metadata,'$.pull_request') IS NOT NULL ORDER BY seq DESC LIMIT 1",
+                     json_extract(metadata,'$.pull_request') IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1",
                     params![id, viewer.account_id], |row| Ok((row.get(0)?, row.get(1)?)),
                 ).optional()?;
                 let pull_request = posted.as_ref().and_then(|(metadata, _)| {
