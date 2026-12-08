@@ -56,6 +56,34 @@ final class RoomPageRenderTests: XCTestCase {
     private let chad = SocialAccount(id: "chad", handle: "chad", displayName: "Chad DePue")
     private let ryan = SocialAccount(id: "ryan", handle: "ryan", displayName: "Ryan Chan")
 
+    /// The Join sheet's sessions with none picked, one picked, and more than five, where the more row follows the
+    /// sessions directly now that "No session" is gone.
+    func testTheJoinSheetsSessions() throws {
+        let renzo = SocialAccount(id: "renzo", handle: "renzo", displayName: "Renzo Bianchi")
+        let invitation = SocialRoomInvitation(id: "invitation", roomId: "room", roomName: "Release planning", from: renzo,
+                                              to: chad, proposedAgents: [], members: [renzo], agents: [],
+                                              historyPolicy: "full", encrypted: false, slackConnected: false,
+                                              status: "pending")
+        let names = ["fix-reconnect", "sidebar-search", "inbox-badges", "parity-sign-in", "tokens-sync", "mac-launch",
+                     "release-notes"]
+        let sessions = names.enumerated().map { index, name in
+            LiveSession(id: name, harness: index.isMultiple(of: 2) ? .claudeCode : .codex,
+                        folder: index < 3 ? "cowchat" : "dashboard", branch: "chad/\(name)",
+                        startedAt: Date().addingTimeInterval(Double(-index) * 600))
+        }
+        func sheet(_ sessions: [LiveSession], picked: String?) -> some View {
+            SocialInvitationReview(invitation: invitation, sessions: sessions, sessionName: { $0.baseName },
+                                   selectedSession: .constant(picked), busy: false, error: nil, onCancel: {},
+                                   onDecline: {}, onAccept: {})
+        }
+        try SheetHost(sheet(Array(sessions.prefix(2)), picked: nil), size: CGSize(width: 480, height: 290))
+            .snapshot("join-two-sessions")
+        try SheetHost(sheet(Array(sessions.prefix(2)), picked: "sidebar-search"), size: CGSize(width: 480, height: 290))
+            .snapshot("join-two-sessions-picked")
+        try SheetHost(sheet(sessions, picked: "inbox-badges"), size: CGSize(width: 480, height: 470))
+            .snapshot("join-seven-sessions")
+    }
+
     /// Chad signed in on a fake account server with three rooms: mac-launch, which he shares with Ryan and both their
     /// sessions; standup, empty; and inbox-badges, his Claude Code session's room, whose session is `session`.
     private func signedIn(on server: AccountServer, session: String) async throws -> (WorkspaceStore, ChatStore) {
