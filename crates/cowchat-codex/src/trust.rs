@@ -940,6 +940,65 @@ mod tests {
         assert_eq!(status(fake_codex(codex.clone()).await).await, 1);
     }
 
+    #[tokio::test]
+    async fn a_daemon_that_accepts_and_never_answers_is_given_up_on() {
+        let home = Home::new(false);
+        // A short folder, since a Unix socket's path can't be long.
+        let folder = std::env::temp_dir().join(format!(
+            "ccx-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let socket = folder.join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // Accepts every connection and holds it open without a word, as a stalled daemon does.
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let accepting = tokio::spawn({
+            let held = held.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.lock().unwrap().push(stream);
+                }
+            }
+        });
+        let client = CodexAppServerClient::new(CodexConfig {
+            app_server_endpoint: format!("unix://{}", socket.display()),
+            bearer_token_env: None,
+            request_timeout_seconds: 1,
+            wake_lease_seconds: 30,
+        });
+        let installed = home.installed();
+        let (checked, trusted) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            (
+                check_codex(&client, &installed, &home.path).await,
+                trust(&client, &installed, &home.path, &home.record()).await,
+            )
+        })
+        .await
+        .expect("both give up within the connect deadline");
+        accepting.abort();
+        let _ = std::fs::remove_dir_all(&folder);
+
+        assert_eq!(held.lock().unwrap().len(), 2, "both connected and waited");
+        assert!(
+            matches!(checked, Err(AppServerError::ConnectTimeout(1))),
+            "{checked:?}"
+        );
+        assert_eq!(
+            check_status(&checked),
+            2,
+            "as when the daemon can't be reached"
+        );
+        assert!(
+            matches!(
+                trusted,
+                Err(TrustError::AppServer(AppServerError::ConnectTimeout(1)))
+            ),
+            "{trusted:?}"
+        );
+        assert!(!home.record().exists());
+    }
+
     /// Trust fails with `expected` before writing anything or recording anything.
     async fn refused(home: &Home, hooks: Vec<Value>, expected: &str) {
         let codex = Arc::new(Mutex::new(Codex::new(home, hooks)));
