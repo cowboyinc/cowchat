@@ -139,10 +139,7 @@ fn validate_profile(
     name: &str,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        valid_handle(handle)
-            && !name.is_empty()
-            && name.chars().count() <= 100
-            && name.chars().all(display_char),
+        valid_handle(handle) && valid_display_name(name),
         "invalid profile"
     );
     anyhow::ensure!(
@@ -1291,6 +1288,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 ).unwrap_or(true),
         }
     }
+    /// The name a connection's messages and presence carry: a person's display
+    /// name, or `@<owner handle>/<name>` for a bot or a session, a session's
+    /// name being its room's. A display name can't start with "@", so an agent
+    /// never reads as a person.
     pub fn social_display_name(&self, key: &str, agent_id: &str) -> Option<String> {
         let conn = self.conn.lock().unwrap();
         let p = principal(&conn, key).ok().flatten()?;
@@ -1301,25 +1302,37 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok()?;
-        let name = if let Some(bot) = p.agent_id {
-            if agent_id != bot {
-                conn.query_row(
-                    "SELECT name FROM social_sessions WHERE id=?1 AND bot_id=?2 AND ended_at IS NULL",
-                    params![agent_id, bot],
-                    |row| row.get::<_, String>(0),
-                ).ok()?
-            } else {
-                conn.query_row(
-                    "SELECT name FROM social_agents WHERE id=?1 AND revoked=0",
-                    [bot],
-                    |row| row.get::<_, String>(0),
-                )
-                .ok()?
-            }
-        } else {
-            display
+        let Some(bot) = p.agent_id else {
+            return Some(display);
         };
-        Some(format!("{name} · @{handle}"))
+        let name = if agent_id != bot {
+            conn.query_row(
+                "SELECT room_name FROM social_sessions WHERE id=?1 AND bot_id=?2 AND ended_at IS NULL",
+                params![agent_id, bot],
+                |row| row.get::<_, String>(0),
+            ).ok()?
+        } else {
+            conn.query_row(
+                "SELECT name FROM social_agents WHERE id=?1 AND revoked=0",
+                [bot],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()?
+        };
+        Some(format!("@{handle}/{name}"))
+    }
+    /// A session's harness, such as "claude" or "codex", which the server
+    /// stamps on its messages as `sender_harness`.
+    pub fn social_session_harness(&self, session_id: &str) -> Option<String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT harness FROM social_sessions WHERE id=?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .ok()
     }
     /// `GET inbox`: on the first page, open invitations to the person (at most
     /// 50), then the person's Inbox rows newest first, 50 a page. Items are
@@ -1522,12 +1535,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 let established = setup(&tx, a)?;
                 if established["setup"].is_null() {
                     let name = string(body, "display_name")?.trim();
-                    anyhow::ensure!(
-                        !name.is_empty()
-                            && name.chars().count() <= 100
-                            && name.chars().all(display_char),
-                        "invalid display_name"
-                    );
+                    anyhow::ensure!(valid_display_name(name), "invalid display_name");
                     if body.get("handle").is_some() {
                         let handle = string(body, "handle")?.trim();
                         validate_profile(&tx, a, handle, name)?;
@@ -2177,17 +2185,24 @@ impl Store {
             (None, None) => {
                 let id = uuid::Uuid::new_v4().to_string();
                 let handle = default_handle(&tx, label)?;
+                // A display name can't start with "@", so a leading one goes.
+                let shown = label
+                    .chars()
+                    .filter(|c| display_char(*c))
+                    .collect::<String>();
+                let name = shown
+                    .trim_start_matches(|c: char| c == '@' || c.is_whitespace())
+                    .chars()
+                    .take(100)
+                    .collect::<String>();
+                let name = if name.is_empty() {
+                    handle.clone()
+                } else {
+                    name
+                };
                 tx.execute(
                     "INSERT INTO social_accounts(id,handle,display_name) VALUES(?1,?2,?3)",
-                    params![
-                        id,
-                        handle,
-                        label
-                            .chars()
-                            .filter(|c| display_char(*c))
-                            .take(100)
-                            .collect::<String>()
-                    ],
+                    params![id, handle, name],
                 )?;
                 id
             }
@@ -2230,6 +2245,14 @@ fn bounded(conn: &Connection, sql: &str, account: &str, limit: i64) -> anyhow::R
     let count: i64 = conn.query_row(sql, [account], |r| r.get(0))?;
     anyhow::ensure!(count < limit, "account limit reached");
     Ok(())
+}
+/// A person's display name: 1 to 100 shown characters, not starting with "@",
+/// which starts every bot's and session's name.
+fn valid_display_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('@')
+        && name.chars().count() <= 100
+        && name.chars().all(display_char)
 }
 fn display_char(c: char) -> bool {
     !c.is_control()
@@ -2327,6 +2350,54 @@ impl Store {
                 params![room, account],
             )
             .unwrap();
+    }
+    /// Rewrites a message without mentions and its receipt as a server from
+    /// before `sender_account_id` and `sender_harness` stored them: the
+    /// message without the two fields, and the receipt's digest over that
+    /// metadata, by the formula that server used.
+    pub(crate) fn social_receipt_from_before_sender_stamps_for_test(&self, message_id: &str) {
+        let conn = self.conn.lock().unwrap();
+        let (room, agent, content, reply_to, metadata): (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT room_id,agent_id,content,reply_to_message,metadata FROM messages WHERE message_id=?1",
+                [message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        let mut metadata: Value = serde_json::from_str(&metadata).unwrap();
+        let fields = metadata.as_object_mut().unwrap();
+        assert!(fields.remove("sender_account_id").is_some());
+        fields.remove("sender_harness");
+        let mentions: &[String] = &[];
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(
+                "cowchat/legacy-append/1",
+                &room,
+                &agent,
+                &content,
+                reply_to.as_deref(),
+                &metadata,
+                mentions,
+            ))
+            .unwrap(),
+        )
+        .to_vec();
+        conn.execute(
+            "UPDATE messages SET metadata=?2 WHERE message_id=?1",
+            params![message_id, metadata.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE message_appends SET append_digest=?2 WHERE message_id=?1",
+            params![message_id, digest],
+        )
+        .unwrap();
     }
     pub(crate) fn social_assert_hash_only(&self) {
         let conn = self.conn.lock().unwrap();
@@ -3959,6 +4030,16 @@ mod tests {
             store.social_room_access(room_id, agent["api_key"].as_str().unwrap()),
             Some(true)
         );
+    }
+    #[test]
+    fn account_creation_drops_a_leading_at_from_the_display_name() {
+        let store = Store::open_in_memory().unwrap();
+        let (_, account) = login_named(&store, "at", "@@ Chad DePue");
+        assert_eq!(account["display_name"], "Chad DePue");
+        let (_, account) = login_named(&store, "hidden", "\u{200e}@ryan");
+        assert_eq!(account["display_name"], "ryan");
+        let (_, account) = login_named(&store, "only", "@");
+        assert_eq!(account["display_name"], account["handle"]);
     }
     #[test]
     fn name_based_handles_preserve_case_and_disambiguate_from_zero() {

@@ -1870,7 +1870,7 @@ mod tests {
             }
         }
         let expected_name = format!(
-            "Alice coordinator · @{}",
+            "@{}/Alice coordinator",
             alice["account"]["handle"].as_str().unwrap()
         );
         assert_eq!(

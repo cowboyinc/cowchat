@@ -60,14 +60,21 @@ pub struct AppendResult {
 impl MessageAppend<'_> {
     fn digest(&self) -> Result<Vec<u8>, StoreError> {
         // Display name is authenticated presentation state, not retry identity.
+        // So are the sender's account and harness, which the server stamps; they
+        // came after receipts did, so leaving them out keeps older receipts matching.
         // serde_json's default sorted maps give a stable decoded projection.
+        let mut metadata = self.metadata.clone();
+        if let Some(fields) = metadata.as_object_mut() {
+            fields.remove("sender_account_id");
+            fields.remove("sender_harness");
+        }
         let bytes = serde_json::to_vec(&(
             "cowchat/legacy-append/1",
             self.room_id,
             self.agent_id,
             self.content,
             self.reply_to,
-            self.metadata,
+            &metadata,
             self.mentions,
         ))?;
         Ok(Sha256::digest(bytes).to_vec())

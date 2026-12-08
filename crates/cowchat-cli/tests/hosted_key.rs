@@ -464,7 +464,14 @@ async fn saved_mint_key_starts_session_and_cli_uses_only_its_token() {
         .iter()
         .find(|message| message.content == "still working")
         .unwrap();
-    assert!(sent_message.agent_name.starts_with("worker · @"));
+    assert_eq!(
+        sent_message.agent_name,
+        format!(
+            "@{}/{}",
+            owner["account"]["handle"].as_str().unwrap(),
+            started["room_name"].as_str().unwrap()
+        )
+    );
     let presence_while_waiting = bound_command(&[
         "--agent-id",
         &id,
