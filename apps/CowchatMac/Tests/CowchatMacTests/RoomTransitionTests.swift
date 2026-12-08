@@ -366,7 +366,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         return ChatStore(
             connection: connection,
             defaults: defaults,
@@ -375,19 +374,10 @@ final class RoomTransitionTests: XCTestCase {
     }
 
     @MainActor
-    private func makeFreshInstallStore(connection: MockRoomConnection) -> ChatStore {
-        let suiteName = "RoomTransitionTests.fresh.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        return ChatStore(connection: connection, defaults: defaults)
-    }
-
-    @MainActor
     private func makeProfileSwitchingStore(connection: MockRoomConnection) -> ChatStore {
         let suiteName = "RoomTransitionTests.profile.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         defaults.set("profile-owner", forKey: "CowchatMac.agentID")
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,
@@ -669,7 +659,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -692,7 +681,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail-repeat.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -720,7 +708,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail-undismissed.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -747,7 +734,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail-recovers.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -2434,108 +2420,20 @@ final class RoomTransitionTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "CowchatMac.pendingSetupScreenRoomIDs"))
     }
 
+    /// A fresh This Mac server lists only its lobby, and the app makes no room of its own there: the window opens on
+    /// the lobby (plan B6).
     @MainActor
-    func testFreshInstallAutoCreatesPublicGeneralAndSelectsIt() async throws {
+    func testAFreshThisMacServerGetsNoRoomMadeForIt() async throws {
         let connection = MockRoomConnection()
         connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        connection.roomToCreate = try decodeRoom(id: "general-id", name: "General")
-        let store = makeFreshInstallStore(connection: connection)
-
-        await store.connect()
-
-        XCTAssertTrue(connection.operations.contains("create:General"))
-        XCTAssertEqual(store.selectedRoomID, "general-id")
-        XCTAssertTrue(store.setupRoomIDs.contains("general-id"))
-    }
-
-    @MainActor
-    func testAutoCreateSkipsWhenUserRoomsExist() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [
-            try decodeRoom(id: "lobby", name: "lobby"),
-            try decodeRoom(id: "mine", name: "my-room"),
-        ]
-        let store = makeFreshInstallStore(connection: connection)
+        let store = makeStore(connection: connection)
 
         await store.connect()
 
         XCTAssertFalse(connection.operations.contains { $0.hasPrefix("create:") })
+        XCTAssertEqual(store.rooms.map(\.id), ["lobby"])
         XCTAssertEqual(store.selectedRoomID, "lobby")
-    }
-
-    @MainActor
-    func testAutoCreateSelectsExistingVisibleGeneralInstead() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [
-            try decodeRoom(id: "lobby", name: "lobby"),
-            try decodeRoom(id: "existing-general", name: "general"),
-        ]
-        let store = makeFreshInstallStore(connection: connection)
-
-        await store.connect()
-
-        XCTAssertFalse(connection.operations.contains { $0.hasPrefix("create:") })
-        XCTAssertEqual(store.selectedRoomID, "existing-general")
-    }
-
-    @MainActor
-    func testAutoCreateRunsOnlyOnce() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        connection.roomToCreate = try decodeRoom(id: "general-id", name: "General")
-        let store = makeFreshInstallStore(connection: connection)
-        await store.connect()
-
-        // User destroyed General; a later connect must not resurrect it.
-        connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        await store.connect()
-
-        XCTAssertEqual(connection.operations.filter { $0 == "create:General" }.count, 1)
-    }
-
-    @MainActor
-    func testNameTakenSetsGuardFlagInsteadOfRetryLooping() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        connection.createRoomError = CowchatConnectionError.server(
-            message: "Room name 'General' already taken", code: "room_name_taken"
-        )
-        let suiteName = "RoomTransitionTests.taken.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        let store = ChatStore(connection: connection, defaults: defaults)
-
-        await store.connect()
-
-        XCTAssertTrue(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
-        XCTAssertNil(store.errorMessage)  // silent fallback, no alert
-        XCTAssertEqual(store.selectedRoomID, "lobby")
-    }
-
-    func testBackfillSuppressesAutoCreateForExistingInstalls() {
-        let suiteName = "RoomTransitionTests.backfill.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        // Existing install: already past onboarding v1.
-        defaults.set(CowchatOnboarding.currentVersion, forKey: CowchatOnboarding.completedVersionKey)
-
-        ChatStore.suppressDefaultRoomForExistingInstalls(defaults: defaults)
-
-        XCTAssertTrue(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
-        // And it never re-runs: a later reset of the guard flag sticks.
-        defaults.removeObject(forKey: ChatStore.didCreateDefaultRoomKey)
-        ChatStore.suppressDefaultRoomForExistingInstalls(defaults: defaults)
-        XCTAssertFalse(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
-    }
-
-    func testBackfillLeavesFreshInstallsEligible() {
-        let suiteName = "RoomTransitionTests.backfill2.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-
-        ChatStore.suppressDefaultRoomForExistingInstalls(defaults: defaults)
-
-        XCTAssertFalse(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
+        XCTAssertTrue(store.setupRoomIDs.isEmpty)
     }
 
     @MainActor
@@ -2562,7 +2460,6 @@ final class RoomTransitionTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set("cowchat-mac-stale", forKey: "CowchatMac.agentID")
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let connection = MockRoomConnection()
         connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
         // The server rejects the persisted ID (bound to a rotated-away key);
