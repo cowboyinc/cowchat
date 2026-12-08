@@ -435,6 +435,18 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertTrue(mints.isEmpty)
     }
 
+    func testNewBotKeepsListedOnlyTheKeysTheServerDidNotRevoke() async throws {
+        _ = try saveTheHooksKey()
+        serveNewBot()
+        server.routes["DELETE /social/v1/credentials"] = { body in
+            body["api_key"] as? String == "csoc_older" ? (404, #"{"error":"not found"}"#) : (503, #"{"error":"unavailable"}"#)
+        }
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+        XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_saved"], "A key the server no longer knows counts as revoked")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+    }
+
     func testARenewalKeepsTheKeysStillToRevokeAndSignOutRevokesThem() async throws {
         try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "bot",
                          expiresAt: RFC3339.string(Date().addingTimeInterval(3 * 86_400)), revoke: ["csoc_gone"])
