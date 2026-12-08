@@ -196,6 +196,28 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertNotNil(reply.items[1].at.cowchatDate)
         XCTAssertEqual(reply.items[2].sender?.name, "fix")
         XCTAssertNil(try decode(InboxReply.self, #"{"items":[]}"#).nextCursor, "The last page has no cursor")
+        XCTAssertTrue(reply.items.allSatisfy { $0.read == nil }, "A server older than read and done sends none")
+    }
+
+    /// A server that keeps read and done says whether each message item is read, and `inbox/read` and `inbox/done`
+    /// answer with the items they changed.
+    func testInboxReadAndTheMarkReply() throws {
+        let reply = try decode(InboxReply.self, #"""
+        {"items":[
+          {"id":"invitation.inv1","kind":"invitation","room_id":"r-live","room_name":"fix",
+           "at":"2026-12-05T10:00:00+00:00","sender":{"kind":"person","account":\#(me),"name":"Chad DePue"},
+           "invitation":\#(invitation(extra: ""))},
+          {"id":"message.42","kind":"mention","room_id":"r-chat","room_name":"design","at":"2026-12-05T11:00:00Z",
+           "content":"@chad can you look?","sender":{"kind":"person","account":\#(renzo),"agent_id":null,
+           "name":"Renzo Bianchi"},"invitation":null,"read":true},
+          {"id":"message.43","kind":"marked","room_id":"r-live","room_name":"fix","at":"2026-12-05T11:30:00Z",
+           "content":"Done.","sender":{"kind":"agent","account":\#(me),"agent_id":"s-live","name":"fix"},
+           "invitation":null,"read":false}
+        ],"next_cursor":null}
+        """#)
+        XCTAssertEqual(reply.items.map(\.read), [nil, true, false])
+        XCTAssertEqual(try decode(InboxMarkReply.self, #"{"ids":["message.42"]}"#).ids, ["message.42"])
+        XCTAssertEqual(try decode(InboxMarkReply.self, #"{"ids":[]}"#).ids, [])
     }
 
     // MARK: GET /social/v1/team and /social/v1/setup, unchanged by the contract
@@ -265,6 +287,15 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertTrue(try fixture("invitation-create.json", as: SocialAcknowledgement.self).ok)
         let inbox = try fixture("inbox.json", as: InboxReply.self)
         for item in inbox.items { XCTAssertNotNil(item.at.cowchatDate, "\(item.id) at \(item.at)") }
+        // Each message item says whether it is read; an invitation, which waits for an answer, doesn't.
+        for item in inbox.items {
+            XCTAssertEqual(item.read == nil, item.kind == "invitation", "\(item.id) read \(String(describing: item.read))")
+        }
+        XCTAssertEqual(inbox.items.compactMap(\.read).sorted { !$0 && $1 }, [false, true], "inbox.json has one of each")
+        let read = try fixture("inbox-read.json", as: InboxMarkReply.self)
+        XCTAssertEqual(read.ids.count, 1)
+        XCTAssertTrue(read.ids.allSatisfy { $0.hasPrefix("message.") })
+        XCTAssertEqual(try fixture("inbox-done.json", as: InboxMarkReply.self).ids.count, 1)
         _ = try fixture("team.json", as: TeamReply.self)
         _ = try fixture("setup.json", as: SocialSetupReply.self)
         let credential = try fixture("credential-create.json", as: SocialCreatedAgent.self)
