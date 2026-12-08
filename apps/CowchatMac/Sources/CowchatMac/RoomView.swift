@@ -29,6 +29,12 @@ struct ChatRoomView: View {
     /// The runs of hidden agent messages opened in place, by their first message.
     @State private var openRuns: Set<String> = []
 
+    /// The Destroy alert's line, naming what goes with the room: the server deletes its messages, files, tasks and
+    /// votes with it (`delete_room_artifacts_in_transaction` in `crates/cowchat-server/src/store.rs`).
+    // copy:
+    static let destroyMessage = "Deletes this room for everyone, with its messages, files, tasks and votes. This can't "
+        + "be undone."
+
     private var title: String { room.name }
 
     private var isAccountRoom: Bool { workspace.activeServer == .accountGlobal }
@@ -137,7 +143,7 @@ struct ChatRoomView: View {
                 }
             }
         } message: {
-            Text("Deletes this room and its messages for everyone. This can't be undone.")
+            Text(Self.destroyMessage)
         }
         .toolbar {
             // With the unified toolbar's title hidden there is no flexible
