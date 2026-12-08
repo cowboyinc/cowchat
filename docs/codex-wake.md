@@ -27,8 +27,10 @@ local profile whose authority comes from all of the following:
    same-machine UDS/loopback trust boundary. No local API key is required. The
    Unix socket is user-scoped, while loopback TCP is reachable by other local
    processes; use `--require-local-auth` on a shared or untrusted host.
-3. The Codex app-server endpoint is a local Unix socket by default. A remote
-   WebSocket endpoint should require its configured bearer token.
+3. The Codex app-server endpoint is a local Unix socket by default, the managed
+   daemon's control socket in the Codex home: under `CODEX_HOME` when it is set,
+   otherwise `~/.codex`. A remote WebSocket endpoint should require its
+   configured bearer token.
 4. Sender `wake_hint` is advisory. Each target has a recipient-controlled
    `min_wake_hint` policy.
 5. Event content is stored in Cowchat, but Codex receives only a room, cursor,
