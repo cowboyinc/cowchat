@@ -249,18 +249,16 @@ private struct ToolbarCircleHover<Control: View>: View {
     }
 }
 
-private struct RoomReadyNotice: View {
+/// The notice that a room made for a collaborator is ready: its title, Open Room, and a dismiss mark.
+struct RoomReadyNotice: View {
     @EnvironmentObject private var store: ChatStore
     let room: Room
 
     var body: some View {
         HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(room.name) is ready")
-                    .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
-                Text("You can now begin chatting with your collaborator.")
-                    .gallopText(.caption, color: SemanticColor.textTertiary)
-            }
+            // copy:
+            Text("\(room.name) is ready")
+                .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
             // copy:
             Button("Open Room") {
                 Task { await store.openRoomReadyNotice() }

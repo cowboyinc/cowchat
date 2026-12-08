@@ -462,6 +462,30 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertEqual(SettingsPage.notifications.systemImage, "bell", "The outline bell")
     }
 
+    // MARK: The room-ready notice
+
+    /// The room-ready notice says the room is ready and offers Open Room, with no line under its title explaining the
+    /// button. Open Room starts the notice's 14 gap after the title, so nothing wider sits before it.
+    @MainActor
+    func testTheRoomReadyNoticeIsItsTitleAndOpenRoom() throws {
+        let suite = "GallopControlsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ChatStore(connection: MockRoomConnection(), defaults: defaults,
+                              roomCredentialStore: AccountCredentials())
+        let room = Room(roomID: "design", name: "Design review", description: nil, parentID: nil,
+                        createdAt: "2026-08-04T12:00:00Z", createdBy: "creator-agent", visibility: "public",
+                        lastActivity: nil, memberCount: nil, encrypted: false)
+        let host = SheetHost(RoomReadyNotice(room: room).environmentObject(store)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(20).background(SemanticColor.surface500),
+                             size: CGSize(width: 560, height: 110))
+        try host.snapshot("room-ready-notice")
+        XCTAssertEqual(host.labels, ["Open Design review", "Dismiss room notice"])
+        let title = NSHostingView(rootView: Text("Design review is ready")
+            .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)).fittingSize.width
+        XCTAssertEqual(try host.action("Open Design review").frame.minX, 20 + 14 + title + 14, accuracy: 1)
+    }
+
     // MARK: Team sharing
 
     /// Settings › Agents' team switch is a switch row on its own, on or off as the server says and disabled until it
