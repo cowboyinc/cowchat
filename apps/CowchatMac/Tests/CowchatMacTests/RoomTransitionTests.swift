@@ -3,314 +3,6 @@ import Combine
 @testable import CowchatMac
 @testable import CowchatKit
 
-@MainActor
-private final class MockRoomConnection: CowchatConnectionProtocol {
-    var onEvent: ((String, [String: Any]) -> Void)?
-    var onStatusChange: ((ConnectionStatus) -> Void)?
-    var operations: [String] = []
-    var blockedRoomID: String?
-    var agentsByRoom: [String: [AgentPresence]] = [:]
-    var historiesByRoom: [String: [ChatMessage]] = [:]
-    var historyRequests: [(roomID: String, limit: Int, before: String?)] = []
-    var listedRooms: [Room] = []
-    var roomToCreate: Room?
-    var blocksCreate = false
-    var registration = CowchatRegistration(agentID: "")
-    var registeredAgentIDs: [String] = []
-    var blocksNextRegistration = false
-    var destroyedRoomIDs: [String] = []
-    var blocksDestroy = false
-    var emitsDestroyEventBeforeReply = false
-    var destroyShouldFailAfterEvent = false
-    var renamedRooms: [(String, String)] = []
-    var blocksListRooms = false
-    var blocksListAgents = false
-    var capturesListAgentRequests = false
-    var listAgentRequests: [String] = []
-    var capturesHistoryRequests = false
-    var blockedHistoryLimit: Int?
-    var blocksSend = false
-    var sendShouldFail = false
-    var connectCallCount = 0
-    var connectFailuresRemaining = 0
-    var blocksConnect = false
-    var registrationError: Error?
-    var createRoomError: Error?
-    private var connectContinuation: CheckedContinuation<Void, Never>?
-    private var registrationContinuation: CheckedContinuation<Void, Never>?
-    private var createContinuation: CheckedContinuation<Void, Never>?
-    private var destroyContinuation: CheckedContinuation<Void, Never>?
-    private var joinContinuation: CheckedContinuation<Void, Never>?
-    private var listRoomsContinuation: CheckedContinuation<Void, Never>?
-    private var listAgentsContinuation: CheckedContinuation<Void, Never>?
-    private var capturedListAgentContinuations: [Int: CheckedContinuation<[AgentPresence], Error>] = [:]
-    private var capturedHistoryContinuations: [Int: CheckedContinuation<[ChatMessage], Error>] = [:]
-    private var historyContinuation: CheckedContinuation<Void, Never>?
-    private var sendContinuations: [String: CheckedContinuation<Void, Never>] = [:]
-
-    func connect() async throws {
-        connectCallCount += 1
-        // Production-faithful: CowchatConnection.connect() emits .connecting at
-        // entry, then .failed(<transport message>) on a failed attempt, before
-        // any local-server-supervisor error is ever thrown (CowchatConnection.swift:136,
-        // failConnection). ChatStore must not infer "already surfaced" from
-        // connectionStatus, since this overwrites it mid-attempt.
-        onStatusChange?(.connecting)
-        if blocksConnect {
-            await withCheckedContinuation { connectContinuation = $0 }
-        }
-        if connectFailuresRemaining > 0 {
-            connectFailuresRemaining -= 1
-            let error = CowchatConnectionError.transport("Connection refused")
-            onStatusChange?(.failed(error.localizedDescription))
-            throw error
-        }
-    }
-    var registrationErrors: [Error] = []
-    func register(name: String, agentID: String) async throws -> CowchatRegistration {
-        registeredAgentIDs.append(agentID)
-        if blocksNextRegistration {
-            blocksNextRegistration = false
-            await withCheckedContinuation { registrationContinuation = $0 }
-        }
-        if !registrationErrors.isEmpty { throw registrationErrors.removeFirst() }
-        if let registrationError { throw registrationError }
-        return CowchatRegistration(
-            agentID: registration.agentID.isEmpty ? agentID : registration.agentID,
-            restoredRoomIDs: registration.restoredRoomIDs
-        )
-    }
-    func listRooms() async throws -> [Room] {
-        operations.append("listRooms")
-        if blocksListRooms {
-            await withCheckedContinuation { listRoomsContinuation = $0 }
-        }
-        return listedRooms
-    }
-    func listAgents(roomID: String) async throws -> [AgentPresence] {
-        listAgentRequests.append(roomID)
-        let requestNumber = listAgentRequests.count
-        if capturesListAgentRequests {
-            return try await withTaskCancellationHandler {
-                try Task.checkCancellation()
-                return try await withCheckedThrowingContinuation { continuation in
-                    if Task.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                    } else {
-                        capturedListAgentContinuations[requestNumber] = continuation
-                    }
-                }
-            } onCancel: {
-                Task { @MainActor [weak self] in
-                    self?.capturedListAgentContinuations
-                        .removeValue(forKey: requestNumber)?
-                        .resume(throwing: CancellationError())
-                }
-            }
-        }
-        if blocksListAgents {
-            await withCheckedContinuation { listAgentsContinuation = $0 }
-        }
-        return agentsByRoom[roomID] ?? []
-    }
-    func createRoom(
-        name: String,
-        description: String?,
-        parentID: String?,
-        isPublic: Bool
-    ) async throws -> Room {
-        operations.append("create:\(name)")
-        if let createRoomError { throw createRoomError }
-        if blocksCreate {
-            await withCheckedContinuation { createContinuation = $0 }
-        }
-        guard let roomToCreate else { fatalError("set roomToCreate before creating") }
-        return roomToCreate
-    }
-    var invitesToVend: [String] = []
-    var listedInvites: [RoomInvite] = []
-    var revokedInviteIDs: [String] = []
-    func createInvite(roomID: String, singleUse: Bool) async throws -> String {
-        operations.append("invite:\(roomID):\(singleUse ? "single" : "open")")
-        guard !invitesToVend.isEmpty else { throw CancellationError() }
-        return invitesToVend.removeFirst()
-    }
-    func listInvites(roomID: String) async throws -> [RoomInvite] {
-        operations.append("invites-list:\(roomID)")
-        return listedInvites
-    }
-    func revokeInvite(inviteID: String) async throws {
-        operations.append("invite-revoke:\(inviteID)")
-        revokedInviteIDs.append(inviteID)
-    }
-    var redeemedRoomID: String?
-    func redeemInvite(token: String) async throws -> String {
-        operations.append("invite-redeem:\(token)")
-        guard let redeemedRoomID else { throw CancellationError() }
-        return redeemedRoomID
-    }
-    func destroy(roomID: String) async throws {
-        operations.append("destroy:\(roomID)")
-        destroyedRoomIDs.append(roomID)
-        if blocksDestroy {
-            await withCheckedContinuation { destroyContinuation = $0 }
-        }
-        if emitsDestroyEventBeforeReply {
-            onEvent?("room_destroyed", ["room_id": roomID])
-        }
-        if destroyShouldFailAfterEvent {
-            throw NSError(domain: "MockRoomConnection.destroy", code: 1)
-        }
-    }
-    func rename(roomID: String, name: String) async throws -> Room {
-        operations.append("rename:\(roomID):\(name)")
-        renamedRooms.append((roomID, name))
-        guard let room = listedRooms.first(where: { $0.id == roomID }) else {
-            fatalError("set listedRooms before renaming")
-        }
-        return Room(
-            roomID: room.roomID,
-            name: name,
-            description: room.description,
-            parentID: room.parentID,
-            createdAt: room.createdAt,
-            createdBy: room.createdBy,
-            visibility: room.visibility,
-            lastActivity: room.lastActivity,
-            memberCount: room.memberCount,
-            encrypted: room.encrypted
-        )
-    }
-    func join(roomID: String) async throws {
-        operations.append("join:\(roomID)")
-        if roomID == blockedRoomID {
-            await withCheckedContinuation { joinContinuation = $0 }
-        }
-    }
-    func leave(roomID: String) async throws { operations.append("leave:\(roomID)") }
-    func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] {
-        historyRequests.append((roomID, limit, before))
-        let requestNumber = historyRequests.count
-        if capturesHistoryRequests {
-            return try await withTaskCancellationHandler {
-                try Task.checkCancellation()
-                return try await withCheckedThrowingContinuation { continuation in
-                    if Task.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                    } else {
-                        capturedHistoryContinuations[requestNumber] = continuation
-                    }
-                }
-            } onCancel: {
-                Task { @MainActor [weak self] in
-                    self?.capturedHistoryContinuations
-                        .removeValue(forKey: requestNumber)?
-                        .resume(throwing: CancellationError())
-                }
-            }
-        }
-        if blockedHistoryLimit == limit {
-            blockedHistoryLimit = nil
-            await withCheckedContinuation { historyContinuation = $0 }
-        }
-        let messages = historiesByRoom[roomID] ?? []
-        let eligible: ArraySlice<ChatMessage>
-        if let before,
-           let cutoff = messages.firstIndex(where: { $0.timestamp == before }) {
-            eligible = messages[..<cutoff]
-        } else {
-            eligible = messages[...]
-        }
-        return Array(eligible.suffix(limit))
-    }
-    func send(roomID: String, content: String, mentions: [String]) async throws -> ChatMessage {
-        operations.append("send:\(roomID):\(content)")
-        if blocksSend {
-            await withCheckedContinuation { sendContinuations[content] = $0 }
-        }
-        if sendShouldFail {
-            throw NSError(domain: "MockRoomConnection", code: 1)
-        }
-        guard let message = historiesByRoom[roomID]?.last else {
-            fatalError("set a response message before sending successfully")
-        }
-        return message
-    }
-    func disconnect() {}
-
-    func resumeBlockedJoin() {
-        blockedRoomID = nil
-        joinContinuation?.resume()
-        joinContinuation = nil
-    }
-
-    func resumeBlockedConnect() {
-        blocksConnect = false
-        connectContinuation?.resume()
-        connectContinuation = nil
-    }
-
-    func resumeBlockedRegistration() {
-        registrationContinuation?.resume()
-        registrationContinuation = nil
-    }
-
-    func resumeBlockedCreate() {
-        blocksCreate = false
-        createContinuation?.resume()
-        createContinuation = nil
-    }
-
-    func resumeBlockedDestroy() {
-        blocksDestroy = false
-        destroyContinuation?.resume()
-        destroyContinuation = nil
-    }
-
-    func resumeBlockedListRooms() {
-        blocksListRooms = false
-        listRoomsContinuation?.resume()
-        listRoomsContinuation = nil
-    }
-
-    func resumeBlockedListAgents() {
-        blocksListAgents = false
-        listAgentsContinuation?.resume()
-        listAgentsContinuation = nil
-    }
-
-    func completeListAgentRequest(
-        _ requestNumber: Int,
-        with result: Result<[AgentPresence], Error>
-    ) {
-        capturedListAgentContinuations.removeValue(forKey: requestNumber)?.resume(with: result)
-    }
-
-    func completeHistoryRequest(
-        _ requestNumber: Int,
-        with result: Result<[ChatMessage], Error>
-    ) {
-        capturedHistoryContinuations.removeValue(forKey: requestNumber)?.resume(with: result)
-    }
-
-    func resumeBlockedHistory() {
-        blockedHistoryLimit = nil
-        historyContinuation?.resume()
-        historyContinuation = nil
-    }
-
-    func resumeBlockedSend(content: String? = nil) {
-        if let content, let continuation = sendContinuations.removeValue(forKey: content) {
-            continuation.resume()
-            return
-        }
-        blocksSend = false
-        let continuations = sendContinuations.values
-        sendContinuations.removeAll()
-        for continuation in continuations { continuation.resume() }
-    }
-}
-
 private final class RoomTransitionCredentialStore: CowchatCredentialStore {
     var credential: String?
     var readError: Error?
@@ -366,7 +58,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         return ChatStore(
             connection: connection,
             defaults: defaults,
@@ -375,19 +66,10 @@ final class RoomTransitionTests: XCTestCase {
     }
 
     @MainActor
-    private func makeFreshInstallStore(connection: MockRoomConnection) -> ChatStore {
-        let suiteName = "RoomTransitionTests.fresh.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        return ChatStore(connection: connection, defaults: defaults)
-    }
-
-    @MainActor
     private func makeProfileSwitchingStore(connection: MockRoomConnection) -> ChatStore {
         let suiteName = "RoomTransitionTests.profile.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         defaults.set("profile-owner", forKey: "CowchatMac.agentID")
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,
@@ -669,7 +351,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -692,7 +373,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail-repeat.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -720,7 +400,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail-undismissed.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -747,7 +426,6 @@ final class RoomTransitionTests: XCTestCase {
         let suiteName = "RoomTransitionTests.spawnfail-recovers.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let store = ChatStore(
             connection: connection,
             defaults: defaults,
@@ -2434,108 +2112,20 @@ final class RoomTransitionTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "CowchatMac.pendingSetupScreenRoomIDs"))
     }
 
+    /// A fresh This Mac server lists only its lobby, and the app makes no room of its own there: the window opens on
+    /// the lobby (plan B6).
     @MainActor
-    func testFreshInstallAutoCreatesPublicGeneralAndSelectsIt() async throws {
+    func testAFreshThisMacServerGetsNoRoomMadeForIt() async throws {
         let connection = MockRoomConnection()
         connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        connection.roomToCreate = try decodeRoom(id: "general-id", name: "General")
-        let store = makeFreshInstallStore(connection: connection)
-
-        await store.connect()
-
-        XCTAssertTrue(connection.operations.contains("create:General"))
-        XCTAssertEqual(store.selectedRoomID, "general-id")
-        XCTAssertTrue(store.setupRoomIDs.contains("general-id"))
-    }
-
-    @MainActor
-    func testAutoCreateSkipsWhenUserRoomsExist() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [
-            try decodeRoom(id: "lobby", name: "lobby"),
-            try decodeRoom(id: "mine", name: "my-room"),
-        ]
-        let store = makeFreshInstallStore(connection: connection)
+        let store = makeStore(connection: connection)
 
         await store.connect()
 
         XCTAssertFalse(connection.operations.contains { $0.hasPrefix("create:") })
+        XCTAssertEqual(store.rooms.map(\.id), ["lobby"])
         XCTAssertEqual(store.selectedRoomID, "lobby")
-    }
-
-    @MainActor
-    func testAutoCreateSelectsExistingVisibleGeneralInstead() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [
-            try decodeRoom(id: "lobby", name: "lobby"),
-            try decodeRoom(id: "existing-general", name: "general"),
-        ]
-        let store = makeFreshInstallStore(connection: connection)
-
-        await store.connect()
-
-        XCTAssertFalse(connection.operations.contains { $0.hasPrefix("create:") })
-        XCTAssertEqual(store.selectedRoomID, "existing-general")
-    }
-
-    @MainActor
-    func testAutoCreateRunsOnlyOnce() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        connection.roomToCreate = try decodeRoom(id: "general-id", name: "General")
-        let store = makeFreshInstallStore(connection: connection)
-        await store.connect()
-
-        // User destroyed General; a later connect must not resurrect it.
-        connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        await store.connect()
-
-        XCTAssertEqual(connection.operations.filter { $0 == "create:General" }.count, 1)
-    }
-
-    @MainActor
-    func testNameTakenSetsGuardFlagInsteadOfRetryLooping() async throws {
-        let connection = MockRoomConnection()
-        connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
-        connection.createRoomError = CowchatConnectionError.server(
-            message: "Room name 'General' already taken", code: "room_name_taken"
-        )
-        let suiteName = "RoomTransitionTests.taken.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        let store = ChatStore(connection: connection, defaults: defaults)
-
-        await store.connect()
-
-        XCTAssertTrue(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
-        XCTAssertNil(store.errorMessage)  // silent fallback, no alert
-        XCTAssertEqual(store.selectedRoomID, "lobby")
-    }
-
-    func testBackfillSuppressesAutoCreateForExistingInstalls() {
-        let suiteName = "RoomTransitionTests.backfill.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        // Existing install: already past onboarding v1.
-        defaults.set(CowchatOnboarding.currentVersion, forKey: CowchatOnboarding.completedVersionKey)
-
-        ChatStore.suppressDefaultRoomForExistingInstalls(defaults: defaults)
-
-        XCTAssertTrue(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
-        // And it never re-runs: a later reset of the guard flag sticks.
-        defaults.removeObject(forKey: ChatStore.didCreateDefaultRoomKey)
-        ChatStore.suppressDefaultRoomForExistingInstalls(defaults: defaults)
-        XCTAssertFalse(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
-    }
-
-    func testBackfillLeavesFreshInstallsEligible() {
-        let suiteName = "RoomTransitionTests.backfill2.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-
-        ChatStore.suppressDefaultRoomForExistingInstalls(defaults: defaults)
-
-        XCTAssertFalse(defaults.bool(forKey: ChatStore.didCreateDefaultRoomKey))
+        XCTAssertTrue(store.setupRoomIDs.isEmpty)
     }
 
     @MainActor
@@ -2562,7 +2152,6 @@ final class RoomTransitionTests: XCTestCase {
         defaults.removePersistentDomain(forName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set("cowchat-mac-stale", forKey: "CowchatMac.agentID")
-        defaults.set(true, forKey: ChatStore.didCreateDefaultRoomKey)
         let connection = MockRoomConnection()
         connection.listedRooms = [try decodeRoom(id: "lobby", name: "lobby")]
         // The server rejects the persisted ID (bound to a rotated-away key);

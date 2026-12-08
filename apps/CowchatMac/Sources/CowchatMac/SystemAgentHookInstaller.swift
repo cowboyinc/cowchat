@@ -47,21 +47,30 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
                enabled["cowchat@cowchat"] == false { return .notConnected }
             return .connected
         case .codex:
-            let hooks = home.appendingPathComponent(".codex/hooks.json")
-            guard let data = try? Data(contentsOf: hooks),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let groups = root["hooks"] as? [String: [[String: Any]]],
-                  let start = groups["SessionStart"],
-                  start.contains(where: { group in
-                      (group["hooks"] as? [[String: Any]])?.contains(where: {
-                          ($0["command"] as? String)?.contains(".cowchat/codex-hook/session.py") == true
-                      }) == true
-                  }) else { return .notConnected }
-            let mappings = home.appendingPathComponent(".cowchat/codex-sessions")
-            let files = (try? FileManager.default.contentsOfDirectory(at: mappings, includingPropertiesForKeys: nil)) ?? []
-            return files.contains { $0.pathExtension == "json" && !$0.lastPathComponent.hasSuffix("cursor.json") }
-                ? .connected : .waitingForTrust
+            // Codex's own listing says whether it trusts Cowchat's hooks, which it may stop doing at any time, as when
+            // a person's hook moves Cowchat's to another index. The record of what Connect trusted stands in only
+            // while Codex's app-server doesn't answer.
+            guard let bridge = executable(named: "cowchat-codex") else { return .notConnected }
+            switch try? await exitStatus(bridge, ["trust", "--check"]) {
+            case 0?: return .connected
+            case 1?: return .notConnected
+            default: return recordedTrust() ? .connected : .notConnected
+            }
         }
+    }
+
+    /// Install's five Codex events, which `cowchat-codex trust` records once Codex trusts each.
+    nonisolated static let codexHookEvents: Set<String> = [
+        "SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd",
+    ]
+
+    /// Whether `~/.cowchat/codex-hook/trusted.json` records all five of Cowchat's Codex hooks as trusted.
+    private func recordedTrust() -> Bool {
+        let record = home.appendingPathComponent(".cowchat/codex-hook/trusted.json")
+        guard let data = try? Data(contentsOf: record),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = root["hooks"] as? [[String: Any]] else { return false }
+        return Self.codexHookEvents.isSubset(of: Set(hooks.compactMap { $0["event"] as? String }))
     }
 
     func connect(_ harness: LiveSession.Harness) async throws -> AgentHookState {
@@ -77,16 +86,20 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             guard let bridge = executable(named: "cowchat-codex") else {
                 throw CowchatConnectionError.transport("Install the Cowchat Codex bridge before connecting Codex.")
             }
+            // Install the hooks, start Codex's background service, whose socket the bridge reaches Codex through,
+            // and approve the hooks in Codex, which checks that Codex then lists all five trusted.
             try await run(bridge, ["install"])
             try await run(binary, ["app-server", "daemon", "start"])
-            return await state(of: harness)
+            // copy:
+            try await run(bridge, ["trust"], failure: "Codex didn't approve Cowchat's hooks.")
+            return .connected
         }
         try await run(binary, arguments)
         return await state(of: harness)
     }
 
     private func executable(for harness: LiveSession.Harness) -> URL? {
-        executable(named: harness == .claudeCode ? "claude" : "codex")
+        executable(named: harness.command)
     }
 
     private func executable(named name: String) -> URL? {
@@ -163,21 +176,42 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         #endif
     }
 
-    private func run(_ binary: URL, _ arguments: [String]) async throws {
+    /// Runs a helper and throws when it fails: with `failure`, that and the last line the helper wrote to its error
+    /// output, and otherwise a general line. Only a helper that starts nothing in the background may be given
+    /// `failure`, since its error output is read to the end, which a background process holding it open would delay.
+    private func run(_ binary: URL, _ arguments: [String], failure: String? = nil) async throws {
+        let (status, errorOutput) = try await launch(binary, arguments, readsErrors: failure != nil)
+        guard status == 0 else {
+            guard let failure else {
+                // copy:
+                throw CowchatConnectionError.transport("Could not connect the agent. Check its installation and try again.")
+            }
+            let reason = errorOutput.split(whereSeparator: \.isNewline).last.map(String.init)
+            throw CowchatConnectionError.transport([failure, reason].compactMap { $0 }.joined(separator: " "))
+        }
+    }
+
+    /// Runs a helper and returns its exit status.
+    private func exitStatus(_ binary: URL, _ arguments: [String]) async throws -> Int32 {
+        try await launch(binary, arguments, readsErrors: false).status
+    }
+
+    private func launch(_ binary: URL, _ arguments: [String],
+                        readsErrors: Bool) async throws -> (status: Int32, errorOutput: String) {
         let environment = Self.childEnvironment(ProcessInfo.processInfo.environment)
-        let status = try await Task.detached {
+        return try await Task.detached {
             let process = Process()
             process.executableURL = binary
             process.arguments = arguments
             if let environment { process.environment = environment }
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+            let errors = readsErrors ? Pipe() : nil
+            if let errors { process.standardError = errors } else { process.standardError = FileHandle.nullDevice }
             try process.run()
+            // Read to the end before waiting, so a helper that writes more than the pipe holds still exits.
+            let output = errors?.fileHandleForReading.readDataToEndOfFile() ?? Data()
             process.waitUntilExit()
-            return process.terminationStatus
+            return (process.terminationStatus, String(decoding: output, as: UTF8.self))
         }.value
-        guard status == 0 else {
-            throw CowchatConnectionError.transport("Could not connect the agent. Check its installation and try again.")
-        }
     }
 }

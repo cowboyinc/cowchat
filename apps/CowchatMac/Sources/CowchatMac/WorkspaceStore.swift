@@ -258,8 +258,7 @@ final class WorkspaceStore: ObservableObject {
         return social.rooms.first { $0.ownerId == viewer && $0.session?.agentId == agentID }?.name
     }
 
-    /// Opens a session's room, as first run does when the session registers and as Add person and Add to session do once
-    /// the invitation is sent. Nothing is drafted.
+    /// Opens a session's room, as Add person and Add to session do once the invitation is sent. Nothing is drafted.
     func openSession(_ session: LiveSession) async {
         guard let store = accountGlobal else { return }
         if !store.rooms.contains(where: { $0.id == session.roomID }) { try? await store.refreshRooms() }
@@ -280,6 +279,11 @@ final class WorkspaceStore: ObservableObject {
             }
             // An ended session's room may archive, and a resumed one's may come back.
             self.scheduleSessionRoomArchive()
+        }
+        // First run's wait tries the first session's room again once the account's connection is back.
+        store.onConnected = { [weak self, weak store] in
+            guard let self, let store, self.accountGlobal === store else { return }
+            self.firstRun.reconnected()
         }
         store.onRoomPeopleChanged = { [weak self, weak store] roomID in
             guard let self, let store, self.accountGlobal === store, self.participants[roomID] != nil else { return }
@@ -353,8 +357,8 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    /// First run's Continue, which skips the wait for the first session: the account's rooms are listed again and the
-    /// Inbox shows. Returns false when the account changed or its rooms could not be listed.
+    /// First run's Skip, which ends first run without waiting for the first session: the account's rooms are listed
+    /// again and the Inbox shows. Returns false when the account changed or its rooms could not be listed.
     func openStarter(session: SocialSession) async -> Bool {
         guard social.savedSession?.scopeId == session.scopeId,
               social.savedSession?.deviceKey == session.deviceKey,
@@ -365,7 +369,10 @@ final class WorkspaceStore: ObservableObject {
               accountGlobal === store else { return false }
         await social.refreshRooms()
         show(.inbox)
-        return social.savedSession?.scopeId == session.scopeId && accountGlobal === store
+        guard social.savedSession?.scopeId == session.scopeId, accountGlobal === store else { return false }
+        // A session that registers later doesn't pull the person out of the Inbox into its room.
+        firstRun.endWait()
+        return true
     }
 
     func openCreatedSocialRoom(roomID: String) async -> Bool {

@@ -18,9 +18,8 @@ final class FirstRunTests: XCTestCase {
         func connect(_ harness: LiveSession.Harness) async throws -> AgentHookState {
             calls.append("connect \(harness.rawValue)")
             if let connections { whileConnecting.append(connections.state(of: harness)) }
-            let state: AgentHookState = harness == .codex ? .waitingForTrust : .connected
-            states[harness] = state
-            return state
+            states[harness] = .connected
+            return .connected
         }
     }
 
@@ -56,27 +55,11 @@ final class FirstRunTests: XCTestCase {
         XCTAssertEqual(firstRun.step, .agents)
         firstRun.agentsDone()
         XCTAssertEqual(firstRun.step, .ready)
-        XCTAssertFalse(firstRun.skippedAgents)
         XCTAssertTrue(firstRun.waitsForFirstSession)
 
         firstRun.reset()
         XCTAssertEqual(firstRun.step, .login, "Signing out goes back to the sign-in step")
         XCTAssertFalse(firstRun.waitsForFirstSession)
-    }
-
-    func testSkipGoesOnToTheWaitAndLeavesBothAgentsUnconnected() async {
-        let installer = RecordingInstaller()
-        let agents = AgentConnections(installer: installer)
-        let firstRun = FirstRun(step: .agents)
-
-        firstRun.skipAgents()
-        XCTAssertEqual(firstRun.step, .ready)
-        XCTAssertTrue(firstRun.skippedAgents)
-        XCTAssertTrue(firstRun.waitsForFirstSession)
-        await agents.refresh()
-        XCTAssertFalse(agents.hasConnected)
-        XCTAssertEqual(AgentConnections.harnesses.map(agents.state(of:)), [.notConnected, .notConnected])
-        XCTAssertTrue(installer.calls.isEmpty)
     }
 
     /// An account that signs in already set up skips first run, and the wizard shows the Inbox. One that was set up in
@@ -99,7 +82,7 @@ final class FirstRunTests: XCTestCase {
 
     // MARK: Agents
 
-    func testEachConnectInstallsItsAgentAndCodexWaitsForTrust() async {
+    func testEachConnectConnectsItsAgent() async {
         let installer = RecordingInstaller()
         let agents = AgentConnections(installer: installer)
         installer.connections = agents
@@ -110,15 +93,17 @@ final class FirstRunTests: XCTestCase {
         XCTAssertEqual(installer.calls, ["connect claude-code", "connect codex"])
         XCTAssertEqual(installer.whileConnecting, [.connecting, .connecting])
         XCTAssertEqual(agents.state(of: .claudeCode), .connected)
-        XCTAssertEqual(agents.state(of: .codex), .waitingForTrust)
+        XCTAssertEqual(agents.state(of: .codex), .connected, "Connect approves Codex's hooks itself")
         XCTAssertTrue(agents.hasConnected)
-        XCTAssertTrue(agents.isWaitingForTrust)
 
-        // The person trusts the hooks in Codex, and the list asks again.
-        installer.states[.codex] = .connected
+        // Codex stops trusting the hooks, and the list asks again: Codex alone no longer counts.
+        installer.states[.codex] = .notConnected
+        installer.states[.claudeCode] = .notConnected
         await agents.refresh()
-        XCTAssertEqual(agents.state(of: .codex), .connected)
-        XCTAssertFalse(agents.isWaitingForTrust)
+        XCTAssertEqual(agents.state(of: .codex), .notConnected)
+        XCTAssertFalse(agents.hasConnected)
+        installer.states[.claudeCode] = .connected
+        await agents.refresh()
 
         await agents.connect(.claudeCode)
         XCTAssertEqual(installer.calls.count, 2, "Nothing connected is installed again")
@@ -150,7 +135,7 @@ final class FirstRunTests: XCTestCase {
 
         await agents.connect(.codex)
         XCTAssertEqual(installer.calls, ["connect codex"])
-        XCTAssertEqual(agents.state(of: .codex), .waitingForTrust)
+        XCTAssertEqual(agents.state(of: .codex), .connected)
         XCTAssertEqual(agents.state(of: .claudeCode), .connected)
     }
 
@@ -164,7 +149,7 @@ final class FirstRunTests: XCTestCase {
 
     // MARK: The first session
 
-    func testTheLastStepOpensOnTheFirstSessionToJoinAfterItStartsWaiting() {
+    func testTheLastStepOpensOnTheFirstSessionToJoinAfterItStartsWaiting() throws {
         let sessions = LiveSessions()
         sessions.update(from: [room("already-here", minute: 0)], viewerID: "patrick")
         let firstRun = FirstRun(step: .agents, sessions: sessions)
@@ -181,10 +166,23 @@ final class FirstRunTests: XCTestCase {
         sessions.update(from: [room("already-here", minute: 0), room("before-ready", minute: 1),
                                room("first-look", minute: 2)], viewerID: "patrick")
         XCTAssertEqual(opened, ["first-look"])
-        XCTAssertFalse(firstRun.waitsForFirstSession)
+        XCTAssertTrue(firstRun.waitsForFirstSession, "Waiting until the account has joined the room")
 
+        // Its room could not be opened: the wait goes on, with the reason, and the next update tries the same room.
+        let first = try XCTUnwrap(firstRun.firstSession)
+        firstRun.couldNotOpen(first, because: "Your session's room could not be opened.")
+        XCTAssertEqual(firstRun.errorMessage, "Your session's room could not be opened.")
         sessions.update(from: [room("first-look", minute: 2), room("second", minute: 3)], viewerID: "patrick")
-        XCTAssertEqual(opened, ["first-look"], "Only the first one opens")
+        XCTAssertEqual(opened, ["first-look", "first-look"], "Only the first one opens")
+        firstRun.reconnected()
+        XCTAssertEqual(opened.count, 2, "Nothing is tried again while a try is under way")
+
+        firstRun.opened(first)
+        XCTAssertFalse(firstRun.waitsForFirstSession)
+        XCTAssertNil(firstRun.errorMessage)
+        firstRun.reconnected()
+        sessions.update(from: [room("third", minute: 4)], viewerID: "patrick")
+        XCTAssertEqual(opened.count, 2)
     }
 
     // MARK: New room
@@ -217,5 +215,143 @@ final class FirstRunTests: XCTestCase {
 
         draft.friendID = "logan"
         XCTAssertEqual(draft.friendIDs, ["logan"], "Setting the one friend replaces the list")
+    }
+}
+
+/// The end of first run: the first session's room opens once the account has joined it, however the room lists race
+/// the session's registration (plan B5, bug 14).
+@MainActor
+final class FirstSessionRoomTests: XCTestCase {
+    private let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+    private var server: AccountServer!
+    private var defaults: UserDefaults!
+    private var suite = ""
+
+    /// The room the server made for the session as it registered, as the account's rooms list it.
+    private static let listedSession = #"{"rooms":[{"room_id":"r-badges","name":"inbox-badges","owner_id":"me","kind":"session","session":{"agent_id":"s-badges","harness":"claude-code","folder":"cowchat","branch":"inbox-badges","started_at":"2026-12-07T10:00:00Z","ended_at":null}}]}"#
+    /// The same room as the account's connection lists it.
+    private let sessionRoom = Room(roomID: "r-badges", name: "inbox-badges", description: nil, parentID: nil,
+                                   createdAt: "2026-12-07T10:00:00Z", createdBy: "me", visibility: "private",
+                                   lastActivity: nil, memberCount: nil, encrypted: false)
+
+    override func setUp() async throws {
+        server = AccountServer()
+        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[]}"#) }
+        suite = "FirstSessionRoomTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)
+    }
+
+    override func tearDown() async throws {
+        server.close()
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    private var firstRunDone: Bool {
+        defaults.integer(forKey: CowchatOnboarding.completedVersionKey) >= CowchatOnboarding.currentVersion
+    }
+
+    /// Waits up to `seconds` for `condition`, letting the app's tasks run meanwhile.
+    private func until(_ seconds: Double = 3, _ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition(), Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+    }
+
+    /// A signed-in workspace whose account connection has listed no rooms, with first run on its last step, waiting.
+    private func waitingWorkspace(_ connection: MockRoomConnection) async throws -> (WorkspaceStore, ChatStore) {
+        let workspace = try AccountWorkspace.make(server: server, accountConnection: connection, defaults: defaults,
+                                                  credentials: .signedIn(me, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
+        let store = try XCTUnwrap(workspace.accountGlobal)
+        try await until { store.connectionStatus.isConnected && connection.operations.contains("listRooms") }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        workspace.firstRun.setUp()
+        workspace.firstRun.agentsDone()
+        XCTAssertEqual(workspace.firstRun.step, .ready)
+        XCTAssertFalse(firstRunDone)
+        return (workspace, store)
+    }
+
+    /// The session registers: the server sends `session_state` for a room neither list has shown yet.
+    private func register(_ connection: MockRoomConnection, state: String = "working") {
+        connection.onEvent?("session_state", ["agent_id": "s-badges", "room_id": "r-badges", "state": state])
+    }
+
+    func testFirstRunEndsOnTheJoinedRoomWhenTheRoomsListIsHeldThroughTheSessionState() async throws {
+        let connection = MockRoomConnection()
+        let (workspace, store) = try await waitingWorkspace(connection)
+        connection.listedRooms = [sessionRoom]
+        connection.blocksListRooms = true
+        server.hold("GET /social/v1/rooms")
+        server.routes["GET /social/v1/rooms"] = { _ in (200, Self.listedSession) }
+
+        register(connection)
+        // The account connection lists its rooms for the new room, and that list is held.
+        try await until { connection.operations.filter { $0 == "listRooms" }.count == 2 }
+        // The account's rooms show the session, so first run opens its room while the held list is still out.
+        server.release("GET /social/v1/rooms")
+        try await until { workspace.liveSessions.sessions.map(\.id) == ["s-badges"] }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        connection.resumeBlockedListRooms()
+
+        try await until { firstRunDone }
+        XCTAssertTrue(firstRunDone)
+        XCTAssertNil(workspace.page, "The room shows, not the Inbox")
+        XCTAssertEqual(workspace.activeServer, .accountGlobal)
+        XCTAssertEqual(store.selectedRoomID, "r-badges")
+        XCTAssertEqual(store.joinedRoomID, "r-badges")
+        XCTAssertTrue(connection.operations.contains("join:r-badges"))
+    }
+
+    func testAFailedJoinKeepsTheWaitWithItsErrorAndAReconnectOpensTheRoom() async throws {
+        let connection = MockRoomConnection()
+        let (workspace, store) = try await waitingWorkspace(connection)
+        connection.listedRooms = [sessionRoom]
+        connection.joinError = CowchatConnectionError.transport("The server refused the join.")
+        server.routes["GET /social/v1/rooms"] = { _ in (200, Self.listedSession) }
+
+        register(connection)
+        try await until { workspace.firstRun.errorMessage != nil }
+        XCTAssertEqual(workspace.firstRun.errorMessage,
+                       "Your session's room could not be opened. The server refused the join.")
+        XCTAssertFalse(firstRunDone)
+        XCTAssertEqual(workspace.firstRun.step, .ready)
+        XCTAssertTrue(workspace.firstRun.waitsForFirstSession)
+        XCTAssertNil(store.joinedRoomID)
+        XCTAssertNil(store.errorMessage, "The wizard shows the error, so no alert waits behind it")
+
+        // The connection drops and comes back, and the join now works.
+        connection.joinError = nil
+        connection.onStatusChange?(.failed("Connection lost"))
+        try await until(6) { firstRunDone }
+        XCTAssertTrue(firstRunDone)
+        XCTAssertNil(workspace.firstRun.errorMessage)
+        XCTAssertNil(workspace.page)
+        XCTAssertEqual(store.selectedRoomID, "r-badges")
+        XCTAssertEqual(store.joinedRoomID, "r-badges")
+    }
+
+    func testARoomThatNeverListsKeepsTheWaitUntilASessionUpdateFindsIt() async throws {
+        let connection = MockRoomConnection()
+        let (workspace, store) = try await waitingWorkspace(connection)
+        server.routes["GET /social/v1/rooms"] = { _ in (200, Self.listedSession) }
+
+        register(connection)
+        try await until { workspace.liveSessions.sessions.map(\.id) == ["s-badges"] }
+        // The account's connection lists its rooms for the session's state and again for first run, without the room.
+        try await until { connection.operations.filter { $0 == "listRooms" }.count == 3 }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(firstRunDone)
+        XCTAssertEqual(workspace.firstRun.step, .ready)
+        XCTAssertTrue(workspace.firstRun.waitsForFirstSession)
+        XCTAssertNil(workspace.firstRun.errorMessage, "Nothing failed; the room isn't there yet")
+        XCTAssertEqual(workspace.page, .inbox, "No room opened under the wizard")
+        XCTAssertFalse(connection.operations.contains { $0.hasPrefix("join:") })
+
+        // The room lists, and the session's next state change tries again.
+        connection.listedRooms = [sessionRoom]
+        register(connection, state: "idle")
+        try await until { firstRunDone }
+        XCTAssertTrue(firstRunDone)
+        XCTAssertEqual(store.joinedRoomID, "r-badges")
     }
 }
