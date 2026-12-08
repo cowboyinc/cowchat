@@ -278,7 +278,8 @@ impl Store {
                 ON messages(reply_to_message) WHERE reply_to_message IS NOT NULL;
 
             -- Content-free retry receipts survive history retention by seven days.
-            -- They never retain content, metadata, or reply text as another transcript.
+            -- They never retain content, metadata, or reply text as another transcript,
+            -- only the sender stamps the server put on the message, which a retry returns.
             CREATE TABLE IF NOT EXISTS message_appends (
                 message_id TEXT PRIMARY KEY,
                 room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
@@ -286,7 +287,9 @@ impl Store {
                 append_digest BLOB NOT NULL CHECK(length(append_digest) = 32),
                 agent_name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                seq INTEGER NOT NULL
+                seq INTEGER NOT NULL,
+                sender_account_id TEXT,
+                sender_harness TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_appends_room_time ON message_appends(room_id, created_at);
             -- idx_messages_room_seq is created in Step 2, after the seq migration runs,
@@ -437,6 +440,9 @@ impl Store {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column_exists(&conn, "messages", "seq", "INTEGER NOT NULL DEFAULT 0")?;
+        // Null on receipts from before the server stamped senders.
+        ensure_column_exists(&conn, "message_appends", "sender_account_id", "TEXT")?;
+        ensure_column_exists(&conn, "message_appends", "sender_harness", "TEXT")?;
         ensure_column_exists(
             &conn,
             "subscription_deliveries",
@@ -459,6 +465,7 @@ impl Store {
         // Backfill seq for any existing rows that predate the column. rowid order
         // approximates insertion order, so this gives stable per-room seqs.
         backfill_message_seq(&conn)?;
+        strip_client_sender_stamps(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
              CREATE INDEX IF NOT EXISTS idx_messages_room_agent ON messages(room_id, agent_id, seq, agent_name);",
@@ -986,10 +993,17 @@ impl Store {
             timestamp: parse_timestamp(&created_at),
             seq,
         };
+        let stamp = |field: &str| {
+            append
+                .metadata
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+        };
         tx.execute(
-            "INSERT INTO message_appends (message_id, room_id, agent_id, append_digest, agent_name, created_at, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![append.message_id, append.room_id, append.agent_id, digest, append.agent_name, created_at, seq],
+            "INSERT INTO message_appends (message_id, room_id, agent_id, append_digest, agent_name, created_at, seq, sender_account_id, sender_harness)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![append.message_id, append.room_id, append.agent_id, digest, append.agent_name, created_at, seq,
+                stamp("sender_account_id"), stamp("sender_harness")],
         )?;
         social::record_inbox(&tx, append)?;
         {
@@ -2439,15 +2453,28 @@ fn replay_append_on(
     digest: &[u8],
 ) -> Result<Option<ChatMessage>, StoreError> {
     let receipt = conn.query_row(
-        "SELECT room_id, agent_id, append_digest, agent_name, created_at, seq FROM message_appends WHERE message_id = ?1",
+        "SELECT room_id, agent_id, append_digest, agent_name, created_at, seq, sender_account_id, sender_harness
+         FROM message_appends WHERE message_id = ?1",
         [append.message_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-            row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?)),
+            row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?,
+            [("sender_account_id", row.get::<_, Option<String>>(6)?), ("sender_harness", row.get::<_, Option<String>>(7)?)])),
     ).optional()?;
-    let Some((room, agent, original_digest, name, created_at, seq)) = receipt else {
+    let Some((room, agent, original_digest, name, created_at, seq, stamps)) = receipt else {
         return Ok(None);
     };
     if room != append.room_id || agent != append.agent_id || original_digest != digest {
         return Err(StoreError::MessageConflict);
+    }
+    // The digest leaves the stamps out, so the retry's own may differ: return
+    // the ones the message was accepted with.
+    let mut metadata = append.metadata.clone();
+    if let Some(fields) = metadata.as_object_mut() {
+        for (field, accepted) in stamps {
+            match accepted {
+                Some(value) => fields.insert(field.into(), value.into()),
+                None => fields.remove(field),
+            };
+        }
     }
     Ok(Some(ChatMessage {
         key_epoch: None,
@@ -2457,7 +2484,7 @@ fn replay_append_on(
         agent_name: name,
         content: append.content.into(),
         reply_to_message: append.reply_to.map(String::from),
-        metadata: append.metadata.clone(),
+        metadata,
         timestamp: parse_timestamp(&created_at),
         seq,
     }))
@@ -2767,6 +2794,46 @@ fn backfill_message_seq(conn: &Connection) -> Result<(), rusqlite::Error> {
             WHERE rowid IN (SELECT rowid FROM numbered);",
     )?;
     Ok(())
+}
+
+/// One-time migration: removes `sender_account_id` and `sender_harness` from
+/// the metadata of messages stored before the server stamped them, when a
+/// client could write either. A marker row stops it running again, because
+/// every message stored after it carries only the server's stamps.
+fn strip_client_sender_stamps(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);")?;
+    let first_run = tx.execute(
+        "INSERT OR IGNORE INTO store_migrations (name) VALUES ('strip-client-sender-stamps')",
+        [],
+    )? == 1;
+    if first_run {
+        // Stored metadata is serde_json's output, which never escapes these keys.
+        let rows = tx
+            .prepare(
+                "SELECT rowid, metadata FROM messages
+                 WHERE instr(metadata, 'sender_account_id') > 0 OR instr(metadata, 'sender_harness') > 0",
+            )?
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (rowid, text) in rows {
+            let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(fields) = metadata.as_object_mut() else {
+                continue;
+            };
+            let account = fields.remove("sender_account_id").is_some();
+            let harness = fields.remove("sender_harness").is_some();
+            if account || harness {
+                tx.execute(
+                    "UPDATE messages SET metadata = ?2 WHERE rowid = ?1",
+                    params![rowid, metadata.to_string()],
+                )?;
+            }
+        }
+    }
+    tx.commit()
 }
 
 fn parse_timestamp(s: &str) -> DateTime<Utc> {
@@ -4426,6 +4493,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(message.seq, 10);
+    }
+
+    #[test]
+    fn history_drops_sender_stamps_a_client_wrote_before_the_server_stamped_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stamps.db");
+        {
+            // A server from before the stamps stored whatever metadata the client sent.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rooms (
+                    room_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    description TEXT, parent_id TEXT, created_by TEXT,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    visibility TEXT NOT NULL DEFAULT 'private', owner_key TEXT,
+                    encrypted INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                    message_id TEXT PRIMARY KEY, room_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL, agent_name TEXT NOT NULL,
+                    content TEXT NOT NULL, reply_to_message TEXT, metadata TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    seq INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO rooms (room_id, name, visibility) VALUES ('work', 'work', 'public');
+                 INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('old', 'work', 'chad-mac', 'Chad', 'forged',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"ryan\",\"sender_harness\":\"codex\",\"type\":\"note\"}', 1);",
+            )
+            .unwrap();
+        }
+        let stamped = serde_json::json!({
+            "sender_kind":"agent","sender_account_id":"chad","sender_harness":"claude",
+        });
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .append_message(&MessageAppend {
+                    message_id: "new",
+                    room_id: "work",
+                    agent_id: "session:chad",
+                    agent_name: "@chad/work",
+                    content: "stamped",
+                    reply_to: None,
+                    metadata: &stamped,
+                    mentions: &[],
+                    sender_account_id: Some("chad"),
+                })
+                .unwrap();
+        }
+        // The removal runs once: reopening leaves the server's stamps alone.
+        let store = Store::open(&path).unwrap();
+        let history = store.get_history("work", 10, None).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0].metadata,
+            serde_json::json!({"sender_kind":"person","type":"note"})
+        );
+        assert_eq!(history[1].metadata, stamped);
     }
 }
 
