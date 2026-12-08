@@ -198,17 +198,14 @@ fn install_hooks_at(
     codex_home: &std::path::Path,
     homebrew_prefixes: &[&std::path::Path],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let script_dir = home.join(".cowchat/codex-hook");
-    std::fs::create_dir_all(&script_dir)?;
-    let script = script_dir.join("session.py");
-    std::fs::write(
-        &script,
-        include_str!("../../../plugins/cowchat-codex/hooks/session.py"),
-    )?;
+    let script = trust::hook_script_path(home);
+    let script_dir = script.parent().ok_or("invalid hook script path")?;
+    std::fs::create_dir_all(script_dir)?;
+    std::fs::write(&script, trust::HOOK_SCRIPT)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(script_dir, std::fs::Permissions::from_mode(0o700))?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::write(
@@ -229,25 +226,7 @@ fn install_hooks_at(
     } else {
         json!({"hooks":{}})
     };
-    let hooks = config
-        .get_mut("hooks")
-        .and_then(|v| v.as_object_mut())
-        .ok_or("Codex hooks.json needs a hooks object")?;
-    let command = trust::hook_command(home);
-    for event in trust::EVENTS.map(|event| event.config_name) {
-        let entries = hooks.entry(event).or_insert_with(|| json!([]));
-        let items = entries
-            .as_array_mut()
-            .ok_or("Codex hook event needs an array")?;
-        let already_installed = items.iter().any(|item| {
-            item["hooks"]
-                .as_array()
-                .is_some_and(|steps| steps.iter().any(|step| step["command"] == command))
-        });
-        if !already_installed {
-            items.push(json!({"hooks":[{"type":"command","command":command,"timeout":trust::INSTALL_TIMEOUT_SECONDS}]}));
-        }
-    }
+    trust::add_install_groups(&mut config, &trust::hook_command(home))?;
     std::fs::create_dir_all(hooks_path.parent().ok_or("invalid hooks path")?)?;
     let temporary = hooks_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&temporary, serde_json::to_vec_pretty(&config)?)?;
@@ -415,6 +394,9 @@ mod install_tests {
         }
         let entries = installed.entries(&json!({"data": [{"hooks": hooks}]}));
         assert_eq!(entries.len(), 5);
+        installed
+            .verify_files()
+            .expect("trust accepts what install wrote");
         std::fs::remove_dir_all(home).unwrap();
     }
 
