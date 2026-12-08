@@ -61,12 +61,73 @@ final class SidebarListTests: XCTestCase {
     }
 
     func testTheListOrdersByTheTimesItIsGiven() {
-        // While the pointer is over the list, the times from when it came over order it, and a new room goes last.
-        let rooms = [room("a", minutesAgo: 1), room("b", minutesAgo: 2), room("new", minutesAgo: 0)]
-        let frozen = ["accountGlobal/a": now.addingTimeInterval(-600), "accountGlobal/b": now]
+        // While the pointer is over the list, the times from when it came over order it, and a room listed since
+        // takes its own time.
+        let rooms = [room("a", minutesAgo: 1), room("b", minutesAgo: 2), room("new", minutesAgo: 5)]
+        let frozen = ["accountGlobal/a": now.addingTimeInterval(-600), "accountGlobal/b": now.addingTimeInterval(-60)]
         let rows = RoomSidebarPresentation.rows(for: .all, rooms: rooms,
-                                                activity: { frozen[$0.id] ?? .distantPast })
-        XCTAssertEqual(names(rows), ["b", "a", "new"])
+                                                activity: RoomSidebarPresentation.orderingActivity(frozen: frozen))
+        XCTAssertEqual(names(rows), ["b", "new", "a"])
+    }
+
+    /// Rooms that have never been opened, with the times the room list gives them, as a launch lists them: newest
+    /// first by the time each cell shows, and the empty lobby last. The pointer may have come over the list before the
+    /// rooms were listed, so the order taken then holds none of them, or only This Mac's lobby (the final review's
+    /// captures 17 and 61, which were in name order).
+    @MainActor
+    func testRoomsNeverOpenedOrderByTheirListTimesUnderAnOrderTakenBeforeTheyWereListed() async throws {
+        let suite = "SidebarListTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        // A whole second, so the times read back from the list's text are exact and each cell's time is on its minute.
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func listed(_ name: String, createdMinutesAgo: Double, newestMinutesAgo: Double?) -> Room {
+            Room(roomID: "id-\(name)", name: name, description: nil, parentID: nil,
+                 createdAt: formatter.string(from: now.addingTimeInterval(-createdMinutesAgo * 60)), createdBy: nil,
+                 visibility: "public",
+                 lastActivity: newestMinutesAgo.map { formatter.string(from: now.addingTimeInterval(-$0 * 60)) },
+                 memberCount: nil, encrypted: false)
+        }
+        let connection = QuietConnection()
+        connection.rooms = [
+            listed("Cowboy", createdMinutesAgo: 180, newestMinutesAgo: nil),
+            listed("fix-reconnect", createdMinutesAgo: 180, newestMinutesAgo: 60),
+            listed("inbox-badges", createdMinutesAgo: 180, newestMinutesAgo: 17),
+            listed("lobby", createdMinutesAgo: 2, newestMinutesAgo: nil),
+            listed("mac-launch", createdMinutesAgo: 180, newestMinutesAgo: 14),
+            listed("standup", createdMinutesAgo: 180, newestMinutesAgo: nil),
+            listed("tokens-sync", createdMinutesAgo: 180, newestMinutesAgo: 48),
+        ]
+        let store = ChatStore(connection: connection, defaults: defaults, connectionProfile: .local)
+        let workspace = WorkspaceStore(
+            local: store,
+            preferences: ConnectionProfilePreferences(defaults: defaults, credentialStore: AccountCredentials()),
+            defaults: defaults, socialCredentials: AccountCredentials(), hostedCredentialFile: .temporary(),
+            agentConnections: AgentConnections(installer: UnavailableAgentHookInstaller()))
+        try await store.refreshRooms()
+        let rooms = workspace.sidebarRooms
+        XCTAssertEqual(rooms.count, 7)
+
+        let orders: [(String, [String: Date]?)] = [
+            ("the pointer away", nil),
+            ("the pointer over the list before any room was listed", [:]),
+            ("the pointer over the list once only the lobby was listed", ["local/id-lobby": .distantPast]),
+        ]
+        for (when, frozen) in orders {
+            let cells: [SidebarRoom] = RoomSidebarPresentation.rows(
+                for: .all, rooms: rooms, activity: RoomSidebarPresentation.orderingActivity(frozen: frozen)
+            ).compactMap { row in
+                guard case let .cell(room) = row else { return nil }
+                return room
+            }
+            XCTAssertEqual(cells.map(\.room.name),
+                           ["mac-launch", "inbox-badges", "tokens-sync", "fix-reconnect", "Cowboy", "standup", "lobby"],
+                           "With \(when)")
+            XCTAssertEqual(cells.map { $0.time(relativeTo: now) }, ["14m", "17m", "48m", "1h", "3h", "3h", ""],
+                           "With \(when), the times the cells show")
+        }
     }
 
     // MARK: Places

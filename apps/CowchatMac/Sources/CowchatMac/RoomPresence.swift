@@ -2,7 +2,9 @@ import Foundation
 import CowchatKit
 
 enum ChatPresencePresentation {
-    /// The room header's line. `name` names each active member, as `RoomSenders` does in an account room.
+    /// The room header's line. `name` names each active member, as `RoomSenders` does in an account room. `session` is
+    /// the viewer's live session the room was made for. It is active while the room list says it is working or stopped
+    /// at a prompt, whether or not it is connected to the room, since its hooks report it to the server.
     static func summary(
         members: [AgentPresence],
         currentAgentID: String,
@@ -12,6 +14,7 @@ enum ChatPresencePresentation {
         now: Date = Date(),
         recentWindow: TimeInterval = 120,
         connectionStatus: ConnectionStatus = .connected,
+        session: LiveSession? = nil,
         name: (AgentPresence) -> String = { $0.name }
     ) -> String {
         switch connectionStatus {
@@ -24,9 +27,12 @@ enum ChatPresencePresentation {
         }
 
         let collaborators = members.filter { $0.id != currentAgentID }
-        let active = collaborators.filter {
+        var active = collaborators.filter {
             guard let status = $0.status?.lowercased() else { return false }
             return status == "working" || status == "thinking"
+        }
+        if let session, session.state != .idle, !active.contains(where: { $0.id == session.id }) {
+            active.insert(AgentPresence(agentID: session.id, name: session.baseName), at: 0)
         }
         if !active.isEmpty {
             let names = active.prefix(2).map(name).joined(separator: ", ")
