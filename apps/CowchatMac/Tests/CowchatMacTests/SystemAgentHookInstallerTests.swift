@@ -174,8 +174,8 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(agents.state(of: .codex), .connected, "Codex's own listing says so")
     }
 
-    /// The error is what `trust` said, without the backticks it writes around a command for the terminal, or says
-    /// Codex didn't approve the hooks and to try again when it said nothing.
+    /// The error says Connect failed, then what `trust` said, without the backticks it writes around a command for the
+    /// terminal, or to try again when it said nothing.
     @MainActor
     func testAFailedTrustLeavesConnectAndTheError() async throws {
         let codex = try CodexHome()
@@ -188,12 +188,19 @@ final class SystemAgentHookInstallerTests: XCTestCase {
 
         XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust"])
         XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
-        XCTAssertEqual(agents.errorMessage, "Codex doesn't trust Cowchat's Stop hook. Trust it with /hooks in Codex and "
-                       + "try again.")
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Codex doesn't trust Cowchat's Stop hook. Trust it "
+                       + "with /hooks in Codex and try again.")
+
+        try "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try "
+            .appending("again.\n").write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        await agents.connect(.codex)
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Couldn't save the trusted hooks record: denied. "
+                       + "Check write permissions for ~/.cowchat/codex-hook and try again.",
+                       "Only the record failed, and Connect still did")
 
         try "".write(to: codex.trustFails, atomically: true, encoding: .utf8)
         await agents.connect(.codex)
-        XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Try Connect again.")
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Try Connect again.")
     }
 
     /// Connect runs the bridge's install before `trust`, so an error that says to run that install says to press
@@ -211,6 +218,18 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(SystemAgentHookInstaller.connectReason(
             "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try again."),
             "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try again.")
+    }
+
+    /// Each sentence `connectReason` rewrites is still one the bridge writes, so a reworded error in `trust.rs` fails
+    /// here rather than telling people to run the install themselves.
+    func testTheBridgeStillWritesEachSentenceConnectRewrites() throws {
+        let trust = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../crates/cowchat-codex/src/trust.rs")
+        let source = try String(contentsOf: trust, encoding: .utf8)
+        XCTAssertEqual(SystemAgentHookInstaller.installSteps.count, 3)
+        for step in SystemAgentHookInstaller.installSteps {
+            XCTAssertTrue(source.contains(step.bridge), "trust.rs no longer writes \(step.bridge)")
+        }
     }
 
     @MainActor

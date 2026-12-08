@@ -132,7 +132,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             try await run(bridge, ["install"], deadline: helperDeadline)
             try await run(binary, ["app-server", "daemon", "start"])
             // copy:
-            try await run(bridge, ["trust"], failure: "Codex didn't approve Cowchat's hooks.", deadline: helperDeadline)
+            try await run(bridge, ["trust"], failure: "Couldn't connect Codex.", deadline: helperDeadline)
             return .connected
         }
         try await run(binary, arguments)
@@ -217,11 +217,11 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         #endif
     }
 
-    /// Runs a helper and throws when it fails: with `failure`, the last line the helper wrote to its error output as
-    /// `connectReason` words it, or `failure` and Try Connect again when it wrote none, and otherwise a general line. Only a
-    /// helper that starts nothing in the background may be given `failure`, since its error output is read to the end,
-    /// which a background process holding it open would delay. A helper still running at `deadline` seconds is killed,
-    /// and fails, which with `failure` says only that Codex didn't respond.
+    /// Runs a helper and throws when it fails: with `failure`, that and the last line the helper wrote to its error
+    /// output as `connectReason` words it, or `failure` and Try Connect again when it wrote none, and otherwise a
+    /// general line. Only a helper that starts nothing in the background may be given `failure`, since its error output
+    /// is read to the end, which a background process holding it open would delay. A helper still running at
+    /// `deadline` seconds is killed, and fails, which with `failure` says only that Codex didn't respond.
     private func run(_ binary: URL, _ arguments: [String], failure: String? = nil,
                      deadline: TimeInterval? = nil) async throws {
         let (status, errorOutput, timedOut) = try await launch(binary, arguments, readsErrors: failure != nil,
@@ -237,22 +237,28 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             }
             let reason = errorOutput.split(whereSeparator: \.isNewline).last.map { Self.connectReason(String($0)) }
             // copy:
-            throw CowchatConnectionError.transport(reason ?? "\(failure) Try Connect again.")
+            throw CowchatConnectionError.transport("\(failure) \(reason ?? "Try Connect again.")")
         }
     }
 
-    /// A line `cowchat-codex trust` wrote to its error output, as Connect shows it. The bridge writes each error as a
-    /// whole sentence with what to do, so it stands alone. The backticks it puts around a command for the terminal
-    /// go, and its install command becomes Connect, which runs that install first.
+    /// A line `cowchat-codex trust` wrote to its error output, as Connect shows it. The bridge writes each error as
+    /// whole sentences ending in what to do. Its install command becomes Connect, which runs that install first, and
+    /// the backticks it puts around a command for the terminal go.
     nonisolated static func connectReason(_ line: String) -> String {
-        line.replacingOccurrences(of: "`", with: "")
-            // copy:
-            .replacingOccurrences(of: "Run cowchat-codex install first.", with: "Press Connect again.")
-            // copy:
-            .replacingOccurrences(of: "Run cowchat-codex install again.", with: "Press Connect again.")
-            // copy:
-            .replacingOccurrences(of: "run cowchat-codex install again.", with: "press Connect again.")
+        installSteps.reduce(line) { $0.replacingOccurrences(of: $1.bridge, with: $1.mac) }
+            .replacingOccurrences(of: "`", with: "")
     }
+
+    /// The bridge's sentences that say to run its install, exactly as `crates/cowchat-codex/src/trust.rs` writes them,
+    /// and what Connect says in their place.
+    nonisolated static let installSteps: [(bridge: String, mac: String)] = [
+        // copy:
+        ("Run `cowchat-codex install` first.", "Press Connect again."),
+        // copy:
+        ("Run `cowchat-codex install` again.", "Press Connect again."),
+        // copy:
+        ("run `cowchat-codex install` again.", "press Connect again."),
+    ]
 
     /// Runs a helper and returns its exit status, which is SIGKILL's when it was still running at `deadline` seconds.
     private func exitStatus(_ binary: URL, _ arguments: [String], deadline: TimeInterval) async throws -> Int32 {

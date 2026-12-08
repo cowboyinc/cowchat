@@ -654,14 +654,14 @@ where
 #[derive(Debug, thiserror::Error)]
 pub enum AppServerError {
     #[error(
-        "invalid Codex app-server endpoint {0:?}; use ws://, wss://, or unix:///absolute/path"
+        "Invalid Codex app-server endpoint {0:?}; use ws://, wss://, or unix:///absolute/path"
     )]
     InvalidEndpoint(String),
-    #[error("Couldn't connect to Codex app-server's socket: {0}. Restart Codex and try again.")]
+    #[error("Couldn't connect to Codex app-server's socket: {0}")]
     UnixConnect(#[source] std::io::Error),
     #[error("Codex app-server WebSocket error: {0}")]
     WebSocket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
-    #[error("environment variable {0} is required for the Codex app-server bearer token")]
+    #[error("Environment variable {0} is required for the Codex app-server bearer token")]
     MissingToken(String),
     #[error("Codex app-server bearer token is not a valid HTTP header value")]
     InvalidToken,
@@ -669,9 +669,9 @@ pub enum AppServerError {
     ConnectionClosed,
     #[error("Codex app-server request {0} timed out")]
     Timeout(String),
-    #[error("Codex app-server didn't respond within {0} seconds. Restart Codex and try again.")]
+    #[error("Codex app-server didn't respond within {0} seconds")]
     ConnectTimeout(u64),
-    #[error("invalid Codex app-server JSON: {0}")]
+    #[error("Invalid Codex app-server JSON: {0}")]
     InvalidJson(String),
     #[error("Codex app-server returned an error: {0}")]
     Rpc(String),
@@ -687,9 +687,9 @@ pub enum AppServerError {
     MissingQueueId,
     #[error("Cowchat queue reference requires a room UUID and nonnegative cursor")]
     InvalidQueueReference,
-    #[error("the Cowchat CLI must be an absolute path free of control characters")]
+    #[error("The Cowchat CLI must be an absolute path free of control characters")]
     InvalidCliPath,
-    #[error("failed to serialize wake reference: {0}")]
+    #[error("Failed to serialize wake reference: {0}")]
     Serialize(#[from] serde_json::Error),
 }
 

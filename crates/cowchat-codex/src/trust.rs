@@ -146,7 +146,7 @@ pub struct TrustRecord {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TrustError {
-    #[error("{0}")]
+    #[error("{0}. Restart Codex and try again.")]
     AppServer(#[from] AppServerError),
     #[error("Codex lists none of Cowchat's hooks. Run `cowchat-codex install` first.")]
     NoneListed,
@@ -1131,6 +1131,29 @@ mod tests {
             "a plugin's hash pair is trusted by its first"
         );
         assert_eq!(entries[1].hash, "sha256:c", "one hash is trusted whole");
+    }
+
+    /// The app-server's errors say only what happened, so trust adds the one thing to do.
+    #[test]
+    fn an_app_server_error_ends_with_restarting_codex() {
+        let lines = [
+            (
+                AppServerError::UnixConnect(std::io::Error::from_raw_os_error(2)),
+                "Couldn't connect to Codex app-server's socket: No such file or directory (os error 2). Restart \
+                 Codex and try again.",
+            ),
+            (
+                AppServerError::ConnectTimeout(15),
+                "Codex app-server didn't respond within 15 seconds. Restart Codex and try again.",
+            ),
+            (
+                AppServerError::Timeout("hooks/list".into()),
+                "Codex app-server request hooks/list timed out. Restart Codex and try again.",
+            ),
+        ];
+        for (error, expected) in lines {
+            assert_eq!(TrustError::AppServer(error).to_string(), expected);
+        }
     }
 
     #[test]
