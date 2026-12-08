@@ -102,6 +102,18 @@ def session_id(value):
     return str(uuid.UUID(value))
 
 
+def terminal():
+    """Where this session runs, kept only in its record on this Mac for the
+    Mac app's Open in button: Orca's handle for its terminal tab, and the
+    bundle ID of the app it was started from. The Mac app checks both."""
+    found = {}
+    for key, variable in (("orca_handle", "ORCA_TERMINAL_HANDLE"), ("app", "__CFBundleIdentifier")):
+        value = os.environ.get(variable)
+        if value:
+            found[key] = value
+    return found
+
+
 def session_commands(cli_binary):
     """Whether the CLI has `session read` and `session reply`. The 0.9.16 CLI,
     which this plugin may run with, has neither."""
@@ -363,7 +375,7 @@ def hook_main(event, payload):
             "id": agent_id, "name": name, "folder": folder, "branch": branch,
             "session_file": session_file, "room_id": result["room_id"],
             "cursor": str(cursor_path(records, identifier)), "started_at": time.time(),
-            "ended": False,
+            "ended": False, "terminal": terminal(),
         })
         with open(env_file, "a", encoding="utf-8") as stream:
             for key, value in (

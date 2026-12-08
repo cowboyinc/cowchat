@@ -66,6 +66,18 @@ def private_file(path):
     return path.is_file() and not path.is_symlink() and (path.stat().st_mode & 0o077) == 0
 
 
+def terminal():
+    """Where this session runs, kept only in its record on this Mac for the
+    Mac app's Open in button: Orca's handle for its terminal tab, and the
+    bundle ID of the app it was started from. The Mac app checks both."""
+    found = {}
+    for key, variable in (("orca_handle", "ORCA_TERMINAL_HANDLE"), ("app", "__CFBundleIdentifier")):
+        value = os.environ.get(variable)
+        if value:
+            found[key] = value
+    return found
+
+
 def command_env(session_file=None):
     """The hook's environment for a CLI command. The hook binds the command
     by its session file alone; the CLI refuses a CODEX_SESSION_ID whose
@@ -265,6 +277,7 @@ def hook_main(event, payload):
             "thread_id": identifier, "id": agent_id, "name": name, "folder": folder,
             "branch": branch, "session_file": result["session_file"], "parent_pid": parent_pid,
             "parent_started": parent_started, "started_at": time.time(), "ended": False,
+            "terminal": terminal(),
         })
         prune(directory, mapping)
         binary_file = home / "codex-hook/binary"
