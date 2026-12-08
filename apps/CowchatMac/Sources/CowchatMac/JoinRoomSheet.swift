@@ -90,7 +90,7 @@ struct SocialInvitationReview: View {
     }
 
     /// Three 36 pills: Decline at the left, Cancel and Join 10 apart at the right. While busy, Join shows a spinner
-    /// before its label and all three are disabled.
+    /// before its label in its rest colours, and all three are disabled.
     private var buttons: some View {
         HStack(spacing: 10) {
             // copy:
@@ -109,7 +109,7 @@ struct SocialInvitationReview: View {
                     Text("Join")
                 }
             }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: busy))
             .keyboardShortcut(.defaultAction)
             .macAccessibleAction(label: "Join", isEnabled: !busy, action: onAccept)
         }

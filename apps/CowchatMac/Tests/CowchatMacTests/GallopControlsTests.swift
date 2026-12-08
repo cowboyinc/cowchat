@@ -74,6 +74,43 @@ final class GallopControlsTests: XCTestCase {
         try host.snapshot("pill-phases")
     }
 
+    /// A busy act keeps its rest colours at full strength, so its spinner shows, but takes no click, no Return and no
+    /// screen reader's press, which reads it as unavailable. An act disabled for another reason dims.
+    @MainActor
+    func testABusyActKeepsItsColoursAndTakesNoPress() throws {
+        var performed = 0
+        func host(isEnabled: Bool = true, busy: Bool = false) -> SheetHost<some View> {
+            SheetHost(SheetButtons(act: "Save key", isEnabled: isEnabled, busy: busy, cancel: {}, perform: { performed += 1 })
+                .padding(20).background(SemanticColor.surface600), size: CGSize(width: 440, height: 80))
+        }
+        let ready = host()
+        let act = try ready.action("Save key")
+        ready.click(at: CGPoint(x: act.frame.midX, y: act.frame.midY))
+        XCTAssertEqual(performed, 1, "A ready act takes a click")
+        XCTAssertTrue(ready.pressReturn())
+        XCTAssertEqual(performed, 2, "and Return")
+
+        performed = 0
+        let busy = host(busy: true)
+        let busyAct = try busy.action("Save key")
+        XCTAssertFalse(busyAct.isEnabled, "A screen reader reads it as unavailable")
+        busy.click(at: CGPoint(x: busyAct.frame.midX, y: busyAct.frame.midY))
+        busy.pressReturn()
+        let element = try XCTUnwrap(Self.actionViews(in: busy.view).first { $0.label == "Save key" })
+        XCTAssertFalse(element.accessibilityPerformPress())
+        XCTAssertEqual(performed, 0, "Neither a click, Return nor a screen reader presses it")
+
+        let dimmed = host(isEnabled: false)
+        let rename = host(isEnabled: false, busy: true)
+        for dark in [false, true] {
+            XCTAssertEqual(try busy.fill(of: busyAct, dark: dark), try ready.fill(of: act, dark: dark), "Not dimmed")
+            XCTAssertEqual(try rename.fill(of: rename.action("Save key"), dark: dark), try ready.fill(of: act, dark: dark),
+                           "Not dimmed while busy, as Rename's act is disabled then too")
+            XCTAssertNotEqual(try dimmed.fill(of: dimmed.action("Save key"), dark: dark), try ready.fill(of: act, dark: dark),
+                              "An act disabled for another reason dims")
+        }
+    }
+
     // MARK: The sheets moved to the starting sheets' frame
 
     @MainActor

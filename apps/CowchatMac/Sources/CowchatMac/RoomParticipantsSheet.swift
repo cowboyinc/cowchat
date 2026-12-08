@@ -168,7 +168,7 @@ struct RoomParticipantsSheet: View {
                         Text("Add")
                     }
                 }
-                .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
                 .keyboardShortcut(.defaultAction)
                 .disabled(social.busy)
                 .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }

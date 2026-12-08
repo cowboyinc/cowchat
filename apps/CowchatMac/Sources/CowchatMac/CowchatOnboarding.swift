@@ -219,7 +219,7 @@ struct CowchatSetupWizard: View {
                         }
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                    .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
                     .disabled(!canSetUp)
                     .padding(.top, 20)
                 }

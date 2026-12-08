@@ -69,7 +69,8 @@ struct SheetGroup<Content: View>: View {
 }
 
 /// Cancel and the act at the right, 10 apart, as 36 pills with the act prominent. Escape is Cancel and Return is the
-/// act. While busy, the act shows the small spinner before its label and both are disabled.
+/// act. While busy, the act shows the small spinner before its label in its rest colours, and both are disabled, so
+/// neither takes a click and Return doesn't press the act.
 struct SheetButtons: View {
     let act: String
     /// What a screen reader calls the act, when it is more than `act`, as Rename's "Rename room".
@@ -94,7 +95,7 @@ struct SheetButtons: View {
                     Text(act)
                 }
             }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: busy))
             .keyboardShortcut(.defaultAction)
             .disabled(!isEnabled)
             .macAccessibleAction(label: actAccessibilityLabel ?? act, isEnabled: isEnabled && !busy, action: perform)
@@ -699,9 +700,12 @@ struct CowchatSheetHeader: View {
 /// The app's one button, a 36 pill in Body S Strong: Gallop's primary button when `prominent`, its secondary button with
 /// a 0.5 Border/Default edge otherwise, and its destructive primary button for `role: .destructive`. Each takes Gallop's
 /// fill and label tokens at rest, under the pointer and while pressed. Disabled, it keeps its rest colours at 0.45.
+/// A `busy` pill is disabled while its act runs, so it takes no click or Return, but keeps its rest colours at full
+/// strength, so the spinner beside its label shows.
 struct CowchatPillButtonStyle: ButtonStyle {
     static let height: CGFloat = 36
     var prominent = false
+    var busy = false
     /// A sign-in provider's door, as Cowboy's sign-in draws it: Surface/700 with a 1-point Border/Default edge inside,
     /// Text/Primary, and Surface/600 on hover. Filled pills stay for Cowchat's own actions.
     var identity = false
@@ -750,7 +754,7 @@ struct CowchatPillButtonStyle: ButtonStyle {
             IdentityPill(configuration: configuration, isEnabled: isEnabled)
         } else {
             Pill(configuration: configuration, kind: Kind(prominent: prominent, role: configuration.role),
-                 isEnabled: isEnabled)
+                 isEnabled: isEnabled, busy: busy)
         }
     }
 
@@ -758,10 +762,11 @@ struct CowchatPillButtonStyle: ButtonStyle {
         let configuration: Configuration
         let kind: Kind
         let isEnabled: Bool
+        let busy: Bool
         @State private var isHovering = false
 
         var body: some View {
-            CowchatPillFace(kind: kind, isEnabled: isEnabled,
+            CowchatPillFace(kind: kind, isEnabled: isEnabled || busy,
                             phase: CowchatPillButtonStyle.phase(isEnabled: isEnabled, isPressed: configuration.isPressed,
                                                                 isHovering: isHovering)) {
                 configuration.label

@@ -309,7 +309,7 @@ struct NewBotSheet: View {
                     Text("Create")
                 }
             }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
             .keyboardShortcut(.defaultAction)
             .disabled(!canCreate)
             .macAccessibleAction(label: "Create bot", isEnabled: canCreate, action: create)

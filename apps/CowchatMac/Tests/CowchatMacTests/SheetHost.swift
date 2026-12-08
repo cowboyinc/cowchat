@@ -97,6 +97,19 @@ final class SheetHost<Content: View> {
         settle()
     }
 
+    /// Presses Return as the keyboard does, through the window's key equivalents, where a sheet's default act takes it.
+    /// True when something in the window took it.
+    @discardableResult
+    func pressReturn() -> Bool {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                     context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false,
+                                     keyCode: 36)
+        let taken = event.map { window.performKeyEquivalent(with: $0) } ?? false
+        settle()
+        return taken
+    }
+
     /// The colour a pill fills with, read left of its label, in light or dark.
     func fill(of action: Action, dark: Bool = false) throws -> String {
         try hex(at: CGPoint(x: action.frame.minX + 8, y: action.frame.midY), dark: dark)

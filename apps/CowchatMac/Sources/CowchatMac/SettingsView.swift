@@ -249,7 +249,7 @@ struct SettingsView: View {
                                 Text("Connect")
                             }
                         }
-                        .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                        .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: isConnectingGlobal))
                         .disabled(!canSaveCloudConfiguration)
                         .macAccessibleAction(label: "Connect", isEnabled: canSaveCloudConfiguration,
                                              action: saveCloudConfiguration)
