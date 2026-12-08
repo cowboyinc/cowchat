@@ -218,20 +218,27 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     }
 
     /// Runs a helper and throws when it fails: with `failure`, that and the last line the helper wrote to its error
-    /// output, and otherwise a general line. Only a helper that starts nothing in the background may be given
-    /// `failure`, since its error output is read to the end, which a background process holding it open would delay.
-    /// A helper still running at `deadline` seconds is killed, and fails.
+    /// output without its backticks, or Try Connect again when it wrote none, and otherwise a general line. Only a
+    /// helper that starts nothing in the background may be given `failure`, since its error output is read to the end,
+    /// which a background process holding it open would delay. A helper still running at `deadline` seconds is killed,
+    /// and fails, which with `failure` says only that Codex didn't respond.
     private func run(_ binary: URL, _ arguments: [String], failure: String? = nil,
                      deadline: TimeInterval? = nil) async throws {
-        let (status, errorOutput) = try await launch(binary, arguments, readsErrors: failure != nil,
-                                                     deadline: deadline)
+        let (status, errorOutput, timedOut) = try await launch(binary, arguments, readsErrors: failure != nil,
+                                                               deadline: deadline)
         guard status == 0 else {
             guard let failure else {
                 // copy:
                 throw CowchatConnectionError.transport("Could not connect the agent. Check its installation and try again.")
             }
-            let reason = errorOutput.split(whereSeparator: \.isNewline).last.map(String.init)
-            throw CowchatConnectionError.transport([failure, reason].compactMap { $0 }.joined(separator: " "))
+            if timedOut {
+                // copy:
+                throw CowchatConnectionError.transport("Codex didn't respond in time. Restart Codex and try Connect again.")
+            }
+            let reason = errorOutput.split(whereSeparator: \.isNewline).last
+                .map { $0.replacingOccurrences(of: "`", with: "") }
+            // copy:
+            throw CowchatConnectionError.transport([failure, reason ?? "Try Connect again."].joined(separator: " "))
         }
     }
 
@@ -241,7 +248,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     }
 
     private func launch(_ binary: URL, _ arguments: [String], readsErrors: Bool,
-                        deadline: TimeInterval?) async throws -> (status: Int32, errorOutput: String) {
+                        deadline: TimeInterval?) async throws -> (status: Int32, errorOutput: String, timedOut: Bool) {
         let environment = Self.childEnvironment(self.environment)
         return try await Task.detached {
             let process = Process()
@@ -267,12 +274,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             let output = errors?.fileHandleForReading.readDataToEndOfFile() ?? Data()
             process.waitUntilExit()
             killer?.cancel()
-            var errorOutput = String(decoding: output, as: UTF8.self)
-            if timedOut.withLock({ $0 }) {
-                // copy:
-                errorOutput += "\nCodex didn't answer in time."
-            }
-            return (process.terminationStatus, errorOutput)
+            return (process.terminationStatus, String(decoding: output, as: UTF8.self), timedOut.withLock { $0 })
         }.value
     }
 }

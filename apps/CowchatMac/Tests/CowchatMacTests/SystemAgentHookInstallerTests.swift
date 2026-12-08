@@ -174,19 +174,26 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(agents.state(of: .codex), .connected, "Codex's own listing says so")
     }
 
+    /// The error names what `trust` said, without the backticks it writes around a command for the terminal, or says
+    /// to try again when it said nothing.
     @MainActor
     func testAFailedTrustLeavesConnectAndTheError() async throws {
         let codex = try CodexHome()
         defer { codex.remove() }
-        try "Codex doesn't trust Cowchat's Stop hook.\n".write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        try "Codex doesn't trust Cowchat's Stop hook. Trust it with `/hooks` in Codex and try again.\n"
+            .write(to: codex.trustFails, atomically: true, encoding: .utf8)
         let agents = AgentConnections(installer: SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: []))
 
         await agents.connect(.codex)
 
         XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust"])
         XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
-        XCTAssertEqual(agents.errorMessage,
-                       "Codex didn't approve Cowchat's hooks. Codex doesn't trust Cowchat's Stop hook.")
+        XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Codex doesn't trust Cowchat's Stop "
+                       + "hook. Trust it with /hooks in Codex and try again.")
+
+        try "".write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        await agents.connect(.codex)
+        XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Try Connect again.")
     }
 
     @MainActor
@@ -205,7 +212,8 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust",
                                            "bridge trust --check"])
         XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
-        XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Codex didn't answer in time.")
+        XCTAssertEqual(agents.errorMessage, "Codex didn't respond in time. Restart Codex and try Connect again.",
+                       "The whole message, with nothing before it")
         XCTAssertEqual(state, .notConnected)
         let helpers = try String(contentsOf: codex.trustHangs, encoding: .utf8)
             .split(separator: "\n").compactMap { pid_t($0) }
