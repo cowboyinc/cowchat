@@ -174,8 +174,8 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(agents.state(of: .codex), .connected, "Codex's own listing says so")
     }
 
-    /// The error names what `trust` said, without the backticks it writes around a command for the terminal, or says
-    /// to try again when it said nothing.
+    /// The error is what `trust` said, without the backticks it writes around a command for the terminal, or says
+    /// Codex didn't approve the hooks and to try again when it said nothing.
     @MainActor
     func testAFailedTrustLeavesConnectAndTheError() async throws {
         let codex = try CodexHome()
@@ -188,12 +188,29 @@ final class SystemAgentHookInstallerTests: XCTestCase {
 
         XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust"])
         XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
-        XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Codex doesn't trust Cowchat's Stop "
-                       + "hook. Trust it with /hooks in Codex and try again.")
+        XCTAssertEqual(agents.errorMessage, "Codex doesn't trust Cowchat's Stop hook. Trust it with /hooks in Codex and "
+                       + "try again.")
 
         try "".write(to: codex.trustFails, atomically: true, encoding: .utf8)
         await agents.connect(.codex)
         XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Try Connect again.")
+    }
+
+    /// Connect runs the bridge's install before `trust`, so an error that says to run that install says to press
+    /// Connect instead, and one that says Codex approved the hooks isn't put after a line saying it didn't.
+    func testConnectWordsTheBridgesErrorsForTheMac() {
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Cowchat's hook script was changed. Run `cowchat-codex install` again."),
+            "Cowchat's hook script was changed. Press Connect again.")
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Codex lists none of Cowchat's hooks. Run `cowchat-codex install` first."),
+            "Codex lists none of Cowchat's hooks. Press Connect again.")
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Cowchat's Stop hook in hooks.json was changed. Remove it and run `cowchat-codex install` again."),
+            "Cowchat's Stop hook in hooks.json was changed. Remove it and press Connect again.")
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try again."),
+            "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try again.")
     }
 
     @MainActor

@@ -657,7 +657,7 @@ pub enum AppServerError {
         "invalid Codex app-server endpoint {0:?}; use ws://, wss://, or unix:///absolute/path"
     )]
     InvalidEndpoint(String),
-    #[error("failed to connect to Codex app-server Unix socket: {0}")]
+    #[error("Couldn't connect to Codex app-server's socket: {0}. Restart Codex and try again.")]
     UnixConnect(#[source] std::io::Error),
     #[error("Codex app-server WebSocket error: {0}")]
     WebSocket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
