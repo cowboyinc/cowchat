@@ -116,6 +116,11 @@ async fn start(base: &str, mint_key: &str, id: &str) -> (String, String) {
 
 /// Registers over WebSocket as `id` with `key`, as `cowchat wait` does.
 async fn register(base: &str, key: &str, id: &str) -> (Socket, Frame) {
+    register_reporting(base, key, id, "claude").await
+}
+
+/// Registers as `register` does, reporting `harness`.
+async fn register_reporting(base: &str, key: &str, id: &str, harness: &str) -> (Socket, Frame) {
     let (mut socket, _) =
         tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
             .await
@@ -126,7 +131,7 @@ async fn register(base: &str, key: &str, id: &str) -> (Socket, Frame) {
         json!({
             "name":"worker","agent_id":id,"key":key,"reconnect":true,
             "protocol_version":cowchat_core::PROTOCOL_VERSION,
-            "capabilities":[format!("cowchat.session.v1:{}", json!({"harness":"claude","folder":"repo","branch":"main"}))],
+            "capabilities":[format!("cowchat.session.v1:{}", json!({"harness":harness,"folder":"repo","branch":"main"}))],
         }),
     )
     .await;
@@ -715,6 +720,10 @@ async fn a_receipt_from_before_the_sender_stamps_replays_to_its_first_sequence()
     let retried = frame(&mut socket, FrameType::SendMessage, message).await;
     assert_eq!(retried.frame_type, FrameType::Ok, "{retried:?}");
     assert_eq!(retried.payload["seq"], first.payload["seq"]);
+    // It was accepted without stamps, so it comes back without them.
+    for field in ["sender_account_id", "sender_harness"] {
+        assert!(retried.payload["metadata"].get(field).is_none(), "{field}");
+    }
     let next = frame(
         &mut socket,
         FrameType::SendMessage,
@@ -725,6 +734,52 @@ async fn a_receipt_from_before_the_sender_stamps_replays_to_its_first_sequence()
         next.payload["seq"].as_i64(),
         first.payload["seq"].as_i64().map(|seq| seq + 1)
     );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_session_keeps_the_harness_it_first_registered_with() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "9401", None).await;
+    let mint = mint_bot(&base, key(&owner)).await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let (token, room_id) = start(&base, &mint, &id).await;
+    let harness = || state.store.social_session_harness(&id);
+    assert_eq!(harness().as_deref(), Some("claude"));
+
+    // Its own token registers again, reporting another harness.
+    let (socket, ok) = register_reporting(&base, &token, &id, "codex").await;
+    assert_eq!(ok.frame_type, FrameType::Ok, "{ok:?}");
+    drop(socket);
+    assert_eq!(harness().as_deref(), Some("claude"));
+
+    // The key that minted it starts it again while it's live, then after it ends.
+    let as_codex =
+        json!({"id":id,"name":"worker","harness":"codex","folder":"repo","branch":"main"});
+    let restarted = call(&base, &mint, "POST", "sessions", as_codex.clone()).await;
+    assert_eq!(harness().as_deref(), Some("claude"));
+    call(
+        &base,
+        restarted["session_token"].as_str().unwrap(),
+        "POST",
+        &format!("sessions/{id}/end"),
+        json!({}),
+    )
+    .await;
+    let restarted = call(&base, &mint, "POST", "sessions", as_codex).await;
+    assert_eq!(harness().as_deref(), Some("claude"));
+
+    let sent = call(
+        &base,
+        restarted["session_token"].as_str().unwrap(),
+        "POST",
+        &format!("sessions/{id}/messages"),
+        json!({"room_id":room_id,"content":"still claude"}),
+    )
+    .await;
+    assert_eq!(sent["metadata"]["sender_harness"], "claude");
     for task in tasks {
         task.abort();
     }

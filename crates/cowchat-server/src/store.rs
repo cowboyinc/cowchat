@@ -278,7 +278,8 @@ impl Store {
                 ON messages(reply_to_message) WHERE reply_to_message IS NOT NULL;
 
             -- Content-free retry receipts survive history retention by seven days.
-            -- They never retain content, metadata, or reply text as another transcript.
+            -- They never retain content, metadata, or reply text as another transcript,
+            -- only the sender stamps the server put on the message, which a retry returns.
             CREATE TABLE IF NOT EXISTS message_appends (
                 message_id TEXT PRIMARY KEY,
                 room_id TEXT NOT NULL REFERENCES rooms(room_id) ON DELETE CASCADE,
@@ -286,7 +287,9 @@ impl Store {
                 append_digest BLOB NOT NULL CHECK(length(append_digest) = 32),
                 agent_name TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                seq INTEGER NOT NULL
+                seq INTEGER NOT NULL,
+                sender_account_id TEXT,
+                sender_harness TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_appends_room_time ON message_appends(room_id, created_at);
             -- idx_messages_room_seq is created in Step 2, after the seq migration runs,
@@ -437,6 +440,9 @@ impl Store {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column_exists(&conn, "messages", "seq", "INTEGER NOT NULL DEFAULT 0")?;
+        // Null on receipts from before the server stamped senders.
+        ensure_column_exists(&conn, "message_appends", "sender_account_id", "TEXT")?;
+        ensure_column_exists(&conn, "message_appends", "sender_harness", "TEXT")?;
         ensure_column_exists(
             &conn,
             "subscription_deliveries",
@@ -987,10 +993,17 @@ impl Store {
             timestamp: parse_timestamp(&created_at),
             seq,
         };
+        let stamp = |field: &str| {
+            append
+                .metadata
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+        };
         tx.execute(
-            "INSERT INTO message_appends (message_id, room_id, agent_id, append_digest, agent_name, created_at, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![append.message_id, append.room_id, append.agent_id, digest, append.agent_name, created_at, seq],
+            "INSERT INTO message_appends (message_id, room_id, agent_id, append_digest, agent_name, created_at, seq, sender_account_id, sender_harness)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![append.message_id, append.room_id, append.agent_id, digest, append.agent_name, created_at, seq,
+                stamp("sender_account_id"), stamp("sender_harness")],
         )?;
         social::record_inbox(&tx, append)?;
         {
@@ -2440,15 +2453,28 @@ fn replay_append_on(
     digest: &[u8],
 ) -> Result<Option<ChatMessage>, StoreError> {
     let receipt = conn.query_row(
-        "SELECT room_id, agent_id, append_digest, agent_name, created_at, seq FROM message_appends WHERE message_id = ?1",
+        "SELECT room_id, agent_id, append_digest, agent_name, created_at, seq, sender_account_id, sender_harness
+         FROM message_appends WHERE message_id = ?1",
         [append.message_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-            row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?)),
+            row.get::<_, Vec<u8>>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?,
+            [("sender_account_id", row.get::<_, Option<String>>(6)?), ("sender_harness", row.get::<_, Option<String>>(7)?)])),
     ).optional()?;
-    let Some((room, agent, original_digest, name, created_at, seq)) = receipt else {
+    let Some((room, agent, original_digest, name, created_at, seq, stamps)) = receipt else {
         return Ok(None);
     };
     if room != append.room_id || agent != append.agent_id || original_digest != digest {
         return Err(StoreError::MessageConflict);
+    }
+    // The digest leaves the stamps out, so the retry's own may differ: return
+    // the ones the message was accepted with.
+    let mut metadata = append.metadata.clone();
+    if let Some(fields) = metadata.as_object_mut() {
+        for (field, accepted) in stamps {
+            match accepted {
+                Some(value) => fields.insert(field.into(), value.into()),
+                None => fields.remove(field),
+            };
+        }
     }
     Ok(Some(ChatMessage {
         key_epoch: None,
@@ -2458,7 +2484,7 @@ fn replay_append_on(
         agent_name: name,
         content: append.content.into(),
         reply_to_message: append.reply_to.map(String::from),
-        metadata: append.metadata.clone(),
+        metadata,
         timestamp: parse_timestamp(&created_at),
         seq,
     }))

@@ -697,6 +697,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     /// Register one stable agent session under a bot credential. A resumed
     /// session keeps its room; a different bot cannot claim its identity.
     /// Registers a new session, or renews a live one with its own token.
+    /// The harness is fixed at the first registration; a later one's is
+    /// ignored, since the server stamps it on the session's messages.
     pub fn social_register_session(
         &self,
         key: &str,
@@ -801,8 +803,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             let room_name = free_room_name(&tx, &p.account_id, &room_name)?;
             let token = session_token();
             tx.execute(
-                "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,room_name=?6,token_digest=?7,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch(),state='idle' WHERE id=?1",
-                params![session_id, name, harness, folder, branch, room_name, hash(&token)],
+                "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,room_name=?5,token_digest=?6,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch(),state='idle' WHERE id=?1",
+                params![session_id, name, folder, branch, room_name, hash(&token)],
             )?;
             tx.commit()?;
             return Ok(SessionRoom {
@@ -823,8 +825,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             {
                 let token = session_token();
                 tx.execute(
-                    "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,token_digest=?6,last_seen=unixepoch(),state='idle' WHERE id=?1 AND ended_at IS NULL",
-                    params![session_id, name, harness, folder, branch, hash(&token)],
+                    "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,token_digest=?5,last_seen=unixepoch(),state='idle' WHERE id=?1 AND ended_at IS NULL",
+                    params![session_id, name, folder, branch, hash(&token)],
                 )?;
                 tx.commit()?;
                 return Ok(SessionRoom {
@@ -843,8 +845,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 "session cannot restart"
             );
             tx.execute(
-                "UPDATE social_sessions SET name=?2,harness=?3,folder=?4,branch=?5,last_seen=unixepoch() WHERE id=?1 AND ended_at IS NULL",
-                params![session_id, name, harness, folder, branch],
+                "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,last_seen=unixepoch() WHERE id=?1 AND ended_at IS NULL",
+                params![session_id, name, folder, branch],
             )?;
             tx.commit()?;
             return Ok(SessionRoom {
@@ -2373,8 +2375,8 @@ impl Store {
     }
     /// Rewrites a message without mentions and its receipt as a server from
     /// before `sender_account_id` and `sender_harness` stored them: the
-    /// message without the two fields, and the receipt's digest over that
-    /// metadata, by the formula that server used.
+    /// message without the two fields, and the receipt without them and with
+    /// its digest over that metadata, by the formula that server used.
     pub(crate) fn social_receipt_from_before_sender_stamps_for_test(&self, message_id: &str) {
         let conn = self.conn.lock().unwrap();
         let (room, agent, content, reply_to, metadata): (
@@ -2414,7 +2416,7 @@ impl Store {
         )
         .unwrap();
         conn.execute(
-            "UPDATE message_appends SET append_digest=?2 WHERE message_id=?1",
+            "UPDATE message_appends SET append_digest=?2,sender_account_id=NULL,sender_harness=NULL WHERE message_id=?1",
             params![message_id, digest],
         )
         .unwrap();
