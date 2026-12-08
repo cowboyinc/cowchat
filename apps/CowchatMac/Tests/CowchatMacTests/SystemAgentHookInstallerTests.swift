@@ -81,13 +81,15 @@ final class SystemAgentHookInstallerTests: XCTestCase {
     /// A test home with stand-ins for `codex` and `cowchat-codex` that log each call. The bridge's `trust --check`
     /// exits with the number in `check-status`, or 2, as when nothing answers at Codex's app-server socket, when there
     /// is none; `trust` writes 0 there, or fails as Codex does when `trust-fails` holds a reason. While `trust-hangs`
-    /// is there, both write their process ID to it and sleep 20 seconds, then succeed.
+    /// is there, both write their process ID to it and sleep 20 seconds, then succeed, and `install` does the same
+    /// while `install-hangs` is there.
     private struct CodexHome {
         let home: URL
         var log: URL { home.appendingPathComponent("calls.txt") }
         var checkStatus: URL { home.appendingPathComponent("check-status") }
         var trustFails: URL { home.appendingPathComponent("trust-fails") }
         var trustHangs: URL { home.appendingPathComponent("trust-hangs") }
+        var installHangs: URL { home.appendingPathComponent("install-hangs") }
         var record: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
         var script: URL { home.appendingPathComponent(".cowchat/codex-hook/session.py") }
         /// `hooks.json` in the Codex home, which is `~/.codex` here, whatever `CODEX_HOME` the tests run with.
@@ -129,6 +131,7 @@ final class SystemAgentHookInstallerTests: XCTestCase {
             printf 'bridge %s\\n' "$*" >> '\(log.path)'
             case "$*" in
               trust*) [ -f '\(trustHangs.path)' ] && echo $$ >> '\(trustHangs.path)' && exec sleep 20 ;;
+              install) [ -f '\(installHangs.path)' ] && echo $$ >> '\(installHangs.path)' && exec sleep 20 ;;
             esac
             case "$*" in
               "trust --check") [ -f '\(checkStatus.path)' ] && exit "$(cat '\(checkStatus.path)')"; exit 2 ;;
@@ -289,6 +292,31 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         let helpers = try String(contentsOf: codex.trustHangs, encoding: .utf8)
             .split(separator: "\n").compactMap { pid_t($0) }
         XCTAssertEqual(helpers.count, 2)
+        for helper in helpers {
+            XCTAssertEqual(kill(helper, 0), -1, "Helper \(helper) was killed")
+        }
+    }
+
+    /// An install still running at the deadline is killed, and Connect says that step ran out of time, not that the
+    /// helper may be badly installed. Install asks Codex nothing, so the line doesn't blame Codex.
+    @MainActor
+    func testAnInstallThatNeverFinishesIsKilledAndConnectSaysItRanOutOfTime() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        try "".write(to: codex.installHangs, atomically: true, encoding: .utf8)
+        let installer = SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: [], helperDeadline: 1)
+        let agents = AgentConnections(installer: installer)
+        let started = Date()
+
+        await agents.connect(.codex)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10, "It doesn't wait for the helper's 20 seconds")
+        XCTAssertEqual(try codex.calls(), ["bridge install"], "Nothing runs after it")
+        XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
+        XCTAssertEqual(agents.errorMessage, "Installing Cowchat's Codex hooks didn't finish in time. Try Connect again.")
+        let helpers = try String(contentsOf: codex.installHangs, encoding: .utf8)
+            .split(separator: "\n").compactMap { pid_t($0) }
+        XCTAssertEqual(helpers.count, 1)
         for helper in helpers {
             XCTAssertEqual(kill(helper, 0), -1, "Helper \(helper) was killed")
         }

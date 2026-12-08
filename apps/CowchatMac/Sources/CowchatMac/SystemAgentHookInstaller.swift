@@ -128,11 +128,16 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
                 throw CowchatConnectionError.transport("Install the Cowchat Codex bridge before connecting Codex.")
             }
             // Install the hooks, start Codex's background service, whose socket the bridge reaches Codex through,
-            // and approve the hooks in Codex, which checks that Codex then lists all five trusted.
-            try await run(bridge, ["install"], deadline: helperDeadline)
+            // and approve the hooks in Codex, which checks that Codex then lists all five trusted. Install only writes
+            // files and asks Codex nothing, so its line for running out of time names the step rather than Codex.
+            // copy:
+            let installLate = "Installing Cowchat's Codex hooks didn't finish in time. Try Connect again."
+            // copy:
+            let trustLate = "Codex didn't respond in time. Restart Codex and try Connect again."
+            try await run(bridge, ["install"], deadline: (helperDeadline, installLate))
             try await run(binary, ["app-server", "daemon", "start"])
             // copy:
-            try await run(bridge, ["trust"], failure: "Couldn't connect Codex.", deadline: helperDeadline)
+            try await run(bridge, ["trust"], failure: "Couldn't connect Codex.", deadline: (helperDeadline, trustLate))
             return .connected
         }
         try await run(binary, arguments)
@@ -221,19 +226,16 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     /// output as `connectReason` words it, or `failure` and Try Connect again when it wrote none, and otherwise a
     /// general line. Only a helper that starts nothing in the background may be given `failure`, since its error output
     /// is read to the end, which a background process holding it open would delay. A helper still running at
-    /// `deadline` seconds is killed, and fails, which with `failure` says only that Codex didn't respond.
+    /// `deadline`'s seconds is killed, and fails with only `deadline`'s line, whatever else it was given.
     private func run(_ binary: URL, _ arguments: [String], failure: String? = nil,
-                     deadline: TimeInterval? = nil) async throws {
+                     deadline: (seconds: TimeInterval, line: String)? = nil) async throws {
         let (status, errorOutput, timedOut) = try await launch(binary, arguments, readsErrors: failure != nil,
-                                                               deadline: deadline)
+                                                               deadline: deadline?.seconds)
         guard status == 0 else {
+            if timedOut, let deadline { throw CowchatConnectionError.transport(deadline.line) }
             guard let failure else {
                 // copy:
                 throw CowchatConnectionError.transport("Could not connect the agent. Check its installation and try again.")
-            }
-            if timedOut {
-                // copy:
-                throw CowchatConnectionError.transport("Codex didn't respond in time. Restart Codex and try Connect again.")
             }
             let reason = errorOutput.split(whereSeparator: \.isNewline).last.map { Self.connectReason(String($0)) }
             // copy:
