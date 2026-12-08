@@ -331,6 +331,36 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(try saved()["api_key"], "csoc_new1")
     }
 
+    /// Connect replaces a key file that names no account, and its sessions, without sending its key to the server.
+    func testSettingsConnectReplacesAKeyThatNamesNoAccountWithoutSendingIt() async throws {
+        try saveAKeyThatNamesNoAccount()
+        let session = try saveASession()
+        let social = try signedInStore()
+        await social.connectAgent("bot")
+        XCTAssertNil(social.errorMessage)
+        XCTAssertTrue(revocations.isEmpty, "Its key isn't sent to the server")
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1")
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+        XCTAssertEqual(try saved()["account_id"], "me")
+        XCTAssertNil(try previous())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.path))
+    }
+
+    /// Connect replaces this account's key from another server, and its sessions, without sending its keys here.
+    func testSettingsConnectReplacesThisAccountsKeyFromAnotherServerWithoutSendingIt() async throws {
+        try saveThisAccountsKeyFromAnotherServer()
+        let session = try saveASession()
+        let social = try signedInStore()
+        await social.connectAgent("bot")
+        XCTAssertNil(social.errorMessage)
+        XCTAssertTrue(revocations.isEmpty, "Neither key is sent to this server")
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1")
+        XCTAssertEqual(try saved()["api_key"], "csoc_new1")
+        XCTAssertEqual(try saved()["url"], server.endpoint.absoluteString)
+        XCTAssertNil(try previous())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.path))
+    }
+
     // MARK: New bot (Mac redesign plan, D4)
 
     private let second = #"{"id":"second","owner_id":"me","name":"Second","discoverable":true}"#
@@ -995,6 +1025,34 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertTrue(revocations.isEmpty)
     }
 
+    /// A key file that names no account isn't known to be this account's, so sign-out removes it and its sessions
+    /// without sending its key to the server.
+    func testSignOutRemovesAKeyThatNamesNoAccountWithoutSendingIt() async throws {
+        try saveAKeyThatNamesNoAccount()
+        let session = try saveASession()
+        let social = try signedInStore()
+        await social.signOut()
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertNil(social.errorMessage)
+        XCTAssertTrue(revocations.isEmpty, "Its key isn't sent to the server")
+        XCTAssertNil(try keyFile.load())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.path))
+    }
+
+    /// This account's key from another server wasn't issued by this one, so sign-out removes it and its sessions
+    /// without sending its keys here.
+    func testSignOutRemovesThisAccountsKeyFromAnotherServerWithoutSendingIt() async throws {
+        try saveThisAccountsKeyFromAnotherServer()
+        let session = try saveASession()
+        let social = try signedInStore()
+        await social.signOut()
+        XCTAssertEqual(social.phase, .signedOut)
+        XCTAssertNil(social.errorMessage)
+        XCTAssertTrue(revocations.isEmpty, "Neither key is sent to this server")
+        XCTAssertNil(try keyFile.load())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.path))
+    }
+
     func testASignOutTheKeychainRefusesKeepsThePersonSignedInAndInTheApp() async throws {
         try save(key: "csoc_saved", expiresIn: 20)
         let credentials = try AccountCredentials.signedIn(me, endpoint: server.endpoint)
@@ -1009,6 +1067,27 @@ final class HostedBotKeyTests: XCTestCase {
     }
 
     // MARK: Helpers
+
+    /// A key file as an older Cowchat wrote it, which names no account.
+    private func saveAKeyThatNamesNoAccount() throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let legacy: [String: Any] = ["url": server.endpoint.absoluteString, "api_key": "csoc_legacy", "kind": "mint_only"]
+        try JSONSerialization.data(withJSONObject: legacy).write(to: folder.appendingPathComponent("hosted-bot.json"))
+        XCTAssertNil(try keyFile.load()?.accountID)
+    }
+
+    /// This account's key, with an older one, from a server other than the one signed in to.
+    private func saveThisAccountsKeyFromAnotherServer() throws {
+        try save(key: "csoc_elsewhere", url: "wss://elsewhere.example/ws", expiresIn: 20, previous: ["csoc_elsewhere_old"])
+    }
+
+    /// A session file registered with the saved key.
+    private func saveASession() throws -> URL {
+        let session = folder.appendingPathComponent("sessions/a.json")
+        try FileManager.default.createDirectory(at: session.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: session)
+        return session
+    }
 
     private func workspace(installer: FixtureAgentHookInstaller, credentials: AccountCredentials? = nil) throws -> WorkspaceStore {
         try AccountWorkspace.make(server: server, keyFile: keyFile, installer: installer,

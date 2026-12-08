@@ -351,8 +351,9 @@ final class SocialStore: ObservableObject {
     }
 
     /// Sign out. The account's credentials leave this Mac first: the Keychain item, then the hooks' keys and session
-    /// files. Only then is the server asked to revoke the hooks' keys, a renewed key's previous ones included, and the
-    /// device key, so a server that can't be reached, or that no longer knows a key, never keeps the person signed in.
+    /// files. Only then is the server asked to revoke the hooks' keys, a renewed key's previous ones included, when the
+    /// key file is this account's from this server, and then the device key. So a server that can't be reached, or that
+    /// no longer knows a key, never keeps the person signed in.
     /// A hooks' key the server couldn't revoke waits in `hosted-bot-revoke.json` until this account's next signed-in
     /// launch or refresh on this server (`retryRevocations`).
     func signOut() async {
@@ -593,8 +594,9 @@ final class SocialStore: ObservableObject {
     /// Connect on a bot in Settings: a new mint-only key for the bot goes into `hosted-bot.json` and its sheet shows
     /// it. When the saved key is already this bot's, it is renewed as `ensureHostedBotKey` renews it: the old key
     /// stays in the file until its sessions are handed over to the new one, so they keep running and can still
-    /// resume. Any other saved key is revoked first, as before, which ends its sessions; a key the server no longer
-    /// knows counts as revoked. It waits for a renewal under way and starts from the key that renewal wrote.
+    /// resume. Any other saved key of this account from this server is revoked first, which ends its sessions; a key
+    /// the server no longer knows counts as revoked. It waits for a renewal under way and starts from the key that
+    /// renewal wrote.
     func connectAgent(_ id: String) async {
         let ticket = generation
         await perform { api in
@@ -788,15 +790,21 @@ final class SocialStore: ObservableObject {
         if !revoked.isEmpty { try? hostedCredentialFile.drop(revoked: revoked, heldBy: saved.apiKey) }
     }
 
-    /// The keys in the key file that New bot's key replaces and revokes: all of them when the file is `accountID`'s on
-    /// this server, which issued them, and none otherwise. A file from another server, or one that names no account,
-    /// is overwritten without sending its keys here. Another account's file is an error, since it isn't this
-    /// account's to replace.
+    /// The keys in the key file that New bot's key replaces and revokes (`revocableKeys`). Another account's file is an
+    /// error, since it isn't this account's to replace.
     private func replaceableKeys(accountID: String) throws -> [String] {
         guard let saved = try hostedCredentialFile.load() else { return [] }
         if let owner = saved.accountID, owner != accountID {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
+        return revocableKeys(in: saved, accountID: accountID, endpoint: endpoint)
+    }
+
+    /// The keys of a key file that may be sent to `endpoint` with `accountID`'s sign-in to be revoked: all of them when
+    /// the file is that account's from that server, which issued them. A file that names no account, another account's,
+    /// or one from another server gives none. Sign-out, an account switch, Connect on another bot and New bot all take
+    /// their keys from here.
+    private func revocableKeys(in saved: HostedAgentCredentialFile.Record, accountID: String, endpoint: URL) -> [String] {
         guard saved.accountID == accountID, saved.url == endpoint.absoluteString else { return [] }
         return saved.allKeys
     }
@@ -881,28 +889,31 @@ final class SocialStore: ObservableObject {
         unsavedBotKey = nil
     }
 
-    /// Revokes the saved keys and removes the key and session files, for Connect on another bot. The file must be
-    /// `accountID`'s, the account that asked, and nothing is removed once the generation `ticket` has passed.
+    /// Revokes the saved keys `revocableKeys` allows at `api`'s server and removes the key and session files, for
+    /// Connect on another bot. Another account's file is an error, and nothing is removed once the generation `ticket`
+    /// has passed.
     private func revokeHostedCredential(using api: SocialAPI, accountID: String, ticket: UUID) async throws {
         guard let saved = try hostedCredentialFile.load() else { return }
         if let owner = saved.accountID, owner != accountID {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
-        for key in saved.allKeys { try await revokeOnServer(key, using: api) }
+        for key in revocableKeys(in: saved, accountID: accountID, endpoint: api.endpoint) {
+            try await revokeOnServer(key, using: api)
+        }
         guard ticket == generation else { return }
         try hostedCredentialFile.remove()
         try hostedCredentialFile.removeSessions()
     }
 
     /// Removes `hosted-bot.json` and the session files when the saved key is this account's, names no account, or
-    /// can't be read, and returns its keys, previous ones included, so the server can be asked to revoke them
-    /// afterwards. Another account's file stays, since it isn't this account's to remove.
+    /// can't be read, and returns the keys this server may be asked to revoke afterwards (`revocableKeys`). Another
+    /// account's file stays, since it isn't this account's to remove.
     private func takeHostedCredential(accountID: String) throws -> [String] {
         let saved = try? hostedCredentialFile.load()
         if let owner = saved?.accountID, owner != accountID { return [] }
         try hostedCredentialFile.remove()
         try hostedCredentialFile.removeSessions()
-        return saved?.allKeys ?? []
+        return saved.map { revocableKeys(in: $0, accountID: accountID, endpoint: endpoint) } ?? []
     }
 
     /// Revokes a hooks' key on the server. A key the server no longer knows (HTTP 404) is already revoked.
