@@ -92,8 +92,8 @@ extension InboxItem {
         }
     }
 
-    /// A message's line: the sidebar's preview of it, with a leading mention of the person removed ("@Chad could you
-    /// review…" reads "could you review…"). Other mentions stay.
+    /// A message's line: the sidebar's preview of it, with a leading mention of the person removed and what follows
+    /// capitalised ("@chad merged. Can you…" reads "Merged. Can you…"). Other mentions stay.
     static func line(for content: String, viewer: SocialAccount) -> String {
         let preview = MessagePreview.line(for: content)
         guard preview.hasPrefix("@"), let space = preview.firstIndex(where: \.isWhitespace) else { return preview }
@@ -103,7 +103,7 @@ extension InboxItem {
         let names = [viewer.handle, firstName(of: viewer.displayName), viewer.displayName].map { $0.lowercased() }
         guard names.contains(token) else { return preview }
         let rest = preview[space...].trimmingCharacters(in: .whitespaces)
-        return rest.isEmpty ? preview : rest
+        return rest.isEmpty ? preview : rest.prefix(1).uppercased() + rest.dropFirst()
     }
 
     /// A person's first name, from their display name.

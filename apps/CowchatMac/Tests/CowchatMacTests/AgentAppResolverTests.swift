@@ -17,4 +17,10 @@ final class AgentAppResolverTests: XCTestCase {
     func testUnknownAgentNameResolvesNil() {
         XCTAssertNil(AgentAppResolver.resolvedApp(forAgentNamed: "mystery-bot"))
     }
+
+    func testEachHarnessOpensInItsApp() {
+        XCTAssertEqual(AgentAppResolver.resolvedApp(for: .claudeCode),
+                       .init(displayName: "Claude", bundleID: "com.anthropic.claudefordesktop"))
+        XCTAssertEqual(AgentAppResolver.resolvedApp(for: .codex), .init(displayName: "Codex", bundleID: "com.openai.codex"))
+    }
 }

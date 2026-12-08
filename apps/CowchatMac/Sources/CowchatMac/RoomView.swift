@@ -19,6 +19,8 @@ struct ChatRoomView: View {
     @State private var isLeasesPresented = false
     @State private var isArtifactPresented = false
     @State private var isMessageListNearBottom = true
+    /// The feed's width when `isMessageListNearBottom` was last judged.
+    @State private var feedWidth: CGFloat?
     @State private var newMessageCount = 0
     @State private var hasCopiedEmptyRoomPrompt = false
     /// The list is revealed only after the initial bottom-anchor scroll, so a
@@ -44,11 +46,12 @@ struct ChatRoomView: View {
         return isAccountRoom && owner != nil && owner == social.account?.id
     }
 
-    /// In every account room the person's own sessions are named by their name alone, without the handle the server
-    /// adds. Other senders keep the server's name.
-    private func senderName(of message: ChatMessage) -> String? {
-        guard isAccountRoom, let session = sessions.sessions.first(where: { $0.id == message.agentID }) else { return nil }
-        return sessions.name(of: session)
+    /// Who sent each message and who is active, named for the viewer, in an account room. Other rooms have no accounts,
+    /// so their senders keep the names they were sent with.
+    private var senders: RoomSenders {
+        guard isAccountRoom else { return RoomSenders() }
+        return RoomSenders(viewerID: workspace.social.account?.id, participants: workspace.participants[room.id],
+                           sessions: sessions.sessions, sessionNames: sessions.roomNames)
     }
 
     private var offersConnectPrompt: Bool { workspace.offersConnectPrompt(roomID: room.id, on: workspace.activeServer) }
@@ -325,12 +328,19 @@ struct ChatRoomView: View {
                 store.fallbackMemberCountIncludesCurrentAgent(in: room.id),
             recentActivityByAgent: store.recentAgentActivityAt[room.id],
             now: now,
-            connectionStatus: store.connectionStatus
+            connectionStatus: store.connectionStatus,
+            name: senders.name(of:)
         )
     }
 
     /// The feed's padding under its last message while the composer is open, which keeps the message above the field.
     private static let openComposerClearance: CGFloat = 86
+
+    /// Where the feed's end marker sits when the reader is at the end: the bottom, or above the open composer.
+    private func endAnchor(viewportHeight: CGFloat) -> UnitPoint {
+        guard isComposerExpanded, viewportHeight > 0 else { return .bottom }
+        return UnitPoint(x: 0.5, y: max(0, 1 - Self.openComposerClearance / viewportHeight))
+    }
 
     private var messageList: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
@@ -356,6 +366,8 @@ struct ChatRoomView: View {
                             now: timeline.date
                         )
 
+                        let senders = senders
+
                         let feed = MessageFeed.items(
                             store.messages,
                             showsAll: store.showsAllMessages(in: room.id),
@@ -372,7 +384,8 @@ struct ChatRoomView: View {
                                         isMine: message.agentID == store.agentID,
                                         now: timeline.date,
                                         quiet: quiet,
-                                        senderName: senderName(of: message),
+                                        senderName: senders.name(of: message),
+                                        harness: senders.harness(of: message),
                                         onSaveAttachment: room.encrypted ? nil : { saveAttachment($0) },
                                         onOpenAttachment: room.encrypted ? nil : { openAttachment($0) }
                                     )
@@ -421,7 +434,8 @@ struct ChatRoomView: View {
                                     GeometryReader { marker in
                                         Color.clear.preference(
                                             key: FeedBottomOffsetKey.self,
-                                            value: marker.frame(in: .named("cowchatFeed")).minY
+                                            value: FeedBottomMarker(minY: marker.frame(in: .named("cowchatFeed")).minY,
+                                                                    width: marker.size.width)
                                         )
                                     }
                                 )
@@ -431,8 +445,19 @@ struct ChatRoomView: View {
                         .padding(.bottom, isComposerExpanded ? Self.openComposerClearance : 72)
                     }
                     .coordinateSpace(name: "cowchatFeed")
-                    .onPreferenceChange(FeedBottomOffsetKey.self) { markerY in
-                        let nearBottom = markerY <= viewport.size.height + 60
+                    .onPreferenceChange(FeedBottomOffsetKey.self) { marker in
+                        // A new width rewraps every row, which can push the end out of view before anything else
+                        // runs. A feed that was at its end, as judged at the old width, goes back to it.
+                        if marker.width != feedWidth {
+                            let resized = feedWidth != nil
+                            feedWidth = marker.width
+                            if resized, isMessageListNearBottom, hasPositionedInitialScroll {
+                                let anchor = endAnchor(viewportHeight: viewport.size.height)
+                                DispatchQueue.main.async { proxy.scrollTo("message-list-bottom", anchor: anchor) }
+                                return
+                            }
+                        }
+                        let nearBottom = marker.minY <= viewport.size.height + 60
                         if nearBottom {
                             if !isMessageListNearBottom { isMessageListNearBottom = true }
                             if newMessageCount != 0 { newMessageCount = 0 }
@@ -441,6 +466,15 @@ struct ChatRoomView: View {
                         }
                     }
                     .scrollIndicators(.hidden)
+                    // The top 16 points fade, so a row scrolled under the header isn't cut off hard. A mask reads only
+                    // the alpha of its colours.
+                    .mask {
+                        VStack(spacing: 0) {
+                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 16)
+                            Rectangle()
+                        }
+                    }
                     .opacity(hasPositionedInitialScroll ? 1 : 0)
                     .animation(.easeOut(duration: 0.15), value: hasPositionedInitialScroll)
 
@@ -487,7 +521,7 @@ struct ChatRoomView: View {
                 .onChange(of: isComposerExpanded) { expanded in
                     guard expanded, isMessageListNearBottom, hasPositionedInitialScroll,
                           viewport.size.height > 0 else { return }
-                    let clearance = UnitPoint(x: 0.5, y: max(0, 1 - Self.openComposerClearance / viewport.size.height))
+                    let clearance = endAnchor(viewportHeight: viewport.size.height)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                         proxy.scrollTo("message-list-bottom", anchor: clearance)
                     }
@@ -714,12 +748,62 @@ private struct ComposerInputRow: View {
     }
 }
 
-/// Distance of the feed's bottom marker from the top of the scroll viewport;
-/// smaller than the viewport height means the user is at (or near) the bottom.
+/// The feed's bottom marker: its distance from the top of the scroll viewport, which is smaller than the viewport's
+/// height when the reader is at (or near) the bottom, and the feed's width, read in the same layout pass.
+private struct FeedBottomMarker: Equatable {
+    var minY: CGFloat = .infinity
+    var width: CGFloat = 0
+}
+
 private struct FeedBottomOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = .infinity
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = min(value, nextValue())
+    static var defaultValue = FeedBottomMarker()
+    static func reduce(value: inout FeedBottomMarker, nextValue: () -> FeedBottomMarker) {
+        let next = nextValue()
+        if next.minY < value.minY { value = next }
+    }
+}
+
+/// How a room names who sent each message and who is active in its header line, by `SenderName`, and which harness a
+/// session's message came from, for its avatar and its Open in chip. The harness is the one the server stamped on the
+/// message, or the viewer's live session's, never one read from a name.
+struct RoomSenders {
+    let names: SenderName
+    /// The room's agents by agent ID, from its participants.
+    let agents: [String: SocialAgent]
+    /// The harness of each of the viewer's live sessions, by agent ID.
+    let harnesses: [String: LiveSession.Harness]
+
+    /// A room off the account, where every sender keeps the name it was sent with.
+    init() {
+        names = SenderName(viewerID: nil, members: [])
+        agents = [:]
+        harnesses = [:]
+    }
+
+    /// An account room: its participants, once they have loaded, and the viewer's live sessions with their rooms'
+    /// names (`LiveSessions.roomNames`).
+    init(viewerID: String?, participants: SocialParticipants?, sessions: [LiveSession], sessionNames: [String: String]) {
+        names = SenderName(viewerID: viewerID, members: participants?.members ?? [], ownAgentNames: sessionNames)
+        agents = Dictionary((participants?.agents ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        harnesses = Dictionary(sessions.map { ($0.id, $0.harness) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// The name over a message.
+    func name(of message: ChatMessage) -> String {
+        names.sender(named: message.agentName, agentID: message.agentID, kind: message.metadata.senderKind,
+                     accountID: message.metadata.senderAccountID)
+    }
+
+    /// A connected member as the header's line names it. Presence carries no account, so the rule names the viewer's
+    /// own sessions and the room's agents from its participants, and anyone else keeps the name they connected with.
+    func name(of member: AgentPresence) -> String {
+        if let agent = agents[member.agentID] { return names.agent(agent) }
+        return names.ownAgentNames[member.agentID] ?? member.name
+    }
+
+    /// The harness of the session that sent a message.
+    func harness(of message: ChatMessage) -> LiveSession.Harness? {
+        message.metadata.senderHarness.flatMap(LiveSession.Harness.init(rawValue:)) ?? harnesses[message.agentID]
     }
 }
 
@@ -727,10 +811,10 @@ private struct FeedBottomOffsetKey: PreferenceKey {
 /// and the attachment closures it passes are new each time. Whether each closure is set is all that differs between
 /// them, since the room they act on is the row's own. A skipped row also skips its agent-app lookup, so an app installed
 /// or removed shows on the row at its next change, such as the minute's timestamp tick.
-private struct MessageFeedRow: View, Equatable {
+struct MessageFeedRow: View, Equatable {
     static func == (lhs: MessageFeedRow, rhs: MessageFeedRow) -> Bool {
         lhs.message == rhs.message && lhs.isMine == rhs.isMine && lhs.now == rhs.now && lhs.quiet == rhs.quiet
-            && lhs.senderName == rhs.senderName
+            && lhs.senderName == rhs.senderName && lhs.harness == rhs.harness
             && (lhs.onSaveAttachment == nil) == (rhs.onSaveAttachment == nil)
             && (lhs.onOpenAttachment == nil) == (rhs.onOpenAttachment == nil)
     }
@@ -741,8 +825,10 @@ private struct MessageFeedRow: View, Equatable {
     /// A message the room hides by default, drawn because its run is open or the room's switch is on. Its text takes
     /// Text/Tertiary.
     var quiet = false
-    /// The name over the message when the room names its sender itself, as account rooms do the person's own sessions.
-    var senderName: String?
+    /// The name over the message, from `RoomSenders`.
+    let senderName: String
+    /// The harness of the session that sent it, which names the app its Open in chip opens.
+    var harness: LiveSession.Harness?
     var onSaveAttachment: ((FileAttachment) -> Void)?
     var onOpenAttachment: ((FileAttachment) -> Void)?
     @State private var isHovering = false
@@ -784,16 +870,15 @@ private struct MessageFeedRow: View, Equatable {
             .frame(maxWidth: .infinity)
         } else {
             HStack(alignment: .top, spacing: 11) {
-                AgentAvatar(name: message.agentName, size: 24)
+                AgentAvatar(name: senderName, harness: harness, size: 24)
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 8) {
-                        Text(senderName ?? message.agentName)
+                        Text(senderName)
                             .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
                         Text(relativeTimestamp)
                             .gallopText(.caption, color: SemanticColor.textTertiary)
-                        if let app = AgentAppResolver.resolvedApp(forAgentNamed: message.agentName),
-                           AgentAppResolver.applicationURL(for: app) != nil {
-                            OpenInAgentAppChip(app: app, isVisible: isHovering)
+                        if let resolvedApp {
+                            OpenInAgentAppChip(app: resolvedApp, isVisible: isHovering)
                         }
                     }
                     .modifier(OpenInAppAccessibility(label: openInLabel, value: relativeTimestamp, action: openInApp))
@@ -891,16 +976,13 @@ private struct MessageFeedRow: View, Equatable {
     }
 
     private var resolvedApp: AgentAppResolver.ResolvedApp? {
-        guard !isMine,
-              let app = AgentAppResolver.resolvedApp(forAgentNamed: message.agentName),
-              AgentAppResolver.applicationURL(for: app) != nil else { return nil }
-        return app
+        isMine ? nil : AgentAppResolver.installedApp(for: harness)
     }
     private var openInLabel: String? {
-        // Keep the specific agent name in the announcement — several
-        // claude-* agents can share a room, and the overlay replaces the
-        // visual name/timestamp pair for VoiceOver users.
-        resolvedApp.map { "\(senderName ?? message.agentName), open in \($0.displayName)" }
+        // Keep the sender's name in the announcement: several sessions can
+        // share a room, and the overlay replaces the visual name/timestamp
+        // pair for VoiceOver users.
+        resolvedApp.map { "\(senderName), open in \($0.displayName)" }
     }
     private func openInApp() { if let resolvedApp { AgentAppResolver.open(resolvedApp) } }
 }
@@ -997,22 +1079,19 @@ enum MessageRenderPlan: Equatable {
     }
 }
 
-/// What a message's text view draws before it is opened: its chart, its collapsed preview and that preview's plan.
-/// Built once per distinct content, since the room view rebuilds every row on each redraw.
+/// What a message's text view draws before it is opened: its chart, or its collapsed preview's plan. Built once per
+/// distinct content, since the room view rebuilds every row on each redraw.
 final class MessageTextLayout {
     static let cache = ParseCache<MessageTextLayout>(countLimit: 2_000, byteLimit: 32 << 20)
 
     let chart: ChartMessage?
-    let collapsedPreview: MessagePreview.CollapsedPreview
     let collapsedPlan: MessageRenderPlan
     let showsResponseControl: Bool
 
     init(content: String, makeRenderPlan: (String) -> MessageRenderPlan) {
         let chart = ChartMessage(content: content)
         self.chart = chart
-        let preview = MessagePreview.collapsedPreview(for: chart?.title ?? content)
-        collapsedPreview = preview
-        collapsedPlan = makeRenderPlan(preview.source)
+        collapsedPlan = makeRenderPlan(MessagePreview.collapsedPreview(for: chart?.title ?? content).source)
         showsResponseControl = MessagePreview.needsDisclosure(for: content)
     }
 
@@ -1075,7 +1154,6 @@ struct ExpandableMessageText: View {
     private let makeRenderPlan: (String) -> MessageRenderPlan
 
     private var chart: ChartMessage? { layout.chart }
-    private var collapsedPreview: MessagePreview.CollapsedPreview { layout.collapsedPreview }
     private var collapsedPlan: MessageRenderPlan { layout.collapsedPlan }
 
     /// `makeRenderPlan` replaces the planner for tests; a message drawn with the default planner shares its layout
@@ -1105,8 +1183,11 @@ struct ExpandableMessageText: View {
         .onChange(of: content) { expansionState.contentChanged(to: $0) }
     }
 
+    /// The text, then "Show full response" under it where it is cut.
     private var textBody: some View {
         VStack(alignment: .leading, spacing: 8) {
+            renderedContent(expansion?.openPlan(for: content) ?? collapsedPlan)
+
             if showsResponseControl {
                 Button {
                     toggleExpansion()
@@ -1131,14 +1212,6 @@ struct ExpandableMessageText: View {
                 ) {
                     toggleExpansion()
                 }
-            }
-
-            renderedContent(expansion?.openPlan(for: content) ?? collapsedPlan)
-
-            if !isExpanded, collapsedPreview.isTruncated {
-                Text("…")
-                    .gallopText(.bodyL, color: textColor)
-                    .accessibilityLabel("Content continues")
             }
         }
     }
@@ -1251,38 +1324,32 @@ struct ExpandableMessageText: View {
     }
 }
 
-private struct AgentAvatar: View {
+/// A sender's 24 avatar: a session's harness mark, as first run and Settings draw it, or else the first letter of its
+/// name on the name's colour.
+struct AgentAvatar: View {
     let name: String
+    var harness: LiveSession.Harness?
     let size: CGFloat
 
     var body: some View {
-        let swatch = ParticipantColor.swatch(for: name)
-        RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-            .fill(swatch.fill)
-            .overlay {
-                if let appIcon {
-                    Image(nsImage: appIcon)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(size * 0.06)
-                } else {
+        if let harness {
+            HarnessMark(harness: harness, size: size)
+        } else {
+            let swatch = ParticipantColor.swatch(for: name)
+            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                .fill(swatch.fill)
+                .overlay {
                     Text(initial)
                         .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
                         .foregroundStyle(swatch.text)
                 }
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                    .stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-            }
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
-    }
-
-    private var appIcon: NSImage? {
-        guard let app = AgentAppResolver.resolvedApp(forAgentNamed: name),
-              let appURL = AgentAppResolver.applicationURL(for: app) else { return nil }
-        return NSWorkspace.shared.icon(forFile: appURL.path)
+                .overlay {
+                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                        .stroke(SemanticColor.borderDefault, lineWidth: 0.5)
+                }
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
     }
 
     private var initial: String {
