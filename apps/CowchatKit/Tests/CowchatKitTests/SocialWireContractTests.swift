@@ -227,6 +227,16 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertNil(try decode(SocialSetupReply.self, #"{"setup":null}"#).setup)
     }
 
+    // MARK: GET /social/v1/capabilities
+
+    /// `sender_stamps`: the server strips the `sender_account_id` and `sender_harness` a client sends and stamps its
+    /// own. A server from before it sends none.
+    func testCapabilitiesSayWhetherTheServerStampsSenders() throws {
+        let stamping = try decode(SocialCapabilities.self, #"{"providers":["github"],"setup_version":1,"sender_stamps":true}"#)
+        XCTAssertEqual(stamping.senderStamps, true)
+        XCTAssertNil(try decode(SocialCapabilities.self, #"{"providers":["github"],"setup_version":1}"#).senderStamps)
+    }
+
     // MARK: Replies the real server wrote
 
     /// The replies `cargo test` writes into `COWCHAT_CONTRACT_FIXTURES_DIR` (plan task 5), one file per route, named

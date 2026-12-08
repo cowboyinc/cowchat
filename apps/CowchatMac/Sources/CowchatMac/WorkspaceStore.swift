@@ -358,18 +358,18 @@ final class WorkspaceStore: ObservableObject {
     }
 
     /// First run's Skip, which ends first run without waiting for the first session: the account's rooms are listed
-    /// again and the Inbox shows. Returns false when the account changed or its rooms could not be listed.
+    /// again and the Inbox shows. A list that fails still shows the Inbox, which then shows the account offline itself.
+    /// Returns false only when the account changed meanwhile.
     func openStarter(session: SocialSession) async -> Bool {
-        guard social.savedSession?.scopeId == session.scopeId,
-              social.savedSession?.deviceKey == session.deviceKey,
-              let store = accountGlobal else { return false }
-        do { try await store.refreshRooms() } catch { return false }
-        guard social.savedSession?.scopeId == session.scopeId,
-              social.savedSession?.deviceKey == session.deviceKey,
-              accountGlobal === store else { return false }
+        func isCurrent() -> Bool {
+            social.savedSession?.scopeId == session.scopeId && social.savedSession?.deviceKey == session.deviceKey
+        }
+        guard isCurrent() else { return false }
+        try? await accountGlobal?.refreshRooms()
+        guard isCurrent() else { return false }
         await social.refreshRooms()
+        guard isCurrent() else { return false }
         show(.inbox)
-        guard social.savedSession?.scopeId == session.scopeId, accountGlobal === store else { return false }
         // A session that registers later doesn't pull the person out of the Inbox into its room.
         firstRun.endWait()
         return true

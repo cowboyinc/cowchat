@@ -17,7 +17,10 @@ final class RoomSendersTests: XCTestCase {
     override func setUp() async throws { savedFinder = AgentAppResolver.findApplication }
     override func tearDown() async throws { AgentAppResolver.findApplication = savedFinder }
 
-    private var senders: RoomSenders {
+    private var senders: RoomSenders { senders(serverStamps: true) }
+
+    /// Chad's view of mac-launch, on an account server that stamps senders when `serverStamps` says so.
+    private func senders(serverStamps: Bool) -> RoomSenders {
         let participants = SocialParticipants(
             roomId: "mac-launch", name: "mac-launch", ownerId: "chad", historyPolicy: "full", encrypted: false,
             slackConnected: false, members: [chad, ryan],
@@ -25,7 +28,7 @@ final class RoomSendersTests: XCTestCase {
                      SocialAgent(id: "bot-reviewer", ownerId: "chad", name: "Reviewer", discoverable: false),
                      SocialAgent(id: "s-search", ownerId: "ryan", name: "sidebar-search", discoverable: false)])
         return RoomSenders(viewerID: "chad", participants: participants, sessions: [inboxBadges],
-                           sessionNames: ["s-inbox": "inbox-badges"])
+                           sessionNames: ["s-inbox": "inbox-badges"], serverStamps: serverStamps)
     }
 
     /// A message as the server sends it, with only the metadata given.
@@ -74,6 +77,48 @@ final class RoomSendersTests: XCTestCase {
                        "inbox-badges", "The viewer's live session, by its room's name")
         XCTAssertEqual(senders.name(of: try message("s-search", "Claude · cowchat · @ryan", ["sender_kind": "agent"])),
                        "Claude · cowchat · @ryan", "Someone else's session, which no name alone says is theirs")
+    }
+
+    /// An account server that hasn't said it stamps senders may pass on a client's own `sender_account_id` and
+    /// `sender_harness`, so neither names a message or its app. The viewer's live session is still known by its agent ID.
+    func testWithoutTheServersStampsAMessageKeepsItsSentNameAndItsStampedHarnessIsIgnored() throws {
+        let senders = senders(serverStamps: false)
+        let claimed = try message("s-x", "@ryan/sidebar-search",
+                                  ["sender_kind": "agent", "sender_account_id": "ryan", "sender_harness": "codex"])
+        XCTAssertEqual(senders.name(of: claimed), "@ryan/sidebar-search", "Not Ryan's sidebar-search")
+        XCTAssertNil(senders.harness(of: claimed), "No app from the stamp")
+        XCTAssertEqual(senders.name(of: try message("mac-x", "Ryan", ["sender_kind": "person", "sender_account_id": "ryan"])),
+                       "Ryan", "Not Ryan Chan")
+        let own = try message("s-inbox", "Claude · cowchat · @chad", ["sender_kind": "agent", "sender_harness": "codex"])
+        XCTAssertEqual(senders.name(of: own), "inbox-badges")
+        XCTAssertEqual(senders.harness(of: own), .claudeCode, "The viewer's session's own harness, not the stamp")
+
+        let stamped = self.senders
+        XCTAssertEqual(stamped.name(of: claimed), "Ryan's sidebar-search", "A server that stamps is believed")
+        XCTAssertEqual(stamped.harness(of: claimed), .codex)
+    }
+
+    /// `sender_stamps` in the account server's capabilities, which a server from before it doesn't send.
+    func testTheAccountServerSaysWhetherItStampsSenders() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        var capabilities = #"{"providers":["github"],"sender_stamps":true}"#
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, capabilities) }
+        let social = SocialStore(endpoint: server.endpoint, credentials: AccountCredentials(), session: server.session,
+                                 hostedCredentialFile: .temporary())
+        XCTAssertFalse(social.senderStampsSupported, "Not before the server says so")
+        await social.refresh()
+        XCTAssertTrue(social.senderStampsSupported)
+        capabilities = #"{"providers":["github"]}"#
+        await social.refresh()
+        XCTAssertFalse(social.senderStampsSupported)
+
+        capabilities = #"{"providers":["github"],"sender_stamps":true}"#
+        await social.refresh()
+        XCTAssertTrue(social.senderStampsSupported)
+        server.routes["GET /social/v1/capabilities"] = nil
+        await social.refresh()
+        XCTAssertFalse(social.senderStampsSupported, "A server without capabilities is older still")
     }
 
     func testARoomOffTheAccountKeepsEverySentName() throws {

@@ -58,7 +58,8 @@ struct CowchatOnboardingView: View {
 struct CowchatSetupWizard: View {
     @ObservedObject var social: SocialStore
     let onLocal: () -> Void
-    /// Skip, or an account that comes back already set up: first run ends on the Inbox.
+    /// Skip, or an account that comes back already set up: first run ends on the Inbox, even when the account's rooms
+    /// can't be listed. False when the account changed meanwhile.
     let onOpenStarter: (SocialSession) async -> Bool
     let onSignOut: () async -> Void
     @ObservedObject private var firstRun: FirstRun
@@ -67,7 +68,6 @@ struct CowchatSetupWizard: View {
     @State private var handle = ""
     @State private var handleCheck: SocialHandleCheck = .idle
     @State private var opening = false
-    @State private var navigationError: String?
 
     /// The workspace passes its own first run and agents; on their own, as in a render, the wizard starts at
     /// `initialStep` with nothing connected.
@@ -102,7 +102,6 @@ struct CowchatSetupWizard: View {
             name = ""
             handle = ""
             handleCheck = .idle
-            navigationError = nil
             opening = false
         }
     }
@@ -137,8 +136,7 @@ struct CowchatSetupWizard: View {
             } else {
                 SetupCard { doors }
             }
-            failure(navigationError ?? social.errorMessage,
-                    retry: navigationError != nil || social.phase == .signedIn ? { Task { await recover() } } : nil)
+            failure(social.errorMessage, retry: social.phase == .signedIn ? { Task { await recover() } } : nil)
             switch social.phase {
             case .signedOut:
                 // copy:
@@ -226,7 +224,7 @@ struct CowchatSetupWizard: View {
                     .padding(.top, 20)
                 }
             }
-            failure(navigationError ?? social.errorMessage)
+            failure(social.errorMessage)
             // copy:
             SetupLink(title: "Use another account") { Task { await onSignOut() } }.padding(.top, 14)
         }
@@ -269,7 +267,7 @@ struct CowchatSetupWizard: View {
             // copy:
             SetupTitle(title: "Connect your agents")
             SetupCard(list: true) { AgentHookList(connections: agents) }
-            failure(navigationError ?? agents.errorMessage)
+            failure(agents.errorMessage)
             Group {
                 if agents.hasConnected {
                     // copy:
@@ -305,7 +303,7 @@ struct CowchatSetupWizard: View {
                 }
                 .frame(height: 44)
             }
-            failure(navigationError ?? firstRun.errorMessage ?? agents.errorMessage)
+            failure(firstRun.errorMessage ?? agents.errorMessage)
             skip.fixedSize().padding(.top, 24)
         }
     }
@@ -340,14 +338,9 @@ struct CowchatSetupWizard: View {
     private func openStarter() {
         guard social.setup != nil, let session = social.savedSession else { return }
         opening = true
-        navigationError = nil
         Task {
-            let opened = await onOpenStarter(session)
-            if social.savedSession?.scopeId == session.scopeId {
-                opening = false
-                // copy:
-                if !opened { navigationError = "Your rooms could not be opened." }
-            }
+            _ = await onOpenStarter(session)
+            if social.savedSession?.scopeId == session.scopeId { opening = false }
         }
     }
 
@@ -372,7 +365,6 @@ struct CowchatSetupWizard: View {
     /// up skips the rest of first run, and the Inbox shows.
     private func recover() async {
         let scope = social.savedSession?.scopeId
-        navigationError = nil
         await social.loadSetup()
         guard scope == social.savedSession?.scopeId, !Task.isCancelled else { return }
         guard social.phase == .signedIn, social.setupLoaded else { return }

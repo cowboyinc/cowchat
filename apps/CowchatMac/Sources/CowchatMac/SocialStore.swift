@@ -19,6 +19,9 @@ final class SocialStore: ObservableObject {
     @Published private(set) var setupSupported = false
     @Published private(set) var handleAvailabilitySupported = false
     @Published private(set) var friendLinksSupported = false
+    /// Whether the account server stamps who sent each message itself (`sender_stamps`), so a room may name a message
+    /// by its `sender_account_id` and `sender_harness`.
+    @Published private(set) var senderStampsSupported = false
     @Published private(set) var friendLinkState: SocialFriendLinkState = .idle
     var friendLink: SocialFriendLink? {
         if case .loaded(let link) = friendLinkState { return link }
@@ -102,6 +105,7 @@ final class SocialStore: ObservableObject {
         providers = []
         serverNeedsUpdate = false
         setupSupported = false
+        senderStampsSupported = false
         errorMessage = nil
     }
 
@@ -126,8 +130,8 @@ final class SocialStore: ObservableObject {
     }
 
     /// Refreshes the account every `interval` while the app runs. A handover a renewal couldn't finish is retried
-    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't. Then the
-    /// keys New bot couldn't revoke are revoked again too.
+    /// every `handoverRetry`, and at once when a refresh reaches the server again after one that couldn't. The keys
+    /// New bot couldn't revoke are revoked again after each refresh that succeeds, and when the server comes back.
     func startMonitoring(interval: Duration = .seconds(30), handoverRetry: Duration = .seconds(600)) {
         guard monitoringTask == nil else { return }
         monitoringTask = Task { [weak self] in
@@ -136,7 +140,7 @@ final class SocialStore: ObservableObject {
                     let reachedBefore = self.reachedServer
                     await self.refresh()
                     let serverCameBack = !reachedBefore && self.reachedServer
-                    if serverCameBack { await self.retryRevocations() }
+                    if serverCameBack || self.refreshSucceeded { await self.retryRevocations() }
                     await self.retryHandovers(every: handoverRetry, serverCameBack: serverCameBack)
                 }
                 do { try await Task.sleep(for: interval) } catch { break }
@@ -152,6 +156,7 @@ final class SocialStore: ObservableObject {
     deinit { monitoringTask?.cancel() }
 
     private func refreshOnce() async {
+        refreshSucceeded = false
         guard oauthFlow == nil, !Task.isCancelled else { return }
         let ticket = generation
         let accountAtStart = account
@@ -164,6 +169,7 @@ final class SocialStore: ObservableObject {
             setupSupported = capabilities.setupVersion == 1
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
+            senderStampsSupported = capabilities.senderStamps == true
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             errorMessage = nil
             guard savedSession != nil else { return }
@@ -198,6 +204,7 @@ final class SocialStore: ObservableObject {
                 setupLoaded = true
             }
             errorMessage = nil
+            refreshSucceeded = true
             if let savedSession {
                 onSnapshot?(SocialNotificationSnapshot(session: savedSession, requests: requestList.requests, invitations: invitationList.invitations))
             }
@@ -207,6 +214,7 @@ final class SocialStore: ObservableObject {
             guard ticket == generation, !Task.isCancelled else { return }
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
+                senderStampsSupported = false
                 providers = []
                 errorMessage = nil
                 return
@@ -421,6 +429,7 @@ final class SocialStore: ObservableObject {
             setupSupported = capabilities.setupVersion == 1
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
+            senderStampsSupported = capabilities.senderStamps == true
             serverNeedsUpdate = false
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             guard phase == .signedIn, setupSupported else { return }
@@ -438,6 +447,7 @@ final class SocialStore: ObservableObject {
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
                 setupSupported = false
+                senderStampsSupported = false
             } else { errorMessage = error.localizedDescription }
         }
     }
@@ -596,9 +606,9 @@ final class SocialStore: ObservableObject {
     /// keys it replaces are revoked, which ends their sessions. The bot is made first, then its key is saved with the
     /// keys it replaces listed under `revoke`, and only then are they revoked. So a name the server refuses changes
     /// nothing, and a key that can't be saved leaves the saved one as it was, while the key sheet still shows the new
-    /// one. A key whose revoke fails stays listed, and is revoked again on the next signed-in launch, when the server
-    /// answers again, and at the next key check (`ensureHostedBotKey`); the server limits keys per bot, not per
-    /// account.
+    /// one. A key whose revoke fails stays listed, and is revoked again on the next signed-in launch, after the next
+    /// refresh that succeeds, when the server answers again, and at the next key check (`ensureHostedBotKey`); the
+    /// server limits keys per bot, not per account.
     func createAgent(name: String) async {
         let ticket = generation
         await perform { api in
@@ -637,9 +647,11 @@ final class SocialStore: ObservableObject {
     /// sign-out or an account switch, doesn't wait: the earlier one's work stops at its generation check.
     private var keyChanges: (generation: UUID, task: Task<Void, Never>)?
 
-    /// When a handover was last tried, and whether the last refresh reached the server.
+    /// When a handover was last tried, whether the last refresh reached the server, and whether it loaded the whole
+    /// signed-in account.
     private var lastHandover: ContinuousClock.Instant?
     private var reachedServer = true
+    private var refreshSucceeded = false
 
     /// Runs `change` after the key change queued before it in the generation `ticket`, which the caller took when it
     /// asked. Returns nil without running it when the generation moved on meanwhile, as at a sign-out.
@@ -765,18 +777,21 @@ final class SocialStore: ObservableObject {
         if !revoked.isEmpty { try? hostedCredentialFile.drop(revoked: revoked, heldBy: saved.apiKey) }
     }
 
-    /// The keys in the key file that New bot's key replaces: all of them, when the file is `accountID`'s or names no
-    /// account. Another account's file is an error, since it isn't this account's to replace.
+    /// The keys in the key file that New bot's key replaces and revokes: all of them when the file is `accountID`'s on
+    /// this server, which issued them, and none otherwise. A file from another server, or one that names no account,
+    /// is overwritten without sending its keys here. Another account's file is an error, since it isn't this
+    /// account's to replace.
     private func replaceableKeys(accountID: String) throws -> [String] {
         guard let saved = try hostedCredentialFile.load() else { return [] }
         if let owner = saved.accountID, owner != accountID {
             throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
         }
+        guard saved.accountID == accountID, saved.url == endpoint.absoluteString else { return [] }
         return saved.allKeys
     }
 
     /// Revokes the keys New bot replaced that are still listed under `revoke`, whether or not any hooks are connected:
-    /// on a signed-in launch, and when the server answers again.
+    /// on a signed-in launch, after each refresh that succeeds while the app runs, and when the server answers again.
     func retryRevocations() async {
         let ticket = generation
         guard phase == .signedIn, let accountID = savedSession?.account.id,

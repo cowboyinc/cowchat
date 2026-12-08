@@ -482,6 +482,40 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(try saved()["api_key"], "csoc_second")
     }
 
+    /// A key file that names no account, as an older Cowchat wrote it, isn't known to be this account's: New bot's key
+    /// takes its place, and its key is neither sent to the server nor listed to revoke.
+    func testNewBotLeavesAKeyThatNamesNoAccount() async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let legacy: [String: Any] = ["url": server.endpoint.absoluteString, "api_key": "csoc_legacy", "kind": "mint_only"]
+        try JSONSerialization.data(withJSONObject: legacy).write(to: folder.appendingPathComponent("hosted-bot.json"))
+        XCTAssertNil(try keyFile.load()?.accountID)
+        serveNewBot()
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+
+        XCTAssertNil(social.errorMessage)
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+        XCTAssertTrue(revocations.isEmpty, "Its key isn't sent to the server")
+        XCTAssertNil(try keyFile.load()?.revoke, "Nor listed to revoke")
+    }
+
+    /// The same account's key from another server: this server didn't issue it, so New bot neither sends it here nor
+    /// lists it to revoke here.
+    func testNewBotLeavesTheSameAccountsKeyFromAnotherServer() async throws {
+        try save(key: "csoc_elsewhere", url: "wss://elsewhere.example/ws", expiresIn: 20, previous: ["csoc_elsewhere_old"])
+        serveNewBot()
+        let social = try signedInStore()
+        await social.createAgent(name: "Second")
+
+        XCTAssertNil(social.errorMessage)
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+        XCTAssertEqual(try saved()["url"], server.endpoint.absoluteString)
+        XCTAssertTrue(revocations.isEmpty, "Neither key is sent to this server")
+        XCTAssertNil(try keyFile.load()?.revoke, "Nor listed to revoke here")
+    }
+
     func testARenewalKeepsTheKeysStillToRevokeAndSignOutRevokesThem() async throws {
         try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "bot",
                          expiresAt: RFC3339.string(Date().addingTimeInterval(3 * 86_400)), revoke: ["csoc_gone"])
@@ -681,6 +715,37 @@ final class HostedBotKeyTests: XCTestCase {
         try await until { (try? self.keyFile.load()?.revoke) == nil }
         XCTAssertNil(try keyFile.load()?.revoke, "Revoked as soon as the server answered")
         XCTAssertEqual(revocations.count, 4)
+    }
+
+    /// Only the revoke failed, while every poll reached the server, so the server never came back: the next poll that
+    /// succeeds revokes the key still listed.
+    func testAKeyNewBotCouldNotRevokeIsRevokedAtTheNextSuccessfulRefresh() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        serveNewBot()
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        var revokes = false
+        server.routes["DELETE /social/v1/credentials"] = { _ in
+            revokes ? (200, #"{"ok":true}"#) : (503, #"{"error":"unavailable"}"#)
+        }
+        let social = try signedInStore()
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        defer { social.stopMonitoring() }
+        try await until { self.server.calls("GET", "/social/v1/rooms").count >= 2 }
+        await social.createAgent(name: "Second")
+        XCTAssertNil(social.errorMessage)
+        XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_saved"], "The revoke alone failed")
+
+        revokes = true
+        try await until { (try? self.keyFile.load()?.revoke) == nil }
+        XCTAssertNil(try keyFile.load()?.revoke, "A later poll revoked it")
+        XCTAssertEqual(revoked.last, "csoc_saved")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
     }
 
     /// Waits up to two seconds for `condition`.

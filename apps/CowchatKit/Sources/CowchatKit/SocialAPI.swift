@@ -191,13 +191,18 @@ public struct SocialCapabilities: Decodable {
     public let handleAvailability: Bool?
     public let friendLinks: Bool?
     public let setupHandle: Bool?
+    /// True when the server strips the `sender_account_id` and `sender_harness` a client sends with a message and
+    /// stamps its own. A server from before it sends none, and may pass on what the client sent.
+    public let senderStamps: Bool?
 
-    public init(providers: [String], setupVersion: Int?, handleAvailability: Bool?, friendLinks: Bool?, setupHandle: Bool?) {
+    public init(providers: [String], setupVersion: Int?, handleAvailability: Bool?, friendLinks: Bool?, setupHandle: Bool?,
+                senderStamps: Bool? = nil) {
         self.providers = providers
         self.setupVersion = setupVersion
         self.handleAvailability = handleAvailability
         self.friendLinks = friendLinks
         self.setupHandle = setupHandle
+        self.senderStamps = senderStamps
     }
 }
 public struct SocialHandleAvailability: Decodable { public let handle: String; public let available: Bool; public let valid: Bool; public init(handle: String, available: Bool, valid: Bool) { self.handle = handle; self.available = available; self.valid = valid } }
