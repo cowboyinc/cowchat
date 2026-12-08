@@ -108,16 +108,22 @@ private struct SidebarFilterButton: View {
     }
 }
 
-/// A destination above the list: its glyph at 18, 10 before the title in Body S Strong, 10 at the sides, 36 tall, on
-/// the sidebar's row fill. The Inbox and Team draw it. A count sits at the row's end in Caption, Text/Tertiary, and
-/// nothing at zero.
+/// A row above the list: its glyph at 18, 10 before the title in Body S Strong, 10 at the sides, 36 tall, on the
+/// sidebar's row fill. The Inbox, Team and the account's offline row draw it. A count sits at the row's end in Caption,
+/// Text/Tertiary, and nothing at zero.
 private struct SidebarNavRow: View {
     let title: String
     var icon = GallopIcon.sunrise
     var fallbackSystemName = "sunrise"
+    /// The glyph's colour while the row is not selected.
+    var iconColor = SemanticColor.iconSecondary
+    /// The small spinner in the glyph's place.
+    var isBusy = false
     var count = 0
     /// The row's accessible name, "Open <title>" unless it says otherwise.
     var accessibilityLabel: String?
+    /// The row's accessible value, its count and selection unless it says otherwise.
+    var accessibilityStatus: String?
     let isSelected: Bool
     let action: () -> Void
     @State private var isHovering = false
@@ -125,12 +131,12 @@ private struct SidebarNavRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                GallopIconView(icon: icon, fallbackSystemName: fallbackSystemName, size: 18)
-                    .foregroundStyle(
-                        isSelected
-                            ? SemanticColor.surfaceGlassOnIconDefault
-                            : SemanticColor.iconSecondary
-                    )
+                if isBusy {
+                    ProgressView().controlSize(.small).frame(width: 18, height: 18)
+                } else {
+                    GallopIconView(icon: icon, fallbackSystemName: fallbackSystemName, size: 18)
+                        .foregroundStyle(isSelected ? SemanticColor.surfaceGlassOnIconDefault : iconColor)
+                }
                 Text(title)
                     .gallopText(.bodySStrong, color: SemanticColor.textPrimary)
                 Spacer()
@@ -152,7 +158,7 @@ private struct SidebarNavRow: View {
         .onHover { isHovering = $0 }
         .macAccessibleAction(
             label: accessibilityLabel ?? "Open \(title)",
-            value: accessibilityValue,
+            value: accessibilityStatus ?? accessibilityValue,
             action: action
         )
     }
@@ -164,9 +170,9 @@ private struct SidebarNavRow: View {
     }
 }
 
-/// The Inbox and Team, 12 under the search field and 2 apart, and the line under them with 8 above it, once the person
-/// is signed in. The Inbox's
-/// count is every unread item, open invitations included, and it shows nothing at zero. The line is 1 point of
+/// The Inbox and Team, 12 under the search field and 2 apart, then the account's offline row while its connection is
+/// down, and the line under them with 8 above it, once the person is signed in. The Inbox's count is every unread
+/// item, open invitations included, and it shows nothing at zero. The line is 1 point of
 /// Border/Default at the rows' padding. The note's Surface/Glass/Border/Shadow is the dark sidebar's own colour, so the
 /// line could not be seen in dark mode.
 private struct AccountNavRows: View {
@@ -187,6 +193,9 @@ private struct AccountNavRows: View {
                     workspace.show(.team)
                 }
                 .padding(.top, 2)
+                if let account = workspace.accountGlobal {
+                    AccountConnectionRow(account: account)
+                }
                 Rectangle()
                     .fill(SemanticColor.borderDefault)
                     .frame(height: 1)
@@ -196,6 +205,35 @@ private struct AccountNavRows: View {
             }
             .padding(.top, 12)
         }
+    }
+}
+
+/// The row under Team while the account's connection is down (`SidebarAccountRow`, Mac redesign plan E2): "Offline"
+/// with the network-error glyph in Notification/Error/Text, through the store's own retries. Pressing it reconnects the
+/// account, and it shows "Connecting…" with the small spinner until that attempt connects or fails. The account's cells
+/// keep their place icon, time and Reconnect item meanwhile.
+private struct AccountConnectionRow: View {
+    @ObservedObject var account: ChatStore
+    @State private var press = SidebarReconnectPress()
+
+    var body: some View {
+        // A stack, which stays in the view tree with no row in it, so it keeps following the store.
+        VStack(spacing: 0) {
+            if let row = SidebarAccountRow(connection: SidebarConnection(of: account), press: press) {
+                // copy:
+                SidebarNavRow(title: row.title, icon: .networkError, fallbackSystemName: "wifi.exclamationmark",
+                              iconColor: SemanticColor.notificationErrorTextDefault, isBusy: row == .connecting,
+                              accessibilityLabel: "Reconnect", accessibilityStatus: row.title, isSelected: false) {
+                    press.press()
+                    account.reconnect()
+                }
+                // copy:
+                .help("Reconnect")
+                .padding(.top, 2)
+            }
+        }
+        // Every status the store publishes, so an attempt that fails before the next redraw still ends the press.
+        .onReceive(account.$connectionStatus) { press.follow($0) }
     }
 }
 
@@ -429,8 +467,7 @@ private struct SidebarList: View {
 
     /// What the cells of a connection show of it: down once it has been down for a while.
     private func connection(of server: WorkspaceStore.Server) -> SidebarConnection {
-        let store = store(for: server)
-        return SidebarConnection(status: store.connectionStatus, isDown: store.isConnectionDown)
+        SidebarConnection(of: store(for: server))
     }
 
     @ViewBuilder
@@ -448,7 +485,7 @@ private struct SidebarList: View {
         case let .joinable(item):
             let connection = connection(of: item.server)
             SidebarCell(name: item.name,
-                        placeIcon: SidebarPlaceIcon.icon(place: .online, isLocalServer: false, connection: connection),
+                        placeIcon: SidebarPlaceIcon.icon(place: .online, server: item.server, connection: connection),
                         connection: connection, time: item.at?.cowchatShortTime(relativeTo: now) ?? "",
                         isSelected: false) {
                 switch item.source {
@@ -462,8 +499,7 @@ private struct SidebarList: View {
     private func cell(_ room: SidebarRoom, now: Date) -> some View {
         let store = store(for: room.server)
         let connection = connection(of: room.server)
-        let placeIcon = SidebarPlaceIcon.icon(place: room.place, isLocalServer: room.server == .local,
-                                              connection: connection)
+        let placeIcon = SidebarPlaceIcon.icon(place: room.place, server: room.server, connection: connection)
         let mark: SidebarMark? = room.session.flatMap { session in
             switch session.state {
             case .working: return .working
@@ -473,7 +509,7 @@ private struct SidebarList: View {
         }
         return SidebarCell(
             name: room.room.name, placeIcon: placeIcon, connection: connection, mark: mark,
-            time: room.activity.cowchatShortTime(relativeTo: now), isUnread: room.isUnread,
+            time: room.time(relativeTo: now), isUnread: room.isUnread,
             isSelected: workspace.isSelected(room.room, on: room.server),
             open: { Task { await workspace.select(room: room.room, on: room.server) } },
             addPerson: room.session.map { session in { workspace.presentAddPerson(to: session) } }
@@ -493,7 +529,7 @@ private struct SidebarList: View {
                     }
                 }
             }
-            if placeIcon.isDown {
+            if connection.offersReconnect(on: room.server) {
                 // copy:
                 Button("Reconnect") { reconnect() }
             }

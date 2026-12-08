@@ -78,23 +78,24 @@ final class SidebarListTests: XCTestCase {
         XCTAssertEqual(room("junction", on: .global, minutesAgo: 1).place, .online)
     }
 
+    /// The API key's and This Mac's cells. The account's keep their icon (`RoomSidebarPresentationTests`).
     func testThePlaceIconSwapsWhileItsConnectionIsDown() {
         typealias Icon = SidebarPlaceIcon
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .up), .online)
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .connecting), .onlineDown)
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .offline), .onlineDown)
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .failed), .onlineFailed)
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: false, connection: .up), .thisMac,
+        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .up), .online)
+        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .connecting), .onlineDown)
+        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .offline), .onlineDown)
+        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .failed), .onlineFailed)
+        XCTAssertEqual(Icon.icon(place: .thisMac, server: .accountGlobal, connection: .up), .thisMac,
                        "A live session's room")
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: false, connection: .offline), .onlineDown,
-                       "A live session's room is on the account's connection")
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: true, connection: .offline), .thisMac)
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: true, connection: .failed), .thisMacFailed)
+        XCTAssertEqual(Icon.icon(place: .thisMac, server: .local, connection: .offline), .thisMac)
+        XCTAssertEqual(Icon.icon(place: .thisMac, server: .local, connection: .failed), .thisMacFailed)
         XCTAssertEqual(Icon.onlineDown.help(connection: .connecting), "Connecting…")
         XCTAssertEqual(Icon.onlineDown.help(connection: .offline), "Offline")
         XCTAssertEqual(Icon.thisMacFailed.help(connection: .failed), "Can't reach this Mac's server")
-        XCTAssertFalse(Icon.online.isDown)
-        XCTAssertTrue(Icon.onlineFailed.isDown)
+        XCTAssertTrue(SidebarConnection.connecting.offersReconnect(on: .global))
+        XCTAssertFalse(SidebarConnection.up.offersReconnect(on: .global))
+        XCTAssertFalse(SidebarConnection.offline.offersReconnect(on: .local), "This Mac's cells offer it once it fails")
+        XCTAssertTrue(SidebarConnection.failed.offersReconnect(on: .local))
     }
 
     func testTheConnectionReadsDownOnlyOnceItHasBeenDownAWhile() {
