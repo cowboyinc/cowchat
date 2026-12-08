@@ -319,8 +319,9 @@ struct TeamRow: View {
     }
 }
 
-/// Settings › Agents' switch that takes the person's live sessions off their teammates' Team pages: a switch row in a
-/// card, as the Notifications and Updates pages draw theirs. It waits for the server to say where the person stands.
+/// Settings › Agents' switch that takes the person's live sessions off their teammates' Team pages: a switch row on its
+/// own under the Bots card, its title and switch lined up with the card's edges, as the approved Agents page draws its
+/// checkbox with no card. It waits for the server to say where the person stands.
 struct TeamSharingSettings: View {
     @ObservedObject var team: TeamStore
     @ObservedObject var social: SocialStore
@@ -332,7 +333,6 @@ struct TeamSharingSettings: View {
                 get: { team.sharing ?? false },
                 set: { on in Task { await team.setSharing(on, social: social) } }
             ), isEnabled: team.sharing != nil && !social.busy)
-            .gallopCard(cornerRadius: 14)
             if let error = social.errorMessage {
                 Text(error).gallopText(.bodyS, color: SemanticColor.notificationErrorTextDefault)
             }

@@ -77,6 +77,26 @@ final class SheetHost<Content: View> {
                       "\(label) is disabled", file: file, line: line)
     }
 
+    /// Clicks at `point`, in the window with its origin at the bottom left, as the mouse does. A window that was never
+    /// ordered in takes no mouse events, so the first click orders it in, transparent and far off any screen.
+    func click(at point: CGPoint) {
+        if !window.isVisible {
+            window.alphaValue = 0
+            window.setFrameOrigin(CGPoint(x: -20_000, y: -20_000))
+            window.orderFrontRegardless()
+            settle()
+        }
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                           timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                           pressure: type == .leftMouseDown ? 1 : 0)
+            if let event { window.sendEvent(event) }
+            settle(for: 0.05)
+        }
+        settle()
+    }
+
     private static func actionViews(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
         (view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? view.subviews.flatMap(actionViews(in:))
     }

@@ -251,6 +251,27 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertEqual(disabled.actions.map(\.isEnabled), [false])
     }
 
+    /// A click on a switch row's title flips the switch, as a click on a system toggle's label does, and a disabled
+    /// row's title takes no click.
+    @MainActor
+    func testClickingASwitchRowsTitleFlipsIt() throws {
+        let host = SheetHost(SwitchRowHarness(isOn: false).padding(.horizontal, 16).frame(width: 420),
+                             size: CGSize(width: 420, height: 60))
+        let element = try XCTUnwrap(Self.actionViews(in: host.view).first)
+        let row = try host.action("Mac notifications").frame
+        let title = CGPoint(x: row.minX + 30, y: row.midY)
+        host.click(at: title)
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "On")
+        host.click(at: title)
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 0, "Off again")
+
+        let disabled = SheetHost(SwitchRowHarness(isOn: true, isEnabled: false).padding(.horizontal, 16).frame(width: 420),
+                                 size: CGSize(width: 420, height: 60))
+        let disabledElement = try XCTUnwrap(Self.actionViews(in: disabled.view).first)
+        disabled.click(at: CGPoint(x: try disabled.action("Mac notifications").frame.minX + 30, y: 30))
+        XCTAssertEqual(disabledElement.accessibilityValue() as? NSNumber, 1, "Still on")
+    }
+
     /// The switch on and off, at rest, under the pointer, pressed and disabled, and two Settings rows.
     @MainActor
     func testTheSwitchDrawsEachState() throws {
@@ -329,8 +350,8 @@ final class GallopControlsTests: XCTestCase {
 
     // MARK: Team sharing
 
-    /// Settings › Agents' team switch is a switch row in a card, as the other pages' are, on or off as the server says
-    /// and disabled until it has said.
+    /// Settings › Agents' team switch is a switch row on its own, on or off as the server says and disabled until it
+    /// has said.
     @MainActor
     func testTheTeamSharingSwitchIsASettingsSwitchRow() throws {
         let server = AccountServer()
@@ -354,6 +375,61 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertTrue(host.actions[0].isEnabled)
         XCTAssertEqual(element.accessibilitySubrole(), .switch)
         XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "On, as the server said")
+    }
+
+    /// Settings › Agents signed in, at the Settings window's size: with no bots the Agents card, the Bots card and the
+    /// team switch fit above Done with nothing cut off, and with two bots the page scrolls to the switch.
+    @MainActor
+    func testTheAgentsPageFitsTheSettingsWindow() async throws {
+        for bots in [0, 2] {
+            let server = AccountServer()
+            defer { server.close() }
+            let listed = ["Patrick_Mandia_bot", "Release bot"].prefix(bots).enumerated().map { index, name in
+                #"{"id":"bot-\#(index)","owner_id":"me","name":"\#(name)","discoverable":true}"#
+            }
+            server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+            server.routes["GET /social/v1/me"] = { _ in
+                (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+            }
+            for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations",
+                         "rooms": "rooms"] {
+                server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+            }
+            server.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[\#(listed.joined(separator: ","))]}"#) }
+            server.routes["GET /social/v1/team"] = { _ in (200, #"{"sharing":true,"people":[]}"#) }
+            let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+            let workspace = try AccountWorkspace.make(server: server,
+                                                      credentials: try .signedIn(me, endpoint: server.endpoint), test: self)
+            workspace.useSocialSession(workspace.social.savedSession)
+            await workspace.social.refresh()
+            await workspace.team.refresh(social: workspace.social)
+            XCTAssertEqual(workspace.social.listedBots.count, bots)
+            XCTAssertEqual(workspace.team.sharing, true)
+            let host = SheetHost(SettingsView(isPresented: .constant(true))
+                .environmentObject(SoftwareUpdater())
+                .environmentObject(workspace)
+                .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
+            try host.press("Agents")
+            host.settle()
+            XCTAssertTrue(try host.action("Show my live sessions on Team").isEnabled)
+            let scroll = try XCTUnwrap(Self.scrollViews(in: host.view).first)
+            let page = try XCTUnwrap(scroll.documentView).frame.height, shown = scroll.contentView.bounds.height
+            let name = bots == 0 ? "settings-agents-no-bots" : "settings-agents-two-bots"
+            try host.snapshot(name)
+            if bots == 0 {
+                XCTAssertLessThanOrEqual(page, shown, "The whole page shows, the switch's row included")
+            } else {
+                XCTAssertGreaterThan(page, shown, "Two bots push the switch below the fold")
+                scroll.contentView.scroll(to: CGPoint(x: 0, y: page - shown))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                host.settle()
+                try host.snapshot(name + "-end")
+            }
+        }
+    }
+
+    private static func scrollViews(in view: NSView) -> [NSScrollView] {
+        (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews(in:))
     }
 }
 

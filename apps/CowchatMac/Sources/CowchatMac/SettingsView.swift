@@ -450,6 +450,7 @@ struct SettingsRow<Mark: View, End: View>: View {
     @ViewBuilder let end: () -> End
     private var hasMark = true
     private var isTitleDimmed = false
+    private var titleAction: (() -> Void)?
 
     init(title: String, @ViewBuilder mark: @escaping () -> Mark, @ViewBuilder end: @escaping () -> End) {
         self.title = title
@@ -462,8 +463,7 @@ struct SettingsRow<Mark: View, End: View>: View {
             if hasMark {
                 mark().frame(width: 24, height: 24)
             }
-            Text(title).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1).truncationMode(.tail)
-                .opacity(isTitleDimmed ? 0.45 : 1)
+            titleText
             Spacer(minLength: 12)
             end()
         }
@@ -471,10 +471,27 @@ struct SettingsRow<Mark: View, End: View>: View {
         .padding(.vertical, 12)
     }
 
+    @ViewBuilder private var titleText: some View {
+        let text = Text(title).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1).truncationMode(.tail)
+            .opacity(isTitleDimmed ? 0.45 : 1)
+        if let titleAction {
+            text.contentShape(Rectangle()).onTapGesture(perform: titleAction)
+        } else {
+            text
+        }
+    }
+
     /// The row with its title at 0.45, as a disabled row's, while its end draws its own disabled state.
     func dimmingTitle(_ dims: Bool) -> Self {
         var row = self
         row.isTitleDimmed = dims
+        return row
+    }
+
+    /// The row with a click on its title doing `action`, as a click on a system toggle's label flips it.
+    func titleClicked(_ action: @escaping () -> Void) -> Self {
+        var row = self
+        row.titleAction = action
         return row
     }
 }
@@ -487,8 +504,9 @@ extension SettingsRow where Mark == EmptyView {
     }
 }
 
-/// A Settings row ending in Gallop's switch. Disabled, its title dims and the switch draws Toggle/Disabled. The whole
-/// row is one accessible switch, which flips it.
+/// A Settings row ending in Gallop's switch. A click on the title flips it, as a click on a system toggle's label does.
+/// Disabled, its title dims, the switch draws Toggle/Disabled, and neither takes a click. The whole row is one
+/// accessible switch, which flips it.
 struct SettingsSwitchRow: View {
     let title: String
     @Binding var isOn: Bool
@@ -501,6 +519,7 @@ struct SettingsSwitchRow: View {
                 .toggleStyle(GallopSwitchStyle())
         }
         .dimmingTitle(!isEnabled)
+        .titleClicked { if isEnabled { isOn.toggle() } }
         .disabled(!isEnabled)
         .macAccessibleSwitch(label: title, isOn: isOn, isEnabled: isEnabled) { isOn.toggle() }
     }
