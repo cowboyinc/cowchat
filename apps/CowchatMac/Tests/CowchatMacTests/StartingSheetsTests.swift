@@ -266,8 +266,8 @@ final class StartingSheetsTests: XCTestCase {
 
     // MARK: Small fixes (Mac redesign plan, D8)
 
-    /// Settings opens with nothing focused: the field AppKit focuses as the window opens loses its focus once the
-    /// window is key, where the Account page's name used to open selected.
+    /// Settings opens with nothing focused: the field AppKit focuses as the sheet's window opens loses its focus, though
+    /// the window never becomes key, as when the app is in the background. Only that first focus is taken.
     @MainActor
     func testSettingsOpensWithNothingFocused() throws {
         let server = AccountServer()
@@ -281,17 +281,19 @@ final class StartingSheetsTests: XCTestCase {
             .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
         XCTAssertEqual(host.labels.first, "Account", "The Account page, with its name field")
         let field = try XCTUnwrap(Self.textFields(in: host.view).first)
-        // As AppKit does when the sheet's window opens.
+        // As AppKit does when the sheet's window is ordered in.
         host.window.makeFirstResponder(field)
         XCTAssertTrue(host.window.firstResponder is NSText)
-        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: host.window)
         host.settle()
-        XCTAssertFalse(host.window.firstResponder is NSText, "Nothing is focused")
+        XCTAssertFalse(host.window.isKeyWindow)
+        XCTAssertFalse(host.window.firstResponder is NSText, "Nothing is focused, though the window isn't key")
 
         host.window.makeFirstResponder(field)
-        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: host.window)
         host.settle()
         XCTAssertTrue(host.window.firstResponder is NSText, "A field the person clicks keeps its focus")
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: host.window)
+        host.settle()
+        XCTAssertTrue(host.window.firstResponder is NSText, "and keeps it when the window becomes key")
     }
 
     private static func textFields(in view: NSView) -> [NSTextField] {
