@@ -244,8 +244,9 @@ struct ChatRoomView: View {
                     }
                 }
                 TimelineView(.periodic(from: .now, by: 10)) { timeline in
-                    let summary = presenceSummary(at: timeline.date)
-                    let isActive = summary.contains("active")
+                    let presence = presenceSummary(at: timeline.date)
+                    let summary = presence.text
+                    let isActive = presence.isActive
                     HStack(spacing: 0) {
                         // The line opens People… where the room offers it and the connection is up (navigation
                         // note, section 8). Someone active keeps the warning colour under the pointer.
@@ -320,7 +321,7 @@ struct ChatRoomView: View {
         }
     }
 
-    private func presenceSummary(at now: Date) -> String {
+    private func presenceSummary(at now: Date) -> ChatPresenceSummary {
         ChatPresencePresentation.summary(
             members: store.roomMembers,
             currentAgentID: store.agentID,
@@ -331,6 +332,7 @@ struct ChatRoomView: View {
             now: now,
             connectionStatus: store.connectionStatus,
             session: isAccountRoom ? sessions.session(inRoom: room.id) : nil,
+            title: title,
             name: senders.name(of:)
         )
     }

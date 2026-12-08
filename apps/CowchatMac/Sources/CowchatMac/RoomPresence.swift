@@ -1,10 +1,18 @@
 import Foundation
 import CowchatKit
 
+/// The room header's line, and whether it says someone is active now or was lately, which the header draws in the
+/// warning colour.
+struct ChatPresenceSummary: Equatable {
+    let text: String
+    let isActive: Bool
+}
+
 enum ChatPresencePresentation {
     /// The room header's line. `name` names each active member, as `RoomSenders` does in an account room. `session` is
     /// the viewer's live session the room was made for. It is active while the room list says it is working or stopped
-    /// at a prompt, whether or not it is connected to the room, since its hooks report it to the server.
+    /// at a prompt, whether or not it is connected to the room, since its hooks report it to the server. When the only
+    /// one active has the room's `title` as its name, as a session in its own room does, the line says just Active.
     static func summary(
         members: [AgentPresence],
         currentAgentID: String,
@@ -15,13 +23,14 @@ enum ChatPresencePresentation {
         recentWindow: TimeInterval = 120,
         connectionStatus: ConnectionStatus = .connected,
         session: LiveSession? = nil,
+        title: String? = nil,
         name: (AgentPresence) -> String = { $0.name }
-    ) -> String {
+    ) -> ChatPresenceSummary {
         switch connectionStatus {
         case .connecting:
-            return "Connecting…"
+            return ChatPresenceSummary(text: "Connecting…", isActive: false)
         case .disconnected, .failed:
-            return "Offline"
+            return ChatPresenceSummary(text: "Offline", isActive: false)
         case .connected:
             break
         }
@@ -36,7 +45,9 @@ enum ChatPresencePresentation {
         }
         if !active.isEmpty {
             let names = active.prefix(2).map(name).joined(separator: ", ")
-            return "\(names) active"
+            // copy:
+            return ChatPresenceSummary(text: active.count == 1 && names == title ? "Active" : "\(names) active",
+                                       isActive: true)
         }
 
         let recentCount = recentCollaboratorCount(
@@ -55,12 +66,12 @@ enum ChatPresencePresentation {
             let recent = recentCount == 1
                 ? "1 agent active recently"
                 : "\(recentCount) agents active recently"
-            guard connectedCount > 0 else { return recent }
+            guard connectedCount > 0 else { return ChatPresenceSummary(text: recent, isActive: true) }
             // copy:
-            return "\(recent), \(connectedCount) connected"
+            return ChatPresenceSummary(text: "\(recent), \(connectedCount) connected", isActive: true)
         }
 
-        return connectedSummary(count: connectedCount)
+        return ChatPresenceSummary(text: connectedSummary(count: connectedCount), isActive: false)
     }
 
     static func hasCollaboratorSignal(
