@@ -945,7 +945,8 @@ final class HostedBotKeyTests: XCTestCase {
     }
 
     /// Sign-out that can't delete the key file still sends its keys to be revoked, since they were read before the file
-    /// was to go, and says which file stayed with the system's reason, without asking the person to delete it.
+    /// was to go. Once they are, the line names the file that stayed once, with no system sentence naming it again,
+    /// and says nothing more is needed.
     func testSignOutRevokesTheKeysItCouldNotDelete() async throws {
         try keyFile.save(apiKey: "csoc_saved", endpoint: server.endpoint, accountID: "me", agentID: "bot",
                          expiresAt: "2099-01-01T00:00:00+00:00", previous: ["csoc_older"])
@@ -958,16 +959,71 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(social.phase, .signedOut)
         XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_saved", "The file stayed")
         XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"], "Its keys are revoked all the same")
-        let message = try XCTUnwrap(social.errorMessage)
-        XCTAssertTrue(message.hasPrefix("Signed out on this Mac, but couldn't delete ~/.cowchat/hosted-bot.json. "),
-                      message)
-        XCTAssertGreaterThan(message.count, "Signed out on this Mac, but couldn't delete ~/.cowchat/hosted-bot.json. ".count,
-                             "With the system's reason")
-        XCTAssertFalse(message.contains("Delete"), "The person isn't asked to delete anything")
+        XCTAssertEqual(social.errorMessage, "Signed out on this Mac, but couldn't delete ~/.cowchat/hosted-bot.json. Your "
+                       + "agents' key was revoked, so nothing more is needed.")
     }
 
-    /// Sign-out whose server can't revoke the keys, and which can't keep them for the next sign-in, says the key stops
-    /// working when it expires rather than promising a retry.
+    /// A key file sign-out can't delete, with a server that can't revoke its keys, leaves a key the hooks can still
+    /// use. The line says so whether or not the keys could be kept for the next sign-in, which a read-only `~/.cowchat`
+    /// stops too.
+    func testASignOutThatCanNeitherDeleteTheKeyFileNorRevokeItsKeySaysTheKeyMayStillWork() async throws {
+        try keyFile.save(apiKey: "csoc_saved", endpoint: server.endpoint, accountID: "me", agentID: "bot",
+                         expiresAt: "2099-01-01T00:00:00+00:00", previous: ["csoc_older"])
+        server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
+        let line = "Signed out on this Mac, but couldn't delete ~/.cowchat/hosted-bot.json or revoke your agents' key. "
+            + "It may still work, but it stops working within 30 days."
+        let readOnly = try signedInStore()
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+
+        await readOnly.signOut()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        XCTAssertEqual(readOnly.phase, .signedOut)
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_saved", "The file stayed")
+        XCTAssertEqual(revoked, ["csoc_older", "csoc_saved"], "Its keys were sent to be revoked")
+        XCTAssertEqual(keyFile.signedOutKeys(endpoint: server.endpoint, accountID: "me"), [], "Nor could they be kept")
+        XCTAssertEqual(readOnly.errorMessage, line)
+
+        // The file alone can't be deleted, so the keys are kept for the next sign-in, but the hooks still have them.
+        let path = folder.appendingPathComponent("hosted-bot.json").path
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: path)
+        defer { try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: path) }
+        let locked = try signedInStore()
+
+        await locked.signOut()
+
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_saved", "The file stayed")
+        XCTAssertEqual(keyFile.signedOutKeys(endpoint: server.endpoint, accountID: "me"), ["csoc_older", "csoc_saved"])
+        XCTAssertEqual(locked.errorMessage, line)
+    }
+
+    /// A key file sign-out can't read or decode still goes, so the hooks stop, but its keys are unknown and none is
+    /// revoked, so the line says the key may still work.
+    func testASignOutThatCanNotReadTheKeyFileRemovesItAndSaysTheKeyMayStillWork() async throws {
+        let file = folder.appendingPathComponent("hosted-bot.json")
+        for unreadable in ["can't be read", "can't be decoded"] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if unreadable == "can't be read" {
+                try keyFile.save(apiKey: "csoc_saved", endpoint: server.endpoint, accountID: "me", agentID: "bot")
+                try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+            } else {
+                try Data("{\"api_key\":".utf8).write(to: file)
+            }
+            XCTAssertThrowsError(try keyFile.load(), unreadable)
+            let social = try signedInStore()
+
+            await social.signOut()
+
+            XCTAssertEqual(social.phase, .signedOut)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "The file goes when it \(unreadable)")
+            XCTAssertEqual(revocations.count, 0, "No key is known to send")
+            XCTAssertEqual(social.errorMessage, "Signed out on this Mac, but couldn't read your agents' key to revoke "
+                           + "it. It may still work, but it stops working within 30 days.", unreadable)
+        }
+    }
+
+    /// Sign-out whose server can't revoke the keys, and which can't keep them for the next sign-in, says the key may
+    /// still work until it stops when it expires, rather than promising a retry.
     func testASignOutThatCanNotKeepTheKeysForLaterSaysWhenTheyStopWorking() async throws {
         try save(key: "csoc_saved", expiresIn: 20)
         server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
@@ -981,8 +1037,8 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertNil(try keyFile.load(), "The hooks' key left")
         XCTAssertEqual(revocations.count, 1)
         XCTAssertEqual(keyFile.signedOutKeys(endpoint: server.endpoint, accountID: "me"), [], "Nothing was kept")
-        XCTAssertEqual(social.errorMessage, "Signed out on this Mac. The server couldn't revoke your agents' key, and it "
-                       + "stops working within 30 days.")
+        XCTAssertEqual(social.errorMessage, "Signed out on this Mac, but the server couldn't revoke your agents' key. It "
+                       + "may still work, but it stops working within 30 days.")
     }
 
     /// Sign-out while the server can't revoke the hooks' keys: the key file and the session files still go at once, so
