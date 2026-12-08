@@ -271,6 +271,7 @@ struct ChatRoomView: View {
             }
 
             Spacer()
+            SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil)
         }
         .padding(.top, 10)
         .padding(.leading, 18)
