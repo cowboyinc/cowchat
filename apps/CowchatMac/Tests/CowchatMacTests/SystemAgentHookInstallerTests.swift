@@ -243,7 +243,8 @@ final class SystemAgentHookInstallerTests: XCTestCase {
     }
 
     /// Each sentence `connectReason` rewrites is still one the bridge writes, so a reworded error in `trust.rs` fails
-    /// here rather than telling people to run the install themselves.
+    /// here rather than telling people to run the install themselves. And each error in `trust.rs` that names the
+    /// install comes out of `connectReason` without it, so a new one fails here until Connect words it.
     func testTheBridgeStillWritesEachSentenceConnectRewrites() throws {
         let trust = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../../crates/cowchat-codex/src/trust.rs")
@@ -251,6 +252,18 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(SystemAgentHookInstaller.installSteps.count, 3)
         for step in SystemAgentHookInstaller.installSteps {
             XCTAssertTrue(source.contains(step.bridge), "trust.rs no longer writes \(step.bridge)")
+        }
+
+        // The string each `#[error(...)]` holds, on one line or the lines after it.
+        let attribute = try NSRegularExpression(pattern: #"#\[error\(\s*"((?:[^"\\]|\\.)*)""#)
+        let messages = attribute.matches(in: source, range: NSRange(source.startIndex..., in: source)).compactMap {
+            Range($0.range(at: 1), in: source).map { String(source[$0]) }
+        }
+        let naming = messages.filter { $0.contains("cowchat-codex install") }
+        XCTAssertGreaterThanOrEqual(naming.count, 4, "NoneListed, Missing, Altered and ScriptChanged at least")
+        for message in naming {
+            XCTAssertFalse(SystemAgentHookInstaller.connectReason(message).contains("cowchat-codex install"),
+                           "Connect shows the install command from \(message)")
         }
     }
 
