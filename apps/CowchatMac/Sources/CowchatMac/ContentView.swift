@@ -373,8 +373,8 @@ private struct EmptyChatView: View {
     }
 }
 
-/// Rename room, in the starting sheets' frame: a line under the title, the name in the 40 field, a problem with the
-/// name in the frame's error line, and Cancel and Rename. Escape is Cancel and Return is Rename.
+/// Rename room, in the starting sheets' frame: the title with nothing under it, the name in the 40 field, a problem
+/// with the name in the frame's error line, and Cancel and Rename. Escape is Cancel and Return is Rename.
 struct RenameRoomView: View {
     @EnvironmentObject private var store: ChatStore
     @Environment(\.dismiss) private var dismiss
