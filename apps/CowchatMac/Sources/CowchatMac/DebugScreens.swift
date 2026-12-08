@@ -13,9 +13,9 @@ import CowchatKit
 ///   person's focus, and keeps the window from taking pointer events.
 /// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `team`, `friends`,
 ///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
-///   `addPerson:<room>`, `newRoom`, `joinWithCode`, `whatsNew`,
+///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`, `roomIcons`,
-///   `notifications`, `updates` and `whatsNew`.
+///   `notifications` and `updates`.
 ///
 /// Every one of them is ignored unless the app runs against servers on this Mac (`DebugLoopback`), with its test home,
 /// so a capture argument on an ordinary debug launch never selects a real room or changes real settings.
@@ -94,7 +94,7 @@ extension NSWindow {
 }
 
 extension Notification.Name {
-    /// Debug builds only: a screen the window opens itself, as `-debugScreen` asks: `whatsNew` or `invites`.
+    /// Debug builds only: a screen the window opens itself, as `-debugScreen` asks: `invites`.
     static let cowchatDebugOpen = Notification.Name("CowchatMac.debugOpen")
 }
 
@@ -112,7 +112,7 @@ struct DebugScreenOpener: ViewModifier {
     private func open() async {
         guard let screen = DebugScreens.screen else { return }
         let (kind, argument) = split(screen)
-        if kind != "settings" && kind != "whatsNew" {
+        if kind != "settings" {
             // An account screen waits for the account's rooms, and a session's for its live session.
             for _ in 0..<240 where !isReady(for: argument) { try? await Task.sleep(for: .milliseconds(250)) }
         }
@@ -143,7 +143,6 @@ struct DebugScreenOpener: ViewModifier {
             for _ in 0..<80 where !workspace.canJoinWithCode { try? await Task.sleep(for: .milliseconds(250)) }
             workspace.presentJoinWithCode()
         case "settings": NotificationCenter.default.post(name: .cowchatShowSettings, object: nil)
-        case "whatsNew": NotificationCenter.default.post(name: .cowchatDebugOpen, object: "whatsNew")
         case "newMenu": DebugNewMenu.open()
         default: NSLog("Cowchat -debugScreen: unknown screen %@", screen)
         }

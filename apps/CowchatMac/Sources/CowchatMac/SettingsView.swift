@@ -38,7 +38,6 @@ private extension SettingsPage {
         case "roomIcons": return .roomIcons
         case "updates": return .updates
         case "notifications": return .notifications
-        case "whatsNew": return .whatsNew
         default: return nil
         }
     }
@@ -53,7 +52,6 @@ private enum SettingsPage {
     case roomIcons
     case updates
     case notifications
-    case whatsNew
 
     var title: String {
         switch self {
@@ -65,7 +63,6 @@ private enum SettingsPage {
         case .roomIcons: return "Room icons"
         case .updates: return "Updates"
         case .notifications: return "Notifications"
-        case .whatsNew: return "What’s new"
         }
     }
 
@@ -80,7 +77,6 @@ private enum SettingsPage {
         case .roomIcons: return "Every room gets the same icon on every Mac — it is drawn from the room name."
         case .updates: return "Keep Cowchat up to date."
         case .notifications: return "Choose what gets your attention on this Mac."
-        case .whatsNew: return "The latest improvements to Cowchat."
         }
     }
 }
@@ -160,11 +156,6 @@ struct SettingsView: View {
                     systemName: "arrow.down.circle",
                     page: .updates
                 )
-                settingsNavigationRow(
-                    "What’s new",
-                    systemName: "sparkles",
-                    page: .whatsNew
-                )
                 Spacer()
             }
             .frame(width: 230)
@@ -198,8 +189,6 @@ struct SettingsView: View {
                     updateSettings
                 case .notifications:
                     SocialNotificationSettings(notifications: workspace.notifications)
-                case .whatsNew:
-                    ScrollView { WhatsNewContent() }
                 }
 
                 Spacer()

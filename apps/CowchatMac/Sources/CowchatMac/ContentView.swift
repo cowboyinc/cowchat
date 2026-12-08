@@ -9,7 +9,6 @@ struct ContentView: View {
     @AppStorage("CowchatMac.appearance") private var appearance = AppAppearance.system.rawValue
     @State private var isSidebarVisible = true
     @State private var isSettingsPresented = false
-    @State private var isWhatsNewPresented = false
     /// The height under the toolbar, which a starting sheet keeps within.
     @State private var contentHeight: CGFloat?
     @Environment(\.controlActiveState) private var controlActiveState
@@ -140,7 +139,6 @@ struct ContentView: View {
         .onReceive(workspace.notifications.$destination.receive(on: RunLoop.main)) { destination in
             guard let destination, workspace.notifications.consumeDestination(destination) else { return }
             isSettingsPresented = false
-            isWhatsNewPresented = false
             store.roomBeingRenamed = nil
             workspace.starting = nil
             workspace.roomPeople = nil
@@ -170,16 +168,6 @@ struct ContentView: View {
             guard controlActiveState == .key || controlActiveState == .active || !NSApp.isActive else { return }
             isSettingsPresented = true
         }
-        .onReceive(NotificationCenter.default.publisher(for: .cowchatShowWhatsNew)) { _ in
-            guard controlActiveState == .key || controlActiveState == .active else { return }
-            isWhatsNewPresented = true
-        }
-        #if DEBUG
-        .onReceive(NotificationCenter.default.publisher(for: .cowchatDebugOpen)) { note in
-            if note.object as? String == "whatsNew" { isWhatsNewPresented = true }
-        }
-        #endif
-        .sheet(isPresented: $isWhatsNewPresented) { WhatsNewView() }
         .sheet(item: $store.roomBeingRenamed) { room in
             RenameRoomView(room: room)
                 .environmentObject(store)

@@ -530,3 +530,115 @@ struct PickedPeople: View {
         }
     }
 }
+
+/// The 0.9.15 header of the Slack sheet: a Heading 3 title, a line under it and a close button. The sheets this plan
+/// redraws use `SheetFrame` instead.
+struct CowchatSheetHeader: View {
+    let title: String
+    let subtitle: String
+    let close: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 20) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).gallopText(.h3, color: SemanticColor.textPrimary)
+                Text(subtitle).gallopText(.bodyM, color: SemanticColor.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(SemanticColor.iconSecondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close \(title)")
+            .help("Close")
+        }
+        .padding(28)
+    }
+}
+
+struct CowchatPillButtonStyle: ButtonStyle {
+    static let height: CGFloat = 36
+    var prominent = false
+    /// A sign-in provider's door, as Cowboy's sign-in draws it: Surface/700 with a 1-point Border/Default edge inside,
+    /// Text/Primary, and Surface/600 on hover. Filled pills stay for Cowchat's own actions.
+    var identity = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        if identity {
+            IdentityPill(configuration: configuration, isEnabled: isEnabled)
+        } else {
+            pill(configuration)
+        }
+    }
+
+    private func pill(_ configuration: Configuration) -> some View {
+        let destructive = configuration.role == .destructive
+        return configuration.label
+            .gallopText(.bodySStrong, color: destructive ? SemanticColor.notificationErrorTextDefault : prominent ? SemanticColor.buttonPrimaryTextDefault : SemanticColor.buttonSecondaryTextDefault)
+            .padding(.horizontal, 18)
+            .frame(height: Self.height)
+            .background(
+                destructive ? SemanticColor.notificationErrorDefault : prominent ? SemanticColor.buttonPrimaryDefault : SemanticColor.buttonSecondaryDefault,
+                in: Capsule()
+            )
+            .overlay(Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: prominent ? 0 : 0.5))
+            .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.75 : 1)
+    }
+
+    private struct IdentityPill: View {
+        let configuration: Configuration
+        let isEnabled: Bool
+        @State private var isHovering = false
+
+        var body: some View {
+            configuration.label
+                .gallopText(.bodySStrong, color: SemanticColor.textPrimary)
+                .padding(.horizontal, 18)
+                .frame(height: 36)
+                .background(isHovering && isEnabled ? SemanticColor.surface600 : SemanticColor.surface700, in: Capsule())
+                .overlay(Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: 1))
+                .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.75 : 1)
+                .contentShape(Capsule())
+                .onHover { isHovering = $0 }
+        }
+    }
+}
+
+/// The picture at the top of the Slack sheet: Slack and Cowchat with an arrow both ways.
+struct SlackBridgeIllustration: View {
+    var body: some View {
+        HStack(spacing: 18) {
+            endpoint("number", title: "Slack", detail: "Your channel")
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(SemanticColor.iconTertiary)
+            endpoint("bubble.left.and.bubble.right", title: "Cowchat", detail: "Your global room")
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+        .background(SemanticColor.surface400, in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Messages flow both ways between your Slack channel and global Cowchat room")
+    }
+
+    private func endpoint(_ icon: String, title: String, detail: String) -> some View {
+        VStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 23, weight: .medium))
+                .foregroundStyle(SemanticColor.textPrimary)
+                .frame(width: 48, height: 48)
+                .background(SemanticColor.surface700, in: RoundedRectangle(cornerRadius: 13))
+            Text(title).gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+            Text(detail).gallopText(.caption, color: SemanticColor.textTertiary)
+        }
+        .frame(width: 160)
+    }
+}
