@@ -140,10 +140,16 @@ async fn trust_hooks(check: bool) -> i32 {
                 "{}",
                 json!({"trusted": false, "reason": reason.to_string()})
             ),
-            Err(error) if status == 2 => eprintln!("Codex's app-server can't be reached: {error}"),
-            Err(error) => {
-                eprintln!("Codex's app-server didn't say whether it trusts the hooks: {error}")
+            // A daemon that accepted the connection and stalled needs a restart, which its own line says.
+            Err(error @ cowchat_codex::app_server::AppServerError::ConnectTimeout(_)) => {
+                eprintln!("{error}")
             }
+            Err(error) if status == 2 => eprintln!(
+                "Can't reach Codex's app-server: {error}. Start it with `codex app-server daemon start` and try again."
+            ),
+            Err(error) => eprintln!(
+                "Couldn't check hook trust with Codex's app-server: {error}. Restart Codex and try again."
+            ),
         }
         return status;
     }
