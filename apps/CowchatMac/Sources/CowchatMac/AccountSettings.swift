@@ -173,7 +173,7 @@ struct BotSettings: View {
         )) {
             // Creating a bot shows its credential in the same sheet.
             if let issued = social.issuedAgent {
-                BotCredentialSheet(issued: issued, endpoint: social.endpoint) {
+                BotCredentialSheet(issued: issued, endpoint: social.endpoint, unsaved: social.unsavedBotKey) {
                     isCreating = false
                     social.dismissAgentCredential()
                 }
@@ -327,17 +327,27 @@ struct NewBotSheet: View {
 }
 
 /// A bot's new credential, shown once: the key in a read-only 40 capsule, Copy command (the flags every Cowchat agent
-/// command takes, the bot's ID among them, which stays off the screen), Copy key and Done at the bottom right.
+/// command takes, the bot's ID among them, which stays off the screen), Copy key and Done at the bottom right. When
+/// New bot couldn't save the key for the hooks, one Caption line under the key says so and names the bot they still use.
 struct BotCredentialSheet: View {
     let issued: SocialCreatedAgent
     let endpoint: URL
+    var unsaved: SocialStore.UnsavedBotKey?
     let done: () -> Void
     @State private var copied: String?
 
     var body: some View {
         // copy:
         BotSheetFrame(title: "Connect \(issued.agent.name)", line: "Copy its key now. It won't be shown again.") {
-            SheetSecretField(value: issued.apiKey)
+            VStack(alignment: .leading, spacing: 8) {
+                SheetSecretField(value: issued.apiKey)
+                if let unsaved {
+                    Text(Self.unsavedLine(unsaved))
+                        .gallopText(.caption, color: SemanticColor.textError)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
         } buttons: {
             // copy:
             SheetCopyButton(title: "Copy command", value: BotCredential.command(for: issued, endpoint: endpoint),
@@ -347,6 +357,16 @@ struct BotCredentialSheet: View {
             SheetCopyButton(title: "Copy key", value: issued.apiKey, copied: $copied)
             SheetDoneButton(done: done)
         }
+    }
+}
+
+extension BotCredentialSheet {
+    /// The line under a key New bot couldn't save for the hooks.
+    static func unsavedLine(_ unsaved: SocialStore.UnsavedBotKey) -> String {
+        // copy:
+        guard let bot = unsaved.hooksBot else { return "Couldn't save this key for the hooks." }
+        // copy:
+        return "Couldn't save this key. The hooks still use \(bot)."
     }
 }
 

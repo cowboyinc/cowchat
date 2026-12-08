@@ -54,6 +54,13 @@ final class SocialStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var busy = false
     @Published var issuedAgent: SocialCreatedAgent?
+    /// New bot's key that couldn't be saved for the hooks, which keep the key they had.
+    struct UnsavedBotKey: Equatable {
+        /// The bot whose key the hooks still use, or nil when they have none or its name isn't known.
+        let hooksBot: String?
+    }
+    /// Set when New bot's key couldn't be saved, until its key sheet closes.
+    @Published private(set) var unsavedBotKey: UnsavedBotKey?
     private(set) var savedSession: SocialSession?
     private let credentials: any CowchatCredentialStore
     private let hostedCredentialFile: HostedAgentCredentialFile
@@ -352,6 +359,7 @@ final class SocialStore: ObservableObject {
         account = nil
         identities = []
         friends = []; requests = []; agents = []; invitations = []; sentInvitations = []; rooms = []; issuedAgent = nil
+        unsavedBotKey = nil
         lastHandover = nil
         phase = .signedOut
         let ticket = generation
@@ -601,9 +609,14 @@ final class SocialStore: ObservableObject {
                                                                          body: ["name": name, "mint_only": true])
                 guard ticket == self.generation else { return }
                 self.issuedAgent = created
-                try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint, accountID: accountID,
-                                                   agentID: created.agent.id, expiresAt: created.expiresAt,
-                                                   revoke: replaced)
+                do {
+                    try self.hostedCredentialFile.save(apiKey: created.apiKey, endpoint: self.endpoint,
+                                                       accountID: accountID, agentID: created.agent.id,
+                                                       expiresAt: created.expiresAt, revoke: replaced)
+                } catch {
+                    self.unsavedBotKey = UnsavedBotKey(hooksBot: self.hooksBotName(accountID: accountID))
+                    throw error
+                }
                 try self.hostedCredentialFile.removeSessions()
                 await self.revokeReplacedKeys(using: api, accountID: accountID)
             }
@@ -692,6 +705,12 @@ final class SocialStore: ObservableObject {
         try saveRenewal(created, bot: bot, accountID: accountID)
         await handOverPreviousKeys(using: api, accountID: accountID)
         return true
+    }
+
+    /// The name of the bot whose key the hooks hold for this account, when it is known.
+    private func hooksBotName(accountID: String) -> String? {
+        guard let bot = savedBotKey(accountID: accountID)?.agentID else { return nil }
+        return agents.first { $0.id == bot }?.name ?? (setup?.agentId == bot ? setup?.agentName : nil)
     }
 
     /// The saved key when it is a mint-only key of this account on this server.
@@ -813,7 +832,10 @@ final class SocialStore: ObservableObject {
         return ticket == generation ? made : nil
     }
 
-    func dismissAgentCredential() { issuedAgent = nil }
+    func dismissAgentCredential() {
+        issuedAgent = nil
+        unsavedBotKey = nil
+    }
 
     /// Revokes the saved keys and removes the key and session files, for Connect on another bot. The file must be
     /// `accountID`'s, the account that asked, and nothing is removed once the generation `ticket` has passed.
