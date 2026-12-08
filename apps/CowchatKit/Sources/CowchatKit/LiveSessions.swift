@@ -182,12 +182,35 @@ public final class LiveSessions: ObservableObject {
         sessions.first { $0.roomID == roomID }
     }
 
+    /// What the session one of the person's rooms was made for is doing, ended included, or nil for any other room.
+    /// Unlike `session(inRoom:)`, an ended session still answers, so its room's header can say it ended.
+    public func state(ofRoom roomID: String) -> SessionStateEvent.Value? {
+        guard let session = listed.first(where: { $0.roomId == roomID })?.session else { return nil }
+        if hasEnded(session) { return .ended }
+        switch liveState(of: session) {
+        case .working: return .working
+        case .prompt: return .prompt
+        case .idle: return .idle
+        }
+    }
+
     /// Whether a room's session has ended. A `session_state` heard since launch is usually newer than the rooms list,
     /// which refreshes every 30 seconds, so it wins: a session that ended says so at once, and a resumed one is live
     /// again before its room's `ended_at` clears. `update` drops an ended state that a newer list contradicts.
     public func hasEnded(_ session: SocialRoom.Session) -> Bool {
         if let state = states[session.agentId] { return state == .ended }
         return session.endedAt != nil || session.state == "ended"
+    }
+
+    /// What a session that hasn't ended is doing: a `session_state` heard since the rooms were listed wins, and until
+    /// one arrives, the state the list sent.
+    private func liveState(of session: SocialRoom.Session) -> LiveSession.State {
+        switch states[session.agentId] {
+        case .working: return .working
+        case .prompt: return .prompt
+        case .idle, .ended: return .idle
+        case nil: return LiveSession.State(presence: session.state)
+        }
     }
 
     private func listedStart(of agentID: String) -> Date? {
@@ -200,16 +223,8 @@ public final class LiveSessions: ObservableObject {
         for room in listed {
             guard let session = room.session, !hasEnded(session),
                   let harness = LiveSession.Harness(rawValue: session.harness) else { continue }
-            // A `session_state` heard since the rooms were listed wins; until one arrives, the state the list sent.
-            let state: LiveSession.State
-            switch states[session.agentId] {
-            case .working: state = .working
-            case .prompt: state = .prompt
-            case .idle, .ended: state = .idle
-            case nil: state = LiveSession.State(presence: session.state)
-            }
             live.append(LiveSession(id: session.agentId, harness: harness, folder: session.folder,
-                                    branch: session.branch, state: state,
+                                    branch: session.branch, state: liveState(of: session),
                                     startedAt: session.startedAt.cowchatDate ?? .distantPast, roomID: room.roomId,
                                     waitingSince: waitingSince[session.agentId]))
             names[session.agentId] = room.name

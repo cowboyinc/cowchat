@@ -338,7 +338,7 @@ struct ChatRoomView: View {
             recentActivityByAgent: store.recentAgentActivityAt[room.id],
             now: now,
             connectionStatus: store.connectionStatus,
-            session: isAccountRoom ? sessions.session(inRoom: room.id) : nil,
+            sessionState: isAccountRoom ? sessions.state(ofRoom: room.id) : nil,
             title: title,
             name: senders.name(of:)
         )

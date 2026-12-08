@@ -9,10 +9,12 @@ struct ChatPresenceSummary: Equatable {
 }
 
 enum ChatPresencePresentation {
-    /// The room header's line. `name` names each active member, as `RoomSenders` does in an account room. `session` is
-    /// the viewer's live session the room was made for. It is active while the room list says it is working or stopped
-    /// at a prompt, whether or not it is connected to the room, since its hooks report it to the server. When the only
-    /// one active has the room's `title` as its name, as a session in its own room does, the line says just Active.
+    /// The room header's line. `name` names each active member, as `RoomSenders` does in an account room.
+    /// `sessionState` is what the session the room was made for is doing, when the room is one of the viewer's own
+    /// session rooms (`LiveSessions.state(ofRoom:)`): there the line says that state, ended included, whoever else is
+    /// in the room (Patrick, 8 Dec). Its hooks report it to the server whether or not it is connected to the room. In
+    /// another room, when the only one active has the room's `title` as its name, as a teammate's session in its own
+    /// room does, the line says just Active.
     static func summary(
         members: [AgentPresence],
         currentAgentID: String,
@@ -22,7 +24,7 @@ enum ChatPresencePresentation {
         now: Date = Date(),
         recentWindow: TimeInterval = 120,
         connectionStatus: ConnectionStatus = .connected,
-        session: LiveSession? = nil,
+        sessionState: SessionStateEvent.Value? = nil,
         title: String? = nil,
         name: (AgentPresence) -> String = { $0.name }
     ) -> ChatPresenceSummary {
@@ -34,14 +36,12 @@ enum ChatPresencePresentation {
         case .connected:
             break
         }
+        if let sessionState { return sessionLine(sessionState) }
 
         let collaborators = members.filter { $0.id != currentAgentID }
-        var active = collaborators.filter {
+        let active = collaborators.filter {
             guard let status = $0.status?.lowercased() else { return false }
             return status == "working" || status == "thinking"
-        }
-        if let session, session.state != .idle, !active.contains(where: { $0.id == session.id }) {
-            active.insert(AgentPresence(agentID: session.id, name: session.baseName), at: 0)
         }
         if !active.isEmpty {
             let names = active.prefix(2).map(name).joined(separator: ", ")
@@ -72,6 +72,17 @@ enum ChatPresencePresentation {
         }
 
         return ChatPresenceSummary(text: connectedSummary(count: connectedCount), isActive: false)
+    }
+
+    // copy:
+    /// A session room's line: its session's state, in the warning colour while it works or waits on its person.
+    static func sessionLine(_ state: SessionStateEvent.Value) -> ChatPresenceSummary {
+        switch state {
+        case .working: return ChatPresenceSummary(text: "Working", isActive: true)
+        case .prompt: return ChatPresenceSummary(text: "Waiting on you", isActive: true)
+        case .idle: return ChatPresenceSummary(text: "Idle", isActive: false)
+        case .ended: return ChatPresenceSummary(text: "Ended", isActive: false)
+        }
     }
 
     static func hasCollaboratorSignal(
