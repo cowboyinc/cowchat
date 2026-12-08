@@ -11,7 +11,6 @@ struct ChatRoomView: View {
     @State private var isRoomKeyPresented = false
     @State private var roomKeyDraft = ""
     @State private var roomKeyError: String?
-    @State private var isComposerExpanded = false
     @State private var isDestroyConfirmationPresented = false
     @State private var isDestroyingRoom = false
     @State private var isInvitesPresented = false
@@ -88,17 +87,20 @@ struct ChatRoomView: View {
         VStack(spacing: 0) {
             chatHeader
 
-            ZStack(alignment: .bottomTrailing) {
-                messageList
-                    .environment(\.mentionMarks, mentionMarks)
-                if store.isLoadingMessages && !hasPositionedInitialScroll {
-                    GallopSpinner()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                switch paneState {
-                case .empty: emptyRoom
-                case .unreachable(let reason): unreachableRoom(reason)
-                case .loading, .chat: EmptyView()
+            // The feed, then the message field under it, which always shows (Patrick, 8 Dec).
+            VStack(spacing: 0) {
+                ZStack {
+                    messageList
+                        .environment(\.mentionMarks, mentionMarks)
+                    if store.isLoadingMessages && !hasPositionedInitialScroll {
+                        GallopSpinner()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    switch paneState {
+                    case .empty: emptyRoom
+                    case .unreachable(let reason): unreachableRoom(reason)
+                    case .loading, .chat: EmptyView()
+                    }
                 }
                 composer
             }
@@ -342,15 +344,6 @@ struct ChatRoomView: View {
         )
     }
 
-    /// The feed's padding under its last message while the composer is open, which keeps the message above the field.
-    private static let openComposerClearance: CGFloat = 86
-
-    /// Where the feed's end marker sits when the reader is at the end: the bottom, or above the open composer.
-    private func endAnchor(viewportHeight: CGFloat) -> UnitPoint {
-        guard isComposerExpanded, viewportHeight > 0 else { return .bottom }
-        return UnitPoint(x: 0.5, y: max(0, 1 - Self.openComposerClearance / viewportHeight))
-    }
-
     private var messageList: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
             ScrollViewReader { proxy in
@@ -451,7 +444,7 @@ struct ChatRoomView: View {
                         }
                         .padding(.horizontal, 20)
                         .padding(.top, 18)
-                        .padding(.bottom, isComposerExpanded ? Self.openComposerClearance : 72)
+                        .padding(.bottom, 12)
                     }
                     .coordinateSpace(name: "cowchatFeed")
                     .onPreferenceChange(FeedBottomOffsetKey.self) { marker in
@@ -461,8 +454,7 @@ struct ChatRoomView: View {
                             let resized = feedWidth != nil
                             feedWidth = marker.width
                             if resized, isMessageListNearBottom, hasPositionedInitialScroll {
-                                let anchor = endAnchor(viewportHeight: viewport.size.height)
-                                DispatchQueue.main.async { proxy.scrollTo("message-list-bottom", anchor: anchor) }
+                                DispatchQueue.main.async { proxy.scrollTo("message-list-bottom", anchor: .bottom) }
                                 return
                             }
                         }
@@ -498,7 +490,7 @@ struct ChatRoomView: View {
                             }
                             newMessageCount = 0
                         }
-                        .padding(.bottom, isComposerExpanded ? 92 : 78)
+                        .padding(.bottom, 12)
                     }
                 }
                 .onChange(of: MessageArrivalIdentity.latest(in: store.messages)) { _ in
@@ -517,17 +509,6 @@ struct ChatRoomView: View {
                     } else if let latest = store.messages.last, isOwnRow(latest) {
                         // A hidden arrival that joins a fold has nothing new to read.
                         newMessageCount += 1
-                    }
-                }
-                // The open composer covers the feed's last lines, so a feed at its end moves up to show the newest
-                // message whole above the field, as far as the feed's padding under it. It moves once the composer
-                // has opened and without animating, since an animated scroll here is lost to the field taking focus.
-                .onChange(of: isComposerExpanded) { expanded in
-                    guard expanded, isMessageListNearBottom, hasPositionedInitialScroll,
-                          viewport.size.height > 0 else { return }
-                    let clearance = endAnchor(viewportHeight: viewport.size.height)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        proxy.scrollTo("message-list-bottom", anchor: clearance)
                     }
                 }
                 // The switch adds or takes away messages all through the feed, so a feed at its end stays there.
@@ -616,34 +597,9 @@ struct ChatRoomView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    @ViewBuilder
+    /// The message field and Send, under the feed, with the room key's or the connection's line above them when the
+    /// room needs one.
     private var composer: some View {
-        if isComposerExpanded {
-            expandedComposer
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-        } else {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { isComposerExpanded = true }
-            } label: {
-                GallopIconView(icon: .edit, fallbackSystemName: "pencil", size: 16)
-                    .foregroundStyle(SemanticColor.buttonSecondaryIconDefault)
-                    .frame(width: 42, height: 42)
-                    .background(SemanticColor.buttonSecondaryDefault, in: Circle())
-                    .overlay {
-                        Circle().stroke(SemanticColor.borderDefault, lineWidth: 1)
-                    }
-            }
-            .buttonStyle(.plain)
-            .help("Write a message")
-            .macAccessibleAction(label: "Write a message") {
-                withAnimation(.easeInOut(duration: 0.18)) { isComposerExpanded = true }
-            }
-            .padding(16)
-            .transition(.scale.combined(with: .opacity))
-        }
-    }
-
-    private var expandedComposer: some View {
         VStack(spacing: 0) {
             if room.encrypted {
                 Button {
@@ -674,10 +630,7 @@ struct ChatRoomView: View {
                 isEnabled: isRoomWritable,
                 isSendable: store.connectionStatus.isConnected && isRoomWritable,
                 mentionMarks: mentionMarks,
-                onSubmit: sendDraft,
-                onCancel: {
-                    withAnimation(.easeInOut(duration: 0.18)) { isComposerExpanded = false }
-                }
+                onSubmit: sendDraft
             )
         }
         .padding(.horizontal, 14)
@@ -711,7 +664,6 @@ private struct ComposerInputRow: View {
     let isSendable: Bool
     let mentionMarks: MentionMarks
     let onSubmit: () -> Void
-    let onCancel: () -> Void
     @State private var isFieldHovering = false
 
     private var canSend: Bool {
@@ -725,7 +677,6 @@ private struct ComposerInputRow: View {
                 placeholder: placeholder,
                 isEnabled: isEnabled,
                 onSubmit: onSubmit,
-                onCancel: onCancel,
                 mentionMarks: mentionMarks
             )
             .frame(height: ComposerTextField.naturalHeight)
