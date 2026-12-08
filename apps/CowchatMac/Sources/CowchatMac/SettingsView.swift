@@ -26,8 +26,44 @@ enum AppAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-#if DEBUG
-private extension SettingsPage {
+/// Settings' pages, in the list's order. Account shows only while an account is signed in.
+enum SettingsPage: CaseIterable {
+    case account
+    case connection
+    case agents
+    case theme
+    case notifications
+    case updates
+
+    static func pages(signedIn: Bool) -> [SettingsPage] {
+        allCases.filter { signedIn || $0 != .account }
+    }
+
+    // copy:
+    var title: String {
+        switch self {
+        case .account: return "Account"
+        case .connection: return "Connection"
+        case .agents: return "Agents"
+        case .theme: return "Theme"
+        case .notifications: return "Notifications"
+        case .updates: return "Updates"
+        }
+    }
+
+    /// The page's mark in the list, an SF Symbol, since Gallop's set has no glyph for most of them.
+    var systemImage: String {
+        switch self {
+        case .account: return "person.crop.circle"
+        case .connection: return "network"
+        case .agents: return "terminal"
+        case .theme: return "circle.lefthalf.filled"
+        case .notifications: return "bell"
+        case .updates: return "arrow.down.circle"
+        }
+    }
+
+    #if DEBUG
     /// The page `-debugScreen settings:<page>` asks for (`DebugScreens`).
     static var debugRequested: SettingsPage? {
         switch DebugScreens.settingsPageName {
@@ -35,54 +71,12 @@ private extension SettingsPage {
         case "connection": return .connection
         case "agents": return .agents
         case "theme": return .theme
-        case "roomIcons": return .roomIcons
         case "updates": return .updates
         case "notifications": return .notifications
-        case "whatsNew": return .whatsNew
         default: return nil
         }
     }
-}
-#endif
-
-private enum SettingsPage {
-    case account
-    case connection
-    case agents
-    case theme
-    case roomIcons
-    case updates
-    case notifications
-    case whatsNew
-
-    var title: String {
-        switch self {
-        // copy:
-        case .account: return "Account"
-        case .connection: return "Connection"
-        case .agents: return "Agents" // copy:
-        case .theme: return "Theme"
-        case .roomIcons: return "Room icons"
-        case .updates: return "Updates"
-        case .notifications: return "Notifications"
-        case .whatsNew: return "What’s new"
-        }
-    }
-
-    /// The line under the title. Account has none.
-    var subtitle: String? {
-        switch self {
-        case .account: return nil
-        case .connection: return "Choose where Cowchat stores and syncs your rooms."
-        // copy:
-        case .agents: return "Connect Claude Code and Codex to Cowchat."
-        case .theme: return "Choose how Cowchat appears on this Mac."
-        case .roomIcons: return "Every room gets the same icon on every Mac — it is drawn from the room name."
-        case .updates: return "Keep Cowchat up to date."
-        case .notifications: return "Choose what gets your attention on this Mac."
-        case .whatsNew: return "The latest improvements to Cowchat."
-        }
-    }
+    #endif
 }
 
 enum ThemePreview {
@@ -100,14 +94,14 @@ enum ThemePreview {
     }
 }
 
+/// Settings, a sheet from the app menu on ⌘, (Mac redesign plan, D5): the list of pages on Surface/400, and the page
+/// with its title in Heading 4 and nothing under it, its cards and rows drawn as the Account and Agents pages draw
+/// theirs, and Done at the bottom right.
 struct SettingsView: View {
     @EnvironmentObject private var softwareUpdater: SoftwareUpdater
     @EnvironmentObject private var workspace: WorkspaceStore
-    @EnvironmentObject private var store: ChatStore
     @Binding var isPresented: Bool
-    let onShowOnboarding: () -> Void
     @AppStorage("CowchatMac.appearance") private var appearance = AppAppearance.system.rawValue
-    @AppStorage(RoomIconStyle.storageKey) private var roomIconStyle = RoomIconStyle.fallback.rawValue
     /// The page chosen in the list, or nil for the first: Account while an account is signed in, else Connection.
     @State private var chosenPage: SettingsPage?
     @State private var cloudURL = ""
@@ -117,54 +111,15 @@ struct SettingsView: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Preferences")
+                // copy:
+                Text("Settings")
                     .gallopText(.caption, color: SemanticColor.textTertiary)
                     .padding(.horizontal, 16)
                     .padding(.top, 20)
                     .padding(.bottom, 8)
-                if isSignedIn {
-                    // copy:
-                    settingsNavigationRow(
-                        "Account",
-                        systemName: "person.crop.circle",
-                        page: .account
-                    )
+                ForEach(SettingsPage.pages(signedIn: isSignedIn), id: \.self) { page in
+                    settingsNavigationRow(page)
                 }
-                settingsNavigationRow(
-                    "Connection",
-                    systemName: "network",
-                    page: .connection
-                )
-                settingsNavigationRow(
-                    "Agents",
-                    systemName: "terminal",
-                    page: .agents
-                )
-                settingsNavigationRow(
-                    "Theme",
-                    systemName: "circle.lefthalf.filled",
-                    page: .theme
-                )
-                settingsNavigationRow(
-                    "Room icons",
-                    systemName: "circle.grid.2x2",
-                    page: .roomIcons
-                )
-                settingsNavigationRow(
-                    "Notifications",
-                    systemName: "bell",
-                    page: .notifications
-                )
-                settingsNavigationRow(
-                    "Updates",
-                    systemName: "arrow.down.circle",
-                    page: .updates
-                )
-                settingsNavigationRow(
-                    "What’s new",
-                    systemName: "sparkles",
-                    page: .whatsNew
-                )
                 Spacer()
             }
             .frame(width: 230)
@@ -173,36 +128,16 @@ struct SettingsView: View {
             Rectangle().fill(SemanticColor.borderDefault).frame(width: 1)
 
             VStack(alignment: .leading, spacing: 24) {
-                settingsHeader
-
-                switch selectedPage {
-                case .account:
-                    ScrollView {
-                        AccountSettings(social: workspace.social) {
-                            isPresented = false
-                            Task { await workspace.signOut() }
-                        }
-                    }
-                case .connection:
-                    ScrollView {
-                        connectionSettings
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                case .agents:
-                    agentSettings
-                case .theme:
-                    themeSettings
-                case .roomIcons:
-                    roomIconSettings
-                case .updates:
-                    updateSettings
-                case .notifications:
-                    SocialNotificationSettings(notifications: workspace.notifications)
-                case .whatsNew:
-                    ScrollView { WhatsNewContent() }
+                Text(selectedPage.title)
+                    .gallopText(.h4, color: SemanticColor.textPrimary)
+                ScrollView {
+                    page
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                Spacer()
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    SheetDoneButton(prominent: false) { isPresented = false }
+                }
             }
             .padding(28)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -214,37 +149,25 @@ struct SettingsView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(SemanticColor.borderDefault, lineWidth: 1)
         }
+        .background(NoInitialFocus())
         .onAppear(perform: loadCloudConfiguration)
         #if DEBUG
         .onAppear { if let page = SettingsPage.debugRequested { chosenPage = page } }
         #endif
     }
 
-    private var updateSettings: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text("Cowchat \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
-                .gallopText(.bodyMStrong)
-            Toggle("Automatically check for updates", isOn: Binding(
-                get: { softwareUpdater.automaticallyChecksForUpdates },
-                set: { softwareUpdater.setAutomaticallyChecksForUpdates($0) }
-            ))
-            .disabled(!softwareUpdater.isAvailable)
-            Toggle("Download and install updates automatically", isOn: Binding(
-                get: { softwareUpdater.automaticallyDownloadsUpdates },
-                set: { softwareUpdater.setAutomaticallyDownloadsUpdates($0) }
-            ))
-            .disabled(!softwareUpdater.isAvailable || !softwareUpdater.automaticallyChecksForUpdates)
-            Text("Updates include the app and its bundled server. Cowchat waits until you quit or choose to relaunch before installing.")
-                .gallopText(.bodyS, color: SemanticColor.textSecondary)
-            Button("Check for Updates…") { softwareUpdater.checkForUpdates() }
-                .buttonStyle(CowchatPillButtonStyle(prominent: true))
-                .disabled(!softwareUpdater.canCheckForUpdates)
-            if !softwareUpdater.isAvailable {
-                Text("Automatic updates are available in installed release builds.")
-                    .gallopText(.caption, color: SemanticColor.textTertiary)
+    @ViewBuilder private var page: some View {
+        switch selectedPage {
+        case .account:
+            AccountSettings(social: workspace.social) {
+                isPresented = false
+                Task { await workspace.signOut() }
             }
-            Text("Standalone command-line tools and separately running servers update through Homebrew or your package manager.")
-                .gallopText(.caption, color: SemanticColor.textTertiary)
+        case .connection: connectionSettings
+        case .agents: agentSettings
+        case .theme: themeSettings
+        case .notifications: SocialNotificationSettings(notifications: workspace.notifications)
+        case .updates: updateSettings
         }
     }
 
@@ -255,274 +178,188 @@ struct SettingsView: View {
         return page == .account && !isSignedIn ? .connection : page
     }
 
-    private var settingsHeader: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(selectedPage.title)
-                    .gallopText(.h4, color: SemanticColor.textPrimary)
-                if let subtitle = selectedPage.subtitle {
-                    Text(subtitle)
-                        .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                }
-            }
-            Spacer()
-            Button("Close") { isPresented = false }
-                .buttonStyle(.plain)
-                .gallopText(.bodySStrong, color: SemanticColor.buttonSecondaryTextDefault)
-                .padding(.horizontal, 14)
-                .frame(height: 32)
-                .background(SemanticColor.buttonSecondaryDefault, in: Capsule())
-                .overlay {
-                    Capsule().stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-                }
-                .macAccessibleAction(label: "Close settings") { isPresented = false }
-        }
-    }
+    // MARK: Connection
 
+    /// One card with a row per connection, each ending in its state, then the API key server's two fields with Connect,
+    /// and Disconnect while it is on.
     private var connectionSettings: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("Local server")
-                        .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
-                    Spacer()
-                    ServerStatusBadge(store: workspace.local)
+        VStack(alignment: .leading, spacing: 28) {
+            VStack(spacing: 0) {
+                // copy:
+                SettingsRow(title: "This Mac") {
+                    PlaceMark(thisMac: true)
+                } end: {
+                    ConnectionState(store: workspace.local)
                 }
-                Text("Always on. Cowchat starts its bundled server when needed, and your room database stays on this Mac.")
-                    .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(16)
-            .background(SemanticColor.surface500, in: RoundedRectangle(cornerRadius: 14))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(SemanticColor.borderDefault, lineWidth: 1)
-            }
-
-            if let accountGlobal = workspace.accountGlobal {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("Global rooms · account").gallopText(.bodyMStrong)
-                        Spacer()
-                        ServerStatusBadge(store: accountGlobal)
+                AgentHookSeparator()
+                // copy:
+                SettingsRow(title: "Account") {
+                    PlaceMark(thisMac: false)
+                } end: {
+                    if let account = workspace.accountGlobal {
+                        ConnectionState(store: account)
+                    } else {
+                        // copy:
+                        SettingsStateText(text: "Signed out")
                     }
-                    Text("Your sessions' rooms and rooms shared with friends. Only invited people and approved agents can join.")
-                        .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                }.gallopCard(cornerRadius: 14)
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("Global rooms · API key")
-                        .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
-                    Spacer()
+                }
+                AgentHookSeparator()
+                // copy:
+                SettingsRow(title: "API key") {
+                    PlaceMark(thisMac: false)
+                } end: {
                     if let global = workspace.global {
-                        ServerStatusBadge(store: global)
+                        ConnectionState(store: global)
+                    } else {
+                        // copy:
+                        SettingsStateText(text: "Off")
                     }
-                }
-                Text("Find global rooms you can access, such as cowboy-junction, from the sidebar. Manage this connection's server and API key here.")
-                    .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                TextField(ConnectionProfile.defaultGlobalURLString, text: $cloudURL)
-                    .textFieldStyle(.plain)
-                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
-                    .padding(.horizontal, 13)
-                    .frame(height: 40)
-                    .background(SemanticColor.textfieldDefault, in: Capsule())
-                    .overlay {
-                        Capsule().stroke(SemanticColor.borderDefault, lineWidth: 1)
-                    }
-                SecureField("API key (optional — created automatically)", text: $cloudAPIKey)
-                    .textFieldStyle(.plain)
-                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
-                    .padding(.horizontal, 13)
-                    .frame(height: 40)
-                    .background(SemanticColor.textfieldDefault, in: Capsule())
-                    .overlay {
-                        Capsule().stroke(SemanticColor.borderDefault, lineWidth: 1)
-                    }
-                GlobalServerNotice(
-                    store: workspace.global ?? workspace.local,
-                    hasGlobal: workspace.global != nil
-                )
-                HStack(spacing: 10) {
-                    Spacer()
-                    if workspace.isGlobalEnabled {
-                        Button("Disconnect community rooms") { workspace.disableGlobalRooms() }
-                            .buttonStyle(.plain)
-                            .gallopText(.bodyMStrong, color: SemanticColor.buttonSecondaryTextDefault)
-                            .padding(.horizontal, 20)
-                            .frame(height: 42)
-                            .background(SemanticColor.buttonSecondaryDefault, in: Capsule())
-                            .overlay {
-                                Capsule().stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-                            }
-                            .fixedSize()
-                            .macAccessibleAction(label: "Disconnect community rooms") {
-                                workspace.disableGlobalRooms()
-                            }
-                    }
-                    Button(connectButtonTitle, action: saveCloudConfiguration)
-                        .buttonStyle(.plain)
-                        .gallopText(.bodyMStrong, color: SemanticColor.buttonPrimaryTextDefault)
-                        .padding(.horizontal, 20)
-                        .frame(height: 42)
-                        .background(SemanticColor.buttonPrimaryDefault, in: Capsule())
-                        .disabled(!canSaveCloudConfiguration)
-                        .opacity(canSaveCloudConfiguration ? 1 : 0.45)
-                        .fixedSize()
-                        .macAccessibleAction(
-                            label: connectButtonTitle,
-                            isEnabled: canSaveCloudConfiguration,
-                            action: saveCloudConfiguration
-                        )
                 }
             }
-            .padding(16)
-            .background(SemanticColor.surface500, in: RoundedRectangle(cornerRadius: 14))
-            .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(SemanticColor.borderDefault, lineWidth: 1)
+            .gallopCard(cornerRadius: 14)
+
+            VStack(alignment: .leading, spacing: 4) {
+                // copy:
+                SettingsListHead(title: "API key server")
+                VStack(alignment: .leading, spacing: 12) {
+                    CapsuleField(placeholder: ConnectionProfile.defaultGlobalURLString, text: $cloudURL,
+                                 onSubmit: saveCloudConfiguration)
+                    // copy:
+                    CapsuleField(placeholder: "API key", text: $cloudAPIKey, isSecure: true,
+                                 onSubmit: saveCloudConfiguration)
+                    GlobalServerNotice(store: workspace.global ?? workspace.local, hasGlobal: workspace.global != nil)
+                    HStack(spacing: 10) {
+                        Button(action: saveCloudConfiguration) {
+                            HStack(spacing: 6) {
+                                if isConnectingGlobal {
+                                    ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                                }
+                                // copy:
+                                Text("Connect")
+                            }
+                        }
+                        .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                        .disabled(!canSaveCloudConfiguration)
+                        .macAccessibleAction(label: "Connect", isEnabled: canSaveCloudConfiguration,
+                                             action: saveCloudConfiguration)
+                        if workspace.isGlobalEnabled {
+                            // copy:
+                            Button("Disconnect") { workspace.disableGlobalRooms() }
+                                .buttonStyle(CowchatPillButtonStyle())
+                                .disabled(isConnectingGlobal)
+                                .macAccessibleAction(label: "Disconnect", isEnabled: !isConnectingGlobal) {
+                                    workspace.disableGlobalRooms()
+                                }
+                        }
+                    }
+                }
             }
         }
     }
 
+    private var canSaveCloudConfiguration: Bool {
+        !cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isConnectingGlobal
+    }
+
+    private func loadCloudConfiguration() {
+        let configured = workspace.configuredGlobalValues()
+        cloudURL = configured.url
+        cloudAPIKey = configured.apiKey
+    }
+
+    private func saveCloudConfiguration() {
+        guard canSaveCloudConfiguration else { return }
+        isConnectingGlobal = true
+        Task {
+            if await workspace.connectToGlobal(url: cloudURL, apiKey: cloudAPIKey) {
+                loadCloudConfiguration()
+            }
+            isConnectingGlobal = false
+        }
+    }
+
+    // MARK: Agents
 
     /// Claude Code and Codex with where each stands, and Connect on one that isn't connected, for a person who
     /// skipped them in first run. A signed-in account's bots follow in a list of their own, then the switch that shows
     /// the person's live sessions on Team.
     private var agentSettings: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 12) {
-                    AgentHookList(connections: workspace.agentConnections).gallopCard(cornerRadius: 14)
-                    AgentHookError(connections: workspace.agentConnections)
-                }
-                if isSignedIn {
-                    BotSettings(social: workspace.social)
-                }
-                if workspace.accountGlobal != nil {
-                    TeamSharingSettings(team: workspace.team, social: workspace.social)
-                }
+        VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 12) {
+                AgentHookList(connections: workspace.agentConnections).gallopCard(cornerRadius: 14)
+                AgentHookError(connections: workspace.agentConnections)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if isSignedIn {
+                BotSettings(social: workspace.social)
+            }
+            if workspace.accountGlobal != nil {
+                TeamSharingSettings(team: workspace.team, social: workspace.social)
+            }
         }
         .task { await workspace.agentConnections.refresh() }
     }
 
+    // MARK: Theme
+
+    /// System, Light and Dark as tick rows in one card.
     private var themeSettings: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Picker("Appearance", selection: $appearance) {
-                ForEach(AppAppearance.allCases) { option in
-                    Text(option.label).tag(option.rawValue)
+        VStack(spacing: 0) {
+            ForEach(Array(AppAppearance.allCases.enumerated()), id: \.element) { index, option in
+                if index > 0 { AgentHookSeparator() }
+                SettingsTickRow(title: option.label, isChosen: (AppAppearance(rawValue: appearance) ?? .system) == option) {
+                    appearance = option.rawValue
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 360)
-
-            HStack(spacing: 12) {
-                themePreview(title: "Light", dark: false)
-                themePreview(title: "Dark", dark: true)
-            }
-
-            Button("Show onboarding again") {
-                isPresented = false
-                onShowOnboarding()
-            }
-            .buttonStyle(.plain)
-            .gallopText(.bodyMStrong, color: SemanticColor.buttonSecondaryTextDefault)
-            .padding(.horizontal, 16)
-            .frame(height: 38)
-            .background(SemanticColor.buttonSecondaryDefault, in: Capsule())
-            .overlay {
-                Capsule().stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-            }
-            .macAccessibleAction(label: "Show onboarding again") {
-                isPresented = false
-                onShowOnboarding()
-            }
         }
+        .gallopCard(cornerRadius: 14)
     }
 
-    private var roomIconSettings: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(RoomIconStyle.allCases) { style in
-                    roomIconChoice(style)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
+    // MARK: Updates
 
-    private func roomIconChoice(_ style: RoomIconStyle) -> some View {
-        let selected = (RoomIconStyle(rawValue: roomIconStyle) ?? .fallback) == style
-        return Button { roomIconStyle = style.rawValue } label: {
-            HStack(spacing: 14) {
-                roomIconSamples(style)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(style.label).gallopText(.bodyMStrong)
-                    Text(style.blurb).gallopText(.caption)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(
-                        selected ? SemanticColor.buttonPrimaryDefault : SemanticColor.iconSubtle
-                    )
-            }
-            .foregroundStyle(SemanticColor.textSecondary)
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity)
-            .frame(height: 74)
-            .background(
-                selected ? SemanticColor.surfaceGlassOnDefault : SemanticColor.surface500,
-                in: RoundedRectangle(cornerRadius: 14)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(
-                        selected ? SemanticColor.buttonPrimaryDefault : SemanticColor.borderDefault,
-                        lineWidth: 1
-                    )
-            }
-        }
-        .buttonStyle(.plain)
-        .macAccessibleAction(label: "Use \(style.label) room icons") {
-            roomIconStyle = style.rawValue
-        }
-    }
-
-    private func roomIconSamples(_ style: RoomIconStyle) -> some View {
-        HStack(spacing: -8) {
-            ForEach(iconSampleNames, id: \.self) { name in
-                RoomAvatar(name: name, size: 44, accented: false, styleOverride: style)
-                    .overlay {
-                        Circle().stroke(SemanticColor.surface500, lineWidth: 2)
+    /// The version with Check, then the two switches, in one card.
+    private var updateSettings: some View {
+        VStack(spacing: 0) {
+            SettingsRow(title: Self.versionTitle) {
+                // copy:
+                Button("Check") { softwareUpdater.checkForUpdates() }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(!softwareUpdater.canCheckForUpdates)
+                    .macAccessibleAction(label: "Check for updates", isEnabled: softwareUpdater.canCheckForUpdates) {
+                        softwareUpdater.checkForUpdates()
                     }
             }
+            AgentHookSeparator()
+            // copy:
+            SettingsSwitchRow(title: "Check for updates automatically", isOn: Binding(
+                get: { softwareUpdater.automaticallyChecksForUpdates },
+                set: { softwareUpdater.setAutomaticallyChecksForUpdates($0) }
+            ), isEnabled: softwareUpdater.isAvailable)
+            AgentHookSeparator()
+            // copy:
+            SettingsSwitchRow(title: "Download and install automatically", isOn: Binding(
+                get: { softwareUpdater.automaticallyDownloadsUpdates },
+                set: { softwareUpdater.setAutomaticallyDownloadsUpdates($0) }
+            ), isEnabled: softwareUpdater.isAvailable && softwareUpdater.automaticallyChecksForUpdates)
         }
+        .gallopCard(cornerRadius: 14)
     }
 
-    /// Previews use this Mac's own rooms so the choice is made against the
-    /// names that will actually sit in the sidebar.
-    private var iconSampleNames: [String] {
-        let live = (workspace.local.rooms + (workspace.global?.rooms ?? []) + (workspace.accountGlobal?.rooms ?? []))
-            .map(\.name).prefix(3)
-        return live.isEmpty ? ["Lobby", "harness-signing", "canyon-deploy"] : Array(live)
+    // copy:
+    /// "Cowchat 0.9.16", or "Cowchat" in a build without a version.
+    static var versionTitle: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        return version.isEmpty ? "Cowchat" : "Cowchat \(version)"
     }
 
-    private func settingsNavigationRow(
-        _ title: String,
-        systemName: String,
-        page: SettingsPage
-    ) -> some View {
+    // MARK: The list
+
+    private func settingsNavigationRow(_ page: SettingsPage) -> some View {
         Button { chosenPage = page } label: {
             HStack(spacing: 9) {
-                Image(systemName: systemName)
+                Image(systemName: page.systemImage)
                     .font(.system(size: 13, weight: .medium))
                     .frame(width: 16)
-                Text(title)
+                Text(page.title)
                     .gallopText(.bodyM)
                     .lineLimit(1)
                 Spacer()
@@ -544,111 +381,184 @@ struct SettingsView: View {
             .padding(.horizontal, 8)
         }
         .buttonStyle(.plain)
-        .macAccessibleAction(label: title, value: selectedPage == page ? "selected" : nil) { chosenPage = page }
-    }
-
-    private var canSaveCloudConfiguration: Bool {
-        !cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !isConnectingGlobal
-    }
-
-    private var connectButtonTitle: String {
-        if isConnectingGlobal { return "Connecting…" }
-        return workspace.isGlobalEnabled ? "Save and reconnect" : "Connect"
-    }
-
-    private func loadCloudConfiguration() {
-        let configured = workspace.configuredGlobalValues()
-        cloudURL = configured.url
-        cloudAPIKey = configured.apiKey
-    }
-
-    private func saveCloudConfiguration() {
-        guard canSaveCloudConfiguration else { return }
-        isConnectingGlobal = true
-        Task {
-            if await workspace.connectToGlobal(url: cloudURL, apiKey: cloudAPIKey) {
-                loadCloudConfiguration()
-            }
-            isConnectingGlobal = false
-        }
-    }
-
-    private func themePreview(title: String, dark: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            RoundedRectangle(cornerRadius: 9)
-                .fill(ThemePreview.color(SemanticColor.surface500, dark: dark))
-                .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(ThemePreview.color(SemanticColor.surface700, dark: dark))
-                        .frame(width: 42)
-                        .padding(6)
-                }
-                .frame(height: 90)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9)
-                        .stroke(SemanticColor.borderDefault, lineWidth: 1)
-                }
-            Text(title)
-                .gallopText(.bodySStrong, color: SemanticColor.textSecondary)
-        }
-        .frame(maxWidth: 190)
+        .macAccessibleAction(label: page.title, value: selectedPage == page ? "selected" : nil) { chosenPage = page }
     }
 }
 
-private struct ServerStatusBadge: View {
+/// Leaves its window with nothing focused when the window first becomes key, so Settings opens without the Account
+/// page's name selected in its field (Mac redesign plan, D8). AppKit puts the first field in focus as a window opens;
+/// this takes it out once, and a click in a field focuses it as usual.
+struct NoInitialFocus: NSViewRepresentable {
+    final class Clearer: NSView {
+        private var token: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopWatching()
+            guard let window, token == nil else { return }
+            if window.isKeyWindow {
+                Self.clear(window)
+                return
+            }
+            token = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window,
+                                                           queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stopWatching()
+                    Self.clear(window)
+                }
+            }
+        }
+
+        private func stopWatching() {
+            if let token { NotificationCenter.default.removeObserver(token) }
+            token = nil
+        }
+
+        /// Takes a field out of focus now, and again once SwiftUI has finished opening the window.
+        private static func clear(_ window: NSWindow) {
+            if window.firstResponder is NSText { window.makeFirstResponder(nil) }
+            DispatchQueue.main.async {
+                if window.firstResponder is NSText { window.makeFirstResponder(nil) }
+            }
+        }
+
+        deinit {
+            if let token { NotificationCenter.default.removeObserver(token) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Clearer { Clearer() }
+    func updateNSView(_ nsView: Clearer, context: Context) {}
+}
+
+/// One row of a Settings card, drawn as the Account and Agents pages' rows are: 12 above and below a 36 line holding an
+/// optional 24 mark, 12, the title in Body M, and the row's end, a state, a switch, a tick or a button.
+struct SettingsRow<Mark: View, End: View>: View {
+    let title: String
+    @ViewBuilder let mark: () -> Mark
+    @ViewBuilder let end: () -> End
+    private var hasMark = true
+
+    init(title: String, @ViewBuilder mark: @escaping () -> Mark, @ViewBuilder end: @escaping () -> End) {
+        self.title = title
+        self.mark = mark
+        self.end = end
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if hasMark {
+                mark().frame(width: 24, height: 24)
+            }
+            Text(title).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 12)
+            end()
+        }
+        .frame(height: 36)
+        .padding(.vertical, 12)
+    }
+}
+
+extension SettingsRow where Mark == EmptyView {
+    /// A row with no mark, its title at the card's edge.
+    init(title: String, @ViewBuilder end: @escaping () -> End) {
+        self.init(title: title, mark: { EmptyView() }, end: end)
+        hasMark = false
+    }
+}
+
+/// A Settings row ending in a switch, which the whole row's accessible action flips.
+struct SettingsSwitchRow: View {
+    let title: String
+    @Binding var isOn: Bool
+    var isEnabled = true
+
+    var body: some View {
+        SettingsRow(title: title) {
+            Toggle(title, isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.45)
+        .macAccessibleAction(label: title, value: isOn ? "on" : "off", isEnabled: isEnabled) { isOn.toggle() }
+    }
+}
+
+/// A Settings row that is a choice, ending in Gallop's 16 tick in Icon/Primary while chosen.
+struct SettingsTickRow: View {
+    let title: String
+    let isChosen: Bool
+    let choose: () -> Void
+
+    var body: some View {
+        Button(action: choose) {
+            SettingsRow(title: title) {
+                if isChosen {
+                    GallopIconView(icon: .checkmark, fallbackSystemName: "checkmark", size: 16)
+                        .foregroundStyle(SemanticColor.iconPrimary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .macAccessibleAction(label: title, value: isChosen ? "chosen" : nil, action: choose)
+    }
+}
+
+/// A row's state at its end, in Body S Text/Tertiary, as the Account page writes a sign-in's address.
+struct SettingsStateText: View {
+    let text: String
+    var isError = false
+
+    var body: some View {
+        Text(text)
+            .gallopText(.bodyS, color: isError ? SemanticColor.textError : SemanticColor.textTertiary)
+            .lineLimit(1)
+    }
+}
+
+/// A connection's state, "Connected", "Connecting…", "Offline" or "Connection failed".
+private struct ConnectionState: View {
     @ObservedObject var store: ChatStore
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-            Text(store.connectionStatus.label)
-                .gallopText(.caption, color: SemanticColor.textTertiary)
-        }
-    }
-
-    private var statusColor: Color {
-        switch store.connectionStatus {
-        case .connected: return SemanticColor.success
-        case .connecting: return SemanticColor.warning
-        case .disconnected, .failed: return SemanticColor.textError
-        }
+        SettingsStateText(text: store.connectionStatus.label, isError: store.connectionStatus.failureMessage != nil)
     }
 }
 
-/// Inline warning in the Global settings card: setup problems from the
-/// workspace, or the global store's own connection failure.
+/// A connection's mark, as the sidebar's cells draw where a room lives: the laptop for this Mac, the network glyph
+/// for a server, at 20 in Icon/Secondary.
+private struct PlaceMark: View {
+    let thisMac: Bool
+
+    var body: some View {
+        Group {
+            if thisMac {
+                Image(systemName: "laptopcomputer").font(.system(size: 15, weight: .medium))
+            } else {
+                GallopIconView(icon: .network, fallbackSystemName: "globe", size: 20)
+            }
+        }
+        .foregroundStyle(SemanticColor.iconSecondary)
+    }
+}
+
+/// The API key server's error under its fields, one Caption line in Text/Error: setup's problem, or the connection's
+/// failure.
 private struct GlobalServerNotice: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var store: ChatStore
     let hasGlobal: Bool
 
     var body: some View {
-        if let message = noticeMessage {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(SemanticColor.warning)
-                Text(message)
-                    .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .background(
-                SemanticColor.surfaceGlassOnDefault,
-                in: RoundedRectangle(cornerRadius: 12)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(SemanticColor.borderDefault, lineWidth: 1)
-            }
+        if let message = workspace.globalSetupError ?? (hasGlobal ? store.connectionStatus.failureMessage : nil) {
+            Text(message)
+                .gallopText(.caption, color: SemanticColor.textError)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .help(message)
         }
-    }
-
-    private var noticeMessage: String? {
-        workspace.globalSetupError
-            ?? (hasGlobal ? store.connectionStatus.failureMessage : nil)
     }
 }

@@ -113,6 +113,8 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     @Published var friendRequests: Bool { didSet { defaults.set(friendRequests, forKey: Self.requestsKey) } }
     @Published var acceptedRequests: Bool { didSet { defaults.set(acceptedRequests, forKey: Self.acceptedKey) } }
     @Published var roomInvitations: Bool { didSet { defaults.set(roomInvitations, forKey: Self.invitationsKey) } }
+    /// Settings' Messages for you: the Inbox's messages, mentions and messages marked for people, which notify most.
+    @Published var inboxMessages: Bool { didSet { defaults.set(inboxMessages, forKey: Self.inboxKey) } }
     private let defaults: UserDefaults
     private let center: UNUserNotificationCenter?
     private var activeScope: String?
@@ -124,6 +126,7 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     private static let requestsKey = "CowchatMac.notifications.friendRequests"
     private static let acceptedKey = "CowchatMac.notifications.acceptedRequests"
     private static let invitationsKey = "CowchatMac.notifications.roomInvitations"
+    private static let inboxKey = "CowchatMac.notifications.inboxMessages"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -131,6 +134,7 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
         friendRequests = defaults.object(forKey: Self.requestsKey) as? Bool ?? true
         acceptedRequests = defaults.object(forKey: Self.acceptedKey) as? Bool ?? true
         roomInvitations = defaults.object(forKey: Self.invitationsKey) as? Bool ?? true
+        inboxMessages = defaults.object(forKey: Self.inboxKey) as? Bool ?? true
         center = Bundle.main.bundleURL.pathExtension == "app" ? UNUserNotificationCenter.current() : nil
         super.init()
         center?.delegate = self
@@ -191,20 +195,12 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
         }
     }
 
-    /// A notification for each Inbox message that arrived since the last poll. Invitations notify as room invitations
-    /// already do, so they are left out here. Clicking one opens the message's room.
+    /// A notification for each Inbox message that arrived since the last poll (`inboxNotifications`). Clicking one
+    /// opens the message's room.
     func receiveInbox(_ items: [InboxItem], session: SocialSession, title: (InboxItem) -> String) {
-        let snapshot = SocialNotificationSnapshot(session: session, requests: [], invitations: [])
-        guard activeScope == snapshot.deliveryScope else { return }
-        let messages = items.filter { !$0.isInvitation }
-        let key = "CowchatMac.notifications.seen.inbox.v1." + snapshot.accountScope
-        var ledger = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(InboxNotificationLedger.self, from: $0) }
-            ?? InboxNotificationLedger()
-        let fresh = Set(ledger.consume(messages.map(\.id)))
-        if let data = try? JSONEncoder().encode(ledger) { defaults.set(data, forKey: key) }
-        let arrived = messages.filter { fresh.contains($0.id) }
-        guard enabled, let center, !arrived.isEmpty else { return }
-        let scope = snapshot.deliveryScope
+        let arrived = inboxNotifications(items, session: session)
+        guard let center, !arrived.isEmpty else { return }
+        let scope = SocialNotificationSnapshot(session: session, requests: [], invitations: []).deliveryScope
         let contents = arrived.map { item in
             ("\(scope).inbox.\(item.id)", Self.inboxContent(for: item, title: title(item), scope: scope))
         }
@@ -218,6 +214,22 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
                 catch { errorMessage = "The notification could not be delivered. \(error.localizedDescription)" }
             }
         }
+    }
+
+    /// The Inbox messages that notify: those that arrived since the last poll, while Mac notifications and Messages
+    /// for you are on. Every message is recorded as seen either way, so turning either back on brings nothing that
+    /// arrived while it was off. Invitations notify as room invitations already do, so they are left out here.
+    func inboxNotifications(_ items: [InboxItem], session: SocialSession) -> [InboxItem] {
+        let snapshot = SocialNotificationSnapshot(session: session, requests: [], invitations: [])
+        guard activeScope == snapshot.deliveryScope else { return [] }
+        let messages = items.filter { !$0.isInvitation }
+        let key = "CowchatMac.notifications.seen.inbox.v1." + snapshot.accountScope
+        var ledger = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(InboxNotificationLedger.self, from: $0) }
+            ?? InboxNotificationLedger()
+        let fresh = Set(ledger.consume(messages.map(\.id)))
+        if let data = try? JSONEncoder().encode(ledger) { defaults.set(data, forKey: key) }
+        guard enabled, inboxMessages else { return [] }
+        return messages.filter { fresh.contains($0.id) }
     }
 
     nonisolated static let inboxItemKey = "inboxItem"
@@ -250,19 +262,6 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
         await refreshAuthorization()
     }
 
-    func sendTestNotification() async {
-        guard enabled, let center else { return }
-        await requestPermission()
-        guard enabled, authorizationStatus == .authorized || authorizationStatus == .provisional else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Cowchat notifications"
-        content.body = "Friend requests and room invitations can notify you here."
-        content.sound = .default
-        content.userInfo = ["test": true]
-        do { try await center.add(UNNotificationRequest(identifier: "cowchat-notification-test", content: content, trigger: nil)) }
-        catch { errorMessage = "The test notification could not be delivered. \(error.localizedDescription)" }
-    }
-
     func consumeDestination(_ section: SocialDestination) -> Bool {
         guard destination == section else { return false }
         destination = nil
@@ -291,8 +290,7 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         Task { @MainActor in
             let scope = notification.request.content.userInfo["scope"] as? String
-            let isTest = notification.request.content.userInfo["test"] as? Bool == true
-            completionHandler(enabled && (isTest || (scope != nil && scope == activeScope)) ? [.banner, .list, .sound] : [])
+            completionHandler(enabled && scope != nil && scope == activeScope ? [.banner, .list, .sound] : [])
         }
     }
 

@@ -9,59 +9,183 @@ enum RoomPeople {
     }
 }
 
-/// People… in an account room's menu: the room's people and agents, approving more of the person's agents, taking one
-/// out, and leaving the room. It keeps Friends' participants sheet as it was until it has a design pass of its own.
-struct RoomParticipantsSheet: View {
-    @ObservedObject var social: SocialStore
-    @Binding var participants: SocialParticipants?
-    @State private var consentingAgents: Set<String> = []
+/// What People… shows for one account room (Mac redesign plan, D2): its people, its agents named as the room names
+/// them (`SenderName`), which of those agents the viewer may remove, and which of the viewer's bots can be added.
+struct RoomPeopleList {
+    let room: SocialParticipants
+    let viewerID: String?
+    /// The viewer's bots as Settings lists them (`SocialStore.listedBots`).
+    let bots: [SocialAgent]
+    /// The viewer's own sessions' names by agent ID, as their rooms name them.
+    var ownAgentNames: [String: String] = [:]
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            if let room = participants {
-                HStack { Text(room.name).gallopText(.h3); Spacer(); Button("Done") { participants = nil } }
-                SocialConsentDetails(members: room.members, agents: room.agents, slack: room.slackConnected)
-                ForEach(room.agents) { agent in
-                    HStack {
-                        Text(agent.name)
-                        Spacer()
-                        if agent.ownerId == social.account?.id || room.ownerId == social.account?.id {
-                            Button("Remove agent") { Task { await social.perform { api in
-                                let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents", agent.id], method: "DELETE")
-                                participants = try await api.social(["rooms", room.roomId, "participants"])
-                            } } }
-                        }
-                    }
-                }
-                SocialAgentSelection(title: "Approve additional agents", agents: social.agents.filter { own in !room.agents.contains(where: { $0.id == own.id }) }, selection: $consentingAgents)
-                Button("Add selected agents") { Task { await social.perform { api in
-                    let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents"], method: "POST", body: ["agent_ids": Array(consentingAgents)])
-                    consentingAgents = []
-                    participants = try await api.social(["rooms", room.roomId, "participants"])
-                } } }.disabled(consentingAgents.isEmpty || social.busy)
-                if room.ownerId != social.account?.id {
-                    Button("Leave room and remove my agents", role: .destructive) { Task { await social.perform { api in
-                        let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "membership"], method: "DELETE")
-                        participants = nil
-                    } } }
-                }
-            }
-        }.padding(24).frame(width: 570).background(SemanticColor.surface500)
-        .buttonStyle(CowchatPillButtonStyle())
+    var people: [SocialAccount] { room.members }
+    var agents: [SocialAgent] { room.agents }
+
+    func name(of agent: SocialAgent) -> String {
+        SenderName(viewerID: viewerID, members: room.members, ownAgentNames: ownAgentNames).agent(agent)
+    }
+
+    /// Remove shows on an agent the viewer owns, and on every agent in a room the viewer owns, as the server allows.
+    func canRemove(_ agent: SocialAgent) -> Bool {
+        viewerID != nil && (agent.ownerId == viewerID || room.ownerId == viewerID)
+    }
+
+    /// The viewer's bots that aren't in the room.
+    var addable: [SocialAgent] { bots.filter { bot in !room.agents.contains { $0.id == bot.id } } }
+
+    /// Leave is for a member who doesn't own the room.
+    var canLeave: Bool { viewerID != nil && room.ownerId != viewerID }
+
+    /// How many rows each part holds: People, then Agents and Add an agent when they have any.
+    var groups: [Int] { [people.count] + [agents.count, addable.count].filter { $0 > 0 } }
+
+    /// The parts' height: each a Caption label, 4, and its 44 rows with 8 seams between them, 20 apart. The sheet's
+    /// parts scroll within it when the window is too short for them.
+    var height: CGFloat {
+        let parts = groups.map { rows in PageLayout.captionLine + 4 + CGFloat(rows) * 44 + CGFloat(max(rows - 1, 0)) * 8 }
+        return parts.reduce(0, +) + CGFloat(max(parts.count - 1, 0)) * 20
     }
 }
 
-struct SocialConsentDetails: View {
-    let members: [SocialAccount]
-    let agents: [SocialAgent]
-    let slack: Bool
+/// People… in an account room's menu, drawn from Add person and the Join sheet: the room's name, then "People" with a
+/// row per member and their @handle, "Agents" with a row per agent and Remove on those the viewer may take out, and
+/// "Add an agent" with a tick row per bot of the viewer's that isn't in the room. Leave sits at the left for a member
+/// who doesn't own the room, and Done, and Add once a bot is ticked, at the right.
+struct RoomParticipantsSheet: View {
+    @ObservedObject var social: SocialStore
+    @Binding var participants: SocialParticipants?
+    var ownAgentNames: [String: String] = [:]
+    @State private var picked: Set<String> = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("People: \(members.map { "@\($0.handle)" }.joined(separator: ", "))", systemImage: "person.2")
-            Label("Agents: \(agents.map(\.name).joined(separator: ", "))", systemImage: "cpu")
-            Text("Messages are unencrypted. Joining gives access to all prior room history. Approved agents can read and send messages in this room.")
-            Text(slack ? "Slack is connected. Externally visible messages may be relayed to Slack." : "Slack sharing is not available for collaboration rooms yet.")
-        }.gallopText(.caption, color: SemanticColor.textSecondary).gallopCard(cornerRadius: 14)
+        if let room = participants {
+            let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
+                                      ownAgentNames: ownAgentNames)
+            SheetFrame(title: room.name, error: social.errorMessage) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) { parts(list) }
+                }
+                .scrollIndicators(.automatic)
+                .frame(minHeight: 44, idealHeight: list.height, maxHeight: list.height, alignment: .top)
+            } buttons: {
+                buttons(list)
+            }
+        }
+    }
+
+    @ViewBuilder private func parts(_ list: RoomPeopleList) -> some View {
+        // copy:
+        SheetGroup(label: "People") {
+            rows(list.people) { person in
+                SheetChoiceRow(name: person.displayName, fact: "@\(person.handle)") {
+                    SocialPersonAvatar(name: person.displayName, size: 24, letters: 1)
+                }
+            }
+        }
+        if !list.agents.isEmpty {
+            // copy:
+            SheetGroup(label: "Agents") {
+                rows(list.agents) { agent in
+                    if list.canRemove(agent) {
+                        SheetChoiceRow(name: list.name(of: agent), remove: { remove(agent, from: list.room) }) {
+                            BotMark()
+                        }
+                    } else {
+                        SheetChoiceRow(name: list.name(of: agent)) { BotMark() }
+                    }
+                }
+            }
+        }
+        if !list.addable.isEmpty {
+            // copy:
+            SheetGroup(label: "Add an agent") {
+                rows(list.addable) { bot in
+                    SheetChoiceRow(name: bot.name, isChosen: picked.contains(bot.id), isEnabled: !social.busy) {
+                        if picked.contains(bot.id) { picked.remove(bot.id) } else { picked.insert(bot.id) }
+                    } mark: {
+                        BotMark()
+                    }
+                }
+            }
+        }
+    }
+
+    private func rows<Item: Identifiable, Row: View>(_ items: [Item],
+                                                     @ViewBuilder row: @escaping (Item) -> Row) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                if index > 0 { PageRowSeam() }
+                row(item)
+            }
+        }
+    }
+
+    private func buttons(_ list: RoomPeopleList) -> some View {
+        let adding = !picked.isEmpty
+        return HStack(spacing: 10) {
+            if list.canLeave {
+                // copy:
+                Button("Leave") { leave(list.room) }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(social.busy)
+                    .macAccessibleAction(label: "Leave", isEnabled: !social.busy) { leave(list.room) }
+            }
+            Spacer(minLength: 0)
+            SheetDoneButton(prominent: !adding) { participants = nil }
+            if adding {
+                Button { add(to: list.room) } label: {
+                    HStack(spacing: 6) {
+                        if social.busy { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
+                        // copy:
+                        Text("Add")
+                    }
+                }
+                .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                .keyboardShortcut(.defaultAction)
+                .disabled(social.busy)
+                .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }
+            }
+        }
+    }
+
+    private func remove(_ agent: SocialAgent, from room: SocialParticipants) {
+        Task {
+            await social.perform { api in
+                let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents", agent.id],
+                                                                    method: "DELETE")
+                participants = try await api.social(["rooms", room.roomId, "participants"])
+            }
+        }
+    }
+
+    private func add(to room: SocialParticipants) {
+        let ids = picked.sorted()
+        Task {
+            await social.perform { api in
+                let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents"], method: "POST",
+                                                                    body: ["agent_ids": ids])
+                picked = []
+                participants = try await api.social(["rooms", room.roomId, "participants"])
+            }
+        }
+    }
+
+    private func leave(_ room: SocialParticipants) {
+        Task {
+            await social.perform { api in
+                let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "membership"],
+                                                                    method: "DELETE")
+                participants = nil
+            }
+        }
+    }
+}
+
+/// An agent's mark in a sheet's row: Gallop's 20 chatbot glyph in Icon/Secondary, as Settings' bot rows draw it.
+private struct BotMark: View {
+    var body: some View {
+        GallopIconView(icon: .chatbot, fallbackSystemName: "cpu", size: 20)
+            .foregroundStyle(SemanticColor.iconSecondary)
     }
 }

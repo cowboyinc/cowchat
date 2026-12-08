@@ -3,49 +3,72 @@ import SwiftUI
 import UserNotifications
 import CowchatKit
 
+/// Settings › Notifications (Mac redesign plan, D5): one card of switches, Mac notifications first and the kinds under
+/// it, then Allow while macOS hasn't been asked, or Open while it blocks Cowchat's notifications.
 struct SocialNotificationSettings: View {
     @ObservedObject var notifications: SocialNotifications
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Toggle("Show Mac notifications", isOn: $notifications.enabled)
-                .gallopText(.bodyMStrong)
-            VStack(alignment: .leading, spacing: 14) {
-                Toggle("New friend requests", isOn: $notifications.friendRequests)
-                Toggle("Friend requests accepted", isOn: $notifications.acceptedRequests)
-                Toggle("Room invitations", isOn: $notifications.roomInvitations)
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 0) {
+                // copy:
+                SettingsSwitchRow(title: "Mac notifications", isOn: $notifications.enabled)
+                AgentHookSeparator()
+                // copy:
+                SettingsSwitchRow(title: "Messages for you", isOn: $notifications.inboxMessages,
+                                  isEnabled: notifications.enabled)
+                AgentHookSeparator()
+                // copy:
+                SettingsSwitchRow(title: "Room invitations", isOn: $notifications.roomInvitations,
+                                  isEnabled: notifications.enabled)
+                AgentHookSeparator()
+                // copy:
+                SettingsSwitchRow(title: "Friend requests", isOn: $notifications.friendRequests,
+                                  isEnabled: notifications.enabled)
+                AgentHookSeparator()
+                // copy:
+                SettingsSwitchRow(title: "Accepted requests", isOn: $notifications.acceptedRequests,
+                                  isEnabled: notifications.enabled)
             }
-            .gallopText(.bodyM)
-            .disabled(!notifications.enabled)
-            Text("Notifications arrive while Cowchat is running, even when Friends is closed. Click one to open Friends or Invitations.")
-                .gallopText(.bodyS, color: SemanticColor.textSecondary)
+            .gallopCard(cornerRadius: 14)
             if notifications.enabled {
                 switch notifications.authorizationStatus {
                 case .notDetermined:
-                    Button("Allow notifications…") { Task { await notifications.requestPermission() } }
+                    // copy:
+                    Button("Allow") { Task { await notifications.requestPermission() } }
                         .buttonStyle(CowchatPillButtonStyle(prominent: true))
-                case .denied:
-                    Text("Notifications are blocked in macOS. Allow Cowchat in System Settings → Notifications.")
-                        .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                    Button("Open notification settings") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                            NSWorkspace.shared.open(url)
+                        .macAccessibleAction(label: "Allow notifications") {
+                            Task { await notifications.requestPermission() }
                         }
-                    }.buttonStyle(CowchatPillButtonStyle())
+                case .denied:
+                    HStack(spacing: 12) {
+                        // copy:
+                        Text("macOS blocks Cowchat's notifications.")
+                            .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                            .lineLimit(1)
+                        // copy:
+                        Button("Open", action: Self.openSystemSettings)
+                            .buttonStyle(CowchatPillButtonStyle())
+                            .macAccessibleAction(label: "Open notification settings", action: Self.openSystemSettings)
+                    }
                 default:
-                    Label("Notifications allowed by macOS", systemImage: "checkmark.circle")
-                        .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                    Button("Send test notification") { Task { await notifications.sendTestNotification() } }
-                        .buttonStyle(CowchatPillButtonStyle())
+                    EmptyView()
                 }
             }
             if let error = notifications.errorMessage {
-                Text(error).gallopText(.bodyS, color: SemanticColor.notificationErrorTextDefault)
+                Text(error).gallopText(.caption, color: SemanticColor.textError)
             }
         }
         .task { await notifications.refreshAuthorization() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await notifications.refreshAuthorization() }
+        }
+    }
+
+    /// System Settings › Notifications.
+    private static func openSystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
         }
     }
 }

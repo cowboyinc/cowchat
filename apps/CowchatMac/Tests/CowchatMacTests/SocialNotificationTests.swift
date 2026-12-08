@@ -121,4 +121,36 @@ final class SocialNotificationTests: XCTestCase {
         XCTAssertFalse(restored.acceptedRequests)
         XCTAssertFalse(restored.roomInvitations)
     }
+
+    /// Settings' Messages for you (Mac redesign plan, D5): off, an Inbox message notifies nothing, and once it is back
+    /// on, nothing that arrived while it was off notifies either.
+    @MainActor
+    func testMessagesForYouOffDeliversNothingAndNothingFromThatTimeOnceItIsBackOn() throws {
+        let suite = "CowchatInboxNotifications.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = SocialNotifications(defaults: defaults)
+        let session = snapshot().session
+        service.setSession(session)
+        var seen: [InboxItem] = []
+        func poll(_ ids: String...) -> [String] {
+            seen += ids.map { InboxItem(id: $0, sender: .person("Ryan Chan"), roomID: "room", roomName: "mac-launch",
+                                        server: .accountGlobal, at: Date(), message: "Merged.") }
+            return service.inboxNotifications(seen, session: session).map(\.id)
+        }
+        XCTAssertTrue(service.inboxMessages, "On until it is turned off")
+        XCTAssertEqual(poll("old"), [], "The first poll only records what is there")
+        XCTAssertEqual(poll("first"), ["first"])
+
+        service.inboxMessages = false
+        XCTAssertEqual(poll("while-off"), [], "Nothing is delivered with Messages for you off")
+        XCTAssertFalse(SocialNotifications(defaults: defaults).inboxMessages, "The switch is kept")
+
+        service.inboxMessages = true
+        XCTAssertEqual(poll(), [], "Nothing from that time once it is back on")
+        XCTAssertEqual(poll("after"), ["after"])
+
+        service.enabled = false
+        XCTAssertEqual(poll("muted"), [], "Mac notifications off holds them all")
+    }
 }

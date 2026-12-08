@@ -9,7 +9,6 @@ struct ContentView: View {
     @AppStorage("CowchatMac.appearance") private var appearance = AppAppearance.system.rawValue
     @State private var isSidebarVisible = true
     @State private var isSettingsPresented = false
-    @State private var isWhatsNewPresented = false
     /// The height under the toolbar, which a starting sheet keeps within.
     @State private var contentHeight: CGFloat?
     @Environment(\.controlActiveState) private var controlActiveState
@@ -140,7 +139,6 @@ struct ContentView: View {
         .onReceive(workspace.notifications.$destination.receive(on: RunLoop.main)) { destination in
             guard let destination, workspace.notifications.consumeDestination(destination) else { return }
             isSettingsPresented = false
-            isWhatsNewPresented = false
             store.roomBeingRenamed = nil
             workspace.starting = nil
             workspace.roomPeople = nil
@@ -162,7 +160,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: Binding(get: { workspace.roomPeople != nil },
                                     set: { if !$0 { workspace.roomPeople = nil } })) {
-            RoomParticipantsSheet(social: workspace.social, participants: $workspace.roomPeople)
+            RoomParticipantsSheet(social: workspace.social, participants: $workspace.roomPeople,
+                                  ownAgentNames: workspace.liveSessions.roomNames)
+                .environment(\.sheetHeightLimit, contentHeight.map { $0 - 24 })
         }
         .onReceive(NotificationCenter.default.publisher(for: .cowchatShowSettings)) { _ in
             // The app menu's command reaches the key window. A post while the app is in the background, which only
@@ -170,25 +170,12 @@ struct ContentView: View {
             guard controlActiveState == .key || controlActiveState == .active || !NSApp.isActive else { return }
             isSettingsPresented = true
         }
-        .onReceive(NotificationCenter.default.publisher(for: .cowchatShowWhatsNew)) { _ in
-            guard controlActiveState == .key || controlActiveState == .active else { return }
-            isWhatsNewPresented = true
-        }
-        #if DEBUG
-        .onReceive(NotificationCenter.default.publisher(for: .cowchatDebugOpen)) { note in
-            if note.object as? String == "whatsNew" { isWhatsNewPresented = true }
-        }
-        #endif
-        .sheet(isPresented: $isWhatsNewPresented) { WhatsNewView() }
         .sheet(item: $store.roomBeingRenamed) { room in
             RenameRoomView(room: room)
                 .environmentObject(store)
         }
         .sheet(isPresented: $isSettingsPresented) {
-            SettingsView(
-                isPresented: $isSettingsPresented,
-                onShowOnboarding: onShowOnboarding
-            )
+            SettingsView(isPresented: $isSettingsPresented)
                 .environmentObject(store)
         }
         .alert("Cowchat", isPresented: Binding(
@@ -307,77 +294,6 @@ private struct RoomReadyNotice: View {
         }
         .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
         .shadow(color: .black.opacity(0.04), radius: 0, y: 0.5)
-    }
-}
-
-struct RoomAvatar: View {
-    let name: String
-    let size: CGFloat
-    let accented: Bool
-    /// Settings previews pin a style instead of following the stored one.
-    var styleOverride: RoomIconStyle?
-    @AppStorage(RoomIconStyle.storageKey) private var iconStyle = RoomIconStyle.fallback.rawValue
-
-    var body: some View {
-        let style = styleOverride ?? RoomIconStyle(rawValue: iconStyle) ?? .fallback
-        Group {
-            if style == .initials {
-                lettered
-            } else {
-                // Procedural styles carry their own colour, so selection reads
-                // as a ring rather than a fill that would erase the icon.
-                RoomIconView(name: name, style: style, size: size)
-                    .clipShape(Circle())
-                    .overlay {
-                        Circle().stroke(
-                            accented
-                                ? SemanticColor.buttonPrimaryDefault
-                                : SemanticColor.borderDefault.opacity(0.8),
-                            lineWidth: accented ? 2 : 0.5
-                        )
-                    }
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityElement()
-        .accessibilityLabel(name)
-    }
-
-    private var lettered: some View {
-        Circle()
-            .fill(accented ? SemanticColor.buttonPrimaryDefault : avatarFill)
-            .overlay {
-                Text(initials)
-                    .font(.system(size: size * 0.31, weight: .bold, design: .rounded))
-                    .foregroundStyle(
-                        accented
-                            ? SemanticColor.buttonPrimaryTextDefault
-                            : SemanticColor.textSecondary
-                    )
-            }
-            .overlay {
-                Circle().stroke(SemanticColor.borderDefault.opacity(0.8), lineWidth: 0.5)
-            }
-    }
-
-    private var avatarFill: Color {
-        let values = [
-            SemanticColor.buttonSecondaryDefault,
-            SemanticColor.surface400,
-            SemanticColor.surface600,
-            SemanticColor.surfaceGlassOnDefault,
-        ]
-        return values[index]
-    }
-
-    private var index: Int {
-        abs(name.unicodeScalars.reduce(0) { $0 + Int($1.value) }) % 4
-    }
-
-    private var initials: String {
-        let words = name.split(separator: " ").prefix(2)
-        let value = words.compactMap(\.first).map(String.init).joined()
-        return value.isEmpty ? "#" : value.uppercased()
     }
 }
 
