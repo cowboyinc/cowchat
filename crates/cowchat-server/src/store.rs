@@ -459,6 +459,7 @@ impl Store {
         // Backfill seq for any existing rows that predate the column. rowid order
         // approximates insertion order, so this gives stable per-room seqs.
         backfill_message_seq(&conn)?;
+        strip_client_sender_stamps(&conn)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
              CREATE INDEX IF NOT EXISTS idx_messages_room_agent ON messages(room_id, agent_id, seq, agent_name);",
@@ -2769,6 +2770,46 @@ fn backfill_message_seq(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+/// One-time migration: removes `sender_account_id` and `sender_harness` from
+/// the metadata of messages stored before the server stamped them, when a
+/// client could write either. A marker row stops it running again, because
+/// every message stored after it carries only the server's stamps.
+fn strip_client_sender_stamps(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);")?;
+    let first_run = tx.execute(
+        "INSERT OR IGNORE INTO store_migrations (name) VALUES ('strip-client-sender-stamps')",
+        [],
+    )? == 1;
+    if first_run {
+        // Stored metadata is serde_json's output, which never escapes these keys.
+        let rows = tx
+            .prepare(
+                "SELECT rowid, metadata FROM messages
+                 WHERE instr(metadata, 'sender_account_id') > 0 OR instr(metadata, 'sender_harness') > 0",
+            )?
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (rowid, text) in rows {
+            let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(fields) = metadata.as_object_mut() else {
+                continue;
+            };
+            let account = fields.remove("sender_account_id").is_some();
+            let harness = fields.remove("sender_harness").is_some();
+            if account || harness {
+                tx.execute(
+                    "UPDATE messages SET metadata = ?2 WHERE rowid = ?1",
+                    params![rowid, metadata.to_string()],
+                )?;
+            }
+        }
+    }
+    tx.commit()
+}
+
 fn parse_timestamp(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
@@ -4426,6 +4467,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(message.seq, 10);
+    }
+
+    #[test]
+    fn history_drops_sender_stamps_a_client_wrote_before_the_server_stamped_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stamps.db");
+        {
+            // A server from before the stamps stored whatever metadata the client sent.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rooms (
+                    room_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    description TEXT, parent_id TEXT, created_by TEXT,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    visibility TEXT NOT NULL DEFAULT 'private', owner_key TEXT,
+                    encrypted INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE messages (
+                    message_id TEXT PRIMARY KEY, room_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL, agent_name TEXT NOT NULL,
+                    content TEXT NOT NULL, reply_to_message TEXT, metadata TEXT DEFAULT '{}',
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                    seq INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO rooms (room_id, name, visibility) VALUES ('work', 'work', 'public');
+                 INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('old', 'work', 'chad-mac', 'Chad', 'forged',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"ryan\",\"sender_harness\":\"codex\",\"type\":\"note\"}', 1);",
+            )
+            .unwrap();
+        }
+        let stamped = serde_json::json!({
+            "sender_kind":"agent","sender_account_id":"chad","sender_harness":"claude",
+        });
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .append_message(&MessageAppend {
+                    message_id: "new",
+                    room_id: "work",
+                    agent_id: "session:chad",
+                    agent_name: "@chad/work",
+                    content: "stamped",
+                    reply_to: None,
+                    metadata: &stamped,
+                    mentions: &[],
+                    sender_account_id: Some("chad"),
+                })
+                .unwrap();
+        }
+        // The removal runs once: reopening leaves the server's stamps alone.
+        let store = Store::open(&path).unwrap();
+        let history = store.get_history("work", 10, None).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0].metadata,
+            serde_json::json!({"sender_kind":"person","type":"note"})
+        );
+        assert_eq!(history[1].metadata, stamped);
     }
 }
 
