@@ -11,12 +11,18 @@ final class FirstRun: ObservableObject {
     @Published var step: WizardStep
     /// Whether the person skipped the agents step, which leaves both agents unconnected.
     @Published private(set) var skippedAgents = false
-    /// Whether the last step waits for the first session, until one joins.
+    /// Whether the last step waits for the first session, until the account has joined its room.
     @Published private(set) var waitsForFirstSession = false
-    /// Called with the first session to register while the last step waits.
+    /// Why the first session's room didn't open, which the last step shows under its card until the room opens.
+    @Published private(set) var errorMessage: String?
+    /// The first session to register while the last step waits, until its room opens.
+    private(set) var firstSession: LiveSession?
+    /// Called with the first session while the last step waits, and again on the next session update or reconnect
+    /// until its room opens. The workspace answers with `opened(_:)` or `couldNotOpen(_:because:)`.
     var onFirstSession: ((LiveSession) -> Void)?
     private weak var sessions: LiveSessions?
     private var seen: Set<String> = []
+    private var opening = false
     private var watching: AnyCancellable?
     /// Where the app's window reads whether first run is done, to show the wizard or the rooms.
     private let defaults: UserDefaults?
@@ -40,7 +46,7 @@ final class FirstRun: ObservableObject {
     func reset() {
         step = .login
         skippedAgents = false
-        waitsForFirstSession = false
+        endWait()
     }
 
     /// The account's setup has loaded: the name step when it is not set up yet, and otherwise the step it was on. An
@@ -73,8 +79,18 @@ final class FirstRun: ObservableObject {
     /// The last step, which waits for a session that registers from now on.
     private func waitForFirstSession() {
         seen = Set(sessions?.sessions.map(\.id) ?? [])
+        endWait()
         waitsForFirstSession = true
         step = .ready
+    }
+
+    /// Stops waiting for the first session, as Skip on the last step does, so a session that registers later opens
+    /// nothing.
+    func endWait() {
+        waitsForFirstSession = false
+        firstSession = nil
+        opening = false
+        errorMessage = nil
     }
 
     /// Records first run as done, which gives the wizard's place to the rooms, or as not done, which brings it back.
@@ -82,22 +98,76 @@ final class FirstRun: ObservableObject {
         defaults?.set(done ? CowchatOnboarding.currentVersion : 0, forKey: CowchatOnboarding.completedVersionKey)
     }
 
-    /// The live sessions as they change. The first new one while the last step waits ends first run on its room.
+    // MARK: The first session
+
+    /// The live sessions as they change. The first new one while the last step waits is the one whose room opens; each
+    /// change until it has opened tries again.
     func sessionsChanged(_ list: [LiveSession]) {
         let new = list.filter { !seen.contains($0.id) }
         seen.formUnion(list.map(\.id))
-        guard step == .ready, waitsForFirstSession, let first = new.first else { return }
-        waitsForFirstSession = false
-        onFirstSession?(first)
+        guard step == .ready, waitsForFirstSession else { return }
+        if firstSession == nil { firstSession = new.first }
+        openFirstSession()
+    }
+
+    /// The account's connection came back: the first session's room is tried again.
+    func reconnected() { openFirstSession() }
+
+    private func openFirstSession() {
+        guard step == .ready, waitsForFirstSession, !opening, let session = firstSession else { return }
+        opening = true
+        onFirstSession?(session)
+    }
+
+    /// The account has joined the first session's room, which shows: first run is done.
+    func opened(_ session: LiveSession) {
+        guard waitsForFirstSession, firstSession?.id == session.id else { return }
+        endWait()
+        recordOnboarding(done: true)
+    }
+
+    /// The first session's room did not open. The last step keeps waiting, with the reason when there is one, and
+    /// tries again on the next session update or reconnect.
+    func couldNotOpen(_ session: LiveSession, because message: String?) {
+        guard waitsForFirstSession, firstSession?.id == session.id else { return }
+        opening = false
+        errorMessage = message
     }
 }
 
 extension WorkspaceStore {
     /// First run ends on the first session's room as the session registers: the room opens with nothing drafted, and
-    /// the wizard gives way to the window (Patrick, 2 November).
+    /// the wizard gives way to the window (Patrick, 2 November). It ends only once the account has joined the room. A
+    /// failed list or join keeps the last step waiting with its error, and a room not listed yet keeps it waiting.
     func finishFirstRun(opening session: LiveSession) async {
-        await openSession(session)
-        firstRun.recordOnboarding(done: true)
+        guard let store = accountGlobal else {
+            firstRun.couldNotOpen(session, because: nil)
+            return
+        }
+        if !store.rooms.contains(where: { $0.id == session.roomID }) {
+            do { try await store.refreshRooms() } catch {
+                // copy:
+                firstRun.couldNotOpen(session, because: "Your session's room could not be opened. \(error.localizedDescription)")
+                return
+            }
+        }
+        guard accountGlobal === store, let room = store.rooms.first(where: { $0.id == session.roomID }) else {
+            firstRun.couldNotOpen(session, because: nil)
+            return
+        }
+        if !isSelected(room, on: .accountGlobal) || store.joinedRoomID != room.id {
+            await select(room: room, on: .accountGlobal)
+        }
+        guard accountGlobal === store, isSelected(room, on: .accountGlobal), store.joinedRoomID == room.id else {
+            // The join's error is the wizard's to show, not an alert waiting behind it.
+            let reason = store.errorMessage
+            store.errorMessage = nil
+            // copy:
+            firstRun.couldNotOpen(session, because: ["Your session's room could not be opened.", reason]
+                .compactMap { $0 }.joined(separator: " "))
+            return
+        }
+        firstRun.opened(session)
     }
 
     /// Sign out from the account menu: the account goes, and the window shows the signed-out page, which is first

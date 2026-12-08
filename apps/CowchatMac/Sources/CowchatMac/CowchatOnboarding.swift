@@ -298,7 +298,7 @@ struct CowchatSetupWizard: View {
                     .frame(height: 44)
                 }
             }
-            failure(navigationError ?? agents.errorMessage)
+            failure(navigationError ?? firstRun.errorMessage ?? agents.errorMessage)
             // copy:
             Button(action: openStarter) { Text("Continue") }
                 .buttonStyle(CowchatPillButtonStyle())

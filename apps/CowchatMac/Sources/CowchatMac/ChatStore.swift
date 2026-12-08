@@ -87,6 +87,8 @@ final class ChatStore: ObservableObject {
     var onSessionState: ((SessionStateEvent) -> Void)?
     /// Called with a room an agent joined or left, whose participants change.
     var onRoomPeopleChanged: ((String) -> Void)?
+    /// Called each time the connection comes up, once it has listed the rooms and opened one.
+    var onConnected: (() -> Void)?
     /// Whether the window shows this connection's selected room. The workspace says so: a store whose server isn't
     /// the active one, or that sits under the Inbox, Team or Friends, keeps a room selected that no one sees, and that
     /// room is neither read nor counted read until it shows.
@@ -134,11 +136,14 @@ final class ChatStore: ObservableObject {
     private var memberRefreshDelayedRetryAvailable = false
     private var restartSetupReadinessAfterMemberRefresh = false
     private var memberCountIncludesCurrentAgentRoomIDs: Set<String> = []
-    private var joinedRoomID: String?
+    /// The room this connection has joined, which is the selected one once its join succeeds.
+    private(set) var joinedRoomID: String?
     private var roomSelectionGeneration = 0
     private var roomMutationGeneration = 0
     private var roomMutationGenerationByID: [String: Int] = [:]
     private var isRefreshingRooms = false
+    /// Callers waiting for the rooms list that is out now, each to list the rooms again once it is back.
+    private var roomRefreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var pendingDestructionRoomIDs: Set<String> = []
     private var confirmedDestructionRoomIDs: Set<String> = []
     private var destroyedRoomIDs: Set<String> = []
@@ -419,6 +424,7 @@ final class ChatStore: ObservableObject {
             }
             guard expectedProfileGeneration == profileGeneration else { return }
             startSetupReadinessPolling()
+            onConnected?()
         } catch {
             guard expectedProfileGeneration == profileGeneration,
                   connectionProfile == expectedProfile else { return }
@@ -844,6 +850,7 @@ final class ChatStore: ObservableObject {
         memberCountIncludesCurrentAgentRoomIDs = []
         agentID = ""
         isRefreshingRooms = false
+        resumeRoomRefreshWaiters()
         pendingDestructionRoomIDs = []
         confirmedDestructionRoomIDs = []
         destroyedRoomIDs = []
@@ -902,13 +909,19 @@ final class ChatStore: ObservableObject {
         else { slackConnectedRoomIDs.remove(roomID) }
     }
 
+    /// Lists the rooms again. Asked while another list is out, it waits for that one and then lists again, since the
+    /// list out may have been asked for before what the caller is looking for existed, such as a new session's room.
     func refreshRooms(selectFallbackForMissingSelection: Bool = true) async throws {
-        guard !isRefreshingRooms else { return }
         let expectedProfileGeneration = profileGeneration
+        while isRefreshingRooms {
+            await withCheckedContinuation { roomRefreshWaiters.append($0) }
+            guard expectedProfileGeneration == profileGeneration else { throw CancellationError() }
+        }
         isRefreshingRooms = true
         defer {
             if expectedProfileGeneration == profileGeneration {
                 isRefreshingRooms = false
+                resumeRoomRefreshWaiters()
             }
         }
 
@@ -972,6 +985,12 @@ final class ChatStore: ObservableObject {
         if selectedRoomID == joinedRoomID {
             await refreshMembers()
         }
+    }
+
+    private func resumeRoomRefreshWaiters() {
+        let waiters = roomRefreshWaiters
+        roomRefreshWaiters = []
+        waiters.forEach { $0.resume() }
     }
 
     /// The agents in a room, as the server lists them, whether or not it is open.
