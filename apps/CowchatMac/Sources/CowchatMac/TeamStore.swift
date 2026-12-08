@@ -28,7 +28,7 @@ struct TeamBranch: Identifiable, Equatable {
     /// The newest session's repository, "owner/name", when the server sent one.
     var repository: String?
 
-    /// The repo column: the folder, or nothing when the name already is the folder.
+    /// The repo a row shows under its name: the folder, or nothing when the name already is the folder.
     var repo: String { name == folder ? "" : folder }
 
     /// Where the name links on GitHub (navigation note, section 9.3): the pull request's page, else the branch's page
@@ -150,7 +150,7 @@ enum TeamList {
     }
 
     // copy:
-    /// The State column's word. "Waiting" names no harness, since a branch can hold sessions of both.
+    /// The word beside a row's state dot. "Waiting" names no harness, since a branch can hold sessions of both.
     static func stateWord(_ state: LiveSession.State) -> String {
         switch state {
         case .working: return "Working"
@@ -160,7 +160,16 @@ enum TeamList {
     }
 
     // copy:
-    /// A row's accessible label, naming its columns: "fee-ledger, repo dashboard, pull request 1806, checks passed,
+    /// The line under a row's name: its repo and its pull request, "dashboard · #1806", either alone, or nothing when
+    /// it has neither.
+    static func detail(of branch: TeamBranch) -> String? {
+        let parts = [branch.repo.isEmpty ? nil : branch.repo, branch.pullRequest.map { "#\($0.number)" }]
+            .compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    // copy:
+    /// A row's accessible label, naming what it shows: "fee-ledger, repo dashboard, pull request 1806, checks passed,
     /// working".
     static func accessibilityLabel(for branch: TeamBranch) -> String {
         [branch.name, branch.repo.isEmpty ? nil : "repo \(branch.repo)",
@@ -177,7 +186,7 @@ enum TeamList {
     }
 
     // copy:
-    /// The pull request column's help: "dashboard #1806, Fee ledger from saved hire prices, checks passed".
+    /// The help on a row's pull request: "dashboard #1806, Fee ledger from saved hire prices, checks passed".
     static func help(for pullRequest: MessagePullRequest) -> String {
         ([pullRequest.name, pullRequest.title] + [pullRequest.checksLabel.map { $0.lowercased() }].compactMap { $0 })
             .joined(separator: ", ")

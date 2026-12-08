@@ -1,0 +1,159 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import CowchatMac
+@testable import CowchatKit
+
+/// The Team page as it is drawn (note 10 of Patrick's 8 Dec feedback): one column at the Inbox's reading width with no
+/// column labels, each person's name over their rows, and rows as tall as the Inbox's text needs, with its seams.
+@MainActor
+final class TeamPageTests: XCTestCase {
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: Data(json.utf8))
+    }
+
+    private func session(_ id: String, _ folder: String, _ branch: String, started: String, state: String = "idle",
+                         room: String? = nil, pullRequest: (Int, String)? = nil) -> String {
+        var fields = [#""id":"\#(id)""#, #""folder":"\#(folder)""#, #""branch":"\#(branch)""#,
+                      #""state":"\#(state)""#, #""started_at":"2026-12-08T\#(started):00.000Z""#,
+                      #""repository":"cowboyinc/\#(folder)""#]
+        if let room { fields.append(#""room":{"room_id":"\#(room)","name":"\#(room)"}"#) }
+        if let (number, checks) = pullRequest {
+            fields.append(#"""
+            "pull_request":{"repository":"cowboyinc/\#(folder)","number":\#(number),"title":"Change \#(number)",
+             "checks":"\#(checks)","additions":1,"deletions":1,"address":"https://github.com/cowboyinc/\#(folder)/pull/\#(number)"},
+            "pull_request_at":"2026-12-08T\#(started):30.000Z"
+            """#)
+        }
+        return "{" + fields.joined(separator: ",") + "}"
+    }
+
+    private func person(_ id: String, _ name: String, _ sessions: [String]) -> String {
+        #"{"account":{"id":"\#(id)","handle":"\#(id)","display_name":"\#(name)"},"sessions":[\#(sessions.joined(separator: ","))]}"#
+    }
+
+    /// Three people: Adrian with one branch and a pull request, Nico with seven branches in every state, one with a
+    /// long name, one on main with no repo or pull request, and Patrick, the viewer, whose two rows are in his rooms.
+    private func reply() throws -> TeamReply {
+        let adrian = person("adrian", "Adrian Kenny", [
+            session("a1", "prototype-site", "adrian/onboarding", started: "15:50", pullRequest: (480, "passing")),
+        ])
+        let nico = person("nico", "Nico", [
+            session("n1", "dashboard", "nico/fee-ledger", started: "16:50", state: "working", room: "fee-ledger",
+                    pullRequest: (1806, "running")),
+            session("n2", "cowboy", "nico/store-feed", started: "18:40", state: "prompt"),
+            session("n3", "cowboy", "main", started: "15:00"),
+            session("n4", "infra", "nico/reconcile-hosted-actor-payments-after-retries-and-backoff-in-the-runner",
+                    started: "17:30", state: "working", pullRequest: (2210, "failing")),
+        ] + (0..<3).map { session("nx\($0)", "infra", "nico/extra-\($0)", started: "14:0\($0)") })
+        let patrick = person("patrick", "Patrick Mandia", [
+            session("p1", "cowchat", "pmandia/unread-counts", started: "17:10", state: "working",
+                    room: "session-unread-counts"),
+            session("p2", "cowchat", "pmandia/team-page", started: "16:10", state: "prompt", room: "session-team-page",
+                    pullRequest: (131, "passing")),
+        ])
+        return try decode(TeamReply.self,
+                          #"{"sharing":true,"people":[\#([patrick, nico, adrian].joined(separator: ","))]}"#)
+    }
+
+    private func room(_ id: String) -> Room {
+        Room(roomID: id, name: id, description: nil, parentID: nil, createdAt: "2026-12-08T08:00:00Z", createdBy: nil,
+             visibility: "private", lastActivity: "2026-12-08T10:00:00Z", memberCount: nil, encrypted: false)
+    }
+
+    /// The page on the window's card, with the account in Patrick's two session rooms and nothing of Nico's.
+    private func host(width: CGFloat, query: String = "") throws -> (SheetHost<some View>, TeamStore) {
+        let suite = "TeamPageTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let workspace = WorkspaceStore(
+            local: ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: .local),
+            preferences: ConnectionProfilePreferences(defaults: defaults, credentialStore: AccountCredentials()),
+            defaults: defaults, socialCredentials: AccountCredentials(), hostedCredentialFile: .temporary(),
+            agentConnections: AgentConnections(installer: UnavailableAgentHookInstaller()))
+        let account = ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: .local)
+        account.rooms = [room("session-unread-counts"), room("session-team-page")]
+        let team = TeamStore()
+        team.use(accountID: "patrick")
+        team.receive(try reply())
+        team.query = query
+        let page = TeamPage(team: team, account: account)
+            .environmentObject(workspace)
+            .background(SemanticColor.surface500)
+        return (SheetHost(page, size: CGSize(width: width, height: 1040)), team)
+    }
+
+    /// Only a row in one of the person's rooms is a button, as `TeamList.opensRoom` decides. It spans the column at
+    /// the Inbox's reading width, 4 in from the card, is 70 tall for its name over its repo and pull request, and is
+    /// 8 from the next row, where the Inbox's seam sits.
+    func testOnlyRowsInThePersonsRoomsAreButtonsAndTheyAreInboxRows() throws {
+        let (host, team) = try host(width: 1000)
+        let patrick = try XCTUnwrap(team.groups.last)
+        let rows = patrick.branches.map(TeamList.accessibilityLabel(for:))
+        XCTAssertEqual(rows, ["unread-counts, repo cowchat, working",
+                              "team-page, repo cowchat, pull request 131, checks passed, waiting"])
+        XCTAssertEqual(host.labels.filter { $0 != "Show 2 more" }, rows, "No row of Nico's or Adrian's opens")
+        let first = try host.action(rows[0]).frame
+        let second = try host.action(rows[1]).frame
+        XCTAssertEqual(first.minX, PageLayout.listInset)
+        XCTAssertEqual(first.width, PageLayout.listWidth, "The Inbox's reading width")
+        XCTAssertEqual(first.height, 70, "The name's 20, 2 and the caption's 16, with 16 above and below")
+        XCTAssertEqual(second.height, 70)
+        XCTAssertEqual(first.minY - second.maxY, 8, "The seam's 8 between two rows")
+    }
+
+    /// The line under a row's name holds its repo and pull request, either alone, and a row with neither has none.
+    func testTheLineUnderARowsNameIsItsRepoAndPullRequest() throws {
+        let groups = TeamList.groups(from: try reply().people, viewer: "patrick")
+        let rows = Dictionary(uniqueKeysWithValues: groups.flatMap(\.branches).map { ($0.name, $0) })
+        XCTAssertEqual(TeamList.detail(of: try XCTUnwrap(rows["fee-ledger"])), "dashboard · #1806")
+        XCTAssertEqual(TeamList.detail(of: try XCTUnwrap(rows["store-feed"])), "cowboy", "No pull request")
+        XCTAssertNil(TeamList.detail(of: try XCTUnwrap(rows["cowboy"])), "On main the name is the folder")
+        let onMain = try XCTUnwrap(rows["cowboy"])
+        let withPullRequest = TeamBranch(id: onMain.id, name: onMain.name, folder: onMain.folder, branch: onMain.branch,
+                                         state: .idle, latestStart: .distantPast, room: nil,
+                                         pullRequest: rows["fee-ledger"]?.pullRequest)
+        XCTAssertEqual(TeamList.detail(of: withPullRequest), "#1806", "No repo")
+    }
+
+    /// The name's GitHub link lies over the row with the rest of the row laid out unseen under it, so a press on the
+    /// empty middle, on the repo and pull request, or on the state still opens the room.
+    func testAPressAnywhereButTheNameOpensTheRoom() throws {
+        let groups = TeamList.groups(from: try reply().people, viewer: "patrick")
+        let ledger = try XCTUnwrap(groups.flatMap(\.branches).first { $0.name == "fee-ledger" })
+        XCTAssertNotNil(ledger.gitHubURL, "The name is a link")
+        var presses = 0
+        let host = SheetHost(TeamRow(branch: ledger, opens: true) { presses += 1 }
+            .frame(width: PageLayout.listWidth, height: TeamRow.height)
+            .background(SemanticColor.surface500),
+                             size: CGSize(width: PageLayout.listWidth, height: TeamRow.height))
+        // The window's origin is at its bottom left, and the detail line's 16 starts 38 under the row's top.
+        host.click(at: CGPoint(x: 400, y: 35))
+        XCTAssertEqual(presses, 1, "The empty middle")
+        host.click(at: CGPoint(x: TeamRow.leading + 20, y: TeamRow.height - 46))
+        XCTAssertEqual(presses, 2, "The repo and pull request")
+        host.click(at: CGPoint(x: PageLayout.listWidth - 16 - 16 - 16 - TeamRow.stateWidth + 24, y: 35))
+        XCTAssertEqual(presses, 3, "The state's word")
+    }
+
+    /// A person with more than five rows ends with the more row, which still opens the rest.
+    func testTheMoreRowOpensTheRest() throws {
+        let (host, team) = try host(width: 1000)
+        let nico = try XCTUnwrap(team.groups.first { $0.person.id == "nico" })
+        XCTAssertEqual(team.rows(of: nico).count, 5)
+        try host.press("Show 2 more")
+        host.settle()
+        XCTAssertEqual(team.rows(of: nico).count, 7)
+        XCTAssertTrue(host.labels.contains("Hide 2"))
+    }
+
+    /// Renders the page in light and dark when `COWCHAT_SHEET_SNAPSHOTS` names a folder: wide, narrow enough to cut a
+    /// long branch name, and narrowed by a search.
+    func testRenders() throws {
+        try host(width: 1000).0.snapshot("team")
+        try host(width: 620).0.snapshot("team-narrow")
+        try host(width: 1000, query: "cowchat").0.snapshot("team-search")
+    }
+}

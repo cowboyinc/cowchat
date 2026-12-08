@@ -25,10 +25,8 @@ final class PageLayoutTests: XCTestCase {
                        "A shorter accessory adds nothing")
         XCTAssertEqual(PageLayout.belowLastText(hasCaption: true), 1.5, "The 58 header ends 1.5 under its line")
         XCTAssertEqual(PageLayout.listTop(firstTextInset: InboxRow.textInset, belowLastText: 8), 8)
-        XCTAssertEqual(TeamGroupHead.textInset, 6, "Friends starts with a group's head")
+        XCTAssertEqual(TeamGroupHead.textInset, 6, "Friends and Team start with a group's head")
         XCTAssertEqual(PageLayout.listTop(firstTextInset: TeamGroupHead.textInset, belowLastText: 1.5), 24.5)
-        XCTAssertEqual(PageLayout.listTop(firstTextInset: 0, belowLastText: 1.5), 30.5,
-                       "Team's labels' line has no inset")
     }
 
     private func height(of view: some View) -> CGFloat {
