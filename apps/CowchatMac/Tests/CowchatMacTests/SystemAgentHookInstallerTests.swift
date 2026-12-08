@@ -203,6 +203,28 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Try Connect again.")
     }
 
+    /// When nothing answers at Codex's app-server socket, Connect's line says it failed and why once each, with none of
+    /// the system's own text, then what to do. The stand-in writes the line `trust` writes for that error.
+    @MainActor
+    func testConnectSaysOnceThatCodexIsNotAnswering() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let crate = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../crates/cowchat-codex/src")
+        let appServer = try String(contentsOf: crate.appendingPathComponent("app_server.rs"), encoding: .utf8)
+        let trust = try String(contentsOf: crate.appendingPathComponent("trust.rs"), encoding: .utf8)
+        XCTAssertTrue(appServer.contains(#"#[error("Codex app-server isn't answering")]"#), "UnixConnect's message")
+        XCTAssertTrue(trust.contains(#"#[error("{0}. Restart Codex and try again.")]"#), "TrustError::AppServer's")
+        try "Codex app-server isn't answering. Restart Codex and try again.\n"
+            .write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        let agents = AgentConnections(installer: SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: []))
+
+        await agents.connect(.codex)
+
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Codex app-server isn't answering. Restart Codex and "
+                       + "try again.")
+    }
+
     /// Connect runs the bridge's install before `trust`, so an error that says to run that install says to press
     /// Connect instead, and one that says Codex approved the hooks isn't put after a line saying it didn't.
     func testConnectWordsTheBridgesErrorsForTheMac() {

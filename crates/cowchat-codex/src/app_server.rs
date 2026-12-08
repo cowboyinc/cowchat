@@ -657,7 +657,9 @@ pub enum AppServerError {
         "Invalid Codex app-server endpoint {0:?}; use ws://, wss://, or unix:///absolute/path"
     )]
     InvalidEndpoint(String),
-    #[error("Couldn't connect to Codex app-server's socket: {0}")]
+    /// Nothing accepted a connection at the socket. The system's reason stays the source, out of the message people
+    /// read.
+    #[error("Codex app-server isn't answering")]
     UnixConnect(#[source] std::io::Error),
     #[error("Codex app-server WebSocket error: {0}")]
     WebSocket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
@@ -716,6 +718,17 @@ mod tests {
     use super::*;
 
     const CLI: &str = "/opt/homebrew/bin/cowchat";
+
+    #[test]
+    fn a_socket_nothing_answers_at_keeps_the_system_reason_as_the_source() {
+        let error = AppServerError::UnixConnect(std::io::Error::from_raw_os_error(2));
+        assert_eq!(error.to_string(), "Codex app-server isn't answering");
+        let source = std::error::Error::source(&error).expect("the system's reason");
+        assert_eq!(
+            source.to_string(),
+            std::io::Error::from_raw_os_error(2).to_string()
+        );
+    }
 
     #[test]
     fn connecting_has_the_request_timeout_or_10_seconds() {

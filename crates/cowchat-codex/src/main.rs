@@ -170,10 +170,13 @@ async fn trust_hooks(check: bool) -> i32 {
 
 /// What `trust --check` writes when Codex's app-server didn't answer whether it trusts the hooks: what happened, then
 /// one thing to do. A daemon that accepted the connection and stalled needs a restart; one that nothing answers for
-/// needs starting.
+/// needs starting. Nothing answering at the socket says so itself, so it isn't put inside another sentence that does.
 fn check_failure(error: &AppServerError) -> String {
     match error {
         AppServerError::ConnectTimeout(_) => format!("{error}. Restart Codex and try again."),
+        AppServerError::UnixConnect(_) => {
+            format!("{error}. Start it with `codex app-server daemon start` and try again.")
+        }
         error if error.is_unreachable() => format!(
             "Can't reach Codex's app-server ({error}). Start it with `codex app-server daemon start` and try again."
         ),
@@ -358,8 +361,7 @@ mod check_failure_tests {
                 check_failure(&AppServerError::UnixConnect(
                     std::io::Error::from_raw_os_error(2),
                 )),
-                "Can't reach Codex's app-server (Couldn't connect to Codex app-server's socket: No such file or \
-                 directory (os error 2)). Start it with `codex app-server daemon start` and try again.",
+                "Codex app-server isn't answering. Start it with `codex app-server daemon start` and try again.",
             ),
             (
                 check_failure(&AppServerError::Timeout("hooks/list".into())),

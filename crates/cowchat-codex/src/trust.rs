@@ -1139,8 +1139,7 @@ mod tests {
         let lines = [
             (
                 AppServerError::UnixConnect(std::io::Error::from_raw_os_error(2)),
-                "Couldn't connect to Codex app-server's socket: No such file or directory (os error 2). Restart \
-                 Codex and try again.",
+                "Codex app-server isn't answering. Restart Codex and try again.",
             ),
             (
                 AppServerError::ConnectTimeout(15),
