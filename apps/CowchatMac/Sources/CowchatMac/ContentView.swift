@@ -175,10 +175,7 @@ struct ContentView: View {
                 .environmentObject(store)
         }
         .sheet(isPresented: $isSettingsPresented) {
-            SettingsView(
-                isPresented: $isSettingsPresented,
-                onShowOnboarding: onShowOnboarding
-            )
+            SettingsView(isPresented: $isSettingsPresented)
                 .environmentObject(store)
         }
         .alert("Cowchat", isPresented: Binding(

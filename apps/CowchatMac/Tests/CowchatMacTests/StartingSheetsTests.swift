@@ -86,7 +86,7 @@ final class StartingSheetsTests: XCTestCase {
         defer { server.close() }
         let workspace = try AccountWorkspace.make(server: server, credentials: AccountCredentials(), test: self)
         var isPresented = true
-        let host = SheetHost(SettingsView(isPresented: Binding(get: { isPresented }, set: { isPresented = $0 }), onShowOnboarding: {})
+        let host = SheetHost(SettingsView(isPresented: Binding(get: { isPresented }, set: { isPresented = $0 }))
             .environmentObject(SoftwareUpdater())
             .environmentObject(workspace)
             .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
@@ -187,5 +187,56 @@ final class StartingSheetsTests: XCTestCase {
         XCTAssertEqual(host.labels, ["Remove Single-use", "Copy prompt", "Copy code", "New invite", "Open invite", "Done"])
         XCTAssertEqual(try host.action("Copy code").frame.height, CowchatPillButtonStyle.height,
                        "One button size in the sheet")
+    }
+
+    // MARK: Settings (Mac redesign plan, D5)
+
+    func testSettingsListsSixPages() {
+        XCTAssertEqual(SettingsPage.pages(signedIn: true).map(\.title),
+                       ["Account", "Connection", "Agents", "Theme", "Notifications", "Updates"])
+        XCTAssertEqual(SettingsPage.pages(signedIn: false).map(\.title),
+                       ["Connection", "Agents", "Theme", "Notifications", "Updates"], "Account needs an account")
+    }
+
+    /// Each page's controls, signed out, from the list: Connection's rows end in their state and its button is
+    /// Connect, with the API key server off; Theme's three tick rows; Notifications' five switches; Updates' Check and two switches.
+    /// No page offers Show onboarding again, Room icons or What's new.
+    @MainActor
+    func testEachSettingsPageHoldsOnlyItsControls() throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let workspace = try AccountWorkspace.make(server: server, credentials: AccountCredentials(), test: self)
+        let host = SheetHost(SettingsView(isPresented: .constant(true))
+            .environmentObject(SoftwareUpdater())
+            .environmentObject(workspace)
+            .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
+        let list = ["Connection", "Agents", "Theme", "Notifications", "Updates"]
+        try host.snapshot("settings-connection")
+        XCTAssertEqual(host.labels, list + ["Connect", "Done"], "Disconnect only while the API key server is on")
+        XCTAssertEqual(try host.action("Connect").frame.height, CowchatPillButtonStyle.height)
+
+        try host.press("Theme")
+        host.settle()
+        try host.snapshot("settings-theme")
+        XCTAssertEqual(host.labels, list + ["System", "Light", "Dark", "Done"])
+
+        try host.press("Notifications")
+        host.settle()
+        try host.snapshot("settings-notifications")
+        XCTAssertEqual(host.labels, list + ["Mac notifications", "Messages for you", "Room invitations", "Friend requests",
+                                            "Accepted requests", "Allow notifications", "Done"],
+                       "Allow while macOS hasn't been asked")
+
+        try host.press("Updates")
+        host.settle()
+        try host.snapshot("settings-updates")
+        XCTAssertEqual(host.labels, list + ["Check for updates", "Check for updates automatically",
+                                            "Download and install automatically", "Done"])
+
+        try host.press("Agents")
+        host.settle()
+        try host.snapshot("settings-agents")
+        XCTAssertEqual(Array(host.labels.prefix(list.count)), list)
+        XCTAssertEqual(host.labels.last, "Done")
     }
 }

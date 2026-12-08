@@ -104,7 +104,7 @@ struct SheetButtons: View {
 
 /// Done, which ends a sheet that shows or changes things rather than starting one: People…, Invites, Settings and the
 /// bot key sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
-/// sheet's only act at the right, and secondary beside an act that is.
+/// sheet's only act, and secondary beside an act that is, as in Settings, whose pages hold Save, Connect and Allow.
 struct SheetDoneButton: View {
     var prominent = true
     let done: () -> Void
