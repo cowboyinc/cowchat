@@ -160,7 +160,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: Binding(get: { workspace.roomPeople != nil },
                                     set: { if !$0 { workspace.roomPeople = nil } })) {
-            RoomParticipantsSheet(social: workspace.social, participants: $workspace.roomPeople)
+            RoomParticipantsSheet(social: workspace.social, participants: $workspace.roomPeople,
+                                  ownAgentNames: workspace.liveSessions.roomNames)
+                .environment(\.sheetHeightLimit, contentHeight.map { $0 - 24 })
         }
         .onReceive(NotificationCenter.default.publisher(for: .cowchatShowSettings)) { _ in
             // The app menu's command reaches the key window. A post while the app is in the background, which only

@@ -123,7 +123,7 @@ struct SheetDoneButton: View {
 /// chosen row, then 16. The hover is the page rows'. Rows are separated by `PageRowSeam`.
 ///
 /// Given `remove` in place of `choose`, the row is not a button and its 16 slot holds Remove (navigation round 2,
-/// section 6.2), as New room's picked people have it.
+/// section 6.2), as New room's picked people have it. Given neither, the row is only read, as People…'s people are.
 struct SheetChoiceRow<Mark: View>: View {
     /// Where the names start: the 16 in, the 24 mark and the 12 after it.
     static var nameLeading: CGFloat { 16 + 24 + 12 }
@@ -155,11 +155,18 @@ struct SheetChoiceRow<Mark: View>: View {
         self.mark = mark
     }
 
+    init(name: String, fact: String? = nil, @ViewBuilder mark: @escaping () -> Mark) {
+        self.name = name
+        self.fact = fact
+        choose = nil
+        remove = nil
+        self.mark = mark
+    }
+
     var body: some View {
         if let remove {
             row { SheetRemoveButton(name: name, remove: remove) }
-        } else {
-            let choose = choose ?? {}
+        } else if let choose {
             Button(action: choose) {
                 row {
                     if isChosen {
@@ -175,6 +182,9 @@ struct SheetChoiceRow<Mark: View>: View {
             // copy:
             .macAccessibleAction(label: [name, fact].compactMap { $0 }.joined(separator: ", "),
                                  value: isChosen ? "chosen" : nil, isEnabled: isEnabled, action: choose)
+        } else {
+            row { EmptyView() }
+                .accessibilityElement(children: .combine)
         }
     }
 

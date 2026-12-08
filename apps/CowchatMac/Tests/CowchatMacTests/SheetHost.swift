@@ -40,6 +40,24 @@ final class SheetHost<Content: View> {
         view.layoutSubtreeIfNeeded()
     }
 
+    /// Saves what the view draws as `<name>.png`, in light and dark, in the folder `COWCHAT_SHEET_SNAPSHOTS` names, for
+    /// looking at a sheet without opening the app. Without it, nothing is saved.
+    func snapshot(_ name: String) throws {
+        guard let folder = ProcessInfo.processInfo.environment["COWCHAT_SHEET_SNAPSHOTS"] else { return }
+        let directory = URL(fileURLWithPath: folder, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for dark in [false, true] {
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            settle()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent(name + (dark ? "-dark" : "") + ".png"))
+        }
+        window.appearance = nil
+        settle()
+    }
+
     var actions: [Action] {
         Self.actionViews(in: view).map {
             Action(label: $0.label, isEnabled: $0.actionIsEnabled, frame: $0.convert($0.bounds, to: nil))
