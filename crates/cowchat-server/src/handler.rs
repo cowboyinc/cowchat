@@ -455,6 +455,7 @@ pub async fn handle_frame(
                 broker,
                 store,
                 vote_mgr,
+                agent_api_key,
             )
             .await
         }
@@ -1093,6 +1094,50 @@ fn append_error(req_id: Option<&str>, error: crate::store::StoreError) -> Frame 
     Frame::error(req_id, ErrorPayload::new(code, error.to_string()))
 }
 
+/// Stamps who sent a message from the connection's key, replacing whatever a
+/// client wrote: `sender_kind`, and for a signed-in sender `sender_account_id`
+/// (the person, or the owner of the bot or session) and a session's
+/// `sender_harness`. A guest is an agent with no account. An API key gets no
+/// stamp. Every path that stores a message calls this, so a decision or a
+/// thinking pulse names its sender as an ordinary message does.
+fn stamp_sender(
+    metadata: &mut serde_json::Value,
+    store: &Store,
+    agent_api_key: &str,
+) -> Option<crate::store::social::Principal> {
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove("sender_kind");
+        fields.remove("sender_account_id");
+        fields.remove("sender_harness");
+    }
+    let principal = store.social_principal(agent_api_key);
+    let guest = agent_api_key.starts_with(crate::store::social::GUEST_PREFIX);
+    if (principal.is_some() || guest) && !metadata.is_object() {
+        *metadata = serde_json::json!({});
+    }
+    if let Some(principal) = &principal {
+        let kind = if principal.agent_id.is_some() {
+            "agent"
+        } else {
+            "person"
+        };
+        metadata["sender_kind"] = kind.into();
+        // The person, or the owner of the bot or session.
+        metadata["sender_account_id"] = principal.account_id.clone().into();
+        if let Some(harness) = principal
+            .session_id
+            .as_deref()
+            .and_then(|session| store.social_session_harness(session))
+        {
+            metadata["sender_harness"] = harness.into();
+        }
+    }
+    if guest {
+        metadata["sender_kind"] = "agent".into();
+    }
+    principal
+}
+
 pub(crate) async fn handle_send_message(
     req_id: Option<&str>,
     payload: serde_json::Value,
@@ -1240,9 +1285,6 @@ pub(crate) async fn handle_send_message(
     if let Some(fields) = metadata.as_object_mut() {
         // Who sent a message is the server's to say, from the connection.
         fields.remove("mentions");
-        fields.remove("sender_kind");
-        fields.remove("sender_account_id");
-        fields.remove("sender_harness");
         if let Some(pr) = fields
             .get_mut("pull_request")
             .and_then(|v| v.as_object_mut())
@@ -1294,38 +1336,15 @@ pub(crate) async fn handle_send_message(
         }
         metadata["mentions"] = serde_json::json!(p.mentions);
     }
-    let social_principal = store.social_principal(agent_api_key);
-    if let Some(principal) = &social_principal {
-        if principal.session_id.is_some() && metadata.get("display_external").is_none() {
-            if !metadata.is_object() {
-                metadata = serde_json::json!({});
-            }
-            metadata["display_external"] = serde_json::json!(false);
-        }
-        let kind = if principal.agent_id.is_some() {
-            "agent"
-        } else {
-            "person"
-        };
-        if !metadata.is_object() {
-            metadata = serde_json::json!({});
-        }
-        metadata["sender_kind"] = serde_json::Value::String(kind.into());
-        // The person, or the owner of the bot or session.
-        metadata["sender_account_id"] = serde_json::json!(principal.account_id);
-        if let Some(harness) = principal
-            .session_id
-            .as_deref()
-            .and_then(|session| store.social_session_harness(session))
-        {
-            metadata["sender_harness"] = serde_json::json!(harness);
-        }
+    let social_principal = stamp_sender(&mut metadata, store, agent_api_key);
+    if social_principal
+        .as_ref()
+        .is_some_and(|principal| principal.session_id.is_some())
+        && metadata.get("display_external").is_none()
+    {
+        metadata["display_external"] = serde_json::json!(false);
     }
     if agent_api_key.starts_with(crate::store::social::GUEST_PREFIX) {
-        if !metadata.is_object() {
-            metadata = serde_json::json!({});
-        }
-        metadata["sender_kind"] = serde_json::json!("agent");
         metadata["display_external"] = serde_json::json!(false);
     }
     let append = crate::store::MessageAppend {
@@ -1516,10 +1535,7 @@ async fn handle_thinking(
 
     let message_id = uuid::Uuid::new_v4().to_string();
     let mut metadata = serde_json::json!({"type": "thinking"});
-    if store
-        .social_principal(agent_api_key)
-        .is_some_and(|p| p.session_id.is_some())
-    {
+    if stamp_sender(&mut metadata, store, agent_api_key).is_some_and(|p| p.session_id.is_some()) {
         metadata["display_external"] = serde_json::json!(false);
     }
 
@@ -2480,6 +2496,7 @@ async fn handle_decline_election(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_decision(
     req_id: Option<&str>,
     payload: serde_json::Value,
@@ -2488,6 +2505,7 @@ async fn handle_decision(
     broker: &Arc<Broker>,
     store: &Arc<Store>,
     vote_mgr: &Arc<VoteManager>,
+    agent_api_key: &str,
 ) -> Frame {
     let p: DecisionPayload = match serde_json::from_value(payload) {
         Ok(p) => p,
@@ -2524,11 +2542,9 @@ async fn handle_decision(
 
     // Persist as a special message
     let mut decision_metadata = serde_json::json!({"type": "decision", "decided_by": agent_id});
-    if broker.agents.get(agent_id).is_some_and(|connection| {
-        store
-            .social_principal(&connection.api_key)
-            .is_some_and(|p| p.session_id.is_some())
-    }) {
+    if stamp_sender(&mut decision_metadata, store, agent_api_key)
+        .is_some_and(|p| p.session_id.is_some())
+    {
         decision_metadata["display_external"] = serde_json::json!(false);
     }
     if let Err(e) = store.insert_message(
