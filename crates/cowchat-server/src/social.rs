@@ -1582,8 +1582,23 @@ mod tests {
         .await;
         assert!(!initial.to_string().contains("api_key"));
         assert_eq!(call(&base, ak, "POST", "setup", json!({})).await, initial);
-        let room = initial["setup"]["room_id"].as_str().unwrap();
+        assert_eq!(initial["setup"]["bot_created"], true);
+        assert!(initial["setup"]["room"].is_null());
+        assert_eq!(
+            call(&base, ak, "GET", "rooms", json!({})).await["rooms"],
+            json!([])
+        );
         let agent = initial["setup"]["agent_id"].as_str().unwrap();
+        // Setup makes no room, so Alice makes a private one for her bot.
+        let room = call(
+            &base,
+            ak,
+            "POST",
+            "rooms",
+            json!({"name":"alice-private","agent_ids":[agent]}),
+        )
+        .await;
+        let room = room["room_id"].as_str().unwrap();
         let endpoint = format!("agents/{agent}/credentials");
         let issued = call(&base, ak, "POST", &endpoint, json!({})).await;
         let bot_key = issued["api_key"].as_str().unwrap();
@@ -1627,7 +1642,7 @@ mod tests {
             );
         }
         let visible = frame(&mut stranger, FrameType::ListRooms, json!({})).await;
-        assert!(!visible.payload.to_string().contains("Chad_DePue_Home"));
+        assert!(!visible.payload.to_string().contains("alice-private"));
         let unrelated = call(&base, bk, "POST", "agents", json!({"name":"unrelated"})).await;
         let (mut stranger_bot, ok) = connect(
             &base,
@@ -1678,7 +1693,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(!listed.to_string().contains("Chad_DePue_Home"));
+        assert!(!listed.to_string().contains("alice-private"));
         assert_eq!(
             call(&base, bk, "GET", "rooms", json!({})).await["rooms"],
             json!([])
