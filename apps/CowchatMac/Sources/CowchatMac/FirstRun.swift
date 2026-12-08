@@ -125,6 +125,11 @@ final class FirstRun: ObservableObject {
 }
 
 extension WorkspaceStore {
+    /// What the last step says when the first session's room didn't open, before the server's reason when there is
+    /// one. The wait goes on, and the session's next update or a reconnect tries the room again.
+    // copy:
+    private static let roomDidNotOpen = "Couldn't open your session's room. Cowchat will try again, or you can press Skip."
+
     /// First run ends on the first session's room as the session registers: the room opens with nothing drafted, and
     /// the wizard gives way to the window (Patrick, 2 November). It ends only once the account has joined the room. A
     /// failed list or join keeps the last step waiting with its error, and a room not listed yet keeps it waiting.
@@ -135,8 +140,7 @@ extension WorkspaceStore {
         }
         if !store.rooms.contains(where: { $0.id == session.roomID }) {
             do { try await store.refreshRooms() } catch {
-                // copy:
-                firstRun.couldNotOpen(session, because: "Your session's room could not be opened. \(error.localizedDescription)")
+                firstRun.couldNotOpen(session, because: "\(Self.roomDidNotOpen) \(error.localizedDescription)")
                 return
             }
         }
@@ -153,9 +157,7 @@ extension WorkspaceStore {
             // The join's error is the wizard's to show, not an alert waiting behind it.
             let reason = store.errorMessage
             store.errorMessage = nil
-            // copy:
-            firstRun.couldNotOpen(session, because: ["Your session's room could not be opened.", reason]
-                .compactMap { $0 }.joined(separator: " "))
+            firstRun.couldNotOpen(session, because: [Self.roomDidNotOpen, reason].compactMap { $0 }.joined(separator: " "))
             return
         }
         firstRun.opened(session)

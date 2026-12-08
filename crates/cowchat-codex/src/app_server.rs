@@ -669,7 +669,7 @@ pub enum AppServerError {
     ConnectionClosed,
     #[error("Codex app-server request {0} timed out")]
     Timeout(String),
-    #[error("Codex app-server didn't answer the connection within {0} seconds")]
+    #[error("Codex app-server didn't respond within {0} seconds. Restart Codex and try again.")]
     ConnectTimeout(u64),
     #[error("invalid Codex app-server JSON: {0}")]
     InvalidJson(String),

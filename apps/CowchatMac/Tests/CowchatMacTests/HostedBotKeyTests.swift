@@ -461,14 +461,16 @@ final class HostedBotKeyTests: XCTestCase {
         let issued = try XCTUnwrap(social.issuedAgent)
         let unsaved = try XCTUnwrap(social.unsavedBotKey)
         XCTAssertEqual(unsaved.hooksBot, "Chad_DePue_bot", "The bot whose key the hooks still hold")
-        XCTAssertEqual(BotCredentialSheet.unsavedLine(unsaved), "Couldn't save this key. The hooks still use Chad_DePue_bot.")
-        XCTAssertEqual(BotCredentialSheet.unsavedLine(.init(hooksBot: nil)), "Couldn't save this key for the hooks.")
+        XCTAssertEqual(BotCredentialSheet.unsavedLine(unsaved), "Couldn't save this key, so your agents still use "
+                       + "Chad_DePue_bot. Copy it above, or press Connect on this bot later.")
+        XCTAssertEqual(BotCredentialSheet.unsavedLine(.init(hooksBot: nil)),
+                       "Couldn't save this key for your agents. Copy it above, or press Connect on this bot later.")
         let host = SheetHost(BotCredentialSheet(issued: issued, endpoint: social.endpoint, unsaved: unsaved, done: {}),
                              size: CGSize(width: 480, height: 400))
         let saved = SheetHost(BotCredentialSheet(issued: issued, endpoint: social.endpoint, done: {}),
                               size: CGSize(width: 480, height: 400))
-        XCTAssertEqual(host.view.fittingSize.height, saved.view.fittingSize.height + 8 + 16, accuracy: 2,
-                       "One Caption line under the key, 8 below it")
+        XCTAssertEqual(host.view.fittingSize.height, saved.view.fittingSize.height + 8 + 2 * 16, accuracy: 2,
+                       "Two Caption lines under the key, 8 below it, since the line wraps")
         XCTAssertEqual(host.labels, ["Copy command", "Copy key", "Done"], "The key still copies")
         try host.snapshot("mac-bot-credential-unsaved")
 

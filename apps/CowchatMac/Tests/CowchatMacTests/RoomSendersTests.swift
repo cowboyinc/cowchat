@@ -130,9 +130,9 @@ final class RoomSendersTests: XCTestCase {
 
     // MARK: Names in the header
 
-    private func header(_ members: [AgentPresence], senders: RoomSenders) -> String {
+    private func header(_ members: [AgentPresence], senders: RoomSenders, title: String? = nil) -> String {
         ChatPresencePresentation.summary(members: members, currentAgentID: "mac-chad", fallbackMemberCount: nil,
-                                         name: senders.name(of:))
+                                         title: title, name: senders.name(of:)).text
     }
 
     private func working(_ id: String, _ name: String) -> AgentPresence {
@@ -198,15 +198,38 @@ final class RoomSendersTests: XCTestCase {
                                   sessionNames: sessions.roomNames, serverStamps: true)
         return ChatPresencePresentation.summary(members: members, currentAgentID: "mac-chad", fallbackMemberCount: nil,
                                                 session: sessions.session(inRoom: "inbox-badges"),
-                                                name: senders.name(of:))
+                                                title: "inbox-badges", name: senders.name(of:)).text
     }
 
-    func testASessionsRoomNamesItsSessionActiveWhileTheRoomListSaysItWorksOrWaits() {
-        XCTAssertEqual(sessionRoomHeader(roomListSays: "working"), "inbox-badges active")
-        XCTAssertEqual(sessionRoomHeader(roomListSays: "prompt"), "inbox-badges active", "Stopped at a prompt")
+    /// The room is named for its session, so the line says just Active rather than the title again.
+    func testASessionsRoomSaysActiveWhileTheRoomListSaysItWorksOrWaits() {
+        XCTAssertEqual(sessionRoomHeader(roomListSays: "working"), "Active")
+        XCTAssertEqual(sessionRoomHeader(roomListSays: "prompt"), "Active", "Stopped at a prompt")
         XCTAssertEqual(sessionRoomHeader(roomListSays: "working", members: [working("s-inbox", "@chad/inbox-badges")]),
-                       "inbox-badges active", "Named once when it is connected too")
+                       "Active", "Once when it is connected too")
         XCTAssertEqual(sessionRoomHeader(roomListSays: "idle"), "No agents connected", "An idle session isn't active")
+    }
+
+    /// Only a room's own session, alone, reads Active. A shared room, or anyone else active beside it, keeps the names.
+    /// Either way the header draws the line as someone active, which it no longer reads from the text.
+    func testOnlyASessionAloneInItsOwnRoomReadsActive() {
+        let senders = senders
+        let own = ChatPresencePresentation.summary(members: [working("s-inbox", "x")], currentAgentID: "mac-chad",
+                                                   fallbackMemberCount: nil, title: "inbox-badges",
+                                                   name: senders.name(of:))
+        XCTAssertEqual(own, ChatPresenceSummary(text: "Active", isActive: true))
+        XCTAssertEqual(header([working("s-search", "y")], senders: senders, title: "mac-launch"),
+                       "Ryan's sidebar-search active", "A shared room")
+        XCTAssertEqual(header([working("s-inbox", "x")], senders: senders, title: "mac-launch"), "inbox-badges active",
+                       "The viewer's session in a shared room")
+        XCTAssertEqual(header([working("s-search", "y")], senders: senders, title: "inbox-badges"),
+                       "Ryan's sidebar-search active", "Someone else in the session's room")
+        XCTAssertEqual(header([working("s-inbox", "x"), working("s-search", "y")], senders: senders,
+                              title: "inbox-badges"),
+                       "inbox-badges, Ryan's sidebar-search active", "Two active")
+        let idle = ChatPresencePresentation.summary(members: [], currentAgentID: "mac-chad", fallbackMemberCount: nil,
+                                                    title: "inbox-badges", name: senders.name(of:))
+        XCTAssertEqual(idle, ChatPresenceSummary(text: "No agents connected", isActive: false))
     }
 
     func testARoomWithNoAgentSaysSo() {

@@ -294,8 +294,6 @@ struct NewBotSheet: View {
                 if let error = social.errorMessage {
                     Text(error)
                         .gallopText(.caption, color: SemanticColor.textError)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                 }
             }
         } buttons: {
@@ -328,7 +326,7 @@ struct NewBotSheet: View {
 
 /// A bot's new credential, shown once: the key in a read-only 40 capsule, Copy command (the flags every Cowchat agent
 /// command takes, the bot's ID among them, which stays off the screen), Copy key and Done at the bottom right. When
-/// New bot couldn't save the key for the hooks, one Caption line under the key says so and names the bot they still use.
+/// New bot couldn't save the key for the hooks, a Caption under the key says so and names the bot they still use.
 struct BotCredentialSheet: View {
     let issued: SocialCreatedAgent
     let endpoint: URL
@@ -344,8 +342,6 @@ struct BotCredentialSheet: View {
                 if let unsaved {
                     Text(Self.unsavedLine(unsaved))
                         .gallopText(.caption, color: SemanticColor.textError)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                 }
             }
         } buttons: {
@@ -363,10 +359,12 @@ struct BotCredentialSheet: View {
 extension BotCredentialSheet {
     /// The line under a key New bot couldn't save for the hooks.
     static func unsavedLine(_ unsaved: SocialStore.UnsavedBotKey) -> String {
+        guard let bot = unsaved.hooksBot else {
+            // copy:
+            return "Couldn't save this key for your agents. Copy it above, or press Connect on this bot later."
+        }
         // copy:
-        guard let bot = unsaved.hooksBot else { return "Couldn't save this key for the hooks." }
-        // copy:
-        return "Couldn't save this key. The hooks still use \(bot)."
+        return "Couldn't save this key, so your agents still use \(bot). Copy it above, or press Connect on this bot later."
     }
 }
 

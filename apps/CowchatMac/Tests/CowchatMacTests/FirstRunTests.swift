@@ -170,8 +170,9 @@ final class FirstRunTests: XCTestCase {
 
         // Its room could not be opened: the wait goes on, with the reason, and the next update tries the same room.
         let first = try XCTUnwrap(firstRun.firstSession)
-        firstRun.couldNotOpen(first, because: "Your session's room could not be opened.")
-        XCTAssertEqual(firstRun.errorMessage, "Your session's room could not be opened.")
+        let couldNotOpen = "Couldn't open your session's room. Cowchat will try again, or you can press Skip."
+        firstRun.couldNotOpen(first, because: couldNotOpen)
+        XCTAssertEqual(firstRun.errorMessage, couldNotOpen)
         sessions.update(from: [room("first-look", minute: 2), room("second", minute: 3)], viewerID: "patrick")
         XCTAssertEqual(opened, ["first-look", "first-look"], "Only the first one opens")
         firstRun.reconnected()
@@ -374,8 +375,8 @@ final class FirstSessionRoomTests: XCTestCase {
 
         register(connection)
         try await until { workspace.firstRun.errorMessage != nil }
-        XCTAssertEqual(workspace.firstRun.errorMessage,
-                       "Your session's room could not be opened. The server refused the join.")
+        XCTAssertEqual(workspace.firstRun.errorMessage, "Couldn't open your session's room. Cowchat will try again, "
+                       + "or you can press Skip. The server refused the join.")
         XCTAssertFalse(firstRunDone)
         XCTAssertEqual(workspace.firstRun.step, .ready)
         XCTAssertTrue(workspace.firstRun.waitsForFirstSession)

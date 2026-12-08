@@ -367,7 +367,11 @@ final class SocialStore: ObservableObject {
         var botKeys: [String] = []
         var localProblem: String?
         do { botKeys = try accountID.map(takeHostedCredential(accountID:)) ?? [] }
-        catch { localProblem = "Signed out, but could not remove the CLI credential: \(error.localizedDescription)" }
+        catch {
+            // copy:
+            localProblem = "Signed out on this Mac, but couldn't remove your agents' key. Delete "
+                + "~/.cowchat/hosted-bot.json and the ~/.cowchat/sessions folder."
+        }
         savedSession = nil
         account = nil
         identities = []
@@ -384,7 +388,8 @@ final class SocialStore: ObservableObject {
             do { try await revokeOnServer(key, using: oldAPI) }
             catch {
                 unrevoked.append(key)
-                if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm that the CLI credential was revoked. \(error.localizedDescription)" }
+                // copy:
+                if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server couldn't revoke your agents' key yet, so Cowchat will try again when you sign in." }
             }
         }
         if let accountID {
@@ -790,12 +795,18 @@ final class SocialStore: ObservableObject {
         if !revoked.isEmpty { try? hostedCredentialFile.drop(revoked: revoked, heldBy: saved.apiKey) }
     }
 
+    /// New bot and Connect on another bot leave another account's key file alone. That account's sign-out removes it
+    /// (`takeHostedCredential`).
+    // copy:
+    private static let anotherAccountsKey = "Your agents' key on this Mac belongs to another Cowchat account. Sign in as "
+        + "that account and sign out to remove it."
+
     /// The keys in the key file that New bot's key replaces and revokes (`revocableKeys`). Another account's file is an
     /// error, since it isn't this account's to replace.
     private func replaceableKeys(accountID: String) throws -> [String] {
         guard let saved = try hostedCredentialFile.load() else { return [] }
         if let owner = saved.accountID, owner != accountID {
-            throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
+            throw CowchatConnectionError.transport(Self.anotherAccountsKey)
         }
         return revocableKeys(in: saved, accountID: accountID, endpoint: endpoint)
     }
@@ -895,7 +906,7 @@ final class SocialStore: ObservableObject {
     private func revokeHostedCredential(using api: SocialAPI, accountID: String, ticket: UUID) async throws {
         guard let saved = try hostedCredentialFile.load() else { return }
         if let owner = saved.accountID, owner != accountID {
-            throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
+            throw CowchatConnectionError.transport(Self.anotherAccountsKey)
         }
         for key in revocableKeys(in: saved, accountID: accountID, endpoint: api.endpoint) {
             try await revokeOnServer(key, using: api)

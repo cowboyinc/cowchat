@@ -883,7 +883,7 @@ final class RoomTransitionTests: XCTestCase {
                 fallbackMemberCount: store.rooms.first?.memberCount,
                 fallbackMemberCountIncludesCurrentAgent:
                     store.fallbackMemberCountIncludesCurrentAgent(in: room.id)
-            ),
+            ).text,
             "1 agent connected"
         )
 
@@ -993,7 +993,7 @@ final class RoomTransitionTests: XCTestCase {
                 fallbackMemberCountIncludesCurrentAgent: true,
                 recentActivityByAgent: store.recentAgentActivityAt[room.id],
                 now: now
-            ),
+            ).text,
             "2 agents active recently"
         )
     }

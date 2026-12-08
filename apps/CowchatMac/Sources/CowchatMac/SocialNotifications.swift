@@ -198,7 +198,7 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
                         center.removePendingNotificationRequests(withIdentifiers: [id])
                         center.removeDeliveredNotifications(withIdentifiers: [id])
                     }
-                } catch { errorMessage = "The notification could not be delivered. \(error.localizedDescription)" }
+                } catch { errorMessage = "Couldn't deliver a notification. Check Cowchat's notifications in System Settings." }
             }
         }
     }
@@ -235,7 +235,7 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
             do {
                 try await add(request)
                 if !delivers() { remove([request.identifier]) }
-            } catch { errorMessage = "The notification could not be delivered. \(error.localizedDescription)" }
+            } catch { errorMessage = "Couldn't deliver a notification. Check Cowchat's notifications in System Settings." }
         }
     }
 

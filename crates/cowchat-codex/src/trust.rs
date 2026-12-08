@@ -160,15 +160,17 @@ pub enum TrustError {
     Altered(&'static str),
     #[error("Cowchat's hook script was changed. Run `cowchat-codex install` again.")]
     ScriptChanged,
-    #[error("could not read {0}: {1}")]
+    #[error("Couldn't read {0}: {1}. Check that file and try again.")]
     Read(PathBuf, std::io::Error),
-    #[error("Codex doesn't trust Cowchat's {0} hook.")]
+    #[error(
+        "Codex doesn't trust Cowchat's {0} hook. Trust it with `/hooks` in Codex and try again."
+    )]
     Untrusted(&'static str),
-    #[error("Cowchat's {0} hook is turned off in Codex.")]
+    #[error("Cowchat's {0} hook is turned off in Codex. Turn it back on with `/hooks` in Codex and try again.")]
     Disabled(&'static str),
     #[error("Codex listed Cowchat's hooks differently after trusting them. Try again.")]
     Changed,
-    #[error("could not record the trusted hooks: {0}")]
+    #[error("Couldn't save the trusted hooks record: {0}. Check write permissions for ~/.cowchat/codex-hook and try again.")]
     Record(#[from] std::io::Error),
 }
 
