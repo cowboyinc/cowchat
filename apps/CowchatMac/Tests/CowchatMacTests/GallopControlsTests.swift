@@ -175,6 +175,27 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertEqual(scrolls, [false], "A screen reader's press scrolls without the animation")
     }
 
+
+    // MARK: Avatars
+
+    /// A lettered avatar's initial is Season Sans built at the avatar's size, as the macos repo's `AccountAvatar` sets
+    /// its own, in place of the system's rounded font.
+    @MainActor
+    func testAvatarInitialsAreSeasonSansAtTheAvatarsSize() throws {
+        let style = GallopTextStyle.avatarInitial(size: 24)
+        XCTAssertEqual(style.family, .sans)
+        XCTAssertEqual(style.weight, 750)
+        XCTAssertEqual(style.size, 24 * 0.42, accuracy: 0.001)
+        XCTAssertEqual(GallopTextStyle.avatarInitial(size: 32).size, 32 * 0.42, accuracy: 0.001)
+        let host = SheetHost(HStack(spacing: 12) {
+            AgentAvatar(name: "Ryan Chan", size: 24)
+            AgentAvatar(name: "fix-reconnect", size: 24)
+            SocialPersonAvatar(name: "Chad DePue", size: 24, letters: 1)
+            SocialPersonAvatar(name: "Chad DePue", size: 32)
+            SocialPersonAvatar(name: "Chad DePue")
+        }.padding(16).background(SemanticColor.surface500), size: CGSize(width: 240, height: 72))
+        try host.snapshot("avatars")
+    }
 }
 
 /// The room key sheet with its draft held as the room holds it, and each act written to `log`.

@@ -1412,8 +1412,7 @@ struct AgentAvatar: View {
                 .fill(swatch.fill)
                 .overlay {
                     Text(initial)
-                        .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
-                        .foregroundStyle(swatch.text)
+                        .gallopText(.avatarInitial(size: size), color: swatch.text)
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
@@ -1426,5 +1425,14 @@ struct AgentAvatar: View {
 
     private var initial: String {
         name.first.map { String($0).uppercased() } ?? "#"
+    }
+}
+
+extension GallopTextStyle {
+    /// A lettered avatar's initial: Season Sans at weight 750 and 0.42 of the avatar's size, on a line as tall as the
+    /// letter, built at the avatar's size as the macos repo's `AccountAvatar` builds its own.
+    static func avatarInitial(size: CGFloat) -> GallopTextStyle {
+        GallopTextStyle(name: "avatar-initial", family: .sans, weight: 750, size: size * 0.42, lineHeight: size * 0.42,
+                        letterSpacing: 0)
     }
 }

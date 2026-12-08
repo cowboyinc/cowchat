@@ -407,8 +407,8 @@ private struct FriendMenuRow: View {
 }
 
 /// A person's round mark: their initials on Surface/Glass/On/Default with a 0.5 Border/Default edge. At 40 it holds two
-/// initials in Body M Strong; smaller, such as a Team page's 24, it holds `letters` initials at 0.42 of its size, bold
-/// and rounded, as the message rows' 24 avatar sizes its letter.
+/// initials in Body M Strong; smaller, such as a Team page's 24, it holds `letters` initials in the avatar initial's
+/// style built at its size, as the message rows' 24 avatar sets its letter.
 struct SocialPersonAvatar: View {
     let name: String
     var size: CGFloat = 40
@@ -421,9 +421,7 @@ struct SocialPersonAvatar: View {
             if size >= 40 {
                 initials.gallopText(.bodyMStrong, color: SemanticColor.surfaceGlassOnTextDefault)
             } else {
-                initials
-                    .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
-                    .foregroundStyle(SemanticColor.surfaceGlassOnTextDefault)
+                initials.gallopText(.avatarInitial(size: size), color: SemanticColor.surfaceGlassOnTextDefault)
             }
         }
         .frame(width: size, height: size)
