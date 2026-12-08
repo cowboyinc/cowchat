@@ -100,7 +100,6 @@ enum ThemePreview {
 struct SettingsView: View {
     @EnvironmentObject private var softwareUpdater: SoftwareUpdater
     @EnvironmentObject private var workspace: WorkspaceStore
-    @EnvironmentObject private var store: ChatStore
     @Binding var isPresented: Bool
     @AppStorage("CowchatMac.appearance") private var appearance = AppAppearance.system.rawValue
     /// The page chosen in the list, or nil for the first: Account while an account is signed in, else Connection.
@@ -150,6 +149,7 @@ struct SettingsView: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(SemanticColor.borderDefault, lineWidth: 1)
         }
+        .background(NoInitialFocus())
         .onAppear(perform: loadCloudConfiguration)
         #if DEBUG
         .onAppear { if let page = SettingsPage.debugRequested { chosenPage = page } }
@@ -383,6 +383,52 @@ struct SettingsView: View {
         .buttonStyle(.plain)
         .macAccessibleAction(label: page.title, value: selectedPage == page ? "selected" : nil) { chosenPage = page }
     }
+}
+
+/// Leaves its window with nothing focused when the window first becomes key, so Settings opens without the Account
+/// page's name selected in its field (Mac redesign plan, D8). AppKit puts the first field in focus as a window opens;
+/// this takes it out once, and a click in a field focuses it as usual.
+struct NoInitialFocus: NSViewRepresentable {
+    final class Clearer: NSView {
+        private var token: NSObjectProtocol?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stopWatching()
+            guard let window, token == nil else { return }
+            if window.isKeyWindow {
+                Self.clear(window)
+                return
+            }
+            token = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window,
+                                                           queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stopWatching()
+                    Self.clear(window)
+                }
+            }
+        }
+
+        private func stopWatching() {
+            if let token { NotificationCenter.default.removeObserver(token) }
+            token = nil
+        }
+
+        /// Takes a field out of focus now, and again once SwiftUI has finished opening the window.
+        private static func clear(_ window: NSWindow) {
+            if window.firstResponder is NSText { window.makeFirstResponder(nil) }
+            DispatchQueue.main.async {
+                if window.firstResponder is NSText { window.makeFirstResponder(nil) }
+            }
+        }
+
+        deinit {
+            if let token { NotificationCenter.default.removeObserver(token) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Clearer { Clearer() }
+    func updateNSView(_ nsView: Clearer, context: Context) {}
 }
 
 /// One row of a Settings card, drawn as the Account and Agents pages' rows are: 12 above and below a 36 line holding an

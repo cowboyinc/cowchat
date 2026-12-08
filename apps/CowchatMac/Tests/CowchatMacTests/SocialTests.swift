@@ -894,6 +894,16 @@ final class SocialTests: XCTestCase {
         try render(RoomParticipantsSheet(social: signedOut, participants: .constant(room)), name: "mac-room-people")
     }
 
+    /// Friends draws a group's head only with two or more groups, since one group's head repeats the page's title
+    /// (Mac redesign plan, D8).
+    func testFriendsDrawsGroupHeadsOnlyWithTwoOrMoreGroups() {
+        XCTAssertFalse(FriendsList.showsGroupHeads([.friends]))
+        XCTAssertFalse(FriendsList.showsGroupHeads([.requests]))
+        XCTAssertTrue(FriendsList.showsGroupHeads([.requests, .friends]))
+        XCTAssertTrue(FriendsList.showsGroupHeads([.requests, .sent, .friends]))
+        XCTAssertEqual(FriendRow<EmptyView>.textInset, 16, "Where the list starts without a head")
+    }
+
     // MARK: People… (Mac redesign plan, D2)
 
     private let chad = SocialAccount(id: "chad", handle: "chad", displayName: "Chad DePue")

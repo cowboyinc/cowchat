@@ -73,8 +73,17 @@ final class StartingSheetsTests: XCTestCase {
         XCTAssertEqual(PeopleList.submit(people, picked: [], query: "zz"), .nothing)
     }
 
-    func testNewRoomsPeopleAreaIsThreeRowsTall() {
-        XCTAssertEqual(PickedPeople.areaHeight, 148)
+    /// New room's people area is as tall as what it shows, one to three rows (Mac redesign plan, D8).
+    func testNewRoomsPeopleAreaIsAsTallAsWhatItShows() {
+        XCTAssertEqual(PickedPeople.rowsShown(people, picked: [], query: ""), 1, "No one added")
+        XCTAssertEqual(PickedPeople.rowsShown(people, picked: ["chad", "nico"], query: ""), 2)
+        XCTAssertEqual(PickedPeople.rowsShown(people, picked: [], query: "n"), 3, "Three suggestions")
+        XCTAssertEqual(PickedPeople.rowsShown(people, picked: [], query: "zz"), 1, "No friends found")
+        XCTAssertEqual(PickedPeople.rowsShown([], picked: [], query: ""), 1, "The line when there are no friends")
+        XCTAssertEqual(PickedPeople.areaHeight(rows: 1), 44)
+        XCTAssertEqual(PickedPeople.areaHeight(rows: 2), 2 * 44 + 8)
+        XCTAssertEqual(PickedPeople.areaHeight(rows: 3), 148)
+        XCTAssertEqual(PickedPeople.areaHeight(rows: 5), 148, "More picks scroll")
     }
 
     // MARK: One close pattern (Mac redesign plan, D1)
@@ -238,5 +247,39 @@ final class StartingSheetsTests: XCTestCase {
         try host.snapshot("settings-agents")
         XCTAssertEqual(Array(host.labels.prefix(list.count)), list)
         XCTAssertEqual(host.labels.last, "Done")
+    }
+
+    // MARK: Small fixes (Mac redesign plan, D8)
+
+    /// Settings opens with nothing focused: the field AppKit focuses as the window opens loses its focus once the
+    /// window is key, where the Account page's name used to open selected.
+    @MainActor
+    func testSettingsOpensWithNothingFocused() throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+        let workspace = try AccountWorkspace.make(server: server, credentials: try .signedIn(me, endpoint: server.endpoint),
+                                                  test: self)
+        let host = SheetHost(SettingsView(isPresented: .constant(true))
+            .environmentObject(SoftwareUpdater())
+            .environmentObject(workspace)
+            .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
+        XCTAssertEqual(host.labels.first, "Account", "The Account page, with its name field")
+        let field = try XCTUnwrap(Self.textFields(in: host.view).first)
+        // As AppKit does when the sheet's window opens.
+        host.window.makeFirstResponder(field)
+        XCTAssertTrue(host.window.firstResponder is NSText)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: host.window)
+        host.settle()
+        XCTAssertFalse(host.window.firstResponder is NSText, "Nothing is focused")
+
+        host.window.makeFirstResponder(field)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: host.window)
+        host.settle()
+        XCTAssertTrue(host.window.firstResponder is NSText, "A field the person clicks keeps its focus")
+    }
+
+    private static func textFields(in view: NSView) -> [NSTextField] {
+        (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(textFields(in:))
     }
 }

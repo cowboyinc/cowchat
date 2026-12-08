@@ -517,8 +517,8 @@ struct PeoplePicker: View {
     }
 }
 
-/// New room's People (navigation round 2, section 6.2): the friend search, then 8 under it an area 148 tall, three 44
-/// rows and their two 8 seams, whatever it shows, so the sheet keeps one height while the person types and picks.
+/// New room's People (navigation round 2, section 6.2): the friend search, then 8 under it an area as tall as what it
+/// shows, one to three 44 rows with the 8 seams between them (Mac redesign plan, D8). More than three picks scroll.
 /// When the window is too short for the sheet, the area gives up height first, down to one row.
 ///
 /// With nothing typed the area shows the people picked, newest first, each with Remove, or "No one added". While the
@@ -535,7 +535,21 @@ struct PickedPeople: View {
     @State private var query = ""
     @FocusState private var isFocused: Bool
 
-    static var areaHeight: CGFloat { 3 * 44 + 2 * 8 }
+    /// How many rows the area shows: the suggestions while the person types, else the people picked, and at least
+    /// the one line that says there are none.
+    static func rowsShown(_ people: [SocialAccount], picked: [String], query: String) -> Int {
+        guard !people.isEmpty else { return 1 }
+        let typed = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        let count = typed ? PeopleList.suggestions(people, picked: picked, query: query).count
+            : picked.filter { id in people.contains { $0.id == id } }.count
+        return max(1, count)
+    }
+
+    /// The area's height for `rows` rows, up to three.
+    static func areaHeight(rows: Int) -> CGFloat {
+        let shown = max(1, min(rows, 3))
+        return CGFloat(shown) * 44 + CGFloat(shown - 1) * 8
+    }
 
     private var isTyped: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
@@ -566,8 +580,12 @@ struct PickedPeople: View {
                 }
             }
             .scrollIndicators(.automatic)
-            .frame(minHeight: 44, idealHeight: Self.areaHeight, maxHeight: Self.areaHeight, alignment: .top)
+            .frame(minHeight: 44, idealHeight: areaHeight, maxHeight: areaHeight, alignment: .top)
         }
+    }
+
+    private var areaHeight: CGFloat {
+        Self.areaHeight(rows: Self.rowsShown(people, picked: picked, query: query))
     }
 
     @ViewBuilder private var suggestions: some View {
