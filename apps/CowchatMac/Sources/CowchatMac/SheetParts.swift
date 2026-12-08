@@ -105,8 +105,8 @@ struct SheetButtons: View {
     }
 }
 
-/// Done, which ends a sheet that shows or changes things rather than starting one: People…, Invites, Settings and the
-/// bot key sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
+/// Done, which ends a sheet that shows or changes things rather than starting one: Invites, Settings and the bot key
+/// sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
 /// sheet's only act, and secondary beside an act that is, as in Settings, whose pages hold Save, Connect and Allow.
 struct SheetDoneButton: View {
     var prominent = true
@@ -171,8 +171,8 @@ struct SheetCopyButton: View {
 /// chosen row, then 16. The hover is the page rows'. Rows are separated by `PageRowSeam`.
 ///
 /// Given `remove` in place of `choose`, the row is not a button and its 16 slot holds Remove (navigation round 2,
-/// section 6.2), as New room's picked people have it. Given neither, the row is only read, as People…'s people are.
-/// `endingAtEdge()` drops the 12 and the 16 slot, as People… draws its rows.
+/// section 6.2), as New room's picked people have it. Given neither, the row is only read, as the People panel's people
+/// are. `endingAtEdge()` drops the 12 and the 16 slot, as the People panel draws its rows.
 struct SheetChoiceRow<Mark: View>: View {
     /// Where the names start: the 16 in, the 24 mark and the 12 after it.
     static var nameLeading: CGFloat { 16 + 24 + 12 }
@@ -220,8 +220,8 @@ struct SheetChoiceRow<Mark: View>: View {
     }
 
     /// The row without the 12 and the 16 slot at its end. Its fact ends at the row's 16 inset, and so does Remove, as a
-    /// 36 pill the size of the sheet's other buttons. People… draws its rows so, and its @handles, its agents' Remove
-    /// and the right edge of Add an agent's ticks line up.
+    /// 36 pill the size of the sheet's other buttons. The People panel draws its rows so, and its @handles, its agents'
+    /// Remove and the right edge of Add an agent's ticks line up.
     func endingAtEdge() -> Self {
         var row = self
         row.endsAtEdge = true

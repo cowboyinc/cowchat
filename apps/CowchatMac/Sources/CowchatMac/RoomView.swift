@@ -38,10 +38,17 @@ struct ChatRoomView: View {
 
     private var isAccountRoom: Bool { workspace.activeServer == .accountGlobal }
 
-    /// Whether the room offers People…, from the ⋯ menu and the header's caption.
+    /// Whether the room offers its People panel, from the header's people button.
     private var offersPeople: Bool {
         RoomPeople.isOffered(isLocal: store.isLocalConnection, apiKey: store.connectionProfile.apiKey)
     }
+
+    /// Whether the People panel shows at the room's right: where the room offers it, while the person has it open.
+    private var showsPeople: Bool { offersPeople && workspace.showsRoomPeople }
+
+    /// The narrowest the feed gets beside the People panel. In a narrower room the panel covers the feed's right part
+    /// instead of squeezing it.
+    static let feedMinWidth: CGFloat = 480
 
     /// Whether the viewer owns this account room, which is where a typed @name of one of their live sessions becomes a
     /// mention, since the app knows only the viewer's sessions.
@@ -87,24 +94,39 @@ struct ChatRoomView: View {
         VStack(spacing: 0) {
             chatHeader
 
-            // The feed, then the message field under it, which always shows (Patrick, 8 Dec).
-            VStack(spacing: 0) {
-                ZStack {
-                    messageList
-                        .environment(\.mentionMarks, mentionMarks)
-                    if store.isLoadingMessages && !hasPositionedInitialScroll {
-                        GallopSpinner()
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // The feed with the message field under it, which always shows, and the People panel at their right
+            // while it is open (Patrick, 8 Dec). In a room too narrow for the feed's minimum width beside the panel,
+            // the panel covers the feed's right part, and the field still ends at the panel so Send stays in reach.
+            GeometryReader { area in
+                let beside = showsPeople && area.size.width - RoomPeoplePanel.width >= Self.feedMinWidth
+                ZStack(alignment: .trailing) {
+                    VStack(spacing: 0) {
+                        ZStack {
+                            messageList
+                                .environment(\.mentionMarks, mentionMarks)
+                            if store.isLoadingMessages && !hasPositionedInitialScroll {
+                                GallopSpinner()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
+                            switch paneState {
+                            case .empty: emptyRoom
+                            case .unreachable(let reason): unreachableRoom(reason)
+                            case .loading, .chat: EmptyView()
+                            }
+                        }
+                        .padding(.trailing, beside ? RoomPeoplePanel.width : 0)
+                        composer
+                            .padding(.trailing, showsPeople ? RoomPeoplePanel.width : 0)
                     }
-                    switch paneState {
-                    case .empty: emptyRoom
-                    case .unreachable(let reason): unreachableRoom(reason)
-                    case .loading, .chat: EmptyView()
+                    if showsPeople {
+                        peoplePanel
+                            .shadow(color: Palette.black.opacity(beside ? 0 : 0.08), radius: 12, x: -2)
+                            .transition(.move(edge: .trailing))
                     }
                 }
-                composer
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: showsPeople)
         .background(SemanticColor.surface500)
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
@@ -179,10 +201,6 @@ struct ChatRoomView: View {
                     }
                     if !store.isLocalConnection {
                         Button("Artifact…") { isArtifactPresented = true }
-                        if offersPeople {
-                            // copy:
-                            Button("People…") { Task { await workspace.showPeople(of: room.id) } }
-                        }
                         if !isAccountRoom || ownsRoom {
                             Button("Invites…") { isInvitesPresented = true }
                         }
@@ -245,39 +263,47 @@ struct ChatRoomView: View {
                 }
                 TimelineView(.periodic(from: .now, by: 10)) { timeline in
                     let presence = presenceSummary(at: timeline.date)
-                    let summary = presence.text
-                    let isActive = presence.isActive
-                    HStack(spacing: 0) {
-                        // The line opens People… where the room offers it and the connection is up (navigation
-                        // note, section 8). Someone active keeps the warning colour under the pointer.
-                        if offersPeople, store.connectionStatus.isConnected {
-                            TextLink(title: summary, style: .caption,
-                                     color: isActive ? SemanticColor.warning : SemanticColor.textTertiary,
-                                     hoverColor: isActive ? nil : SemanticColor.textSecondary) {
-                                Task { await workspace.showPeople(of: room.id) }
-                            }
-                            // copy:
-                            .help("People")
-                            // copy:
-                            .macAccessibleAction(label: "People in \(room.name), \(summary)") {
-                                Task { await workspace.showPeople(of: room.id) }
-                            }
-                        } else {
-                            Text(summary)
-                                .gallopText(.caption,
-                                            color: isActive ? SemanticColor.warning : SemanticColor.textTertiary)
-                        }
-                    }
-                    .lineLimit(1)
+                    Text(presence.text)
+                        .gallopText(.caption,
+                                    color: presence.isActive ? SemanticColor.warning : SemanticColor.textTertiary)
+                        .lineLimit(1)
                 }
             }
 
             Spacer()
+            headerControls
         }
         .padding(.top, 10)
         .padding(.leading, 18)
         .padding(.trailing, 14)
         .frame(height: 58)
+    }
+
+    /// The header's controls at its right, in one row 8 apart, each a 36 circle: People, where the room offers it.
+    private var headerControls: some View {
+        HStack(spacing: 8) {
+            if offersPeople {
+                // copy:
+                RoomHeaderToggle(icon: .posse, fallbackSystemName: "person.2", isOn: showsPeople,
+                                 help: showsPeople ? "Hide people" : "Show people", label: "People",
+                                 toggle: togglePeople)
+            }
+        }
+    }
+
+    private func togglePeople() {
+        workspace.showRoomPeople(!workspace.showsRoomPeople)
+    }
+
+    /// The People panel for this room, with its people from the room's participants, named and marked as the room
+    /// names and marks its senders.
+    private var peoplePanel: some View {
+        let senders = senders
+        return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants[room.id],
+                               ownAgentNames: sessions.roomNames,
+                               harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
+                               reload: { await workspace.participants.refresh($0) },
+                               close: { workspace.showRoomPeople(false) })
     }
 
     private func copyConnectPrompt() {
@@ -1374,7 +1400,35 @@ struct RoomKeySheet: View {
     }
 }
 
-/// The feed's "N new messages", a prominent 36 pill over the composer while messages have come in below the part of
+/// A control at the room header's right: a 20 glyph in Icon/Secondary in a 36 circle, clear at rest, in the ghost
+/// button's hover colours under the pointer, and in its pressed colours while what it shows is open.
+private struct RoomHeaderToggle: View {
+    let icon: GallopIcon
+    let fallbackSystemName: String
+    let isOn: Bool
+    let help: String
+    let label: String
+    let toggle: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: toggle) {
+            GallopIconView(icon: icon, fallbackSystemName: fallbackSystemName, size: 20)
+                .foregroundStyle(isOn ? SemanticColor.buttonGhostIconPressed
+                                 : isHovering ? SemanticColor.buttonGhostIconHover : SemanticColor.iconSecondary)
+                .frame(width: 36, height: 36)
+                .background(isOn ? SemanticColor.buttonGhostPressed
+                            : isHovering ? SemanticColor.buttonGhostHover : Color.clear, in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(help)
+        .macAccessibleAction(label: label, value: isOn ? "shown" : "hidden", action: toggle)
+    }
+}
+
+/// The feed's "N new messages", a prominent 36 pill at the feed's foot while messages have come in below the part of
 /// the feed in view. Pressing it scrolls the feed to its end, animated unless a screen reader pressed it.
 struct NewMessagesPill: View {
     let count: Int
