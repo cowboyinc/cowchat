@@ -98,7 +98,7 @@ struct SheetButtons: View {
             Button(action: perform) {
                 HStack(spacing: 6) {
                     if busy {
-                        ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16)
                     }
                     Text(act)
                 }
@@ -824,7 +824,7 @@ struct SlackBridgeIllustration: View {
     var body: some View {
         HStack(spacing: 18) {
             endpoint(title: "Slack", detail: "Your channel") {
-                Image(systemName: "number").font(.system(size: 23, weight: .medium))
+                GallopIconView(icon: .slack, fallbackSystemName: "number", size: 24)
             }
             Image(systemName: "arrow.left.arrow.right")
                 .font(.system(size: 18, weight: .medium))

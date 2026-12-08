@@ -21,6 +21,27 @@ final class AccessibleActionOverlayTests: XCTestCase {
     }
 
     @MainActor
+    func testASwitchReadsAsASwitchThatIsOnOrOff() {
+        var presses = 0
+        let view = AccessibleActionOverlay.ActionView()
+        view.label = "Mac notifications"
+        view.switchIsOn = true
+        view.action = { presses += 1 }
+
+        XCTAssertEqual(view.accessibilityRole(), .checkBox)
+        XCTAssertEqual(view.accessibilitySubrole(), .switch)
+        XCTAssertEqual(view.accessibilityValue() as? NSNumber, 1)
+        view.switchIsOn = false
+        XCTAssertEqual(view.accessibilityValue() as? NSNumber, 0)
+        XCTAssertTrue(view.accessibilityPerformPress())
+        XCTAssertEqual(presses, 1)
+
+        view.switchIsOn = nil
+        XCTAssertEqual(view.accessibilityRole(), .button, "Without a switch state it is a button")
+        XCTAssertNil(view.accessibilitySubrole())
+    }
+
+    @MainActor
     func testDisabledAccessibilityButtonRejectsPress() {
         var didPress = false
         let view = AccessibleActionOverlay.ActionView()

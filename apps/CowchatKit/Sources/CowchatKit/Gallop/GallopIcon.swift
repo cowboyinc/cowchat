@@ -41,6 +41,8 @@ public final class OriginalNativeImageCache: @unchecked Sendable {
 public enum GallopIcon: String, CaseIterable, Sendable {
     case add
     case arrowUpRight = "arrow-up-right"
+    /// From cowboyinc/macos Gallop/Icons/svg at 1f727d9, for Settings' Notifications page.
+    case bell
     /// A run of agent messages a room folds away.
     case chatbot
     /// The Join sheet's tick on the chosen session.
@@ -62,11 +64,15 @@ public enum GallopIcon: String, CaseIterable, Sendable {
     case chevronUpExtraSmall = "chevron-up-extra-small"
     /// A pull request whose checks failed.
     case circleX = "circle-x"
+    /// From cowboyinc/macos Gallop/Icons/svg at 1f727d9, for saving an attachment and Settings' Updates page.
+    case cloudDownload = "cloud-download"
     case copy
     case dismiss
     /// Dash's 16pt user-message edit glyph from Figma component `584:7533`.
     case edit
     case ellipsis
+    /// From cowboyinc/macos Gallop/Icons/svg at 1f727d9, for a message's attachment chip.
+    case file
     case folder
     /// The Inbox's nav row in the sidebar.
     case incoming
@@ -93,6 +99,8 @@ public enum GallopIcon: String, CaseIterable, Sendable {
     /// while the sidebar shows and Collapsed while it is hidden, as the prototype site's rail swaps them.
     case sidebarCollapsed = "sidebar-collapsed"
     case sidebarExpanded = "sidebar-expanded"
+    /// From cowboyinc/macos Gallop/Icons/svg at 1f727d9, for the Slack sheet's picture.
+    case slack
     /// A pull request whose checks passed.
     case success
     /// Dash Overview's destination glyph — used for the Lobby home row.

@@ -193,7 +193,7 @@ private struct AgentHookRow: View {
                 .macAccessibleAction(label: "Connect \(harness.appName)", action: connect)
         case .connecting:
             HStack(spacing: 6) {
-                ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Text("Connecting").gallopText(.bodyS, color: SemanticColor.textTertiary)
             }

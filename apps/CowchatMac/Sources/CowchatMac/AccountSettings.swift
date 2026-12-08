@@ -67,7 +67,7 @@ struct AccountSettings: View {
     @ViewBuilder private func linkEnd(_ provider: String) -> some View {
         if social.linkingProvider == provider {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Button("Cancel") { social.cancelLink() }
                     .buttonStyle(CowchatPillButtonStyle())
@@ -306,7 +306,7 @@ struct NewBotSheet: View {
                 .macAccessibleAction(label: "Cancel", action: cancel)
             Button(action: create) {
                 HStack(spacing: 6) {
-                    if social.busy { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
+                    if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                     // copy:
                     Text("Create")
                 }

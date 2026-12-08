@@ -196,6 +196,129 @@ final class GallopControlsTests: XCTestCase {
         }.padding(16).background(SemanticColor.surface500), size: CGSize(width: 240, height: 72))
         try host.snapshot("avatars")
     }
+
+    // MARK: The switch
+
+    func testTheSwitchTakesGallopsToggleTokens() {
+        let track = GallopSwitchStyle.trackColor
+        Self.assertToken(track(true, true, false, false), "toggleOnDefault")
+        Self.assertToken(track(true, true, true, false), "toggleOnHover")
+        Self.assertToken(track(true, true, true, true), "toggleOnPressed")
+        Self.assertToken(track(false, true, false, false), "toggleOffDefault")
+        Self.assertToken(track(false, true, true, false), "toggleOffHover")
+        Self.assertToken(track(false, true, false, true), "toggleOffPressed")
+        Self.assertToken(track(true, false, true, true), "toggleDisabled")
+        Self.assertToken(track(false, false, false, false), "toggleDisabled")
+    }
+
+    /// A Settings switch row is one switch to a screen reader, on or off, and pressing it flips the setting.
+    @MainActor
+    func testASwitchRowTurnsOnAndOff() throws {
+        let host = SheetHost(SwitchRowHarness(isOn: false).padding(.horizontal, 16).frame(width: 420),
+                             size: CGSize(width: 420, height: 60))
+        let element = try XCTUnwrap(Self.actionViews(in: host.view).first)
+        XCTAssertEqual(host.labels, ["Mac notifications"])
+        XCTAssertEqual(element.accessibilityRole(), .checkBox)
+        XCTAssertEqual(element.accessibilitySubrole(), .switch)
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 0, "Off")
+        try host.press("Mac notifications")
+        host.settle()
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "On")
+        try host.press("Mac notifications")
+        host.settle()
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 0, "Off again")
+
+        let disabled = SheetHost(SwitchRowHarness(isOn: true, isEnabled: false).frame(width: 420),
+                                 size: CGSize(width: 420, height: 60))
+        XCTAssertEqual(disabled.actions.map(\.isEnabled), [false])
+    }
+
+    /// The switch on and off, at rest, under the pointer, pressed and disabled, and two Settings rows.
+    @MainActor
+    func testTheSwitchDrawsEachState() throws {
+        let host = SheetHost(VStack(alignment: .leading, spacing: 16) {
+            ForEach([true, false], id: \.self) { isOn in
+                HStack(spacing: 16) {
+                    GallopSwitchFace(isOn: isOn)
+                    GallopSwitchFace(isOn: isOn, isHovering: true)
+                    GallopSwitchFace(isOn: isOn, isPressed: true)
+                    GallopSwitchFace(isOn: isOn, isEnabled: false)
+                }
+            }
+            VStack(spacing: 0) {
+                SwitchRowHarness(isOn: true)
+                AgentHookSeparator()
+                SwitchRowHarness(isOn: false, isEnabled: false, title: "Messages for you")
+            }
+            .gallopCard(cornerRadius: 14)
+        }.padding(20).background(SemanticColor.surface600), size: CGSize(width: 460, height: 260))
+        try host.snapshot("switches")
+    }
+
+    static func actionViews(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
+        (view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? view.subviews.flatMap(actionViews(in:))
+    }
+
+    // MARK: Vendored from the macos repo
+
+    /// A spinner on a page and in a prominent pill, where it takes the pill's icon colour.
+    @MainActor
+    func testTheSpinnerDraws() throws {
+        let host = SheetHost(HStack(spacing: 20) {
+            HStack(spacing: 6) {
+                GallopSpinner().frame(width: 16, height: 16)
+                Text("Connecting").gallopText(.bodyS, color: SemanticColor.textTertiary)
+            }
+            SheetButtons(act: "Save key", busy: true, cancel: {}, perform: {})
+        }.padding(20).background(SemanticColor.surface600), size: CGSize(width: 440, height: 80))
+        try host.snapshot("spinner")
+    }
+
+    /// A message's attachment chip draws Gallop's file and cloud-download glyphs, and saves the file when pressed.
+    @MainActor
+    func testTheAttachmentChipDrawsGallopsGlyphsAndSaves() throws {
+        let wire: [String: Any] = [
+            "message_id": "m-1", "room_id": "design", "agent_id": "ryan", "agent_name": "Ryan", "content": "The review notes.",
+            "metadata": ["type": "file", "blob_id": "blob-1", "name": "design-review.pdf", "size": 482_133],
+            "timestamp": "2026-12-07T10:00:00Z", "seq": 1,
+        ]
+        let message = try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: wire))
+        var saved: [String] = []
+        let row = MessageFeedRow(message: message, isMine: false, now: Date(), senderName: "Ryan Chan",
+                                 onSaveAttachment: { saved.append($0.name) })
+        let host = SheetHost(row.padding(12).frame(width: 520).background(SemanticColor.surface500),
+                             size: CGSize(width: 520, height: 130))
+        try host.snapshot("attachment-chip")
+        XCTAssertNotNil(GallopIcon.file.image)
+        XCTAssertNotNil(GallopIcon.cloudDownload.image)
+        try host.press("Save design-review.pdf")
+        XCTAssertEqual(saved, ["design-review.pdf"])
+    }
+
+    /// The Slack sheet's picture, with Gallop's Slack and message glyphs.
+    @MainActor
+    func testTheSlackPictureDrawsGallopsGlyphs() throws {
+        XCTAssertNotNil(GallopIcon.slack.image)
+        let host = SheetHost(SlackBridgeIllustration().padding(20).background(SemanticColor.surface600),
+                             size: CGSize(width: 480, height: 180))
+        try host.snapshot("slack-picture")
+    }
+
+    /// Settings' list draws Gallop's glyph for Connection, Notifications and Updates, and SF Symbols for the rest.
+    func testSettingsPagesTakeGallopsGlyphsWhereItHasThem() {
+        XCTAssertEqual(SettingsPage.allCases.map(\.icon), [nil, .network, nil, nil, .bell, .cloudDownload])
+    }
+}
+
+/// A Settings switch row holding its own setting, as a page's store holds it.
+private struct SwitchRowHarness: View {
+    @State var isOn: Bool
+    var isEnabled = true
+    var title = "Mac notifications"
+
+    var body: some View {
+        SettingsSwitchRow(title: title, isOn: $isOn, isEnabled: isEnabled)
+    }
 }
 
 /// The room key sheet with its draft held as the room holds it, and each act written to `log`.

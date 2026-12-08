@@ -9,6 +9,8 @@ import CowchatKit
 struct AccessibleActionOverlay: NSViewRepresentable {
     let label: String
     var value: String?
+    /// Set for a switch, which reads as a switch that is on or off in place of a button with `value`.
+    var switchIsOn: Bool?
     var isEnabled = true
     /// Actions beside the press, which a screen reader lists by name.
     var namedActions: [MacNamedAction] = []
@@ -27,6 +29,7 @@ struct AccessibleActionOverlay: NSViewRepresentable {
     private func update(_ view: ActionView) {
         view.label = label
         view.accessibilityValueText = value
+        view.switchIsOn = switchIsOn
         view.actionIsEnabled = isEnabled
         view.action = action
         view.setAccessibilityCustomActions(namedActions.map { named in
@@ -41,14 +44,16 @@ struct AccessibleActionOverlay: NSViewRepresentable {
     final class ActionView: NSView {
         var label = ""
         var accessibilityValueText: String?
+        var switchIsOn: Bool?
         var actionIsEnabled = true
         var action: () -> Void = {}
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func isAccessibilityElement() -> Bool { true }
-        override func accessibilityRole() -> NSAccessibility.Role? { .button }
+        override func accessibilityRole() -> NSAccessibility.Role? { switchIsOn == nil ? .button : .checkBox }
+        override func accessibilitySubrole() -> NSAccessibility.Subrole? { switchIsOn == nil ? nil : .switch }
         override func accessibilityLabel() -> String? { label }
-        override func accessibilityValue() -> Any? { accessibilityValueText }
+        override func accessibilityValue() -> Any? { switchIsOn.map { NSNumber(value: $0) } ?? accessibilityValueText }
         override func accessibilityPerformPress() -> Bool {
             guard actionIsEnabled else { return false }
             action()
@@ -71,11 +76,31 @@ extension View {
         namedActions: [MacNamedAction] = [],
         action: @escaping () -> Void
     ) -> some View {
+        macAccessibleElement(label: label, value: value, switchIsOn: nil, isEnabled: isEnabled,
+                             namedActions: namedActions, action: action)
+    }
+
+    /// The same element for a switch: it reads as a switch that is on or off, and pressing it calls `toggle`.
+    func macAccessibleSwitch(label: String, isOn: Bool, isEnabled: Bool = true,
+                             toggle: @escaping () -> Void) -> some View {
+        macAccessibleElement(label: label, value: nil, switchIsOn: isOn, isEnabled: isEnabled, namedActions: [],
+                             action: toggle)
+    }
+
+    private func macAccessibleElement(
+        label: String,
+        value: String?,
+        switchIsOn: Bool?,
+        isEnabled: Bool,
+        namedActions: [MacNamedAction],
+        action: @escaping () -> Void
+    ) -> some View {
         accessibilityHidden(true)
             .overlay {
                 AccessibleActionOverlay(
                     label: label,
                     value: value,
+                    switchIsOn: switchIsOn,
                     isEnabled: isEnabled,
                     namedActions: namedActions,
                     action: action

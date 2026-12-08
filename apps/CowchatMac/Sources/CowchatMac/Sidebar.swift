@@ -132,7 +132,7 @@ private struct SidebarNavRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 if isBusy {
-                    ProgressView().controlSize(.small).frame(width: 18, height: 18)
+                    GallopSpinner().frame(width: 18, height: 18)
                 } else {
                     GallopIconView(icon: icon, fallbackSystemName: fallbackSystemName, size: 18)
                         .foregroundStyle(isSelected ? SemanticColor.surfaceGlassOnIconDefault : iconColor)

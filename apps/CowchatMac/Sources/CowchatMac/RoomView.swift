@@ -86,8 +86,7 @@ struct ChatRoomView: View {
                 messageList
                     .environment(\.mentionMarks, mentionMarks)
                 if store.isLoadingMessages && !hasPositionedInitialScroll {
-                    ProgressView()
-                        .controlSize(.small)
+                    GallopSpinner()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 switch paneState {
@@ -952,8 +951,7 @@ struct MessageFeedRow: View, Equatable {
                 onSaveAttachment?(attachment)
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "doc.fill")
-                        .font(.system(size: 15, weight: .medium))
+                    GallopIconView(icon: .file, fallbackSystemName: "doc.fill", size: 18)
                         .foregroundStyle(SemanticColor.iconSecondary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(attachment.name)
@@ -967,8 +965,7 @@ struct MessageFeedRow: View, Equatable {
                                 .gallopText(.caption, color: SemanticColor.textTertiary)
                         }
                     }
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 14, weight: .medium))
+                    GallopIconView(icon: .cloudDownload, fallbackSystemName: "arrow.down.circle", size: 16)
                         .foregroundStyle(SemanticColor.iconTertiary)
                 }
                 .padding(.horizontal, 12)

@@ -163,7 +163,7 @@ struct RoomParticipantsSheet: View {
             if adding {
                 Button { add(to: list.room) } label: {
                     HStack(spacing: 6) {
-                        if social.busy { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
+                        if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                         // copy:
                         Text("Add")
                     }
