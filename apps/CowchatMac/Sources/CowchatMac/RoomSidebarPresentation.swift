@@ -348,6 +348,13 @@ enum SidebarRow: Identifiable, Equatable {
 }
 
 extension RoomSidebarPresentation {
+    /// The time each room orders by. While the pointer is over the list, `frozen` holds each room's `activity` from when
+    /// the pointer came over, so a busy room never moves a cell under a press. A room missing from it, because it was
+    /// listed after that, orders by its own `activity`, which is the time its cell shows.
+    static func orderingActivity(frozen: [String: Date]?) -> (SidebarRoom) -> Date {
+        { room in frozen?[room.id] ?? room.activity }
+    }
+
     /// Rooms newest first by `activity`, then by name.
     static func ordered(_ rooms: [SidebarRoom], activity: (SidebarRoom) -> Date = { $0.activity }) -> [SidebarRoom] {
         rooms.sorted { lhs, rhs in

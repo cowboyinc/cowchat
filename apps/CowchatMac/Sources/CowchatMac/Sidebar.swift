@@ -364,7 +364,7 @@ private struct SidebarList: View {
     let hasAccountGlobal: Bool
     let hasGlobal: Bool
     /// Each room's time as the pointer came over the list, which orders the list until the pointer leaves. A room
-    /// that appears meanwhile goes to the end.
+    /// listed after that orders by its own time (`RoomSidebarPresentation.orderingActivity`).
     @State private var frozenActivity: [String: Date]?
     /// The list's width and its content's, whose difference is what a legacy scroller takes.
     @State private var listsWidth: CGFloat = 0
@@ -422,11 +422,7 @@ private struct SidebarList: View {
 
     private var rows: [SidebarRow] {
         let rooms = workspace.sidebarRooms
-        let frozen = frozenActivity
-        let activity: (SidebarRoom) -> Date = { room in
-            guard let frozen else { return room.activity }
-            return frozen[room.id] ?? .distantPast
-        }
+        let activity = RoomSidebarPresentation.orderingActivity(frozen: frozenActivity)
         if isSearching {
             return RoomSidebarPresentation.searchRows(query: workspace.searchText, filter: workspace.sidebarFilter,
                                                       rooms: rooms, joinable: workspace.sidebarJoinable,
