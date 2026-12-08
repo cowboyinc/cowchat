@@ -646,6 +646,20 @@ pub enum AppServerError {
     Serialize(#[from] serde_json::Error),
 }
 
+impl AppServerError {
+    /// Whether nothing answered at the app-server's socket or address, as when its daemon isn't running. Any other
+    /// error came from an app-server that answered, or from this side.
+    pub fn is_unreachable(&self) -> bool {
+        match self {
+            Self::UnixConnect(_) => true,
+            Self::WebSocket(error) => {
+                matches!(**error, tokio_tungstenite::tungstenite::Error::Io(_))
+            }
+            _ => false,
+        }
+    }
+}
+
 fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> AppServerError {
     AppServerError::WebSocket(Box::new(error))
 }

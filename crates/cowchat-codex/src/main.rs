@@ -37,7 +37,7 @@ enum Command {
     /// Trust Cowchat's hooks in Codex through the managed app-server, then check Codex lists all five trusted.
     Trust {
         /// Only report whether Codex lists every Cowchat hook trusted and on: exit 0 when it does, 1 when it
-        /// doesn't, and 2 when Codex's app-server doesn't answer.
+        /// doesn't, 2 when nothing answers at Codex's app-server socket, and 3 when it answers with an error.
         #[arg(long)]
         check: bool,
     },
@@ -112,14 +112,15 @@ fn codex_home(home: &std::path::Path) -> PathBuf {
     config::codex_home(home, std::env::var_os("CODEX_HOME").as_deref())
 }
 
-/// `cowchat-codex trust`, returning the exit status: 0 when Codex trusts all five of Cowchat's hooks, 1 when it
-/// doesn't or trusting them failed, and 2 for `--check` when Codex's app-server doesn't answer.
+/// `cowchat-codex trust`, returning the exit status: 0 when Codex trusts all five of Cowchat's hooks, and 1 when it
+/// doesn't or trusting them failed. `--check` returns `trust::check_status`.
 async fn trust_hooks(check: bool) -> i32 {
     let home = match home_dir() {
         Ok(home) => home,
         Err(error) => {
             eprintln!("{error}");
-            return 1;
+            // Not Codex's answer, so a check mustn't say the hooks aren't trusted.
+            return if check { 3 } else { 1 };
         }
     };
     let installed = InstalledHooks::new(&home, &codex_home(&home));
@@ -131,23 +132,20 @@ async fn trust_hooks(check: bool) -> i32 {
     codex.request_timeout_seconds = if check { 5 } else { 15 };
     let client = CodexAppServerClient::new(codex);
     if check {
-        return match trust::check_codex(&client, &installed, &home).await {
-            Ok(Ok(())) => {
-                println!("{}", json!({"trusted": true}));
-                0
-            }
-            Ok(Err(reason)) => {
-                println!(
-                    "{}",
-                    json!({"trusted": false, "reason": reason.to_string()})
-                );
-                1
-            }
+        let checked = trust::check_codex(&client, &installed, &home).await;
+        let status = trust::check_status(&checked);
+        match checked {
+            Ok(Ok(())) => println!("{}", json!({"trusted": true})),
+            Ok(Err(reason)) => println!(
+                "{}",
+                json!({"trusted": false, "reason": reason.to_string()})
+            ),
+            Err(error) if status == 2 => eprintln!("Codex's app-server can't be reached: {error}"),
             Err(error) => {
-                eprintln!("Codex's app-server didn't answer: {error}");
-                2
+                eprintln!("Codex's app-server didn't say whether it trusts the hooks: {error}")
             }
-        };
+        }
+        return status;
     }
     // Codex's daemon may still be opening its socket just after `codex app-server daemon start`.
     let mut attempts = 0;

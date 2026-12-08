@@ -134,9 +134,13 @@ pub struct TrustedHook {
     pub hash: String,
 }
 
+/// What `trust` trusted, which the app reads only while nothing answers at Codex's app-server socket, and only for
+/// the same `hooks_path` with the same SHA-256.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TrustRecord {
     pub hooks_path: PathBuf,
+    /// The SHA-256 of `hooks.json` when Codex trusted the hooks, in lowercase hex.
+    pub hooks_sha256: String,
     pub hooks: Vec<TrustedHook>,
 }
 
@@ -187,8 +191,8 @@ impl InstalledHooks {
 
     /// Checks what install wrote before anything is trusted: under each of install's events, `hooks.json` has
     /// exactly one handler with install's command, in exactly the group install writes, so no matcher narrows it and
-    /// nothing runs beside it; and the hook script is the one install placed.
-    pub fn verify_files(&self) -> Result<(), TrustError> {
+    /// nothing runs beside it; and the hook script is the one install placed. Returns the SHA-256 of `hooks.json`.
+    pub fn verify_files(&self) -> Result<String, TrustError> {
         let read = |path: &Path| {
             std::fs::read(path).map_err(|error| TrustError::Read(path.to_path_buf(), error))
         };
@@ -214,7 +218,7 @@ impl InstalledHooks {
         if sha256(&script) != sha256(HOOK_SCRIPT.as_bytes()) {
             return Err(TrustError::ScriptChanged);
         }
-        Ok(())
+        Ok(sha256(&bytes))
     }
 
     /// Cowchat's entries in a `hooks/list` result: those from install's `hooks.json`, for one of install's events,
@@ -297,7 +301,7 @@ async fn list(connection: &mut AppServerConnection, cwd: &Path) -> Result<Value,
 }
 
 /// Reads Codex's listing and says whether Codex trusts every one of Cowchat's hooks. The outer error is the
-/// app-server's, when it doesn't answer.
+/// app-server's, when it can't be reached or answers with an error.
 pub async fn check_codex(
     client: &CodexAppServerClient,
     installed: &InstalledHooks,
@@ -308,17 +312,29 @@ pub async fn check_codex(
     Ok(check(&installed.entries(&listing)))
 }
 
+/// `trust --check`'s exit status for what `check_codex` found: 0 when Codex trusts every one of Cowchat's hooks, 1
+/// when Codex answered and doesn't, 2 when nothing answers at the app-server's socket, the one case in which the app
+/// may read the record instead, and 3 for any other failure, such as an error the app-server answered with.
+pub fn check_status(checked: &Result<Result<(), TrustError>, AppServerError>) -> i32 {
+    match checked {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) => 1,
+        Err(error) if error.is_unreachable() => 2,
+        Err(_) => 3,
+    }
+}
+
 /// Trusts Cowchat's hooks: checks `hooks.json` and the script are as install wrote them, lists the hooks, writes each
 /// one's listed hash under `hooks.state` with `upsert`, which leaves every other entry there alone, and lists again.
-/// It fails unless the second listing shows the same hooks, one for each of the five events, each trusted and on.
-/// Then it records them at `record`.
+/// It fails unless the second listing shows the same hooks, one for each of the five events, each trusted and on, and
+/// `hooks.json` is unchanged meanwhile. Then it records them at `record`, with the SHA-256 of `hooks.json`.
 pub async fn trust(
     client: &CodexAppServerClient,
     installed: &InstalledHooks,
     cwd: &Path,
     record: &Path,
 ) -> Result<Vec<TrustedHook>, TrustError> {
-    installed.verify_files()?;
+    let hooks_sha256 = installed.verify_files()?;
     let mut connection = client.connect("cowchat_codex_trust").await?;
     let first = installed.entries(&list(&mut connection, cwd).await?);
     one_per_event(&first)?;
@@ -343,7 +359,7 @@ pub async fn trust(
         named.sort();
         named
     };
-    if named(&first) != named(&second) {
+    if named(&first) != named(&second) || installed.verify_files()? != hooks_sha256 {
         return Err(TrustError::Changed);
     }
     check(&second)?;
@@ -359,6 +375,7 @@ pub async fn trust(
         record,
         &TrustRecord {
             hooks_path: installed.hooks_path.clone(),
+            hooks_sha256,
             hooks: trusted.clone(),
         },
     )?;
@@ -514,6 +531,10 @@ mod tests {
         hooks_after_first_list: Option<Vec<Value>>,
         /// Answers ok to a write and keeps nothing, as Codex does for a key path it never reads.
         drops_writes: bool,
+        /// Answers `hooks/list` with a JSON-RPC error.
+        list_error: bool,
+        /// Runs when the write arrives, as a person editing `hooks.json` meanwhile.
+        on_write: Option<Box<dyn FnOnce() + Send>>,
         state: HashMap<String, Value>,
         writes: Vec<Value>,
         lists: usize,
@@ -567,10 +588,11 @@ mod tests {
                         if method == "initialized" {
                             continue;
                         }
-                        let result = {
+                        let reply = {
                             let mut codex = codex.lock().unwrap();
-                            match method.as_str() {
-                                "initialize" => json!({"userAgent": "fake"}),
+                            let result = match method.as_str() {
+                                "initialize" => Some(json!({"userAgent": "fake"})),
+                                "hooks/list" if codex.list_error => None,
                                 "hooks/list" => {
                                     assert_eq!(request["params"]["cwds"], json!([codex.cwd]));
                                     let listing = codex.listing();
@@ -578,9 +600,12 @@ mod tests {
                                     if let Some(after) = codex.hooks_after_first_list.take() {
                                         codex.hooks = after;
                                     }
-                                    listing
+                                    Some(listing)
                                 }
                                 "config/value/write" => {
+                                    if let Some(write) = codex.on_write.take() {
+                                        write();
+                                    }
                                     let params = request["params"].clone();
                                     codex.writes.push(params.clone());
                                     let upsert_at_state = params["keyPath"] == "hooks.state"
@@ -594,12 +619,17 @@ mod tests {
                                             }
                                         }
                                     }
-                                    json!({"status": "ok", "version": "sha256:new"})
+                                    Some(json!({"status": "ok", "version": "sha256:new"}))
                                 }
                                 other => panic!("unexpected method {other}"),
+                            };
+                            match result {
+                                Some(result) => json!({"id": request["id"], "result": result}),
+                                None => {
+                                    json!({"id": request["id"], "error": {"code": -32603, "message": "hooks unavailable"}})
+                                }
                             }
                         };
-                        let reply = json!({"id": request["id"], "result": result});
                         ws.send(Message::Text(reply.to_string().into()))
                             .await
                             .unwrap();
@@ -691,6 +721,11 @@ mod tests {
             serde_json::from_slice(&std::fs::read(home.record()).unwrap()).unwrap();
         assert_eq!(saved.hooks, trusted);
         assert_eq!(saved.hooks_path, PathBuf::from(&source));
+        assert_eq!(
+            saved.hooks_sha256,
+            sha256(&std::fs::read(&source).unwrap()),
+            "the record holds for this hooks.json only"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -800,6 +835,61 @@ mod tests {
             matches!(revoked, Err(TrustError::Untrusted("SessionStart"))),
             "{revoked:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_hooks_json_changed_while_trusting_is_not_recorded() {
+        let home = Home::new(false);
+        let path = home.source();
+        let codex = Arc::new(Mutex::new(Codex {
+            on_write: Some(Box::new(move || {
+                // A person adds a hook of their own under another event, which leaves Cowchat's as they were.
+                let mut config: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                config["hooks"]["PreToolUse"] =
+                    json!([{"hooks": [{"type": "command", "command": "lint"}]}]);
+                std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            })),
+            ..Codex::new(&home, home.cowchat_hooks(0))
+        }));
+        let result = run(&codex, &home).await;
+        assert!(matches!(result, Err(TrustError::Changed)), "{result:?}");
+        assert!(!home.record().exists());
+    }
+
+    #[tokio::test]
+    async fn a_check_says_2_only_when_nothing_answers_at_the_socket() {
+        let home = Home::new(false);
+        let codex = Arc::new(Mutex::new(Codex::new(&home, home.cowchat_hooks(0))));
+        let client = fake_codex(codex.clone()).await;
+        let status = |client: CodexAppServerClient| {
+            let installed = home.installed();
+            let cwd = home.path.clone();
+            async move { check_status(&check_codex(&client, &installed, &cwd).await) }
+        };
+        assert_eq!(status(client).await, 1, "Codex answered: not trusted");
+        run(&codex, &home).await.unwrap();
+        assert_eq!(status(fake_codex(codex.clone()).await).await, 0);
+
+        // Codex answers with an error, which says nothing about whether it still trusts the hooks.
+        codex.lock().unwrap().list_error = true;
+        assert_eq!(status(fake_codex(codex.clone()).await).await, 3);
+
+        // No daemon: no socket at all, or nothing listening at the address.
+        let at = |endpoint: String| {
+            CodexAppServerClient::new(CodexConfig {
+                app_server_endpoint: endpoint,
+                bearer_token_env: None,
+                request_timeout_seconds: 2,
+                wake_lease_seconds: 30,
+            })
+        };
+        let socket = home.path.join("app-server-control/app-server-control.sock");
+        assert_eq!(status(at(format!("unix://{}", socket.display()))).await, 2);
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        assert_eq!(status(at(format!("ws://{address}"))).await, 2);
     }
 
     /// Trust fails with `expected` before writing anything or recording anything.

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import CowchatKit
@@ -8,12 +9,16 @@ import CowchatKit
 final class SystemAgentHookInstaller: AgentHookInstaller {
     private let home: URL
     private let systemSearchDirectories: [URL]
+    /// The app's environment, which the helpers run with, and whose `CODEX_HOME` names the Codex home they use.
+    private let environment: [String: String]
 
     init(home: URL = SystemAgentHookInstaller.defaultHome,
          systemSearchDirectories: [URL] = [URL(fileURLWithPath: "/opt/homebrew/bin"),
                                            URL(fileURLWithPath: "/usr/local/bin"),
-                                           URL(fileURLWithPath: "/usr/bin")]) {
+                                           URL(fileURLWithPath: "/usr/bin")],
+         environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.home = home
+        self.environment = environment
         #if DEBUG
         // Against servers on this Mac, Connect runs only the stand-in helpers in the test home.
         self.systemSearchDirectories = DebugLoopback.current == nil ? systemSearchDirectories : []
@@ -49,12 +54,16 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         case .codex:
             // Codex's own listing says whether it trusts Cowchat's hooks, which it may stop doing at any time, as when
             // a person's hook moves Cowchat's to another index. The record of what Connect trusted stands in only
-            // while Codex's app-server doesn't answer.
+            // while nothing answers at Codex's app-server socket (exit 2), never for an error Codex answered with.
             guard let bridge = executable(named: "cowchat-codex") else { return .notConnected }
             switch try? await exitStatus(bridge, ["trust", "--check"]) {
             case 0?: return .connected
-            case 1?: return .notConnected
-            default: return recordedTrust() ? .connected : .notConnected
+            case 1?:
+                // Codex answered that it doesn't trust them, so the record of an earlier Connect stands for nothing.
+                try? FileManager.default.removeItem(at: trustRecord)
+                return .notConnected
+            case 2?: return recordedTrust() ? .connected : .notConnected
+            default: return .notConnected
             }
         }
     }
@@ -64,13 +73,36 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         "SessionStart", "UserPromptSubmit", "PermissionRequest", "Stop", "SessionEnd",
     ]
 
-    /// Whether `~/.cowchat/codex-hook/trusted.json` records all five of Cowchat's Codex hooks as trusted.
+    private var trustRecord: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
+
+    /// The Codex home the helpers use: `CODEX_HOME` in the environment they run with, or `~/.codex`.
+    nonisolated static func codexHome(home: URL, environment: [String: String]) -> URL {
+        let environment = childEnvironment(environment) ?? environment
+        guard let directory = environment["CODEX_HOME"], !directory.isEmpty else {
+            return home.appendingPathComponent(".codex")
+        }
+        return URL(fileURLWithPath: directory)
+    }
+
+    /// Whether `~/.cowchat/codex-hook/trusted.json` records all five of Cowchat's Codex hooks as trusted, in the
+    /// `hooks.json` of the Codex home the helpers use now, with the same SHA-256 it had when Codex trusted them.
     private func recordedTrust() -> Bool {
-        let record = home.appendingPathComponent(".cowchat/codex-hook/trusted.json")
-        guard let data = try? Data(contentsOf: record),
+        guard let data = try? Data(contentsOf: trustRecord),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let hooks = root["hooks"] as? [[String: Any]] else { return false }
+              let hooks = root["hooks"] as? [[String: Any]],
+              let recordedPath = root["hooks_path"] as? String,
+              let recordedHash = root["hooks_sha256"] as? String else { return false }
+        let hooksFile = Self.codexHome(home: home, environment: environment).appendingPathComponent("hooks.json")
+        let resolved = { (url: URL) in url.standardizedFileURL.resolvingSymlinksInPath().path }
+        guard resolved(URL(fileURLWithPath: recordedPath)) == resolved(hooksFile),
+              let current = try? Data(contentsOf: hooksFile),
+              Self.sha256(current) == recordedHash else { return false }
         return Self.codexHookEvents.isSubset(of: Set(hooks.compactMap { $0["event"] as? String }))
+    }
+
+    /// SHA-256 in lowercase hex, as `cowchat-codex trust` records it.
+    nonisolated static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     func connect(_ harness: LiveSession.Harness) async throws -> AgentHookState {
@@ -198,7 +230,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
 
     private func launch(_ binary: URL, _ arguments: [String],
                         readsErrors: Bool) async throws -> (status: Int32, errorOutput: String) {
-        let environment = Self.childEnvironment(ProcessInfo.processInfo.environment)
+        let environment = Self.childEnvironment(self.environment)
         return try await Task.detached {
             let process = Process()
             process.executableURL = binary
