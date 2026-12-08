@@ -85,6 +85,14 @@ final class DebugLoopbackAppTests: XCTestCase {
         XCTAssertEqual(DebugScreens.screen(in: arguments, loopbackIsOn: true), "allMessages:mac-launch")
         XCTAssertTrue(DebugScreens.isCapturing(arguments, loopbackIsOn: true))
         XCTAssertFalse(DebugScreens.isCapturing(["CowchatMac"], loopbackIsOn: true))
+
+        XCTAssertNil(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "light"], loopbackIsOn: false))
+        XCTAssertEqual(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "light"], loopbackIsOn: true),
+                       .aqua)
+        XCTAssertEqual(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "dark"], loopbackIsOn: true),
+                       .darkAqua)
+        XCTAssertNil(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "sepia"], loopbackIsOn: true))
+        XCTAssertNil(DebugScreens.appearance(in: ["CowchatMac"], loopbackIsOn: true))
     }
 
     func testTheDebugSignInFollowsNoRedirectOffLoopback() {

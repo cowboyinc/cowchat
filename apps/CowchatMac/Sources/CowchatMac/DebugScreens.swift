@@ -16,6 +16,8 @@ import CowchatKit
 ///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`,
 ///   `notifications` and `updates`.
+/// - `-debugAppearance light|dark` draws the whole app, first run included, in that appearance whatever the system's
+///   is, so a run at night still captures the light screens. The Theme setting still applies inside the main window.
 ///
 /// Every one of them is ignored unless the app runs against servers on this Mac (`DebugLoopback`), with its test home,
 /// so a capture argument on an ordinary debug launch never selects a real room or changes real settings.
@@ -23,6 +25,7 @@ enum DebugScreens {
     static let screenArgument = "-debugScreen"
     static let windowSizeArgument = "-debugWindowSize"
     static let noActivateArgument = "-debugNoActivate"
+    static let appearanceArgument = "-debugAppearance"
     static let resizeNotification = Notification.Name("CowchatMac.debugWindowSize")
 
     static func value(after flag: String, in arguments: [String] = ProcessInfo.processInfo.arguments) -> String? {
@@ -47,7 +50,16 @@ enum DebugScreens {
     static var isCapturing: Bool { isCapturing(ProcessInfo.processInfo.arguments, loopbackIsOn: loopbackIsOn) }
 
     static func isCapturing(_ arguments: [String], loopbackIsOn: Bool) -> Bool {
-        loopbackIsOn && [screenArgument, windowSizeArgument, noActivateArgument].contains(where: arguments.contains)
+        loopbackIsOn && [screenArgument, windowSizeArgument, noActivateArgument, appearanceArgument].contains(where: arguments.contains)
+    }
+
+    static func appearance(in arguments: [String], loopbackIsOn: Bool) -> NSAppearance.Name? {
+        guard loopbackIsOn else { return nil }
+        switch value(after: appearanceArgument, in: arguments) {
+        case "light": return .aqua
+        case "dark": return .darkAqua
+        default: return nil
+        }
     }
 
     static func windowSize(_ text: String?) -> CGSize? {

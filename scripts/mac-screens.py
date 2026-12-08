@@ -702,11 +702,13 @@ def tool(*args) -> dict | list:
     return json.loads(result.stdout) if result.stdout.strip() else {}
 
 
-def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wait: float = 6.0) -> int:
+def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wait: float = 6.0,
+           appearance: str = "light") -> int:
     quit_app(state)
     front_before = tool("frontmost")
-    args = [APP, "-debugNoActivate", "-debugWindowSize", size, "-ApplePersistenceIgnoreState", "YES",
-            "-NSAppSleepDisabled", "YES"]
+    # The app is drawn light, or dark for the dark captures, whatever the system's appearance is at the time.
+    args = [APP, "-debugNoActivate", "-debugWindowSize", size, "-debugAppearance", appearance,
+            "-ApplePersistenceIgnoreState", "YES", "-NSAppSleepDisabled", "YES"]
     if screen:
         args += ["-debugScreen", screen]
     logfile = private_log("app.log")
@@ -793,8 +795,8 @@ NOT_CAPTURED = [
     "GitHub's own consent page. The debug build opens no browser; the server's stand-in answers at once.",
     "Mac notification banners. A bare `swift build` binary is not an app bundle, so the app turns its notification "
     "centre off (`SocialNotifications.swift`); Settings, Notifications shows Allow for that reason.",
-    "First run in dark mode. First run follows the system appearance, not the app's Theme setting, and the system was "
-    "in light mode.",
+    "First run in dark mode. The run draws the app light with `-debugAppearance light`, and first run follows that, "
+    "not the app's Theme setting.",
     "The toolbar's New menu, with and without the API-key connection. An open menu takes the keyboard from the app "
     "the person is typing in, even when its own app is in the background, so a run beside the person does not open "
     "it. `-debugScreen newMenu` still opens it, for a capture by hand when nobody is typing.",
@@ -1332,7 +1334,7 @@ def phase_dark(state: dict) -> None:
                                 ("team", "dark-team", "Dark mode: Team."),
                                 ("newRoom", "dark-new-room", "Dark mode: New room."),
                                 ("settings:account", "dark-settings-account", "Dark mode: Settings, Account.")):
-        launch(state, target, wait=8)
+        launch(state, target, wait=8, appearance="dark")
         capture(state, slug, shows + " Default window size.", f"Set Theme to Dark in the test settings, then "
                 f"launched with `-debugScreen {target}`.")
     run(["defaults", "delete", prefs, "CowchatMac.appearance"], check=False)

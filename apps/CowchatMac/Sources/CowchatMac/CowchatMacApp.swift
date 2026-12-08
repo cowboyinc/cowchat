@@ -51,6 +51,10 @@ final class CowchatAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         #if DEBUG
+        if let appearance = DebugScreens.appearance(in: ProcessInfo.processInfo.arguments,
+                                                    loopbackIsOn: DebugScreens.loopbackIsOn) {
+            NSApplication.shared.appearance = NSAppearance(named: appearance)
+        }
         // A capture run keeps the app behind the person's windows.
         if DebugScreens.keepsInBackground { return }
         #endif
