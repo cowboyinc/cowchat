@@ -99,6 +99,11 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertEqual(forget.frame.minX, 26, accuracy: 1, "Forget key at the left")
         XCTAssertEqual(save.frame.maxX, 480 - 26, accuracy: 1, "Save key at the right")
         XCTAssertEqual(forget.frame.height, save.frame.height, "One button size")
+        let cancel = try unlocked.action("Cancel")
+        for dark in [false, true] {
+            XCTAssertEqual(try unlocked.fill(of: forget, dark: dark), try unlocked.fill(of: cancel, dark: dark),
+                           "Forget key is the grey pill Cancel is, as the Join sheet's Decline")
+        }
         XCTAssertTrue(save.isEnabled)
         try unlocked.press("Save key")
         try unlocked.press("Forget key")

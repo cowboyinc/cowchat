@@ -97,6 +97,26 @@ final class SheetHost<Content: View> {
         settle()
     }
 
+    /// The colour a pill fills with, read left of its label, in light or dark.
+    func fill(of action: Action, dark: Bool = false) throws -> String {
+        try hex(at: CGPoint(x: action.frame.minX + 8, y: action.frame.midY), dark: dark)
+    }
+
+    /// The hex the view draws at `point`, in the window with its origin at the bottom left, in light or dark. The
+    /// offscreen drawing's colour space shifts colours a little from their tokens, so compare it with another reading.
+    func hex(at point: CGPoint, dark: Bool = false) throws -> String {
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        defer { window.appearance = nil }
+        settle()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+        let color = try XCTUnwrap(bitmap.colorAt(x: Int(point.x * scale), y: Int((view.bounds.height - point.y) * scale))?
+            .usingColorSpace(.sRGB))
+        return String(format: "#%02X%02X%02X", Int(round(color.redComponent * 255)), Int(round(color.greenComponent * 255)),
+                      Int(round(color.blueComponent * 255)))
+    }
+
     private static func actionViews(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
         (view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? view.subviews.flatMap(actionViews(in:))
     }

@@ -1346,7 +1346,7 @@ struct ExpandableMessageText: View {
 }
 
 /// The room key sheet, in the starting sheets' frame: the key in a secure 40 field, then Forget key at the left while
-/// the room has a key saved, and Cancel and Save key at the right. Escape is Cancel and Return is Save key. An error is
+/// the room has a key saved, a secondary pill as the Join sheet's Decline is, and Cancel and Save key at the right. Escape is Cancel and Return is Save key. An error is
 /// Caption in Text/Error 8 under the field, wrapping, since saving's runs to two lines.
 struct RoomKeySheet: View {
     let roomName: String
@@ -1373,7 +1373,7 @@ struct RoomKeySheet: View {
             HStack(spacing: 10) {
                 if isUnlocked {
                     // copy:
-                    Button("Forget key", role: .destructive, action: forget)
+                    Button("Forget key", action: forget)
                         .buttonStyle(CowchatPillButtonStyle())
                         .macAccessibleAction(label: "Forget key", action: forget)
                 }
