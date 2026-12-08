@@ -130,6 +130,53 @@ final class MessageRenderingTests: XCTestCase {
         XCTAssertNotEqual(try pixels(AgentAvatar(name: "Ryan Chan", size: 24)),
                           try pixels(HarnessMark(harness: .codex, size: 24)), "A person keeps their initial")
     }
+
+    /// The harness mark at the sidebar's 16 draws its glyph heavier and larger than the 24 recipe scaled down, so it
+    /// reads in the place slot (Patrick, 8 Dec), and at 24 it draws as it always has.
+    @MainActor
+    func testTheHarnessMarkDrawsAHeavierGlyphAt16AndTheSameAt24() throws {
+        /// The mark as it was drawn at every size before: the glyph bold at 0.56 of the square.
+        struct Recipe: View {
+            let harness: LiveSession.Harness
+            let size: CGFloat
+            var body: some View {
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .fill(harness == .claudeCode ? HexColor.adaptive(light: "#D97757", dark: "#D97757") : Palette.bison900)
+                    .overlay {
+                        Image(systemName: harness == .claudeCode ? "asterisk" : "chevron.left.forwardslash.chevron.right")
+                            .font(.system(size: size * 0.56, weight: .bold))
+                            .foregroundStyle(Palette.white)
+                    }
+                    .frame(width: size, height: size)
+            }
+        }
+        func image<V: View>(_ view: V) throws -> CGImage {
+            let renderer = ImageRenderer(content: view.environment(\.colorScheme, .light))
+            renderer.scale = 2
+            return try XCTUnwrap(renderer.cgImage)
+        }
+        /// How many pixels are near white, which is the glyph's ink on either mark in light mode.
+        func ink(_ image: CGImage) throws -> Int {
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            var count = 0
+            for x in 0..<bitmap.pixelsWide {
+                for y in 0..<bitmap.pixelsHigh {
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if color.alphaComponent > 0.9, color.redComponent > 0.9, color.greenComponent > 0.9,
+                       color.blueComponent > 0.9 { count += 1 }
+                }
+            }
+            return count
+        }
+        for harness in [LiveSession.Harness.claudeCode, .codex] {
+            let at24 = try image(HarnessMark(harness: harness, size: 24))
+            XCTAssertEqual(at24.dataProvider?.data as Data?, try image(Recipe(harness: harness, size: 24)).dataProvider?.data as Data?,
+                           "\(harness.appName) at 24 is unchanged")
+            let mark = try ink(try image(HarnessMark(harness: harness, size: 16)))
+            let recipe = try ink(try image(Recipe(harness: harness, size: 16)))
+            XCTAssertGreaterThan(Double(mark), Double(recipe) * 1.3, "\(harness.appName) at 16 has more ink")
+        }
+    }
 }
 
 /// A redraw of the room rebuilds every row, so the parsing a message needs must happen once per distinct content.

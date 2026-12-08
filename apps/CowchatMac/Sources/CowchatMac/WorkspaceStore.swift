@@ -81,8 +81,10 @@ final class WorkspaceStore: ObservableObject {
     /// The sheet that starts something, from the New menu, the File menu, a cell's right-click menu, a room's ⋯ menu
     /// or a friend's row on the Friends page (navigation note, section 7).
     @Published var starting: StartSheet?
-    /// A room's people, as its menu's People… shows them.
-    @Published var roomPeople: SocialParticipants?
+    /// Whether an account room shows its People panel at its right (Patrick, 8 Dec). It stays as it is from room to
+    /// room, and is kept on this Mac.
+    @Published private(set) var showsRoomPeople = false
+    private static let showsRoomPeopleKey = "CowchatMac.showsRoomPeople"
     /// The session rooms the archive rule is asking the server about now, so a room is asked about once at a time.
     private var sessionRoomArchiveChecks: Set<String> = []
     private var sessionRoomArchiveScheduled = false
@@ -423,6 +425,7 @@ final class WorkspaceStore: ObservableObject {
         self.preferences = preferences
         self.socialCredentials = socialCredentials
         self.defaults = defaults
+        showsRoomPeople = defaults.bool(forKey: Self.showsRoomPeopleKey)
         if let data = defaults.data(forKey: Self.pendingFriendInvitationKey),
            let pending = try? JSONDecoder().decode(FriendInvitationRoute.self, from: data),
            FriendInvitationRoute.validSlug(pending.slug), FriendInvitationRoute.normalizeEndpoint(pending.endpoint) != nil {
@@ -900,12 +903,11 @@ final class WorkspaceStore: ObservableObject {
         return await addPeople([friendID], to: session).isEmpty
     }
 
-    /// People… in an account room's menu: the room's people and agents from the server.
-    func showPeople(of roomID: String) async {
-        await social.perform { api in
-            let people: SocialParticipants = try await api.social(["rooms", roomID, "participants"])
-            self.roomPeople = people
-        }
+    /// Opens or closes the People panel, from the room header's people button or the panel's Done, and keeps the choice
+    /// on this Mac unless `keep` is false, as a capture run's opening isn't, so its later screens open without it.
+    func showRoomPeople(_ shown: Bool, keep: Bool = true) {
+        showsRoomPeople = shown
+        if keep { defaults.set(shown, forKey: Self.showsRoomPeopleKey) }
     }
 
     /// Pressing a Team row that opens a room: the room its branch's newest session works in, on the account.

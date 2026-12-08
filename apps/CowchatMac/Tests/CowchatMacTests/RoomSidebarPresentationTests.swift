@@ -139,14 +139,43 @@ final class RoomSidebarPresentationTests: XCTestCase {
 
     // MARK: The account offline
 
+    // MARK: The place slot
+
+    /// What each kind of room's cell draws in its place slot, with its connection up, down and failed (Patrick, 8 Dec):
+    /// a live session's room its harness's mark, a room people share the people glyph, and a room on this Mac's server
+    /// the laptop. The network marks show only while the API key's connection is down or has failed, and This Mac's
+    /// failed laptop only once its server has failed.
+    func testEachKindOfRoomDrawsItsMarkAndTheNetworkMarksOnlyWhileItsConnectionIsDown() {
+        typealias Icon = SidebarPlaceIcon
+        let connections: [(SidebarConnection, String)] = [(.up, "up"), (.connecting, "connecting"),
+                                                          (.offline, "offline"), (.failed, "failed")]
+        for (connection, name) in connections {
+            for harness in [LiveSession.Harness.claudeCode, .codex] {
+                XCTAssertEqual(Icon.icon(kind: .session(harness), server: .accountGlobal, connection: connection),
+                               .session(harness), "A \(harness.appName) session's room, \(name)")
+            }
+            XCTAssertEqual(Icon.icon(kind: .people, server: .accountGlobal, connection: connection), .people,
+                           "An account room, \(name)")
+        }
+        XCTAssertEqual(Icon.icon(kind: .people, server: .global, connection: .up), .people, "An API-key room, up")
+        XCTAssertEqual(Icon.icon(kind: .people, server: .global, connection: .connecting), .onlineDown)
+        XCTAssertEqual(Icon.icon(kind: .people, server: .global, connection: .offline), .onlineDown)
+        XCTAssertEqual(Icon.icon(kind: .people, server: .global, connection: .failed), .onlineFailed)
+        XCTAssertEqual(Icon.icon(kind: .thisMac, server: .local, connection: .up), .thisMac, "A room on this Mac, up")
+        XCTAssertEqual(Icon.icon(kind: .thisMac, server: .local, connection: .connecting), .thisMac)
+        XCTAssertEqual(Icon.icon(kind: .thisMac, server: .local, connection: .offline), .thisMac)
+        XCTAssertEqual(Icon.icon(kind: .thisMac, server: .local, connection: .failed), .thisMacFailed)
+    }
+
     /// While the account's connection is down, one row under Team says so, and its rooms keep their place icon, their
     /// time and Reconnect (Mac redesign plan, E2).
     func testAccountRoomsKeepTheirPlaceIconWhileTheAccountIsDown() {
         for connection in [SidebarConnection.connecting, .offline, .failed] {
-            XCTAssertEqual(SidebarPlaceIcon.icon(place: .thisMac, server: .accountGlobal, connection: connection),
-                           .thisMac, "A live session's room, \(connection)")
-            XCTAssertEqual(SidebarPlaceIcon.icon(place: .online, server: .accountGlobal, connection: connection),
-                           .online, "\(connection)")
+            XCTAssertEqual(SidebarPlaceIcon.icon(kind: .session(.claudeCode), server: .accountGlobal,
+                                                 connection: connection),
+                           .session(.claudeCode), "A live session's room, \(connection)")
+            XCTAssertEqual(SidebarPlaceIcon.icon(kind: .people, server: .accountGlobal, connection: connection),
+                           .people, "\(connection)")
             XCTAssertTrue(connection.offersReconnect(on: .accountGlobal), "\(connection)")
             XCTAssertEqual(SidebarCellEnd.content(mark: .working, isUnread: true, time: "1h",
                                                   connectionDown: connection != .up), .time("1h"), "\(connection)")

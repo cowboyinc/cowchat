@@ -317,8 +317,8 @@ struct PageRowMoreMenu<Items: View>: View {
 }
 
 /// Text that is a link, as first run's `SetupLink` draws one: in its colour now, and underlined under the pointer,
-/// where it takes `hoverColor` when one is given. Its press area is the text's own. The room header's caption opens
-/// People… with it, and a Team row's name opens GitHub (navigation note, sections 8 and 9.3).
+/// where it takes `hoverColor` when one is given. Its press area is the text's own. A Team row's name opens GitHub with
+/// it (navigation note, section 9.3).
 struct TextLink: View {
     let title: String
     let style: GallopTextStyle

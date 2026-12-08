@@ -58,14 +58,32 @@ final class MessagesForPeopleTests: XCTestCase {
 
     func testHiddenMessagesFoldIntoRunsBetweenShownOnes() throws {
         let messages = [try person("a"), try agent("b", flag: false), try agent("c"), try agent("d", flag: true),
-                        try agent("e", flag: false)]
+                        try agent("e", flag: false), try agent("f", flag: false), try agent("g", flag: false)]
         let items = MessageFeed.items(messages, showsAll: false, openRuns: [])
         XCTAssertEqual(items.map(\.id), ["a", "run/b", "d", "run/e"])
         guard case let .run(first) = items[1], case let .run(last) = items[3] else { return XCTFail("No runs") }
         XCTAssertEqual(first.messages.map(\.id), ["b", "c"])
         XCTAssertEqual(first.title, "2 agent messages")
         XCTAssertFalse(first.isOpen)
-        XCTAssertEqual(last.title, "1 agent message")
+        XCTAssertEqual(last.title, "3 agent messages")
+    }
+
+    /// A fold of one hides nothing worth folding, and a room holding only its "1 agent message" row read as broken
+    /// (Patrick, 8 Dec). The message shows quiet, as an opened run's messages do.
+    func testAHiddenMessageAloneShowsAsItselfQuiet() throws {
+        let messages = [try person("a"), try agent("b", flag: false), try person("c"), try agent("d")]
+        let items = MessageFeed.items(messages, showsAll: false, openRuns: [])
+        XCTAssertEqual(items, [.message(messages[0], quiet: false), .message(messages[1], quiet: true),
+                               .message(messages[2], quiet: false), .message(messages[3], quiet: true)])
+
+        let alone = [try agent("only", flag: false)]
+        XCTAssertEqual(MessageFeed.items(alone, showsAll: false, openRuns: []), [.message(alone[0], quiet: true)],
+                       "A room whose one message is hidden shows it")
+
+        // A second hidden message makes a run of two, which folds.
+        let two = MessageFeed.items(Array(messages.dropLast()) + [try agent("d"), try agent("e", flag: false)],
+                                    showsAll: false, openRuns: [])
+        XCTAssertEqual(two.map(\.id), ["a", "b", "c", "run/d"])
     }
 
     func testAnOpenRunShowsItsMessagesQuietAfterItsRow() throws {

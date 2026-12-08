@@ -140,7 +140,7 @@ struct DebugScreenOpener: ViewModifier {
                 workspace.store(for: row.server)?.setShowsAllMessages(true, in: room.id)
             }
         case "people":
-            if let room = await select(argument) { await workspace.showPeople(of: room.id) }
+            if await select(argument) != nil { workspace.showRoomPeople(true, keep: false) }
         case "invites":
             if await select(argument) != nil {
                 try? await Task.sleep(for: .milliseconds(500))

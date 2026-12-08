@@ -36,9 +36,9 @@ final class SocialStore: ObservableObject {
         didSet { onSetupChanged?(setup) }
     }
     @Published private(set) var setupLoaded = false
-    /// The bot setup made, when its reply says it made one: the app keeps its key for the hooks, so Settings and
-    /// People… leave it out. Nil when setup reused the person's own bot of that name, or the server doesn't say, and
-    /// then the bot stays listed.
+    /// The bot setup made, when its reply says it made one: the app keeps its key for the hooks, so Settings and the
+    /// People panel leave it out. Nil when setup reused the person's own bot of that name, or the server doesn't say,
+    /// and then the bot stays listed.
     @Published private(set) var managedBotID: String?
     /// Called when the account's setup is loaded or forgotten.
     var onSetupChanged: ((SocialSetup?) -> Void)?
@@ -47,7 +47,8 @@ final class SocialStore: ObservableObject {
     @Published private(set) var friends: [SocialFriend] = []
     @Published private(set) var requests: [SocialFriendRequest] = []
     @Published private(set) var agents: [SocialAgent] = []
-    /// The account's bots as Settings › Agents and People…'s "Add an agent" list them: all but `managedBotID`.
+    /// The account's bots as Settings › Agents and the People panel's "Add an agent" list them: all but
+    /// `managedBotID`.
     var listedBots: [SocialAgent] { agents.filter { $0.id != managedBotID } }
     @Published private(set) var invitations: [SocialRoomInvitation] = []
     /// The invitations the person sent that are still open, which keep an ended session's room out of Archived

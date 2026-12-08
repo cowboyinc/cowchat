@@ -132,24 +132,21 @@ final class SidebarListTests: XCTestCase {
 
     // MARK: Places
 
-    func testALiveSessionsRoomIsOnThisMacAndOnlineOnceItEnds() {
-        XCTAssertEqual(room("live", minutesAgo: 1, session: session("a")).place, .thisMac)
-        XCTAssertEqual(room("ended", minutesAgo: 1).place, .online, "An ended session's room, or a teammate's")
-        XCTAssertEqual(room("scratch", on: .local, minutesAgo: 1).place, .thisMac)
-        XCTAssertEqual(room("junction", on: .global, minutesAgo: 1).place, .online)
+    func testALiveSessionsRoomIsItsHarnessesAndOtherRoomsArePeoplesOnceItEnds() {
+        XCTAssertEqual(room("live", minutesAgo: 1, session: session("a")).kind, .session(.codex))
+        XCTAssertEqual(room("ended", minutesAgo: 1).kind, .people, "An ended session's room, or a teammate's")
+        XCTAssertEqual(room("scratch", on: .local, minutesAgo: 1).kind, .thisMac)
+        XCTAssertEqual(room("junction", on: .global, minutesAgo: 1).kind, .people)
     }
 
-    /// The API key's and This Mac's cells. The account's keep their icon (`RoomSidebarPresentationTests`).
-    func testThePlaceIconSwapsWhileItsConnectionIsDown() {
+    /// The help each place icon gives. Which icon each kind of room draws on each connection is in
+    /// `RoomSidebarPresentationTests`.
+    func testThePlaceIconSaysWhatKindOfRoomItIsOrWhatIsWrong() {
         typealias Icon = SidebarPlaceIcon
-        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .up), .online)
-        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .connecting), .onlineDown)
-        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .offline), .onlineDown)
-        XCTAssertEqual(Icon.icon(place: .online, server: .global, connection: .failed), .onlineFailed)
-        XCTAssertEqual(Icon.icon(place: .thisMac, server: .accountGlobal, connection: .up), .thisMac,
-                       "A live session's room")
-        XCTAssertEqual(Icon.icon(place: .thisMac, server: .local, connection: .offline), .thisMac)
-        XCTAssertEqual(Icon.icon(place: .thisMac, server: .local, connection: .failed), .thisMacFailed)
+        XCTAssertEqual(Icon.session(.claudeCode).help(connection: .up), "Claude Code session")
+        XCTAssertEqual(Icon.session(.codex).help(connection: .up), "Codex session")
+        XCTAssertEqual(Icon.people.help(connection: .up), "Room with people")
+        XCTAssertEqual(Icon.thisMac.help(connection: .up), "On this Mac")
         XCTAssertEqual(Icon.onlineDown.help(connection: .connecting), "Connecting…")
         XCTAssertEqual(Icon.onlineDown.help(connection: .offline), "Offline")
         XCTAssertEqual(Icon.thisMacFailed.help(connection: .failed), "Can't reach this Mac's server")
