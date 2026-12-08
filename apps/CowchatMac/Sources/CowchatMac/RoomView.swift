@@ -147,7 +147,7 @@ struct ChatRoomView: View {
         }
         .alert("Destroy \(room.name)?", isPresented: $isDestroyConfirmationPresented) {
             Button("Cancel", role: .cancel) {}
-            Button("Destroy Room", role: .destructive) {
+            Button("Destroy", role: .destructive) {
                 isDestroyingRoom = true
                 Task {
                     _ = await store.destroy(room)
@@ -155,7 +155,7 @@ struct ChatRoomView: View {
                 }
             }
         } message: {
-            Text("This irreversibly removes the room, its messages, tasks, votes, and subscriptions from Cowchat's active server state. This cannot be undone in Cowchat; storage snapshots or backups may retain copies.")
+            Text("Deletes this room and its messages for everyone. This can't be undone.")
         }
         .toolbar {
             // With the unified toolbar's title hidden there is no flexible
