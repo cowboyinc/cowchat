@@ -326,7 +326,7 @@ struct NewBotSheet: View {
 }
 
 /// A bot's new credential, shown once: the key in a read-only 40 capsule, Copy command (the flags every Cowchat agent
-/// command takes, the bot's ID among them, which stays off the screen), Copy key and Done.
+/// command takes, the bot's ID among them, which stays off the screen), Copy key and Done at the bottom right.
 struct BotCredentialSheet: View {
     let issued: SocialCreatedAgent
     let endpoint: URL
@@ -352,11 +352,7 @@ struct BotCredentialSheet: View {
             Spacer(minLength: 0)
             // copy:
             copyButton("Copy key", value: issued.apiKey)
-            // copy:
-            Button("Done", action: done)
-                .buttonStyle(CowchatPillButtonStyle(prominent: true))
-                .keyboardShortcut(.defaultAction)
-                .macAccessibleAction(label: "Done", action: done)
+            SheetDoneButton(done: done)
         }
     }
 

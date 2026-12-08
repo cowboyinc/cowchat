@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
@@ -74,5 +75,45 @@ final class StartingSheetsTests: XCTestCase {
 
     func testNewRoomsPeopleAreaIsThreeRowsTall() {
         XCTAssertEqual(PickedPeople.areaHeight, 148)
+    }
+
+    // MARK: One close pattern (Mac redesign plan, D1)
+
+    /// Settings ends in Done, a 36 pill at its bottom right, where the 0.9.15 Close pill sat at the top.
+    @MainActor
+    func testSettingsEndsInDoneAtTheBottomRight() throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let workspace = try AccountWorkspace.make(server: server, credentials: AccountCredentials(), test: self)
+        var isPresented = true
+        let host = SheetHost(SettingsView(isPresented: Binding(get: { isPresented }, set: { isPresented = $0 }), onShowOnboarding: {})
+            .environmentObject(SoftwareUpdater())
+            .environmentObject(workspace)
+            .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
+        XCTAssertFalse(host.labels.contains("Close settings"))
+        let done = try host.action("Done")
+        XCTAssertEqual(done.frame.height, CowchatPillButtonStyle.height)
+        XCTAssertEqual(done.frame.maxX, 780 - 28, accuracy: 1, "At the right, inside the page's 28")
+        XCTAssertEqual(done.frame.minY, 28, accuracy: 1, "At the bottom")
+        try host.press("Done")
+        XCTAssertFalse(isPresented)
+    }
+
+    /// The bot key sheet ends in the same Done at its bottom right, after Copy command and Copy key.
+    @MainActor
+    func testTheBotKeySheetEndsInDoneAtTheBottomRight() throws {
+        let issued = SocialCreatedAgent(agent: SocialAgent(id: "bot", ownerId: "me", name: "Release bot", discoverable: true),
+                                        apiKey: "csoc_fixture")
+        var done = false
+        let host = SheetHost(BotCredentialSheet(issued: issued, endpoint: URL(string: "wss://chat.example/ws")!) {
+            done = true
+        }, size: CGSize(width: 480, height: 400))
+        XCTAssertEqual(host.labels, ["Copy command", "Copy key", "Done"])
+        let button = try host.action("Done")
+        XCTAssertEqual(button.frame.height, CowchatPillButtonStyle.height)
+        XCTAssertEqual(button.frame.maxX, 480 - 26, accuracy: 1)
+        XCTAssertTrue(host.actions.allSatisfy { $0.frame.maxX <= button.frame.maxX })
+        try host.press("Done")
+        XCTAssertTrue(done)
     }
 }

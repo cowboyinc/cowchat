@@ -179,7 +179,11 @@ struct SettingsView: View {
                     SocialNotificationSettings(notifications: workspace.notifications)
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    SheetDoneButton { isPresented = false }
+                }
             }
             .padding(28)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -243,16 +247,6 @@ struct SettingsView: View {
                 }
             }
             Spacer()
-            Button("Close") { isPresented = false }
-                .buttonStyle(.plain)
-                .gallopText(.bodySStrong, color: SemanticColor.buttonSecondaryTextDefault)
-                .padding(.horizontal, 14)
-                .frame(height: 32)
-                .background(SemanticColor.buttonSecondaryDefault, in: Capsule())
-                .overlay {
-                    Capsule().stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-                }
-                .macAccessibleAction(label: "Close settings") { isPresented = false }
         }
     }
 

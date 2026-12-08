@@ -102,6 +102,22 @@ struct SheetButtons: View {
     }
 }
 
+/// Done, which ends a sheet that shows or changes things rather than starting one: People…, Invites, Settings and the
+/// bot key sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
+/// sheet's only act at the right, and secondary beside an act that is.
+struct SheetDoneButton: View {
+    var prominent = true
+    let done: () -> Void
+
+    var body: some View {
+        // copy:
+        Button("Done", action: done)
+            .buttonStyle(CowchatPillButtonStyle(prominent: prominent))
+            .keyboardShortcut(.cancelAction)
+            .macAccessibleAction(label: "Done", action: done)
+    }
+}
+
 /// One choice in a sheet's list, the Join sheet's session row made shared: 44 tall, 16 in, a 24 mark slot, 12, the
 /// name in Body M, a 100 fact column in Body S Text/Tertiary aligned right, 12, a 16 slot that holds the tick on a
 /// chosen row, then 16. The hover is the page rows'. Rows are separated by `PageRowSeam`.
