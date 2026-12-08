@@ -116,8 +116,25 @@ pub fn room_owner(conn: &Connection, room: &str, key: &str) -> rusqlite::Result<
         None => Ok(key.starts_with(PREFIX).then_some(false)),
     }
 }
+/// A person as every reply shows them. A display name stored before names
+/// reading as an agent's were refused gives way to the handle, as on messages.
 fn account(conn: &Connection, id: &str) -> anyhow::Result<Value> {
-    Ok(conn.query_row("SELECT id,handle,display_name FROM social_accounts WHERE id=?1",[id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"handle":r.get::<_,String>(1)?,"display_name":r.get::<_,String>(2)?})))?)
+    let (id, handle, display): (String, String, String) = conn.query_row(
+        "SELECT id,handle,display_name FROM social_accounts WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let display_name = person_name(&handle, display);
+    Ok(json!({"id":id,"handle":handle,"display_name":display_name}))
+}
+/// A person's name: their display name, or their handle when the stored name
+/// reads as an agent's.
+fn person_name(handle: &str, display: String) -> String {
+    if reads_as_agent(&display) {
+        handle.to_owned()
+    } else {
+        display
+    }
 }
 fn valid_handle(handle: &str) -> bool {
     (3..=40).contains(&handle.len())
@@ -1308,11 +1325,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             )
             .ok()?;
         let Some(bot) = p.agent_id else {
-            return Some(if reads_as_agent(&display) {
-                handle
-            } else {
-                display
-            });
+            return Some(person_name(&handle, display));
         };
         let name = if agent_id != bot {
             conn.query_row(
@@ -4090,6 +4103,123 @@ mod tests {
                 Some(shown),
                 "{stored}"
             );
+        }
+    }
+    #[test]
+    fn every_reply_names_a_person_whose_stored_name_reads_as_an_agents_by_handle() {
+        let store = Store::open_in_memory().unwrap();
+        let (chad_key, chad) = login_named(&store, "chad", "Chad DePue");
+        let (ryan_key, ryan) = login_named(&store, "ryan", "Ryan Chan");
+        let chad_id = chad["id"].as_str().unwrap();
+        let ryan_id = ryan["id"].as_str().unwrap();
+        let handle = chad["handle"].as_str().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO social_friends(a,b) VALUES(?1,?2),(?2,?1)",
+                params![chad_id, ryan_id],
+            )
+            .unwrap();
+        let room = store
+            .social_action(
+                &chad_key,
+                "POST",
+                "rooms",
+                &json!({"name":"planning","friend_id":ryan_id}),
+            )
+            .unwrap();
+        let room_id = room["room_id"].as_str().unwrap();
+        store
+            .social_action(
+                &ryan_key,
+                "POST",
+                &format!(
+                    "room-invitations/{}/accept",
+                    room["invitation"]["id"].as_str().unwrap()
+                ),
+                &json!({}),
+            )
+            .unwrap();
+        // A second invitation stays open in Ryan's Inbox, beside Chad's mention.
+        store
+            .social_action(
+                &chad_key,
+                "POST",
+                "rooms",
+                &json!({"name":"later","friend_id":ryan_id}),
+            )
+            .unwrap();
+        store
+            .append_message(&super::super::MessageAppend {
+                message_id: "mention",
+                room_id,
+                agent_id: "chad-mac",
+                agent_name: "Chad DePue",
+                content: "Ryan, take a look",
+                reply_to: None,
+                metadata: &json!({"sender_kind":"person","sender_account_id":chad_id}),
+                mentions: &[format!("account:{ryan_id}")],
+                sender_account_id: Some(chad_id),
+            })
+            .unwrap();
+        // Chad's name was stored before names reading as an agent's were refused.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_accounts SET display_name='@chad/Reviewer' WHERE id=?1",
+                [chad_id],
+            )
+            .unwrap();
+        let chad_as_shown = json!({"id":chad_id,"handle":handle,"display_name":handle});
+
+        let participants = store
+            .social_action(
+                &ryan_key,
+                "GET",
+                &format!("rooms/{room_id}/participants"),
+                &json!({}),
+            )
+            .unwrap();
+        assert!(
+            participants["members"]
+                .as_array()
+                .unwrap()
+                .contains(&chad_as_shown),
+            "{participants}"
+        );
+        let inbox = store.social_inbox(&ryan_key, None).unwrap();
+        let senders = inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["kind"].as_str().unwrap(), item["sender"].clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            senders,
+            [
+                (
+                    "invitation",
+                    json!({"kind":"person","account":chad_as_shown,"agent_id":null,"name":handle})
+                ),
+                (
+                    "mention",
+                    json!({"kind":"person","account":chad_as_shown,"agent_id":null,"name":handle})
+                ),
+            ],
+            "{inbox}"
+        );
+        let friends = store
+            .social_action(&ryan_key, "GET", "friends", &json!({}))
+            .unwrap();
+        let me = store
+            .social_action(&chad_key, "GET", "me", &json!({}))
+            .unwrap();
+        for reply in [participants, inbox, friends, me] {
+            assert!(!reply.to_string().contains("@chad/Reviewer"), "{reply}");
         }
     }
     #[test]

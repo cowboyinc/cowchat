@@ -477,6 +477,14 @@ async fn send_as(base: &str, key: &str, id: &str, message: Value) -> Frame {
 #[tokio::test]
 async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
     let (_state, base, tasks) = fixture().await;
+    // An app trusts the stamps below only from a server that says it makes them.
+    let capabilities: Value = reqwest::get(format!("{base}/social/v1/capabilities"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capabilities["sender_stamps"], true, "{capabilities}");
     let chad = login(&base, "github", "9001", None).await;
     let ryan = login(&base, "github", "9002", None).await;
     let chad_id = name(&base, &chad, "chad", "Chad DePue").await;

@@ -217,8 +217,10 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         .map(|c| c.providers.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
     providers.sort();
+    // `sender_stamps`: this server removes `sender_account_id` and
+    // `sender_harness` from what a client sends and stamps its own.
     Json(
-        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true}),
+        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true}),
     )
 }
 fn escape_html(value: &str) -> String {
