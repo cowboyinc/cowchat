@@ -136,6 +136,50 @@ final class RoomSidebarPresentationTests: XCTestCase {
         XCTAssertEqual(lobby.time(relativeTo: now), "3m")
     }
 
+    // MARK: The account offline
+
+    /// While the account's connection is down, one row under Team says so, and its rooms keep their place icon, their
+    /// time and Reconnect (Mac redesign plan, E2).
+    func testAccountRoomsKeepTheirPlaceIconWhileTheAccountIsDown() {
+        for connection in [SidebarConnection.connecting, .offline, .failed] {
+            XCTAssertEqual(SidebarPlaceIcon.icon(place: .thisMac, server: .accountGlobal, connection: connection),
+                           .thisMac, "A live session's room, \(connection)")
+            XCTAssertEqual(SidebarPlaceIcon.icon(place: .online, server: .accountGlobal, connection: connection),
+                           .online, "\(connection)")
+            XCTAssertTrue(connection.offersReconnect(on: .accountGlobal), "\(connection)")
+            XCTAssertEqual(SidebarCellEnd.content(mark: .working, isUnread: true, time: "1h",
+                                                  connectionDown: connection != .up), .time("1h"), "\(connection)")
+        }
+        XCTAssertFalse(SidebarConnection.up.offersReconnect(on: .accountGlobal))
+    }
+
+    @MainActor
+    func testTheOfflineRowFollowsTheAccountsConnection() async throws {
+        let suite = "RoomSidebarPresentationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = try ConnectionProfile.cowchatCloud(urlString: "wss://account.invalid/ws", apiKey: "cagt_key")
+        let account = ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: profile)
+        account.connectionDownDelay = .milliseconds(20)
+        func row() -> SidebarAccountRow? { SidebarAccountRow(connection: SidebarConnection(of: account)) }
+
+        account.connectionStatus = .connected
+        XCTAssertNil(row())
+        account.connectionStatus = .failed("The network connection was lost.")
+        XCTAssertNil(row(), "Nothing until it has been down a while, so a quick reconnect shows no row")
+        let deadline = Date().addingTimeInterval(5)
+        while !account.isConnectionDown, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(row(), .offline)
+        XCTAssertEqual(row()?.title, "Offline")
+        account.connectionStatus = .connecting
+        XCTAssertEqual(row(), .connecting, "A retry")
+        XCTAssertEqual(row()?.title, "Connecting…")
+        account.connectionStatus = .disconnected
+        XCTAssertEqual(row(), .offline)
+        account.connectionStatus = .connected
+        XCTAssertNil(row())
+    }
+
     func testChatPresenceNamesOnlyActiveCollaboratorsAndNeverThisMacClient() throws {
         func agent(_ id: String, name: String, status: String?) throws -> AgentPresence {
             var json: [String: Any] = [

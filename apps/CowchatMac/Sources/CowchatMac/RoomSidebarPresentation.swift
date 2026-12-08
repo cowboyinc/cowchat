@@ -169,6 +169,41 @@ enum SidebarConnection: Equatable {
         case .failed: self = .failed
         }
     }
+
+    /// A server's connection as its store has it.
+    @MainActor init(of store: ChatStore) {
+        self.init(status: store.connectionStatus, isDown: store.isConnectionDown)
+    }
+
+    /// Whether a cell on the server offers Reconnect in its right-click menu: while the connection is down, and on This
+    /// Mac's server once it has failed, as its icon shows.
+    func offersReconnect(on server: WorkspaceStore.Server) -> Bool {
+        server == .local ? self == .failed : self != .up
+    }
+}
+
+/// The row under Team while the account's connection is down (Mac redesign plan, E2): "Offline" with the
+/// network-error glyph, or "Connecting…" with a spinner while it retries. It follows `SidebarConnection`, so it shows
+/// only once the connection has been down a while, and nothing while the connection is up.
+enum SidebarAccountRow: Equatable {
+    case offline
+    case connecting
+
+    init?(connection: SidebarConnection) {
+        switch connection {
+        case .up: return nil
+        case .connecting: self = .connecting
+        case .offline, .failed: self = .offline
+        }
+    }
+
+    // copy:
+    var title: String {
+        switch self {
+        case .offline: return "Offline"
+        case .connecting: return "Connecting…"
+        }
+    }
 }
 
 /// The icon in a cell's place slot (navigation note, sections 3.4 and 3.11).
@@ -177,19 +212,27 @@ enum SidebarPlaceIcon: Equatable {
     case online
     /// This Mac's server has failed.
     case thisMacFailed
-    /// An online room's connection is connecting or disconnected.
+    /// The API key's connection is connecting or disconnected.
     case onlineDown
-    /// An online room's connection has failed.
+    /// The API key's connection has failed.
     case onlineFailed
 
-    /// The icon for a room's place on a server whose connection is as given. A live session's room is on this Mac but
-    /// on the account's connection, so its icon swaps as every account room's does when that connection is down.
-    static func icon(place: SidebarPlace, isLocalServer: Bool, connection: SidebarConnection) -> SidebarPlaceIcon {
-        if isLocalServer { return connection == .failed ? .thisMacFailed : .thisMac }
-        switch connection {
-        case .up: return place == .thisMac ? .thisMac : .online
-        case .connecting, .offline: return .onlineDown
-        case .failed: return .onlineFailed
+    /// The icon for a room's place on a server whose connection is as given. The account's rooms keep theirs while its
+    /// connection is down, since the row under Team says so (`SidebarAccountRow`); a live session's room is on that
+    /// connection, so it keeps its laptop.
+    static func icon(place: SidebarPlace, server: WorkspaceStore.Server,
+                     connection: SidebarConnection) -> SidebarPlaceIcon {
+        switch server {
+        case .local:
+            return connection == .failed ? .thisMacFailed : .thisMac
+        case .accountGlobal:
+            return place == .thisMac ? .thisMac : .online
+        case .global:
+            switch connection {
+            case .up: return place == .thisMac ? .thisMac : .online
+            case .connecting, .offline: return .onlineDown
+            case .failed: return .onlineFailed
+            }
         }
     }
 
@@ -205,8 +248,6 @@ enum SidebarPlaceIcon: Equatable {
         }
     }
 
-    /// Whether the connection the icon stands for is down, which adds Reconnect to the cell's right-click menu.
-    var isDown: Bool { self == .thisMacFailed || self == .onlineDown || self == .onlineFailed }
 }
 
 /// One room as the sidebar's list holds it, on whichever of the three connections it is.
