@@ -169,6 +169,7 @@ struct SheetCopyButton: View {
 ///
 /// Given `remove` in place of `choose`, the row is not a button and its 16 slot holds Remove (navigation round 2,
 /// section 6.2), as New room's picked people have it. Given neither, the row is only read, as People…'s people are.
+/// `endingAtEdge()` drops the 12 and the 16 slot, as People… draws its rows.
 struct SheetChoiceRow<Mark: View>: View {
     /// Where the names start: the 16 in, the 24 mark and the 12 after it.
     static var nameLeading: CGFloat { 16 + 24 + 12 }
@@ -182,6 +183,8 @@ struct SheetChoiceRow<Mark: View>: View {
     /// Whether the row keeps the 24 mark slot and the 12 after it. A list none of whose rows has a mark, as Invites',
     /// starts its names 16 in.
     private var hasMarkSlot = true
+    /// Whether the row ends at its 16 inset, with no 12 and 16 slot (`endingAtEdge()`).
+    private var endsAtEdge = false
     @ViewBuilder let mark: () -> Mark
 
     init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true,
@@ -195,9 +198,11 @@ struct SheetChoiceRow<Mark: View>: View {
         self.mark = mark
     }
 
-    init(name: String, fact: String? = nil, remove: @escaping () -> Void, @ViewBuilder mark: @escaping () -> Mark) {
+    init(name: String, fact: String? = nil, isEnabled: Bool = true, remove: @escaping () -> Void,
+         @ViewBuilder mark: @escaping () -> Mark) {
         self.name = name
         self.fact = fact
+        self.isEnabled = isEnabled
         choose = nil
         self.remove = remove
         self.mark = mark
@@ -211,9 +216,27 @@ struct SheetChoiceRow<Mark: View>: View {
         self.mark = mark
     }
 
+    /// The row without the 12 and the 16 slot at its end. Its fact ends at the row's 16 inset, and so does Remove, as a
+    /// 36 pill the size of the sheet's other buttons. People… draws its rows so, and its @handles, its agents' Remove
+    /// and the right edge of Add an agent's ticks line up.
+    func endingAtEdge() -> Self {
+        var row = self
+        row.endsAtEdge = true
+        return row
+    }
+
     var body: some View {
-        if let remove {
-            row { SheetRemoveButton(name: name, remove: remove) }
+        if let remove, endsAtEdge {
+            row {
+                // copy:
+                Button("Remove", action: remove)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(!isEnabled)
+                    .macAccessibleAction(label: "Remove \(name)", isEnabled: isEnabled, action: remove)
+                    .padding(.leading, 12)
+            }
+        } else if let remove {
+            row { SheetRemoveButton(name: name, isEnabled: isEnabled, remove: remove) }
         } else if let choose {
             Button(action: choose) {
                 row {
@@ -255,9 +278,13 @@ struct SheetChoiceRow<Mark: View>: View {
                     .truncationMode(.tail)
                     .frame(width: 100, alignment: .trailing)
             }
-            Spacer().frame(width: 12)
-            ZStack { end() }
-                .frame(width: 16, height: 16)
+            if endsAtEdge {
+                end()
+            } else {
+                Spacer().frame(width: 12)
+                ZStack { end() }
+                    .frame(width: 16, height: 16)
+            }
         }
         .padding(.horizontal, 16)
         .frame(height: 44)
@@ -285,6 +312,7 @@ extension SheetChoiceRow where Mark == EmptyView {
 /// with a 24 by 24 press area centred on the slot.
 private struct SheetRemoveButton: View {
     let name: String
+    var isEnabled = true
     let remove: () -> Void
     @State private var isHovering = false
 
@@ -297,11 +325,12 @@ private struct SheetRemoveButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
+        .disabled(!isEnabled)
         .onHover { isHovering = $0 }
         // copy:
         .help("Remove")
         // copy:
-        .macAccessibleAction(label: "Remove \(name)", action: remove)
+        .macAccessibleAction(label: "Remove \(name)", isEnabled: isEnabled, action: remove)
     }
 }
 

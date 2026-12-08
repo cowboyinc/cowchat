@@ -9,8 +9,9 @@ enum RoomPeople {
     }
 }
 
-/// What People… shows for one account room (Mac redesign plan, D2): its people, its agents named as the room names
-/// them (`SenderName`), which of those agents the viewer may remove, and which of the viewer's bots can be added.
+/// What People… shows for one account room (Mac redesign plan, D2): its people, its agents named and marked as the room
+/// names and marks them (`SenderName`, `RoomSenders`), which of those agents the viewer may remove, and which of the
+/// viewer's bots can be added.
 struct RoomPeopleList {
     let room: SocialParticipants
     let viewerID: String?
@@ -18,12 +19,28 @@ struct RoomPeopleList {
     let bots: [SocialAgent]
     /// The viewer's own sessions' names by agent ID, as their rooms name them.
     var ownAgentNames: [String: String] = [:]
+    /// The harness of each session the room knows one for, by agent ID (`harnesses(senders:messages:)`).
+    var harnesses: [String: LiveSession.Harness] = [:]
 
     var people: [SocialAccount] { room.members }
     var agents: [SocialAgent] { room.agents }
 
     func name(of agent: SocialAgent) -> String {
         SenderName(viewerID: viewerID, members: room.members, ownAgentNames: ownAgentNames).agent(agent)
+    }
+
+    /// The harness whose mark an agent's row draws, as the room draws the agent's messages (C3). Nil for a bot, or for
+    /// a session the room has no harness for, which draws its first letter as the room does.
+    func harness(of agent: SocialAgent) -> LiveSession.Harness? { harnesses[agent.id] }
+
+    /// The harnesses the room draws its senders' marks with: the viewer's live sessions, and each agent whose loaded
+    /// messages carry one (`RoomSenders.harness(of:)`), the newest message winning.
+    static func harnesses(senders: RoomSenders, messages: [ChatMessage]) -> [String: LiveSession.Harness] {
+        var found = senders.harnesses
+        for message in messages {
+            if let harness = senders.harness(of: message) { found[message.agentID] = harness }
+        }
+        return found
     }
 
     /// Remove shows on an agent the viewer owns, and on every agent in a room the viewer owns, as the server allows.
@@ -49,19 +66,22 @@ struct RoomPeopleList {
 }
 
 /// People… in an account room's menu, drawn from Add person and the Join sheet: the room's name, then "People" with a
-/// row per member and their @handle, "Agents" with a row per agent and Remove on those the viewer may take out, and
-/// "Add an agent" with a tick row per bot of the viewer's that isn't in the room. Leave sits at the left for a member
-/// who doesn't own the room, and Done, and Add once a bot is ticked, at the right.
+/// row per member and their @handle, "Agents" with a row per agent, its Claude or Codex mark, and Remove on those the
+/// viewer may take out, and "Add an agent" with a tick row per bot of the viewer's that isn't in the room. The
+/// @handles, the Remove buttons and the ticks end on one right edge. Leave sits at the left for a member who doesn't
+/// own the room, and Done, and Add once a bot is ticked, at the right.
 struct RoomParticipantsSheet: View {
     @ObservedObject var social: SocialStore
     @Binding var participants: SocialParticipants?
     var ownAgentNames: [String: String] = [:]
+    /// The harness of each session the room knows one for (`RoomPeopleList.harnesses(senders:messages:)`).
+    var harnesses: [String: LiveSession.Harness] = [:]
     @State private var picked: Set<String> = []
 
     var body: some View {
         if let room = participants {
             let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
-                                      ownAgentNames: ownAgentNames)
+                                      ownAgentNames: ownAgentNames, harnesses: harnesses)
             SheetFrame(title: room.name, error: social.errorMessage) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) { parts(list) }
@@ -81,18 +101,25 @@ struct RoomParticipantsSheet: View {
                 SheetChoiceRow(name: person.displayName, fact: "@\(person.handle)") {
                     SocialPersonAvatar(name: person.displayName, size: 24, letters: 1)
                 }
+                .endingAtEdge()
             }
         }
         if !list.agents.isEmpty {
             // copy:
             SheetGroup(label: "Agents") {
                 rows(list.agents) { agent in
+                    let name = list.name(of: agent)
+                    let harness = list.harness(of: agent)
                     if list.canRemove(agent) {
-                        SheetChoiceRow(name: list.name(of: agent), remove: { remove(agent, from: list.room) }) {
-                            BotMark()
+                        SheetChoiceRow(name: name, isEnabled: !social.busy) {
+                            remove(agent, from: list.room)
+                        } mark: {
+                            AgentAvatar(name: name, harness: harness, size: 24)
                         }
+                        .endingAtEdge()
                     } else {
-                        SheetChoiceRow(name: list.name(of: agent)) { BotMark() }
+                        SheetChoiceRow(name: name) { AgentAvatar(name: name, harness: harness, size: 24) }
+                            .endingAtEdge()
                     }
                 }
             }
@@ -182,7 +209,7 @@ struct RoomParticipantsSheet: View {
     }
 }
 
-/// An agent's mark in a sheet's row: Gallop's 20 chatbot glyph in Icon/Secondary, as Settings' bot rows draw it.
+/// A bot's mark in Add an agent's rows: Gallop's 20 chatbot glyph in Icon/Secondary, as Settings' bot rows draw it.
 private struct BotMark: View {
     var body: some View {
         GallopIconView(icon: .chatbot, fallbackSystemName: "cpu", size: 20)
