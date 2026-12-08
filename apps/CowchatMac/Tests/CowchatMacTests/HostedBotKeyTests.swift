@@ -717,6 +717,37 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(revocations.count, 4)
     }
 
+    /// Only the revoke failed, while every poll reached the server, so the server never came back: the next poll that
+    /// succeeds revokes the key still listed.
+    func testAKeyNewBotCouldNotRevokeIsRevokedAtTheNextSuccessfulRefresh() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        serveNewBot()
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        var revokes = false
+        server.routes["DELETE /social/v1/credentials"] = { _ in
+            revokes ? (200, #"{"ok":true}"#) : (503, #"{"error":"unavailable"}"#)
+        }
+        let social = try signedInStore()
+        social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
+        defer { social.stopMonitoring() }
+        try await until { self.server.calls("GET", "/social/v1/rooms").count >= 2 }
+        await social.createAgent(name: "Second")
+        XCTAssertNil(social.errorMessage)
+        XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_saved"], "The revoke alone failed")
+
+        revokes = true
+        try await until { (try? self.keyFile.load()?.revoke) == nil }
+        XCTAssertNil(try keyFile.load()?.revoke, "A later poll revoked it")
+        XCTAssertEqual(revoked.last, "csoc_saved")
+        XCTAssertEqual(try saved()["api_key"], "csoc_second")
+    }
+
     /// Waits up to two seconds for `condition`.
     private func until(_ condition: @escaping () -> Bool) async throws {
         for _ in 0..<1_000 where !condition() { try await Task.sleep(for: .milliseconds(2)) }
