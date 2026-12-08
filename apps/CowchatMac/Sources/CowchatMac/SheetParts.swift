@@ -69,9 +69,12 @@ struct SheetGroup<Content: View>: View {
 }
 
 /// Cancel and the act at the right, 10 apart, as 36 pills with the act prominent. Escape is Cancel and Return is the
-/// act. While busy, the act shows the small spinner before its label and both are disabled.
+/// act. While busy, the act shows the small spinner before its label in its rest colours, and both are disabled, so
+/// neither takes a click and Return doesn't press the act.
 struct SheetButtons: View {
     let act: String
+    /// What a screen reader calls the act, when it is more than `act`, as Rename's "Rename room".
+    var actAccessibilityLabel: String?
     var isEnabled = true
     var busy = false
     let cancel: () -> Void
@@ -87,15 +90,15 @@ struct SheetButtons: View {
             Button(action: perform) {
                 HStack(spacing: 6) {
                     if busy {
-                        ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16)
                     }
                     Text(act)
                 }
             }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: busy))
             .keyboardShortcut(.defaultAction)
             .disabled(!isEnabled)
-            .macAccessibleAction(label: act, isEnabled: isEnabled && !busy, action: perform)
+            .macAccessibleAction(label: actAccessibilityLabel ?? act, isEnabled: isEnabled && !busy, action: perform)
         }
         .buttonStyle(CowchatPillButtonStyle())
         .disabled(busy)
@@ -680,8 +683,7 @@ struct CowchatSheetHeader: View {
             }
             Spacer(minLength: 0)
             Button(action: close) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .medium))
+                GallopIconView(icon: .dismiss, fallbackSystemName: "xmark", size: 16)
                     .foregroundStyle(SemanticColor.iconSecondary)
                     .frame(width: 32, height: 32)
                     .contentShape(Circle())
@@ -695,35 +697,82 @@ struct CowchatSheetHeader: View {
     }
 }
 
+/// The app's one button, a 36 pill in Body S Strong: Gallop's primary button when `prominent`, its secondary button with
+/// a 0.5 Border/Default edge otherwise, and its destructive primary button for `role: .destructive`. Each takes Gallop's
+/// fill and label tokens at rest, under the pointer and while pressed. Disabled, it keeps its rest colours at 0.45.
+/// A `busy` pill is disabled while its act runs, so it takes no click or Return, but keeps its rest colours at full
+/// strength, so the spinner beside its label shows.
 struct CowchatPillButtonStyle: ButtonStyle {
     static let height: CGFloat = 36
     var prominent = false
+    var busy = false
     /// A sign-in provider's door, as Cowboy's sign-in draws it: Surface/700 with a 1-point Border/Default edge inside,
     /// Text/Primary, and Surface/600 on hover. Filled pills stay for Cowchat's own actions.
     var identity = false
     @Environment(\.isEnabled) private var isEnabled
+
+    enum Kind: CaseIterable {
+        case primary, secondary, destructive
+
+        init(prominent: Bool, role: ButtonRole?) {
+            self = role == .destructive ? .destructive : prominent ? .primary : .secondary
+        }
+    }
+
+    enum Phase: CaseIterable {
+        case rest, hover, pressed
+    }
+
+    /// The fill and the label's colour for a kind of pill in a phase, from Gallop's button tokens.
+    static func colors(_ kind: Kind, _ phase: Phase) -> (fill: Color, label: Color) {
+        switch (kind, phase) {
+        case (.primary, .rest): return (SemanticColor.buttonPrimaryDefault, SemanticColor.buttonPrimaryTextDefault)
+        case (.primary, .hover): return (SemanticColor.buttonPrimaryHover, SemanticColor.buttonPrimaryTextHover)
+        case (.primary, .pressed): return (SemanticColor.buttonPrimaryPressed, SemanticColor.buttonPrimaryTextPressed)
+        case (.secondary, .rest): return (SemanticColor.buttonSecondaryDefault, SemanticColor.buttonSecondaryTextDefault)
+        case (.secondary, .hover): return (SemanticColor.buttonSecondaryHover, SemanticColor.buttonSecondaryTextHover)
+        case (.secondary, .pressed):
+            return (SemanticColor.buttonSecondaryPressed, SemanticColor.buttonSecondaryTextPressed)
+        case (.destructive, .rest):
+            return (SemanticColor.buttonPrimaryDestructiveDefault, SemanticColor.buttonPrimaryDestructiveTextDefault)
+        case (.destructive, .hover):
+            return (SemanticColor.buttonPrimaryDestructiveHover, SemanticColor.buttonPrimaryDestructiveTextHover)
+        case (.destructive, .pressed):
+            return (SemanticColor.buttonPrimaryDestructivePressed, SemanticColor.buttonPrimaryDestructiveTextPressed)
+        }
+    }
+
+    /// The phase a pill draws: pressed before hover, and rest while it is disabled.
+    static func phase(isEnabled: Bool, isPressed: Bool, isHovering: Bool) -> Phase {
+        guard isEnabled else { return .rest }
+        return isPressed ? .pressed : isHovering ? .hover : .rest
+    }
 
     @ViewBuilder
     func makeBody(configuration: Configuration) -> some View {
         if identity {
             IdentityPill(configuration: configuration, isEnabled: isEnabled)
         } else {
-            pill(configuration)
+            Pill(configuration: configuration, kind: Kind(prominent: prominent, role: configuration.role),
+                 isEnabled: isEnabled, busy: busy)
         }
     }
 
-    private func pill(_ configuration: Configuration) -> some View {
-        let destructive = configuration.role == .destructive
-        return configuration.label
-            .gallopText(.bodySStrong, color: destructive ? SemanticColor.notificationErrorTextDefault : prominent ? SemanticColor.buttonPrimaryTextDefault : SemanticColor.buttonSecondaryTextDefault)
-            .padding(.horizontal, 18)
-            .frame(height: Self.height)
-            .background(
-                destructive ? SemanticColor.notificationErrorDefault : prominent ? SemanticColor.buttonPrimaryDefault : SemanticColor.buttonSecondaryDefault,
-                in: Capsule()
-            )
-            .overlay(Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: prominent ? 0 : 0.5))
-            .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.75 : 1)
+    private struct Pill: View {
+        let configuration: Configuration
+        let kind: Kind
+        let isEnabled: Bool
+        let busy: Bool
+        @State private var isHovering = false
+
+        var body: some View {
+            CowchatPillFace(kind: kind, isEnabled: isEnabled || busy,
+                            phase: CowchatPillButtonStyle.phase(isEnabled: isEnabled, isPressed: configuration.isPressed,
+                                                                isHovering: isHovering)) {
+                configuration.label
+            }
+            .onHover { isHovering = $0 }
+        }
     }
 
     private struct IdentityPill: View {
@@ -745,15 +794,42 @@ struct CowchatPillButtonStyle: ButtonStyle {
     }
 }
 
+/// What `CowchatPillButtonStyle` draws for a kind of pill in a phase, given apart from the pointer so each phase can be
+/// drawn on its own.
+struct CowchatPillFace<Label: View>: View {
+    let kind: CowchatPillButtonStyle.Kind
+    var isEnabled = true
+    var phase: CowchatPillButtonStyle.Phase = .rest
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        let colors = CowchatPillButtonStyle.colors(kind, phase)
+        label()
+            .gallopText(.bodySStrong, color: colors.label)
+            .padding(.horizontal, 18)
+            .frame(height: CowchatPillButtonStyle.height)
+            .background(colors.fill, in: Capsule())
+            .overlay(Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: kind == .secondary ? 0.5 : 0))
+            .opacity(isEnabled ? 1 : 0.45)
+            .contentShape(Capsule())
+    }
+}
+
 /// The picture at the top of the Slack sheet: Slack and Cowchat with an arrow both ways.
 struct SlackBridgeIllustration: View {
     var body: some View {
         HStack(spacing: 18) {
-            endpoint("number", title: "Slack", detail: "Your channel")
+            endpoint(title: "Slack", detail: "Your channel") {
+                GallopIconView(icon: .slack, fallbackSystemName: "number", size: 24)
+            }
             Image(systemName: "arrow.left.arrow.right")
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(SemanticColor.iconTertiary)
-            endpoint("bubble.left.and.bubble.right", title: "Cowchat", detail: "Your global room")
+            endpoint(title: "Cowchat", detail: "Your global room") {
+                // Gallop has no speech bubble; its `message` glyph is an envelope.
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 23, weight: .medium))
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)
@@ -762,10 +838,9 @@ struct SlackBridgeIllustration: View {
         .accessibilityLabel("Messages flow both ways between your Slack channel and global Cowchat room")
     }
 
-    private func endpoint(_ icon: String, title: String, detail: String) -> some View {
+    private func endpoint(title: String, detail: String, @ViewBuilder mark: () -> some View) -> some View {
         VStack(spacing: 7) {
-            Image(systemName: icon)
-                .font(.system(size: 23, weight: .medium))
+            mark()
                 .foregroundStyle(SemanticColor.textPrimary)
                 .frame(width: 48, height: 48)
                 .background(SemanticColor.surface700, in: RoundedRectangle(cornerRadius: 13))

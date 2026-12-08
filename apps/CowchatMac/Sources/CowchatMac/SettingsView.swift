@@ -51,7 +51,17 @@ enum SettingsPage: CaseIterable {
         }
     }
 
-    /// The page's mark in the list, an SF Symbol, since Gallop's set has no glyph for most of them.
+    /// The page's mark in the list where Gallop's set has an outline glyph for it. Notifications draws the SF bell,
+    /// since Gallop's bell is filled and would stand out among the list's outline marks.
+    var icon: GallopIcon? {
+        switch self {
+        case .connection: return .network
+        case .updates: return .cloudDownload
+        case .account, .agents, .theme, .notifications: return nil
+        }
+    }
+
+    /// The page's mark in the list as an SF Symbol, drawn where `icon` is nil and as its fallback.
     var systemImage: String {
         switch self {
         case .account: return "person.crop.circle"
@@ -232,13 +242,14 @@ struct SettingsView: View {
                         Button(action: saveCloudConfiguration) {
                             HStack(spacing: 6) {
                                 if isConnectingGlobal {
-                                    ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                                    GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault)
+                                        .frame(width: 16, height: 16)
                                 }
                                 // copy:
                                 Text("Connect")
                             }
                         }
-                        .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                        .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: isConnectingGlobal))
                         .disabled(!canSaveCloudConfiguration)
                         .macAccessibleAction(label: "Connect", isEnabled: canSaveCloudConfiguration,
                                              action: saveCloudConfiguration)
@@ -356,9 +367,15 @@ struct SettingsView: View {
     private func settingsNavigationRow(_ page: SettingsPage) -> some View {
         Button { chosenPage = page } label: {
             HStack(spacing: 9) {
-                Image(systemName: page.systemImage)
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 16)
+                Group {
+                    if let icon = page.icon {
+                        GallopIconView(icon: icon, fallbackSystemName: page.systemImage, size: 16)
+                    } else {
+                        Image(systemName: page.systemImage)
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                }
+                .frame(width: 16)
                 Text(page.title)
                     .gallopText(.bodyM)
                     .lineLimit(1)
@@ -432,6 +449,8 @@ struct SettingsRow<Mark: View, End: View>: View {
     @ViewBuilder let mark: () -> Mark
     @ViewBuilder let end: () -> End
     private var hasMark = true
+    private var isTitleDimmed = false
+    private var titleAction: (() -> Void)?
 
     init(title: String, @ViewBuilder mark: @escaping () -> Mark, @ViewBuilder end: @escaping () -> End) {
         self.title = title
@@ -444,12 +463,36 @@ struct SettingsRow<Mark: View, End: View>: View {
             if hasMark {
                 mark().frame(width: 24, height: 24)
             }
-            Text(title).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1).truncationMode(.tail)
+            titleText
             Spacer(minLength: 12)
             end()
         }
         .frame(height: 36)
         .padding(.vertical, 12)
+    }
+
+    @ViewBuilder private var titleText: some View {
+        let text = Text(title).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1).truncationMode(.tail)
+            .opacity(isTitleDimmed ? 0.45 : 1)
+        if let titleAction {
+            text.contentShape(Rectangle()).onTapGesture(perform: titleAction)
+        } else {
+            text
+        }
+    }
+
+    /// The row with its title at 0.45, as a disabled row's, while its end draws its own disabled state.
+    func dimmingTitle(_ dims: Bool) -> Self {
+        var row = self
+        row.isTitleDimmed = dims
+        return row
+    }
+
+    /// The row with a click on its title doing `action`, as a click on a system toggle's label flips it.
+    func titleClicked(_ action: @escaping () -> Void) -> Self {
+        var row = self
+        row.titleAction = action
+        return row
     }
 }
 
@@ -461,7 +504,9 @@ extension SettingsRow where Mark == EmptyView {
     }
 }
 
-/// A Settings row ending in a switch, which the whole row's accessible action flips.
+/// A Settings row ending in Gallop's switch. A click on the title flips it, as a click on a system toggle's label does.
+/// Disabled, its title dims, the switch draws Toggle/Disabled, and neither takes a click. The whole row is one
+/// accessible switch, which flips it.
 struct SettingsSwitchRow: View {
     let title: String
     @Binding var isOn: Bool
@@ -471,12 +516,12 @@ struct SettingsSwitchRow: View {
         SettingsRow(title: title) {
             Toggle(title, isOn: $isOn)
                 .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
+                .toggleStyle(GallopSwitchStyle())
         }
+        .dimmingTitle(!isEnabled)
+        .titleClicked { if isEnabled { isOn.toggle() } }
         .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.45)
-        .macAccessibleAction(label: title, value: isOn ? "on" : "off", isEnabled: isEnabled) { isOn.toggle() }
+        .macAccessibleSwitch(label: title, isOn: isOn, isEnabled: isEnabled) { isOn.toggle() }
     }
 }
 

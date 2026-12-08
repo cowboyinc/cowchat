@@ -262,7 +262,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 members: members,
                 currentAgentID: "cowchat-mac",
                 fallbackMemberCount: 99
-            ),
+            ).text,
             "Claude active"
         )
         XCTAssertEqual(
@@ -270,7 +270,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 members: [members[0]],
                 currentAgentID: "cowchat-mac",
                 fallbackMemberCount: 1
-            ),
+            ).text,
             "No agents connected"
         )
     }
@@ -283,7 +283,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 members: [mac],
                 currentAgentID: mac.id,
                 fallbackMemberCount: 3
-            ),
+            ).text,
             "2 agents connected"
         )
     }
@@ -294,7 +294,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 members: [],
                 currentAgentID: "cowchat-mac",
                 fallbackMemberCount: 1
-            ),
+            ).text,
             "1 agent connected"
         )
     }
@@ -306,7 +306,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 currentAgentID: "cowchat-mac",
                 fallbackMemberCount: 1,
                 fallbackMemberCountIncludesCurrentAgent: true
-            ),
+            ).text,
             "No agents connected"
         )
     }
@@ -321,7 +321,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 fallbackMemberCount: 0,
                 recentActivityByAgent: ["claude": now.addingTimeInterval(-30)],
                 now: now
-            ),
+            ).text,
             "1 agent active recently"
         )
         XCTAssertEqual(
@@ -331,7 +331,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 fallbackMemberCount: 0,
                 recentActivityByAgent: ["claude": now.addingTimeInterval(-121)],
                 now: now
-            ),
+            ).text,
             "No agents connected"
         )
     }
@@ -351,7 +351,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 fallbackMemberCount: nil,
                 recentActivityByAgent: ["claude": now.addingTimeInterval(-30)],
                 now: now
-            ),
+            ).text,
             "1 agent active recently, 3 connected"
         )
     }
@@ -366,7 +366,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 fallbackMemberCount: 2,
                 fallbackMemberCountIncludesCurrentAgent: false,
                 connectionStatus: .failed("offline")
-            ),
+            ).text,
             "Offline"
         )
         XCTAssertEqual(
@@ -376,7 +376,7 @@ final class RoomSidebarPresentationTests: XCTestCase {
                 fallbackMemberCount: 1,
                 fallbackMemberCountIncludesCurrentAgent: true,
                 connectionStatus: .connecting
-            ),
+            ).text,
             "Connecting…"
         )
     }

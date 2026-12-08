@@ -29,6 +29,12 @@ struct ChatRoomView: View {
     /// The runs of hidden agent messages opened in place, by their first message.
     @State private var openRuns: Set<String> = []
 
+    /// The Destroy alert's line, naming what goes with the room: the server deletes its messages, files, tasks and
+    /// votes with it (`delete_room_artifacts_in_transaction` in `crates/cowchat-server/src/store.rs`).
+    // copy:
+    static let destroyMessage = "Deletes this room for everyone, with its messages, files, tasks and votes. This can't "
+        + "be undone."
+
     private var title: String { room.name }
 
     private var isAccountRoom: Bool { workspace.activeServer == .accountGlobal }
@@ -86,8 +92,7 @@ struct ChatRoomView: View {
                 messageList
                     .environment(\.mentionMarks, mentionMarks)
                 if store.isLoadingMessages && !hasPositionedInitialScroll {
-                    ProgressView()
-                        .controlSize(.small)
+                    GallopSpinner()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 switch paneState {
@@ -104,27 +109,10 @@ struct ChatRoomView: View {
             if isAccountRoom { await workspace.participants.load(room.id) }
         }
         .sheet(isPresented: $isRoomKeyPresented) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Room key for \(room.name)").font(.headline)
-                Text("Enter the shared room key. It stays in this Mac’s Keychain.").font(.callout)
-                CapsuleField(placeholder: "Room key", text: $roomKeyDraft, isSecure: true)
-                if let error = roomKeyError { Text(error).foregroundStyle(.red).font(.caption) }
-                HStack {
-                    if store.unlockedRoomIDs.contains(room.id) {
-                        Button("Forget key", role: .destructive) {
-                            do { try store.forgetRoomSecret(for: room); isRoomKeyPresented = false }
-                            catch { roomKeyError = error.localizedDescription }
-                        }
-                    }
-                    Spacer()
-                    Button("Cancel") { isRoomKeyPresented = false }
-                    Button("Save key") {
-                        do { try store.saveRoomSecret(roomKeyDraft, for: room); isRoomKeyPresented = false }
-                        catch { roomKeyError = "Could not save the key. Check that it matches this room and Keychain is available." }
-                    }.disabled(roomKeyDraft.isEmpty).keyboardShortcut(.defaultAction)
-                }
+            RoomKeySheet(roomName: room.name, isUnlocked: store.unlockedRoomIDs.contains(room.id),
+                         draft: $roomKeyDraft, error: roomKeyError, save: saveRoomKey, forget: forgetRoomKey) {
+                isRoomKeyPresented = false
             }
-            .padding(24).frame(width: 420)
             .onDisappear { roomKeyDraft = ""; roomKeyError = nil }
         }
         .sheet(isPresented: $isLeasesPresented) {
@@ -147,7 +135,7 @@ struct ChatRoomView: View {
         }
         .alert("Destroy \(room.name)?", isPresented: $isDestroyConfirmationPresented) {
             Button("Cancel", role: .cancel) {}
-            Button("Destroy Room", role: .destructive) {
+            Button("Destroy", role: .destructive) {
                 isDestroyingRoom = true
                 Task {
                     _ = await store.destroy(room)
@@ -155,7 +143,7 @@ struct ChatRoomView: View {
                 }
             }
         } message: {
-            Text("This irreversibly removes the room, its messages, tasks, votes, and subscriptions from Cowchat's active server state. This cannot be undone in Cowchat; storage snapshots or backups may retain copies.")
+            Text(Self.destroyMessage)
         }
         .toolbar {
             // With the unified toolbar's title hidden there is no flexible
@@ -232,6 +220,16 @@ struct ChatRoomView: View {
         }
     }
 
+    private func saveRoomKey() {
+        do { try store.saveRoomSecret(roomKeyDraft, for: room); isRoomKeyPresented = false }
+        catch { roomKeyError = "Could not save the key. Check that it matches this room and Keychain is available." }
+    }
+
+    private func forgetRoomKey() {
+        do { try store.forgetRoomSecret(for: room); isRoomKeyPresented = false }
+        catch { roomKeyError = error.localizedDescription }
+    }
+
     private var chatHeader: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
@@ -244,8 +242,9 @@ struct ChatRoomView: View {
                     }
                 }
                 TimelineView(.periodic(from: .now, by: 10)) { timeline in
-                    let summary = presenceSummary(at: timeline.date)
-                    let isActive = summary.contains("active")
+                    let presence = presenceSummary(at: timeline.date)
+                    let summary = presence.text
+                    let isActive = presence.isActive
                     HStack(spacing: 0) {
                         // The line opens People… where the room offers it and the connection is up (navigation
                         // note, section 8). Someone active keeps the warning colour under the pointer.
@@ -320,7 +319,7 @@ struct ChatRoomView: View {
         }
     }
 
-    private func presenceSummary(at now: Date) -> String {
+    private func presenceSummary(at now: Date) -> ChatPresenceSummary {
         ChatPresencePresentation.summary(
             members: store.roomMembers,
             currentAgentID: store.agentID,
@@ -331,6 +330,7 @@ struct ChatRoomView: View {
             now: now,
             connectionStatus: store.connectionStatus,
             session: isAccountRoom ? sessions.session(inRoom: room.id) : nil,
+            title: title,
             name: senders.name(of:)
         )
     }
@@ -481,22 +481,17 @@ struct ChatRoomView: View {
                     .animation(.easeOut(duration: 0.15), value: hasPositionedInitialScroll)
 
                     if newMessageCount > 0 {
-                        Button(newMessageCount == 1 ? "1 new message" : "\(newMessageCount) new messages") {
-                            withAnimation(.easeOut(duration: 0.2)) {
+                        NewMessagesPill(count: newMessageCount) { animated in
+                            if animated {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo("message-list-bottom", anchor: .bottom)
+                                }
+                            } else {
                                 proxy.scrollTo("message-list-bottom", anchor: .bottom)
                             }
                             newMessageCount = 0
                         }
-                        .buttonStyle(.plain)
-                        .gallopText(.bodySStrong, color: SemanticColor.buttonPrimaryTextDefault)
-                        .padding(.horizontal, 14)
-                        .frame(height: 34)
-                        .background(SemanticColor.buttonPrimaryDefault, in: Capsule())
                         .padding(.bottom, isComposerExpanded ? 92 : 78)
-                        .macAccessibleAction(label: "Show new messages") {
-                            proxy.scrollTo("message-list-bottom", anchor: .bottom)
-                            newMessageCount = 0
-                        }
                     }
                 }
                 .onChange(of: MessageArrivalIdentity.latest(in: store.messages)) { _ in
@@ -649,13 +644,21 @@ struct ChatRoomView: View {
                     roomKeyError = nil
                     isRoomKeyPresented = true
                 } label: {
-                    Label(store.unlockedRoomIDs.contains(room.id) ? "Room key saved" : "Add room key to read and send messages", systemImage: "lock.fill")
-                        .font(.caption)
+                    Label {
+                        Text(store.unlockedRoomIDs.contains(room.id) ? "Room key saved" : "Add room key to read and send messages")
+                    } icon: {
+                        GallopIconView(icon: .lock, fallbackSystemName: "lock.fill", size: 12)
+                    }
+                    .gallopText(.caption, color: SemanticColor.textTertiary)
                 }.buttonStyle(.plain).padding(.bottom, 8)
             } else if !store.connectionStatus.isConnected {
-                Label("Offline — reconnect before sending.", systemImage: "wifi.slash")
-                    .gallopText(.caption, color: SemanticColor.textTertiary)
-                    .padding(.bottom, 8)
+                Label {
+                    Text("Offline. Reconnect to send.")
+                } icon: {
+                    GallopIconView(icon: .networkDown, fallbackSystemName: "wifi.slash", size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
             }
 
             ComposerInputRow(
@@ -956,8 +959,7 @@ struct MessageFeedRow: View, Equatable {
                 onSaveAttachment?(attachment)
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "doc.fill")
-                        .font(.system(size: 15, weight: .medium))
+                    GallopIconView(icon: .file, fallbackSystemName: "doc.fill", size: 18)
                         .foregroundStyle(SemanticColor.iconSecondary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(attachment.name)
@@ -971,8 +973,7 @@ struct MessageFeedRow: View, Equatable {
                                 .gallopText(.caption, color: SemanticColor.textTertiary)
                         }
                     }
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 14, weight: .medium))
+                    GallopIconView(icon: .cloudDownload, fallbackSystemName: "arrow.down.circle", size: 16)
                         .foregroundStyle(SemanticColor.iconTertiary)
                 }
                 .padding(.horizontal, 12)
@@ -1218,6 +1219,7 @@ struct ExpandableMessageText: View {
                     toggleExpansion()
                 } label: {
                     HStack(spacing: 6) {
+                        // Gallop has no speech bubble; its `message` glyph is an envelope.
                         Image(systemName: "bubble.left")
                             .font(.system(size: 10, weight: .medium))
                         Text(isExpanded ? "Hide full response" : "Show full response")
@@ -1349,6 +1351,64 @@ struct ExpandableMessageText: View {
     }
 }
 
+/// The room key sheet, in the starting sheets' frame: the key in a secure 40 field, then Forget key at the left while
+/// the room has a key saved, a secondary pill as the Join sheet's Decline is, and Cancel and Save key at the right. Escape is Cancel and Return is Save key. An error is
+/// Caption in Text/Error 8 under the field, wrapping, since saving's runs to two lines.
+struct RoomKeySheet: View {
+    let roomName: String
+    let isUnlocked: Bool
+    @Binding var draft: String
+    let error: String?
+    let save: () -> Void
+    let forget: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        // copy:
+        SheetFrame(title: "Room key for \(roomName)") {
+            VStack(alignment: .leading, spacing: 8) {
+                // copy:
+                CapsuleField(placeholder: "Room key", text: $draft, isSecure: true)
+                if let error {
+                    Text(error)
+                        .gallopText(.caption, color: SemanticColor.textError)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } buttons: {
+            HStack(spacing: 10) {
+                if isUnlocked {
+                    // copy:
+                    Button("Forget key", action: forget)
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .macAccessibleAction(label: "Forget key", action: forget)
+                }
+                // copy:
+                SheetButtons(act: "Save key", isEnabled: !draft.isEmpty, cancel: cancel, perform: save)
+            }
+        }
+    }
+}
+
+/// The feed's "N new messages", a prominent 36 pill over the composer while messages have come in below the part of
+/// the feed in view. Pressing it scrolls the feed to its end, animated unless a screen reader pressed it.
+struct NewMessagesPill: View {
+    let count: Int
+    let show: (_ animated: Bool) -> Void
+
+    var body: some View {
+        Button(Self.title(count: count)) { show(true) }
+            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            // copy:
+            .macAccessibleAction(label: "Show new messages") { show(false) }
+    }
+
+    // copy:
+    static func title(count: Int) -> String {
+        count == 1 ? "1 new message" : "\(count) new messages"
+    }
+}
+
 /// A sender's 24 avatar: a session's harness mark, as first run and Settings draw it, or else the first letter of its
 /// name on the name's colour.
 struct AgentAvatar: View {
@@ -1365,8 +1425,7 @@ struct AgentAvatar: View {
                 .fill(swatch.fill)
                 .overlay {
                     Text(initial)
-                        .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
-                        .foregroundStyle(swatch.text)
+                        .gallopText(.avatarInitial(size: size), color: swatch.text)
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
@@ -1379,5 +1438,14 @@ struct AgentAvatar: View {
 
     private var initial: String {
         name.first.map { String($0).uppercased() } ?? "#"
+    }
+}
+
+extension GallopTextStyle {
+    /// A lettered avatar's initial: Season Sans at weight 750 and 0.42 of the avatar's size, on a line as tall as the
+    /// letter, built at the avatar's size as the macos repo's `AccountAvatar` builds its own.
+    static func avatarInitial(size: CGFloat) -> GallopTextStyle {
+        GallopTextStyle(name: "avatar-initial", family: .sans, weight: 750, size: size * 0.42, lineHeight: size * 0.42,
+                        letterSpacing: 0)
     }
 }

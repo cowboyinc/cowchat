@@ -135,12 +135,10 @@ struct AgentHookError: View {
     }
 }
 
-/// A done mark at 16 in Notification/Success/Icon/Primary. Gallop's set here has no tick, so the system's is drawn.
+/// A done mark: Gallop's 16 tick in Notification/Success/Icon/Primary.
 struct SuccessTick: View {
     var body: some View {
-        Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .frame(width: 16, height: 16)
+        GallopIconView(icon: .checkmark, fallbackSystemName: "checkmark", size: 16)
             .foregroundStyle(SemanticColor.notificationSuccessIconPrimary)
             .accessibilityHidden(true)
     }
@@ -195,7 +193,7 @@ private struct AgentHookRow: View {
                 .macAccessibleAction(label: "Connect \(harness.appName)", action: connect)
         case .connecting:
             HStack(spacing: 6) {
-                ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Text("Connecting").gallopText(.bodyS, color: SemanticColor.textTertiary)
             }

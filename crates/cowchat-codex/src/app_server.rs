@@ -654,14 +654,16 @@ where
 #[derive(Debug, thiserror::Error)]
 pub enum AppServerError {
     #[error(
-        "invalid Codex app-server endpoint {0:?}; use ws://, wss://, or unix:///absolute/path"
+        "Invalid Codex app-server endpoint {0:?}; use ws://, wss://, or unix:///absolute/path"
     )]
     InvalidEndpoint(String),
-    #[error("failed to connect to Codex app-server Unix socket: {0}")]
+    /// Nothing accepted a connection at the socket. The system's reason stays the source, out of the message people
+    /// read.
+    #[error("Codex app-server isn't answering")]
     UnixConnect(#[source] std::io::Error),
     #[error("Codex app-server WebSocket error: {0}")]
     WebSocket(#[source] Box<tokio_tungstenite::tungstenite::Error>),
-    #[error("environment variable {0} is required for the Codex app-server bearer token")]
+    #[error("Environment variable {0} is required for the Codex app-server bearer token")]
     MissingToken(String),
     #[error("Codex app-server bearer token is not a valid HTTP header value")]
     InvalidToken,
@@ -669,9 +671,9 @@ pub enum AppServerError {
     ConnectionClosed,
     #[error("Codex app-server request {0} timed out")]
     Timeout(String),
-    #[error("Codex app-server didn't answer the connection within {0} seconds")]
+    #[error("Codex app-server didn't respond within {0} seconds")]
     ConnectTimeout(u64),
-    #[error("invalid Codex app-server JSON: {0}")]
+    #[error("Invalid Codex app-server JSON: {0}")]
     InvalidJson(String),
     #[error("Codex app-server returned an error: {0}")]
     Rpc(String),
@@ -687,9 +689,9 @@ pub enum AppServerError {
     MissingQueueId,
     #[error("Cowchat queue reference requires a room UUID and nonnegative cursor")]
     InvalidQueueReference,
-    #[error("the Cowchat CLI must be an absolute path free of control characters")]
+    #[error("The Cowchat CLI must be an absolute path free of control characters")]
     InvalidCliPath,
-    #[error("failed to serialize wake reference: {0}")]
+    #[error("Failed to serialize wake reference: {0}")]
     Serialize(#[from] serde_json::Error),
 }
 
@@ -716,6 +718,17 @@ mod tests {
     use super::*;
 
     const CLI: &str = "/opt/homebrew/bin/cowchat";
+
+    #[test]
+    fn a_socket_nothing_answers_at_keeps_the_system_reason_as_the_source() {
+        let error = AppServerError::UnixConnect(std::io::Error::from_raw_os_error(2));
+        assert_eq!(error.to_string(), "Codex app-server isn't answering");
+        let source = std::error::Error::source(&error).expect("the system's reason");
+        assert_eq!(
+            source.to_string(),
+            std::io::Error::from_raw_os_error(2).to_string()
+        );
+    }
 
     #[test]
     fn connecting_has_the_request_timeout_or_10_seconds() {

@@ -146,7 +146,7 @@ pub struct TrustRecord {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TrustError {
-    #[error("{0}")]
+    #[error("{0}. Restart Codex and try again.")]
     AppServer(#[from] AppServerError),
     #[error("Codex lists none of Cowchat's hooks. Run `cowchat-codex install` first.")]
     NoneListed,
@@ -160,15 +160,17 @@ pub enum TrustError {
     Altered(&'static str),
     #[error("Cowchat's hook script was changed. Run `cowchat-codex install` again.")]
     ScriptChanged,
-    #[error("could not read {0}: {1}")]
+    #[error("Couldn't read {0}: {1}. Check that file and try again.")]
     Read(PathBuf, std::io::Error),
-    #[error("Codex doesn't trust Cowchat's {0} hook.")]
+    #[error(
+        "Codex doesn't trust Cowchat's {0} hook. Trust it with `/hooks` in Codex and try again."
+    )]
     Untrusted(&'static str),
-    #[error("Cowchat's {0} hook is turned off in Codex.")]
+    #[error("Cowchat's {0} hook is turned off in Codex. Turn it back on with `/hooks` in Codex and try again.")]
     Disabled(&'static str),
     #[error("Codex listed Cowchat's hooks differently after trusting them. Try again.")]
     Changed,
-    #[error("could not record the trusted hooks: {0}")]
+    #[error("Couldn't save the trusted hooks record: {0}. Check write permissions for ~/.cowchat/codex-hook and try again.")]
     Record(#[from] std::io::Error),
 }
 
@@ -1129,6 +1131,28 @@ mod tests {
             "a plugin's hash pair is trusted by its first"
         );
         assert_eq!(entries[1].hash, "sha256:c", "one hash is trusted whole");
+    }
+
+    /// The app-server's errors say only what happened, so trust adds the one thing to do.
+    #[test]
+    fn an_app_server_error_ends_with_restarting_codex() {
+        let lines = [
+            (
+                AppServerError::UnixConnect(std::io::Error::from_raw_os_error(2)),
+                "Codex app-server isn't answering. Restart Codex and try again.",
+            ),
+            (
+                AppServerError::ConnectTimeout(15),
+                "Codex app-server didn't respond within 15 seconds. Restart Codex and try again.",
+            ),
+            (
+                AppServerError::Timeout("hooks/list".into()),
+                "Codex app-server request hooks/list timed out. Restart Codex and try again.",
+            ),
+        ];
+        for (error, expected) in lines {
+            assert_eq!(TrustError::AppServer(error).to_string(), expected);
+        }
     }
 
     #[test]

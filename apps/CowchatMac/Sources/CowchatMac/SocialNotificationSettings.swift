@@ -4,7 +4,7 @@ import UserNotifications
 import CowchatKit
 
 /// Settings › Notifications (Mac redesign plan, D5): one card of switches, Mac notifications first and the kinds under
-/// it, then Allow while macOS hasn't been asked, or Open while it blocks Cowchat's notifications.
+/// it, then a line beside Allow while macOS hasn't been asked, or beside Open while it blocks Cowchat's notifications.
 struct SocialNotificationSettings: View {
     @ObservedObject var notifications: SocialNotifications
 
@@ -34,16 +34,22 @@ struct SocialNotificationSettings: View {
             if notifications.enabled {
                 switch notifications.authorizationStatus {
                 case .notDetermined:
-                    // copy:
-                    Button("Allow") { Task { await notifications.requestPermission() } }
-                        .buttonStyle(CowchatPillButtonStyle(prominent: true))
-                        .macAccessibleAction(label: "Allow notifications") {
-                            Task { await notifications.requestPermission() }
-                        }
+                    HStack(spacing: 12) {
+                        // copy:
+                        Text("macOS hasn't allowed Cowchat's notifications yet.")
+                            .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                            .lineLimit(1)
+                        // copy:
+                        Button("Allow") { Task { await notifications.requestPermission() } }
+                            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                            .macAccessibleAction(label: "Allow notifications") {
+                                Task { await notifications.requestPermission() }
+                            }
+                    }
                 case .denied:
                     HStack(spacing: 12) {
                         // copy:
-                        Text("macOS blocks Cowchat's notifications.")
+                        Text("Notifications are off in System Settings.")
                             .gallopText(.bodyS, color: SemanticColor.textTertiary)
                             .lineLimit(1)
                         // copy:

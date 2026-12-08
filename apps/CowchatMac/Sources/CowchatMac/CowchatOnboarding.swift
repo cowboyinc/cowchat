@@ -124,7 +124,7 @@ struct CowchatSetupWizard: View {
             } else if social.phase == .signedIn {
                 SetupCard {
                     HStack(spacing: 8) {
-                        ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                        GallopSpinner().frame(width: 16, height: 16)
                         // copy:
                         Text("Setting up").gallopText(.bodyM, color: SemanticColor.textSecondary)
                     }
@@ -159,7 +159,7 @@ struct CowchatSetupWizard: View {
                 Button { social.signIn(provider: provider) } label: {
                     HStack(spacing: 8) {
                         if waiting {
-                            ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                            GallopSpinner().frame(width: 16, height: 16)
                         } else {
                             ProviderMark(provider: provider)
                         }
@@ -213,13 +213,13 @@ struct CowchatSetupWizard: View {
                     }
                     Button(action: setUp) {
                         HStack(spacing: 8) {
-                            if social.busy { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
+                            if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                             // copy:
                             Text("Continue")
                         }
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                    .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
                     .disabled(!canSetUp)
                     .padding(.top, 20)
                 }
@@ -233,7 +233,7 @@ struct CowchatSetupWizard: View {
     /// The handle check's mark at the field's end: a spinner while it checks, and a tick once the handle is free.
     @ViewBuilder private var handleStatus: some View {
         switch handleCheck {
-        case .checking: ProgressView().controlSize(.small).frame(width: 16, height: 16)
+        case .checking: GallopSpinner().frame(width: 16, height: 16)
         case .available: SuccessTick()
         default: EmptyView()
         }
@@ -296,7 +296,7 @@ struct CowchatSetupWizard: View {
                        }))
             SetupCard(list: true) {
                 HStack(spacing: 12) {
-                    ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                    GallopSpinner().frame(width: 16, height: 16)
                     // copy:
                     Text("Waiting for your first session").gallopText(.bodyM, color: SemanticColor.textTertiary)
                     Spacer(minLength: 0)
@@ -431,8 +431,8 @@ private struct SetupTitle: View {
 /// holds 28 on every side, or for a list 28 at the sides and 16 above and below.
 ///
 /// Those two primitives are light colours, which leave a light band under the card and a light edge around it in
-/// dark mode. There the card draws as the app's other dark cards do (`gallopCard`): no coloured shadow, and a 1-point
-/// Border/Default edge.
+/// dark mode. There the card draws `gallopCard` at 16 behind its content, as the app's other cards do, with no
+/// coloured shadow. It keeps its own padding, since a list's differs above and below from its sides.
 private struct SetupCard<Content: View>: View {
     var list = false
     @ViewBuilder let content: Content
@@ -451,8 +451,7 @@ private struct SetupCard<Content: View>: View {
             .padding(.vertical, list ? 16 : 28)
             .background {
                 if colorScheme == .dark {
-                    shape.fill(SemanticColor.surface600)
-                        .overlay { shape.strokeBorder(SemanticColor.borderDefault, lineWidth: 1) }
+                    Color.clear.gallopCard(cornerRadius: 16, contentPadding: 0)
                 } else {
                     ZStack {
                         shape.fill(Palette.hay600).padding(.horizontal, 4).offset(y: 4).blur(radius: 2)

@@ -249,30 +249,21 @@ private struct ToolbarCircleHover<Control: View>: View {
     }
 }
 
-private struct RoomReadyNotice: View {
+/// The notice that a room made for a collaborator is ready: its title, Open Room, and a dismiss mark.
+struct RoomReadyNotice: View {
     @EnvironmentObject private var store: ChatStore
     let room: Room
 
     var body: some View {
         HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(room.name) is ready")
-                    .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
-                Text("You can now begin chatting with your collaborator.")
-                    .gallopText(.caption, color: SemanticColor.textTertiary)
-            }
-            Button {
+            // copy:
+            Text("\(room.name) is ready")
+                .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+            // copy:
+            Button("Open Room") {
                 Task { await store.openRoomReadyNotice() }
-            } label: {
-                // Chrome inside the label: the whole capsule is the hit area.
-                Text("Open Room")
-                    .gallopText(.bodySStrong, color: SemanticColor.buttonPrimaryTextDefault)
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .background(SemanticColor.buttonPrimaryDefault, in: Capsule())
-                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CowchatPillButtonStyle(prominent: true))
             .macAccessibleAction(label: "Open \(room.name)") {
                 Task { await store.openRoomReadyNotice() }
             }
@@ -303,83 +294,8 @@ private struct RoomReadyNotice: View {
                         .stroke(SemanticColor.surfaceGlassBorderHighlight, lineWidth: 1)
                 }
         }
-        .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
-        .shadow(color: .black.opacity(0.04), radius: 0, y: 0.5)
-    }
-}
-
-private struct CircleIconButton: View {
-    let icon: GallopIcon?
-    let fallbackSystemName: String
-    let help: String
-    var isEnabled = true
-    let action: () -> Void
-    @State private var isHovering = false
-
-    init(
-        icon: GallopIcon?,
-        fallbackSystemName: String,
-        help: String,
-        isEnabled: Bool = true,
-        action: @escaping () -> Void
-    ) {
-        self.icon = icon
-        self.fallbackSystemName = fallbackSystemName
-        self.help = help
-        self.isEnabled = isEnabled
-        self.action = action
-    }
-
-    /// Pre-Gallop call sites keep compiling unchanged.
-    init(
-        systemName: String,
-        help: String,
-        isEnabled: Bool = true,
-        action: @escaping () -> Void
-    ) {
-        self.init(
-            icon: nil,
-            fallbackSystemName: systemName,
-            help: help,
-            isEnabled: isEnabled,
-            action: action
-        )
-    }
-
-    var body: some View {
-        Button(action: action) {
-            iconView
-                .foregroundStyle(
-                    isEnabled
-                        ? SemanticColor.buttonSecondaryIconDefault
-                        : SemanticColor.iconSubtle
-                )
-                .frame(width: 32, height: 32)
-                .background(Circle().fill(backgroundFill))
-                .overlay {
-                    Circle().stroke(SemanticColor.borderDefault, lineWidth: 0.5)
-                }
-        }
-        .buttonStyle(.plain)
-        .disabled(!isEnabled)
-        .help(help)
-        .onHover { isHovering = $0 }
-        .macAccessibleAction(label: help, isEnabled: isEnabled, action: action)
-    }
-
-    private var backgroundFill: Color {
-        isHovering ? SemanticColor.buttonGhostHover : .clear
-    }
-
-    @ViewBuilder
-    private var iconView: some View {
-        if let icon {
-            GallopIconView(icon: icon, fallbackSystemName: fallbackSystemName, size: 15)
-        } else {
-            Label(help, systemImage: fallbackSystemName)
-                .labelStyle(.iconOnly)
-                .font(.system(size: 13, weight: .semibold))
-        }
+        .shadow(color: Palette.black.opacity(0.08), radius: 2, y: 1)
+        .shadow(color: Palette.black.opacity(0.04), radius: 0, y: 0.5)
     }
 }
 
@@ -441,17 +357,10 @@ private struct EmptyChatView: View {
                 .gallopText(.caption, color: SemanticColor.textTertiary)
                 .multilineTextAlignment(.center)
 
-            Button {
-                store.reconnect()
-            } label: {
-                Text("Reconnect")
-                    .gallopText(.bodyMStrong, color: SemanticColor.buttonPrimaryTextDefault)
-                    .padding(.horizontal, 20)
-                    .frame(height: 38)
-                    .background(SemanticColor.buttonPrimaryDefault, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .macAccessibleAction(label: "Reconnect", action: store.reconnect)
+            // copy:
+            Button("Reconnect") { store.reconnect() }
+                .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                .macAccessibleAction(label: "Reconnect", action: store.reconnect)
 
             ConnectTroubleshootingView()
                 .frame(maxWidth: 420)
@@ -462,7 +371,9 @@ private struct EmptyChatView: View {
     }
 }
 
-private struct RenameRoomView: View {
+/// Rename room, in the starting sheets' frame: the title with nothing under it, the name in the 40 field, a problem
+/// with the name in the frame's error line, and Cancel and Rename. Escape is Cancel and Return is Rename.
+struct RenameRoomView: View {
     @EnvironmentObject private var store: ChatStore
     @Environment(\.dismiss) private var dismiss
     let room: Room
@@ -475,62 +386,15 @@ private struct RenameRoomView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Rename room")
-                        .gallopText(.h4, color: SemanticColor.textPrimary)
-                    Text("The new name is shared with everyone who can see this room.")
-                        .gallopText(.bodyM, color: SemanticColor.textTertiary)
-                }
-                Spacer()
-                CircleIconButton(icon: .dismiss, fallbackSystemName: "xmark", help: "Close", action: cancel)
-            }
-
+        // copy:
+        SheetFrame(title: "Rename room", error: validationMessage) {
+            // copy:
             CapsuleField(placeholder: "Room name", text: $name, onSubmit: renameRoom)
-
-            if let validationMessage {
-                Text(validationMessage)
-                    .gallopText(.caption, color: SemanticColor.textError)
-            }
-
-            Spacer()
-
-            HStack(spacing: 10) {
-                Spacer()
-                Button("Cancel", action: cancel)
-                    .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.plain)
-                    .gallopText(.bodyMStrong, color: SemanticColor.textSecondary)
-                    .padding(.horizontal, 16)
-                    .frame(height: 38)
-                    .background(SemanticColor.buttonSecondaryDefault, in: Capsule())
-                    .macAccessibleAction(label: "Cancel", action: cancel)
-
-                Button(isRenaming ? "Renaming…" : "Rename", action: renameRoom)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.plain)
-                    .gallopText(
-                        .bodyMStrong,
-                        color: canRename ? SemanticColor.buttonPrimaryTextDefault : SemanticColor.textDisabled
-                    )
-                    .padding(.horizontal, 18)
-                    .frame(height: 38)
-                    .background(
-                        canRename ? SemanticColor.buttonPrimaryDefault : SemanticColor.buttonSecondaryDefault,
-                        in: Capsule()
-                    )
-                    .disabled(!canRename)
-                    .macAccessibleAction(
-                        label: "Rename room",
-                        isEnabled: canRename,
-                        action: renameRoom
-                    )
-            }
+        } buttons: {
+            // copy:
+            SheetButtons(act: isRenaming ? "Renaming…" : "Rename", actAccessibilityLabel: "Rename room",
+                         isEnabled: canRename, busy: isRenaming, cancel: cancel, perform: renameRoom)
         }
-        .padding(26)
-        .frame(width: 480, height: 260)
-        .background(SemanticColor.surface600)
         .interactiveDismissDisabled(isRenaming)
     }
 

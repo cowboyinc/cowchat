@@ -160,7 +160,7 @@ struct InvitesSheet: View {
         ScrollView {
             VStack(spacing: 0) {
                 if isLoading, active.isEmpty {
-                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 44)
+                    GallopSpinner().frame(maxWidth: .infinity, minHeight: 44)
                 } else if active.isEmpty {
                     // copy:
                     SheetEmptyRow(text: "No invites")

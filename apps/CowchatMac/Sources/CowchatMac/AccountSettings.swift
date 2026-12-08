@@ -67,7 +67,7 @@ struct AccountSettings: View {
     @ViewBuilder private func linkEnd(_ provider: String) -> some View {
         if social.linkingProvider == provider {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Button("Cancel") { social.cancelLink() }
                     .buttonStyle(CowchatPillButtonStyle())
@@ -294,8 +294,6 @@ struct NewBotSheet: View {
                 if let error = social.errorMessage {
                     Text(error)
                         .gallopText(.caption, color: SemanticColor.textError)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                 }
             }
         } buttons: {
@@ -306,12 +304,12 @@ struct NewBotSheet: View {
                 .macAccessibleAction(label: "Cancel", action: cancel)
             Button(action: create) {
                 HStack(spacing: 6) {
-                    if social.busy { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
+                    if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                     // copy:
                     Text("Create")
                 }
             }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
             .keyboardShortcut(.defaultAction)
             .disabled(!canCreate)
             .macAccessibleAction(label: "Create bot", isEnabled: canCreate, action: create)
@@ -328,7 +326,7 @@ struct NewBotSheet: View {
 
 /// A bot's new credential, shown once: the key in a read-only 40 capsule, Copy command (the flags every Cowchat agent
 /// command takes, the bot's ID among them, which stays off the screen), Copy key and Done at the bottom right. When
-/// New bot couldn't save the key for the hooks, one Caption line under the key says so and names the bot they still use.
+/// New bot couldn't save the key for the hooks, a Caption under the key says so and names the bot they still use.
 struct BotCredentialSheet: View {
     let issued: SocialCreatedAgent
     let endpoint: URL
@@ -344,8 +342,6 @@ struct BotCredentialSheet: View {
                 if let unsaved {
                     Text(Self.unsavedLine(unsaved))
                         .gallopText(.caption, color: SemanticColor.textError)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                 }
             }
         } buttons: {
@@ -361,12 +357,15 @@ struct BotCredentialSheet: View {
 }
 
 extension BotCredentialSheet {
-    /// The line under a key New bot couldn't save for the hooks.
+    /// The line under a key New bot couldn't save for the hooks. The sheet's own line already says to copy the key now.
+    /// It doesn't suggest Connect on the new bot later, which would first revoke the key the running agents use.
     static func unsavedLine(_ unsaved: SocialStore.UnsavedBotKey) -> String {
+        guard let bot = unsaved.hooksBot else {
+            // copy:
+            return "Couldn't save this key for your agents."
+        }
         // copy:
-        guard let bot = unsaved.hooksBot else { return "Couldn't save this key for the hooks." }
-        // copy:
-        return "Couldn't save this key. The hooks still use \(bot)."
+        return "Couldn't save this key, so your agents still use \(bot)."
     }
 }
 

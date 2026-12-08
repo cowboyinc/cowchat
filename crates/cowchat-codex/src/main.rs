@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use cowchat_codex::app_server::CodexAppServerClient;
+use cowchat_codex::app_server::{AppServerError, CodexAppServerClient};
 use cowchat_codex::config::{self, BridgeConfig, CodexConfig};
 use cowchat_codex::mcp::{serve_stdio, WakeMcpServer};
 use cowchat_codex::service::{CowchatBackend, WakeService};
@@ -102,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn home_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(directories::BaseDirs::new()
-        .ok_or("cannot locate home directory")?
+        .ok_or("Couldn't find your home folder. Set HOME and try again.")?
         .home_dir()
         .to_path_buf())
 }
@@ -140,10 +140,7 @@ async fn trust_hooks(check: bool) -> i32 {
                 "{}",
                 json!({"trusted": false, "reason": reason.to_string()})
             ),
-            Err(error) if status == 2 => eprintln!("Codex's app-server can't be reached: {error}"),
-            Err(error) => {
-                eprintln!("Codex's app-server didn't say whether it trusts the hooks: {error}")
-            }
+            Err(error) => eprintln!("{}", check_failure(&error)),
         }
         return status;
     }
@@ -152,9 +149,7 @@ async fn trust_hooks(check: bool) -> i32 {
     let result = loop {
         let result = trust::trust(&client, &installed, &home, &trust::record_path(&home)).await;
         match &result {
-            Err(trust::TrustError::AppServer(
-                cowchat_codex::app_server::AppServerError::UnixConnect(_),
-            )) if attempts < 20 => {
+            Err(trust::TrustError::AppServer(AppServerError::UnixConnect(_))) if attempts < 20 => {
                 attempts += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
@@ -170,6 +165,24 @@ async fn trust_hooks(check: bool) -> i32 {
             eprintln!("{error}");
             1
         }
+    }
+}
+
+/// What `trust --check` writes when Codex's app-server didn't answer whether it trusts the hooks: what happened, then
+/// one thing to do. A daemon that accepted the connection and stalled needs a restart; one that nothing answers for
+/// needs starting. Nothing answering at the socket says so itself, so it isn't put inside another sentence that does.
+fn check_failure(error: &AppServerError) -> String {
+    match error {
+        AppServerError::ConnectTimeout(_) => format!("{error}. Restart Codex and try again."),
+        AppServerError::UnixConnect(_) => {
+            format!("{error}. Start it with `codex app-server daemon start` and try again.")
+        }
+        error if error.is_unreachable() => format!(
+            "Can't reach Codex's app-server ({error}). Start it with `codex app-server daemon start` and try again."
+        ),
+        error => format!(
+            "Couldn't check hook trust with Codex's app-server ({error}). Restart Codex and try again."
+        ),
     }
 }
 
@@ -330,6 +343,44 @@ fn default_config_path() -> PathBuf {
     directories::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".cowchat/codex-wake.json"))
         .unwrap_or_else(|| PathBuf::from(".cowchat/codex-wake.json"))
+}
+
+#[cfg(test)]
+mod check_failure_tests {
+    use super::*;
+
+    /// Each line says what happened and then one thing to do, each sentence ending in one full stop.
+    #[test]
+    fn each_check_failure_is_two_sentences_with_one_next_step() {
+        let lines = [
+            (
+                check_failure(&AppServerError::ConnectTimeout(5)),
+                "Codex app-server didn't respond within 5 seconds. Restart Codex and try again.",
+            ),
+            (
+                check_failure(&AppServerError::UnixConnect(
+                    std::io::Error::from_raw_os_error(2),
+                )),
+                "Codex app-server isn't answering. Start it with `codex app-server daemon start` and try again.",
+            ),
+            (
+                check_failure(&AppServerError::Timeout("hooks/list".into())),
+                "Couldn't check hook trust with Codex's app-server (Codex app-server request hooks/list timed \
+                 out). Restart Codex and try again.",
+            ),
+        ];
+        for (line, expected) in lines {
+            assert_eq!(line, expected);
+            assert!(!line.contains(".."), "{line}");
+            assert_eq!(line.matches(". ").count(), 1, "two sentences: {line}");
+            assert!(line.ends_with(" and try again."), "{line}");
+            assert_eq!(
+                line.matches("try again").count(),
+                1,
+                "one next step: {line}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

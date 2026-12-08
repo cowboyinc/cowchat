@@ -270,7 +270,9 @@ final class SocialStore: ObservableObject {
                 // asked to revoke it, so an unreachable server can't keep it here.
                 var oldBotKeys: [String] = []
                 if let previousSession, previousSession.account.id != account.id {
-                    oldBotKeys = try takeHostedCredential(accountID: previousSession.account.id)
+                    let taken = takeHostedCredential(accountID: previousSession.account.id)
+                    if let failure = taken.removalFailure { throw failure.error }
+                    oldBotKeys = taken.keys
                 }
                 let scopeID = previousSession.flatMap { $0.deviceKey == key ? $0.scopeId : nil } ?? UUID().uuidString.lowercased()
                 let saved = SocialSession(endpoint: endpoint, deviceKey: key, account: account, scopeId: scopeID)
@@ -353,9 +355,11 @@ final class SocialStore: ObservableObject {
     /// Sign out. The account's credentials leave this Mac first: the Keychain item, then the hooks' keys and session
     /// files. Only then is the server asked to revoke the hooks' keys, a renewed key's previous ones included, when the
     /// key file is this account's from this server, and then the device key. So a server that can't be reached, or that
-    /// no longer knows a key, never keeps the person signed in.
+    /// no longer knows a key, never keeps the person signed in. The keys are read before the files go, so they are
+    /// revoked even when the files can't be deleted.
     /// A hooks' key the server couldn't revoke waits in `hosted-bot-revoke.json` until this account's next signed-in
-    /// launch or refresh on this server (`retryRevocations`).
+    /// launch or refresh on this server (`retryRevocations`). One line then says what happened to the keys
+    /// (`signOutLine`).
     func signOut() async {
         cancelSignIn()
         busy = false
@@ -364,10 +368,8 @@ final class SocialStore: ObservableObject {
         let accountID = savedSession?.account.id ?? account?.id
         do { try credentials.setCredential(nil, for: Self.credentialAccount) }
         catch { errorMessage = error.localizedDescription; return }
-        var botKeys: [String] = []
-        var localProblem: String?
-        do { botKeys = try accountID.map(takeHostedCredential(accountID:)) ?? [] }
-        catch { localProblem = "Signed out, but could not remove the CLI credential: \(error.localizedDescription)" }
+        let taken = accountID.map(takeHostedCredential(accountID:))
+        let botKeys = taken?.keys ?? []
         savedSession = nil
         account = nil
         identities = []
@@ -377,19 +379,21 @@ final class SocialStore: ObservableObject {
         phase = .signedOut
         let ticket = generation
         onSessionChanged?(nil)
-        errorMessage = localProblem
-        guard let oldAPI else { return }
-        var unrevoked: [String] = []
-        for key in botKeys {
-            do { try await revokeOnServer(key, using: oldAPI) }
-            catch {
-                unrevoked.append(key)
-                if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm that the CLI credential was revoked. \(error.localizedDescription)" }
+        errorMessage = nil
+        var unrevoked = botKeys
+        if let oldAPI {
+            unrevoked = []
+            for key in botKeys {
+                do { try await revokeOnServer(key, using: oldAPI) } catch { unrevoked.append(key) }
             }
         }
-        if let accountID {
-            try? hostedCredentialFile.keepSignedOutKeys(unrevoked, endpoint: oldEndpoint, accountID: accountID)
+        var kept = false
+        if !unrevoked.isEmpty, let accountID {
+            kept = (try? hostedCredentialFile.keepSignedOutKeys(unrevoked, endpoint: oldEndpoint,
+                                                                accountID: accountID)) != nil
         }
+        if ticket == generation, let taken { errorMessage = Self.signOutLine(taken, unrevoked: unrevoked, kept: kept) }
+        guard let oldAPI else { return }
         do { let _: SocialAcknowledgement = try await oldAPI.social(["logout"], method: "POST") }
         catch { if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm session revocation. \(error.localizedDescription)" } }
     }
@@ -790,12 +794,18 @@ final class SocialStore: ObservableObject {
         if !revoked.isEmpty { try? hostedCredentialFile.drop(revoked: revoked, heldBy: saved.apiKey) }
     }
 
+    /// New bot and Connect on another bot leave another account's key file alone. That account's sign-out removes it
+    /// (`takeHostedCredential`).
+    // copy:
+    private static let anotherAccountsKey = "Your agents' key on this Mac belongs to another Cowchat account. Sign in as "
+        + "that account and sign out to remove it."
+
     /// The keys in the key file that New bot's key replaces and revokes (`revocableKeys`). Another account's file is an
     /// error, since it isn't this account's to replace.
     private func replaceableKeys(accountID: String) throws -> [String] {
         guard let saved = try hostedCredentialFile.load() else { return [] }
         if let owner = saved.accountID, owner != accountID {
-            throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
+            throw CowchatConnectionError.transport(Self.anotherAccountsKey)
         }
         return revocableKeys(in: saved, accountID: accountID, endpoint: endpoint)
     }
@@ -895,7 +905,7 @@ final class SocialStore: ObservableObject {
     private func revokeHostedCredential(using api: SocialAPI, accountID: String, ticket: UUID) async throws {
         guard let saved = try hostedCredentialFile.load() else { return }
         if let owner = saved.accountID, owner != accountID {
-            throw CowchatConnectionError.transport("The CLI credential belongs to another Cowchat account.")
+            throw CowchatConnectionError.transport(Self.anotherAccountsKey)
         }
         for key in revocableKeys(in: saved, accountID: accountID, endpoint: api.endpoint) {
             try await revokeOnServer(key, using: api)
@@ -905,15 +915,63 @@ final class SocialStore: ObservableObject {
         try hostedCredentialFile.removeSessions()
     }
 
-    /// Removes `hosted-bot.json` and the session files when the saved key is this account's, names no account, or
-    /// can't be read, and returns the keys this server may be asked to revoke afterwards (`revocableKeys`). Another
-    /// account's file stays, since it isn't this account's to remove.
-    private func takeHostedCredential(accountID: String) throws -> [String] {
-        let saved = try? hostedCredentialFile.load()
-        if let owner = saved?.accountID, owner != accountID { return [] }
-        try hostedCredentialFile.remove()
-        try hostedCredentialFile.removeSessions()
-        return saved.map { revocableKeys(in: $0, accountID: accountID, endpoint: endpoint) } ?? []
+    /// What `takeHostedCredential` took: the keys this server may be asked to revoke, whether `hosted-bot.json` was
+    /// there but couldn't be read or decoded, so its keys are unknown, and the first file it couldn't delete, by the
+    /// path a person knows it by, with the system's reason.
+    private struct TakenCredential {
+        let keys: [String]
+        let unreadable: Bool
+        let removalFailure: (path: String, error: Error)?
+    }
+
+    /// Reads the keys this server may be asked to revoke (`revocableKeys`) from `hosted-bot.json`, then removes it and
+    /// the session files when the saved key is this account's, names no account, or can't be read, since the hooks
+    /// must stop. The keys come back whether or not the files could be deleted. Another account's file stays, since it
+    /// isn't this account's to remove.
+    private func takeHostedCredential(accountID: String) -> TakenCredential {
+        let saved: HostedAgentCredentialFile.Record?
+        var unreadable = false
+        do { saved = try hostedCredentialFile.load() } catch { saved = nil; unreadable = true }
+        if let owner = saved?.accountID, owner != accountID {
+            return TakenCredential(keys: [], unreadable: false, removalFailure: nil)
+        }
+        let keys = saved.map { revocableKeys(in: $0, accountID: accountID, endpoint: endpoint) } ?? []
+        var failure: (path: String, error: Error)?
+        do { try hostedCredentialFile.remove() } catch { failure = ("~/.cowchat/hosted-bot.json", error) }
+        do { try hostedCredentialFile.removeSessions() } catch { failure = failure ?? ("~/.cowchat/sessions", error) }
+        return TakenCredential(keys: keys, unreadable: unreadable, removalFailure: failure)
+    }
+
+    /// Sign-out's one line about the hooks' keys, from what happened to them together, the most serious first. A key
+    /// may still work when its file couldn't be read, so its keys are unknown, when a file stayed with its key not
+    /// revoked, or when the server couldn't revoke it and the retry couldn't be saved. Then comes a key the server will
+    /// be asked to revoke again at the next sign-in, and last a file that stayed although its key was revoked. The keys
+    /// are mint-only, which the server lets live 30 days from when it made them
+    /// (`HostedAgentCredentialFile.mintOnlyLifetime`).
+    private static func signOutLine(_ taken: TakenCredential, unrevoked: [String], kept: Bool) -> String? {
+        // copy:
+        let mayStillWork = "It may still work, but it stops working within 30 days."
+        if taken.unreadable {
+            // copy:
+            return "Signed out on this Mac, but couldn't read your agents' key to revoke it. \(mayStillWork)"
+        }
+        // With no key sent to the server, nothing in a file that stayed was revoked.
+        if let path = taken.removalFailure?.path, !unrevoked.isEmpty || taken.keys.isEmpty {
+            // copy:
+            return "Signed out on this Mac, but couldn't delete \(path) or revoke your agents' key. \(mayStillWork)"
+        }
+        if !unrevoked.isEmpty {
+            return kept
+                // copy:
+                ? "Signed out on this Mac. The server couldn't revoke your agents' key yet, so Cowchat will try again when you sign in."
+                // copy:
+                : "Signed out on this Mac, but the server couldn't revoke your agents' key. \(mayStillWork)"
+        }
+        if let path = taken.removalFailure?.path {
+            // copy:
+            return "Signed out on this Mac, but couldn't delete \(path). Your agents' key was revoked, so nothing more is needed."
+        }
+        return nil
     }
 
     /// Revokes a hooks' key on the server. A key the server no longer knows (HTTP 404) is already revoked.

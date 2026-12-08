@@ -244,15 +244,11 @@ struct InboxJoinSheet: View {
                 selectedSession: $session, busy: workspace.social.busy, error: workspace.social.errorMessage,
                 onCancel: { inbox.joining = nil },
                 onDecline: {
-                    Task {
-                        if await workspace.decline(item) { inbox.joining = nil }
-                    }
+                    if await workspace.decline(item) { inbox.joining = nil }
                 },
                 onAccept: {
                     let chosen = sessions.sessions.first { $0.id == session }
-                    Task {
-                        if await workspace.accept(item, with: chosen) { inbox.joining = nil }
-                    }
+                    if await workspace.accept(item, with: chosen) { inbox.joining = nil }
                 })
         }
     }

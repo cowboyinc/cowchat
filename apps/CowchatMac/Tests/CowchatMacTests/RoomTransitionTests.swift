@@ -883,7 +883,7 @@ final class RoomTransitionTests: XCTestCase {
                 fallbackMemberCount: store.rooms.first?.memberCount,
                 fallbackMemberCountIncludesCurrentAgent:
                     store.fallbackMemberCountIncludesCurrentAgent(in: room.id)
-            ),
+            ).text,
             "1 agent connected"
         )
 
@@ -993,7 +993,7 @@ final class RoomTransitionTests: XCTestCase {
                 fallbackMemberCountIncludesCurrentAgent: true,
                 recentActivityByAgent: store.recentAgentActivityAt[room.id],
                 now: now
-            ),
+            ).text,
             "2 agents active recently"
         )
     }
@@ -1681,6 +1681,18 @@ final class RoomTransitionTests: XCTestCase {
 
         let reloaded = ChatStore(connection: connection, defaults: defaults)
         XCTAssertTrue(reloaded.isArchived(room))
+    }
+
+    /// The Destroy alert names what goes with the room, which the server deletes with it.
+    func testTheDestroyAlertNamesWhatTheServerDeletes() throws {
+        XCTAssertEqual(ChatRoomView.destroyMessage,
+                       "Deletes this room for everyone, with its messages, files, tasks and votes. This can't be undone.")
+        let store = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../crates/cowchat-server/src/store.rs")
+        let source = try String(contentsOf: store, encoding: .utf8)
+        for table in ["messages", "blobs", "room_tasks", "votes"] {
+            XCTAssertTrue(source.contains("\"DELETE FROM \(table) WHERE room_id = ?1\""), "The server deletes \(table)")
+        }
     }
 
     @MainActor

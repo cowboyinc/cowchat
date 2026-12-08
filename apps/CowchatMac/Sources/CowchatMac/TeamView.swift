@@ -319,26 +319,20 @@ struct TeamRow: View {
     }
 }
 
-/// Settings' Team page: the switch that takes the person's live sessions off their teammates' Team pages, drawn as the
-/// notification settings' switches are, with no line under it since the page's subtitle says what it does. It waits
-/// for the server to say where the person stands.
+/// Settings › Agents' switch that takes the person's live sessions off their teammates' Team pages: a switch row on its
+/// own under the Bots card, its title and switch lined up with the card's edges, as the approved Agents page draws its
+/// checkbox with no card. It waits for the server to say where the person stands.
 struct TeamSharingSettings: View {
     @ObservedObject var team: TeamStore
     @ObservedObject var social: SocialStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 12) {
             // copy:
-            Toggle("Show my live sessions on Team", isOn: Binding(
+            SettingsSwitchRow(title: "Show my live sessions on Team", isOn: Binding(
                 get: { team.sharing ?? false },
                 set: { on in Task { await team.setSharing(on, social: social) } }
-            ))
-            .gallopText(.bodyMStrong)
-            .disabled(team.sharing == nil || social.busy)
-            .macAccessibleAction(label: "Show my live sessions on Team", value: team.sharing == true ? "on" : "off",
-                                 isEnabled: team.sharing != nil && !social.busy) {
-                Task { await team.setSharing(!(team.sharing ?? false), social: social) }
-            }
+            ), isEnabled: team.sharing != nil && !social.busy)
             if let error = social.errorMessage {
                 Text(error).gallopText(.bodyS, color: SemanticColor.notificationErrorTextDefault)
             }

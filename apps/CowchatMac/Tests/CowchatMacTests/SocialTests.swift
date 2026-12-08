@@ -1004,6 +1004,44 @@ final class SocialTests: XCTestCase {
         XCTAssertNotNil(shown)
     }
 
+    /// Add shows its spinner while its own request runs, and not while Remove's does, though `social.busy` holds for
+    /// both. Its pill is wider by the spinner while it shows one.
+    @MainActor
+    func testPeoplesAddShowsItsSpinnerOnlyWhileAdding() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        server.routes["DELETE /social/v1/rooms/room/agents/search"] = { _ in (200, #"{"ok":true}"#) }
+        server.routes["POST /social/v1/rooms/room/agents"] = { _ in (200, #"{"ok":true}"#) }
+        var shown: SocialParticipants? = sharedRoom
+        let host = SheetHost(RoomParticipantsSheet(social: social, participants: Binding(get: { shown }, set: { shown = $0 })),
+                             size: CGSize(width: 480, height: 700))
+        try host.press("Release bot")
+        host.settle()
+        let add = try host.action("Add")
+
+        server.hold("DELETE /social/v1/rooms/room/agents/search")
+        try host.press("Remove Ryan's sidebar-search")
+        try await until { social.busy }
+        host.settle()
+        try host.snapshot("people-removing")
+        XCTAssertTrue(social.busy)
+        XCTAssertFalse(try host.action("Add").isEnabled, "Add waits for Remove")
+        XCTAssertEqual(try host.action("Add").frame.width, add.frame.width, "with no spinner")
+        server.release("DELETE /social/v1/rooms/room/agents/search")
+        try await until { !social.busy }
+        host.settle()
+
+        server.hold("POST /social/v1/rooms/room/agents")
+        try host.press("Add")
+        try await until { social.busy }
+        host.settle()
+        try host.snapshot("people-adding")
+        XCTAssertGreaterThan(try host.action("Add").frame.width, add.frame.width, "Add shows its spinner")
+        server.release("POST /social/v1/rooms/room/agents")
+        try await until { !social.busy }
+    }
+
     @MainActor
     func testPeopleForAMemberRemovesOnlyTheirOwnAgentsAndLeaves() async throws {
         let server = AccountServer()

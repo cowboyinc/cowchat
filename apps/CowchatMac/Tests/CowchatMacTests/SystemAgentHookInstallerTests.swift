@@ -81,13 +81,15 @@ final class SystemAgentHookInstallerTests: XCTestCase {
     /// A test home with stand-ins for `codex` and `cowchat-codex` that log each call. The bridge's `trust --check`
     /// exits with the number in `check-status`, or 2, as when nothing answers at Codex's app-server socket, when there
     /// is none; `trust` writes 0 there, or fails as Codex does when `trust-fails` holds a reason. While `trust-hangs`
-    /// is there, both write their process ID to it and sleep 20 seconds, then succeed.
+    /// is there, both write their process ID to it and sleep 20 seconds, then succeed, and `install` does the same
+    /// while `install-hangs` is there.
     private struct CodexHome {
         let home: URL
         var log: URL { home.appendingPathComponent("calls.txt") }
         var checkStatus: URL { home.appendingPathComponent("check-status") }
         var trustFails: URL { home.appendingPathComponent("trust-fails") }
         var trustHangs: URL { home.appendingPathComponent("trust-hangs") }
+        var installHangs: URL { home.appendingPathComponent("install-hangs") }
         var record: URL { home.appendingPathComponent(".cowchat/codex-hook/trusted.json") }
         var script: URL { home.appendingPathComponent(".cowchat/codex-hook/session.py") }
         /// `hooks.json` in the Codex home, which is `~/.codex` here, whatever `CODEX_HOME` the tests run with.
@@ -129,6 +131,7 @@ final class SystemAgentHookInstallerTests: XCTestCase {
             printf 'bridge %s\\n' "$*" >> '\(log.path)'
             case "$*" in
               trust*) [ -f '\(trustHangs.path)' ] && echo $$ >> '\(trustHangs.path)' && exec sleep 20 ;;
+              install) [ -f '\(installHangs.path)' ] && echo $$ >> '\(installHangs.path)' && exec sleep 20 ;;
             esac
             case "$*" in
               "trust --check") [ -f '\(checkStatus.path)' ] && exit "$(cat '\(checkStatus.path)')"; exit 2 ;;
@@ -174,19 +177,97 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(agents.state(of: .codex), .connected, "Codex's own listing says so")
     }
 
+    /// The error says Connect failed, then what `trust` said, without the backticks it writes around a command for the
+    /// terminal, or to try again when it said nothing.
     @MainActor
     func testAFailedTrustLeavesConnectAndTheError() async throws {
         let codex = try CodexHome()
         defer { codex.remove() }
-        try "Codex doesn't trust Cowchat's Stop hook.\n".write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        try "Codex doesn't trust Cowchat's Stop hook. Trust it with `/hooks` in Codex and try again.\n"
+            .write(to: codex.trustFails, atomically: true, encoding: .utf8)
         let agents = AgentConnections(installer: SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: []))
 
         await agents.connect(.codex)
 
         XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust"])
         XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
-        XCTAssertEqual(agents.errorMessage,
-                       "Codex didn't approve Cowchat's hooks. Codex doesn't trust Cowchat's Stop hook.")
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Codex doesn't trust Cowchat's Stop hook. Trust it "
+                       + "with /hooks in Codex and try again.")
+
+        try "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try "
+            .appending("again.\n").write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        await agents.connect(.codex)
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Couldn't save the trusted hooks record: denied. "
+                       + "Check write permissions for ~/.cowchat/codex-hook and try again.",
+                       "Only the record failed, and Connect still did")
+
+        try "".write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        await agents.connect(.codex)
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Try Connect again.")
+    }
+
+    /// When nothing answers at Codex's app-server socket, Connect's line says it failed and why once each, with none of
+    /// the system's own text, then what to do. The stand-in writes the line `trust` writes for that error.
+    @MainActor
+    func testConnectSaysOnceThatCodexIsNotAnswering() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let crate = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../crates/cowchat-codex/src")
+        let appServer = try String(contentsOf: crate.appendingPathComponent("app_server.rs"), encoding: .utf8)
+        let trust = try String(contentsOf: crate.appendingPathComponent("trust.rs"), encoding: .utf8)
+        XCTAssertTrue(appServer.contains(#"#[error("Codex app-server isn't answering")]"#), "UnixConnect's message")
+        XCTAssertTrue(trust.contains(#"#[error("{0}. Restart Codex and try again.")]"#), "TrustError::AppServer's")
+        try "Codex app-server isn't answering. Restart Codex and try again.\n"
+            .write(to: codex.trustFails, atomically: true, encoding: .utf8)
+        let agents = AgentConnections(installer: SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: []))
+
+        await agents.connect(.codex)
+
+        XCTAssertEqual(agents.errorMessage, "Couldn't connect Codex. Codex app-server isn't answering. Restart Codex and "
+                       + "try again.")
+    }
+
+    /// Connect runs the bridge's install before `trust`, so an error that says to run that install says to press
+    /// Connect instead, and one that says Codex approved the hooks isn't put after a line saying it didn't.
+    func testConnectWordsTheBridgesErrorsForTheMac() {
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Cowchat's hook script was changed. Run `cowchat-codex install` again."),
+            "Cowchat's hook script was changed. Press Connect again.")
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Codex lists none of Cowchat's hooks. Run `cowchat-codex install` first."),
+            "Codex lists none of Cowchat's hooks. Press Connect again.")
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Cowchat's Stop hook in hooks.json was changed. Remove it and run `cowchat-codex install` again."),
+            "Cowchat's Stop hook in hooks.json was changed. Remove it and press Connect again.")
+        XCTAssertEqual(SystemAgentHookInstaller.connectReason(
+            "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try again."),
+            "Couldn't save the trusted hooks record: denied. Check write permissions for ~/.cowchat/codex-hook and try again.")
+    }
+
+    /// Each sentence `connectReason` rewrites is still one the bridge writes, so a reworded error in `trust.rs` fails
+    /// here rather than telling people to run the install themselves. And each error in `trust.rs` that names the
+    /// install comes out of `connectReason` without it, so a new one fails here until Connect words it.
+    func testTheBridgeStillWritesEachSentenceConnectRewrites() throws {
+        let trust = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../crates/cowchat-codex/src/trust.rs")
+        let source = try String(contentsOf: trust, encoding: .utf8)
+        XCTAssertEqual(SystemAgentHookInstaller.installSteps.count, 3)
+        for step in SystemAgentHookInstaller.installSteps {
+            XCTAssertTrue(source.contains(step.bridge), "trust.rs no longer writes \(step.bridge)")
+        }
+
+        // The string each `#[error(...)]` holds, on one line or the lines after it.
+        let attribute = try NSRegularExpression(pattern: #"#\[error\(\s*"((?:[^"\\]|\\.)*)""#)
+        let messages = attribute.matches(in: source, range: NSRange(source.startIndex..., in: source)).compactMap {
+            Range($0.range(at: 1), in: source).map { String(source[$0]) }
+        }
+        let naming = messages.filter { $0.contains("cowchat-codex install") }
+        XCTAssertGreaterThanOrEqual(naming.count, 4, "NoneListed, Missing, Altered and ScriptChanged at least")
+        for message in naming {
+            XCTAssertFalse(SystemAgentHookInstaller.connectReason(message).contains("cowchat-codex install"),
+                           "Connect shows the install command from \(message)")
+        }
     }
 
     @MainActor
@@ -205,11 +286,37 @@ final class SystemAgentHookInstallerTests: XCTestCase {
         XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust",
                                            "bridge trust --check"])
         XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
-        XCTAssertEqual(agents.errorMessage, "Codex didn't approve Cowchat's hooks. Codex didn't answer in time.")
+        XCTAssertEqual(agents.errorMessage, "Codex didn't respond in time. Restart Codex and try Connect again.",
+                       "The whole message, with nothing before it")
         XCTAssertEqual(state, .notConnected)
         let helpers = try String(contentsOf: codex.trustHangs, encoding: .utf8)
             .split(separator: "\n").compactMap { pid_t($0) }
         XCTAssertEqual(helpers.count, 2)
+        for helper in helpers {
+            XCTAssertEqual(kill(helper, 0), -1, "Helper \(helper) was killed")
+        }
+    }
+
+    /// An install still running at the deadline is killed, and Connect says that step ran out of time, not that the
+    /// helper may be badly installed. Install asks Codex nothing, so the line doesn't blame Codex.
+    @MainActor
+    func testAnInstallThatNeverFinishesIsKilledAndConnectSaysItRanOutOfTime() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        try "".write(to: codex.installHangs, atomically: true, encoding: .utf8)
+        let installer = SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: [], helperDeadline: 1)
+        let agents = AgentConnections(installer: installer)
+        let started = Date()
+
+        await agents.connect(.codex)
+
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10, "It doesn't wait for the helper's 20 seconds")
+        XCTAssertEqual(try codex.calls(), ["bridge install"], "Nothing runs after it")
+        XCTAssertEqual(agents.state(of: .codex), .notConnected, "The row offers Connect again")
+        XCTAssertEqual(agents.errorMessage, "Installing Cowchat's Codex hooks didn't finish in time. Try Connect again.")
+        let helpers = try String(contentsOf: codex.installHangs, encoding: .utf8)
+            .split(separator: "\n").compactMap { pid_t($0) }
+        XCTAssertEqual(helpers.count, 1)
         for helper in helpers {
             XCTAssertEqual(kill(helper, 0), -1, "Helper \(helper) was killed")
         }

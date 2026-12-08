@@ -77,6 +77,59 @@ final class SheetHost<Content: View> {
                       "\(label) is disabled", file: file, line: line)
     }
 
+    /// Clicks at `point`, in the window with its origin at the bottom left, as the mouse does. A window that was never
+    /// ordered in takes no mouse events, so the first click orders it in, transparent and far off any screen.
+    func click(at point: CGPoint) {
+        if !window.isVisible {
+            window.alphaValue = 0
+            window.setFrameOrigin(CGPoint(x: -20_000, y: -20_000))
+            window.orderFrontRegardless()
+            settle()
+        }
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                           timestamp: ProcessInfo.processInfo.systemUptime,
+                                           windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                           pressure: type == .leftMouseDown ? 1 : 0)
+            if let event { window.sendEvent(event) }
+            settle(for: 0.05)
+        }
+        settle()
+    }
+
+    /// Presses Return as the keyboard does, through the window's key equivalents, where a sheet's default act takes it.
+    /// True when something in the window took it.
+    @discardableResult
+    func pressReturn() -> Bool {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                     context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false,
+                                     keyCode: 36)
+        let taken = event.map { window.performKeyEquivalent(with: $0) } ?? false
+        settle()
+        return taken
+    }
+
+    /// The colour a pill fills with, read left of its label, in light or dark.
+    func fill(of action: Action, dark: Bool = false) throws -> String {
+        try hex(at: CGPoint(x: action.frame.minX + 8, y: action.frame.midY), dark: dark)
+    }
+
+    /// The hex the view draws at `point`, in the window with its origin at the bottom left, in light or dark. The
+    /// offscreen drawing's colour space shifts colours a little from their tokens, so compare it with another reading.
+    func hex(at point: CGPoint, dark: Bool = false) throws -> String {
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        defer { window.appearance = nil }
+        settle()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / view.bounds.width
+        let color = try XCTUnwrap(bitmap.colorAt(x: Int(point.x * scale), y: Int((view.bounds.height - point.y) * scale))?
+            .usingColorSpace(.sRGB))
+        return String(format: "#%02X%02X%02X", Int(round(color.redComponent * 255)), Int(round(color.greenComponent * 255)),
+                      Int(round(color.blueComponent * 255)))
+    }
+
     private static func actionViews(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
         (view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? view.subviews.flatMap(actionViews(in:))
     }
