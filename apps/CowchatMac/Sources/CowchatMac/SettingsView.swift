@@ -35,7 +35,6 @@ private extension SettingsPage {
         case "connection": return .connection
         case "agents": return .agents
         case "theme": return .theme
-        case "roomIcons": return .roomIcons
         case "updates": return .updates
         case "notifications": return .notifications
         default: return nil
@@ -49,7 +48,6 @@ private enum SettingsPage {
     case connection
     case agents
     case theme
-    case roomIcons
     case updates
     case notifications
 
@@ -60,7 +58,6 @@ private enum SettingsPage {
         case .connection: return "Connection"
         case .agents: return "Agents" // copy:
         case .theme: return "Theme"
-        case .roomIcons: return "Room icons"
         case .updates: return "Updates"
         case .notifications: return "Notifications"
         }
@@ -74,7 +71,6 @@ private enum SettingsPage {
         // copy:
         case .agents: return "Connect Claude Code and Codex to Cowchat."
         case .theme: return "Choose how Cowchat appears on this Mac."
-        case .roomIcons: return "Every room gets the same icon on every Mac — it is drawn from the room name."
         case .updates: return "Keep Cowchat up to date."
         case .notifications: return "Choose what gets your attention on this Mac."
         }
@@ -103,7 +99,6 @@ struct SettingsView: View {
     @Binding var isPresented: Bool
     let onShowOnboarding: () -> Void
     @AppStorage("CowchatMac.appearance") private var appearance = AppAppearance.system.rawValue
-    @AppStorage(RoomIconStyle.storageKey) private var roomIconStyle = RoomIconStyle.fallback.rawValue
     /// The page chosen in the list, or nil for the first: Account while an account is signed in, else Connection.
     @State private var chosenPage: SettingsPage?
     @State private var cloudURL = ""
@@ -142,11 +137,6 @@ struct SettingsView: View {
                     page: .theme
                 )
                 settingsNavigationRow(
-                    "Room icons",
-                    systemName: "circle.grid.2x2",
-                    page: .roomIcons
-                )
-                settingsNavigationRow(
                     "Notifications",
                     systemName: "bell",
                     page: .notifications
@@ -183,8 +173,6 @@ struct SettingsView: View {
                     agentSettings
                 case .theme:
                     themeSettings
-                case .roomIcons:
-                    roomIconSettings
                 case .updates:
                     updateSettings
                 case .notifications:
@@ -432,73 +420,6 @@ struct SettingsView: View {
                 onShowOnboarding()
             }
         }
-    }
-
-    private var roomIconSettings: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(RoomIconStyle.allCases) { style in
-                    roomIconChoice(style)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func roomIconChoice(_ style: RoomIconStyle) -> some View {
-        let selected = (RoomIconStyle(rawValue: roomIconStyle) ?? .fallback) == style
-        return Button { roomIconStyle = style.rawValue } label: {
-            HStack(spacing: 14) {
-                roomIconSamples(style)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(style.label).gallopText(.bodyMStrong)
-                    Text(style.blurb).gallopText(.caption)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(
-                        selected ? SemanticColor.buttonPrimaryDefault : SemanticColor.iconSubtle
-                    )
-            }
-            .foregroundStyle(SemanticColor.textSecondary)
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity)
-            .frame(height: 74)
-            .background(
-                selected ? SemanticColor.surfaceGlassOnDefault : SemanticColor.surface500,
-                in: RoundedRectangle(cornerRadius: 14)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(
-                        selected ? SemanticColor.buttonPrimaryDefault : SemanticColor.borderDefault,
-                        lineWidth: 1
-                    )
-            }
-        }
-        .buttonStyle(.plain)
-        .macAccessibleAction(label: "Use \(style.label) room icons") {
-            roomIconStyle = style.rawValue
-        }
-    }
-
-    private func roomIconSamples(_ style: RoomIconStyle) -> some View {
-        HStack(spacing: -8) {
-            ForEach(iconSampleNames, id: \.self) { name in
-                RoomAvatar(name: name, size: 44, accented: false, styleOverride: style)
-                    .overlay {
-                        Circle().stroke(SemanticColor.surface500, lineWidth: 2)
-                    }
-            }
-        }
-    }
-
-    /// Previews use this Mac's own rooms so the choice is made against the
-    /// names that will actually sit in the sidebar.
-    private var iconSampleNames: [String] {
-        let live = (workspace.local.rooms + (workspace.global?.rooms ?? []) + (workspace.accountGlobal?.rooms ?? []))
-            .map(\.name).prefix(3)
-        return live.isEmpty ? ["Lobby", "harness-signing", "canyon-deploy"] : Array(live)
     }
 
     private func settingsNavigationRow(

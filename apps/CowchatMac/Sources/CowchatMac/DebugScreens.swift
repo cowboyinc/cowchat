@@ -14,7 +14,7 @@ import CowchatKit
 /// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `team`, `friends`,
 ///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
 ///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
-///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`, `roomIcons`,
+///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`,
 ///   `notifications` and `updates`.
 ///
 /// Every one of them is ignored unless the app runs against servers on this Mac (`DebugLoopback`), with its test home,
