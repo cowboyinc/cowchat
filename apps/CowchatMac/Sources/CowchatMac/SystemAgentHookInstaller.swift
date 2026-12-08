@@ -9,13 +9,26 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     private let home: URL
     private let systemSearchDirectories: [URL]
 
-    init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+    init(home: URL = SystemAgentHookInstaller.defaultHome,
          systemSearchDirectories: [URL] = [URL(fileURLWithPath: "/opt/homebrew/bin"),
                                            URL(fileURLWithPath: "/usr/local/bin"),
                                            URL(fileURLWithPath: "/usr/bin")]) {
         self.home = home
+        #if DEBUG
+        // Against servers on this Mac, Connect runs only the stand-in helpers in the test home.
+        self.systemSearchDirectories = DebugLoopback.current == nil ? systemSearchDirectories : []
+        #else
         self.systemSearchDirectories = systemSearchDirectories
+        #endif
         try? configureAppCLI()
+    }
+
+    /// The person's home folder, or a debug build's test home while it runs against servers on this Mac.
+    nonisolated static var defaultHome: URL {
+        #if DEBUG
+        if let home = DebugLoopback.current?.home { return home }
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser
     }
 
     func state(of harness: LiveSession.Harness) async -> AgentHookState {
@@ -77,7 +90,12 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
     }
 
     private func executable(named name: String) -> URL? {
-        if name == "cowchat-codex" {
+        #if DEBUG
+        let usesBundledHelpers = DebugLoopback.current == nil
+        #else
+        let usesBundledHelpers = true
+        #endif
+        if name == "cowchat-codex", usesBundledHelpers {
             let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/cowchat-codex")
             if FileManager.default.isExecutableFile(atPath: bundled.path), trustedBundledHelper(bundled) {
                 return bundled
@@ -134,11 +152,24 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         return helperTeam == ownTeam
     }
 
+    /// The environment the agents' installers run with: the app's own. Against servers on this Mac, the variables
+    /// that point Claude Code or Codex at a configuration folder are dropped, so `HOME`, the test home, decides.
+    nonisolated static func childEnvironment(_ environment: [String: String]) -> [String: String]? {
+        #if DEBUG
+        guard DebugLoopback.current != nil else { return nil }
+        return environment.filter { $0.key != "CLAUDE_CONFIG_DIR" && $0.key != "CODEX_HOME" }
+        #else
+        return nil
+        #endif
+    }
+
     private func run(_ binary: URL, _ arguments: [String]) async throws {
+        let environment = Self.childEnvironment(ProcessInfo.processInfo.environment)
         let status = try await Task.detached {
             let process = Process()
             process.executableURL = binary
             process.arguments = arguments
+            if let environment { process.environment = environment }
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             try process.run()

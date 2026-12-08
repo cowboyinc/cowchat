@@ -69,10 +69,21 @@ struct Provider {
 pub(crate) struct Configuration {
     origin: String,
     providers: std::collections::HashMap<String, Provider>,
+    /// Debug builds only: the loopback stand-in for GitHub, when it runs.
+    #[cfg(debug_assertions)]
+    debug_stand_in: Option<debug_oauth::StandIn>,
 }
 impl Configuration {
     fn environment() -> Option<Self> {
-        let origin = std::env::var("COWCHAT_SOCIAL_PUBLIC_ORIGIN").ok()?;
+        Self::from_env(&|name| std::env::var(name).ok())
+    }
+
+    fn from_env(var: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        #[cfg(debug_assertions)]
+        if var(debug_oauth::ENVIRONMENT).is_some() {
+            return debug_oauth::configuration(var);
+        }
+        let origin = var("COWCHAT_SOCIAL_PUBLIC_ORIGIN")?;
         let url = url::Url::parse(&origin).ok()?;
         if url.scheme() != "https"
             || url.host_str().is_none()
@@ -101,9 +112,9 @@ impl Configuration {
                 Some("https://oauth2.googleapis.com/tokeninfo"),
             ),
         ] {
-            if let (Ok(id), Ok(secret)) = (
-                std::env::var(format!("COWCHAT_{}_CLIENT_ID", name.to_uppercase())),
-                std::env::var(format!("COWCHAT_{}_CLIENT_SECRET", name.to_uppercase())),
+            if let (Some(id), Some(secret)) = (
+                var(&format!("COWCHAT_{}_CLIENT_ID", name.to_uppercase())),
+                var(&format!("COWCHAT_{}_CLIENT_SECRET", name.to_uppercase())),
             ) {
                 if !id.is_empty() && !secret.is_empty() {
                     providers.insert(
@@ -123,8 +134,16 @@ impl Configuration {
         Some(Self {
             origin: origin.trim_end_matches('/').into(),
             providers,
+            #[cfg(debug_assertions)]
+            debug_stand_in: None,
         })
     }
+}
+/// Debug builds only: the address the HTTP listener is bound to, which the
+/// loopback stand-in for GitHub needs on loopback.
+#[cfg(debug_assertions)]
+pub(crate) fn record_debug_http_listener(address: std::net::SocketAddr) {
+    debug_oauth::record_http_listener(address);
 }
 fn configuration(state: &AppState) -> Option<Configuration> {
     if state.no_auth || state.api_key.is_empty() || state.broker.is_hosted() {
@@ -138,7 +157,7 @@ fn configuration(state: &AppState) -> Option<Configuration> {
     }
 }
 pub fn routes() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route("/friends/{slug}", get(friend_landing))
         .route("/social/v1/capabilities", get(capabilities))
         .route(
@@ -160,7 +179,10 @@ pub fn routes() -> Router<AppState> {
             post(session_messages).layer(axum::extract::DefaultBodyLimit::max(
                 crate::server::MAX_FRAME_BYTES,
             )),
-        )
+        );
+    #[cfg(debug_assertions)]
+    let router = router.merge(debug_oauth::routes());
+    router
 }
 fn fail(error: anyhow::Error) -> Response {
     let msg = error.to_string();
@@ -520,6 +542,15 @@ async fn start(
     let Some(provider) = config.providers.get(&body.provider) else {
         return fail(anyhow::anyhow!("invalid provider"));
     };
+    // While the loopback stand-in for GitHub runs, only this Mac may sign in.
+    #[cfg(debug_assertions)]
+    if config.debug_stand_in.is_some() && !debug_oauth::caller_allowed(peer, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Sign-in is limited to this Mac"})),
+        )
+            .into_response();
+    }
     let source = crate::web::signup_bucket(peer, &headers, &state.trusted_proxy_ips);
     if !state.rate_limiter.try_register_session(&source) {
         return (
@@ -645,11 +676,19 @@ async fn complete(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("provider rejected"))?;
     anyhow::ensure!(code.len() <= 4096, "invalid code");
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Cowchat")
-        .build()?;
+        .user_agent("Cowchat");
+    // The loopback stand-in for GitHub gets the run's secret as its client
+    // secret, so that exchange always goes straight to it, never to a proxy.
+    #[cfg(debug_assertions)]
+    let builder = if config.debug_stand_in.is_some() {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let client = builder.build()?;
     let token: Value = client
         .post(&p.token)
         .header("Accept", "application/json")
@@ -713,6 +752,8 @@ async fn complete(
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(debug_assertions)]
+mod debug_oauth;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
@@ -742,7 +783,7 @@ mod tests {
         });
         (format!("http://{addr}"), task)
     }
-    fn state() -> AppState {
+    pub(super) fn state() -> AppState {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let broker = Arc::new(Broker::new(
             Arc::new(DashMap::new()),
@@ -775,6 +816,8 @@ mod tests {
         let mut config = Configuration {
             origin: "https://chat.example".into(),
             providers: HashMap::new(),
+            #[cfg(debug_assertions)]
+            debug_stand_in: None,
         };
         for name in ["github", "google"] {
             config.providers.insert(
