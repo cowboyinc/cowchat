@@ -19,6 +19,8 @@ struct ChatRoomView: View {
     @State private var isLeasesPresented = false
     @State private var isArtifactPresented = false
     @State private var isMessageListNearBottom = true
+    /// The feed's width when `isMessageListNearBottom` was last judged.
+    @State private var feedWidth: CGFloat?
     @State private var newMessageCount = 0
     @State private var hasCopiedEmptyRoomPrompt = false
     /// The list is revealed only after the initial bottom-anchor scroll, so a
@@ -334,6 +336,12 @@ struct ChatRoomView: View {
     /// The feed's padding under its last message while the composer is open, which keeps the message above the field.
     private static let openComposerClearance: CGFloat = 86
 
+    /// Where the feed's end marker sits when the reader is at the end: the bottom, or above the open composer.
+    private func endAnchor(viewportHeight: CGFloat) -> UnitPoint {
+        guard isComposerExpanded, viewportHeight > 0 else { return .bottom }
+        return UnitPoint(x: 0.5, y: max(0, 1 - Self.openComposerClearance / viewportHeight))
+    }
+
     private var messageList: some View {
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
             ScrollViewReader { proxy in
@@ -426,7 +434,8 @@ struct ChatRoomView: View {
                                     GeometryReader { marker in
                                         Color.clear.preference(
                                             key: FeedBottomOffsetKey.self,
-                                            value: marker.frame(in: .named("cowchatFeed")).minY
+                                            value: FeedBottomMarker(minY: marker.frame(in: .named("cowchatFeed")).minY,
+                                                                    width: marker.size.width)
                                         )
                                     }
                                 )
@@ -436,8 +445,19 @@ struct ChatRoomView: View {
                         .padding(.bottom, isComposerExpanded ? Self.openComposerClearance : 72)
                     }
                     .coordinateSpace(name: "cowchatFeed")
-                    .onPreferenceChange(FeedBottomOffsetKey.self) { markerY in
-                        let nearBottom = markerY <= viewport.size.height + 60
+                    .onPreferenceChange(FeedBottomOffsetKey.self) { marker in
+                        // A new width rewraps every row, which can push the end out of view before anything else
+                        // runs. A feed that was at its end, as judged at the old width, goes back to it.
+                        if marker.width != feedWidth {
+                            let resized = feedWidth != nil
+                            feedWidth = marker.width
+                            if resized, isMessageListNearBottom, hasPositionedInitialScroll {
+                                let anchor = endAnchor(viewportHeight: viewport.size.height)
+                                DispatchQueue.main.async { proxy.scrollTo("message-list-bottom", anchor: anchor) }
+                                return
+                            }
+                        }
+                        let nearBottom = marker.minY <= viewport.size.height + 60
                         if nearBottom {
                             if !isMessageListNearBottom { isMessageListNearBottom = true }
                             if newMessageCount != 0 { newMessageCount = 0 }
@@ -446,6 +466,15 @@ struct ChatRoomView: View {
                         }
                     }
                     .scrollIndicators(.hidden)
+                    // The top 16 points fade, so a row scrolled under the header isn't cut off hard. A mask reads only
+                    // the alpha of its colours.
+                    .mask {
+                        VStack(spacing: 0) {
+                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 16)
+                            Rectangle()
+                        }
+                    }
                     .opacity(hasPositionedInitialScroll ? 1 : 0)
                     .animation(.easeOut(duration: 0.15), value: hasPositionedInitialScroll)
 
@@ -492,7 +521,7 @@ struct ChatRoomView: View {
                 .onChange(of: isComposerExpanded) { expanded in
                     guard expanded, isMessageListNearBottom, hasPositionedInitialScroll,
                           viewport.size.height > 0 else { return }
-                    let clearance = UnitPoint(x: 0.5, y: max(0, 1 - Self.openComposerClearance / viewport.size.height))
+                    let clearance = endAnchor(viewportHeight: viewport.size.height)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                         proxy.scrollTo("message-list-bottom", anchor: clearance)
                     }
@@ -719,12 +748,18 @@ private struct ComposerInputRow: View {
     }
 }
 
-/// Distance of the feed's bottom marker from the top of the scroll viewport;
-/// smaller than the viewport height means the user is at (or near) the bottom.
+/// The feed's bottom marker: its distance from the top of the scroll viewport, which is smaller than the viewport's
+/// height when the reader is at (or near) the bottom, and the feed's width, read in the same layout pass.
+private struct FeedBottomMarker: Equatable {
+    var minY: CGFloat = .infinity
+    var width: CGFloat = 0
+}
+
 private struct FeedBottomOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = .infinity
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = min(value, nextValue())
+    static var defaultValue = FeedBottomMarker()
+    static func reduce(value: inout FeedBottomMarker, nextValue: () -> FeedBottomMarker) {
+        let next = nextValue()
+        if next.minY < value.minY { value = next }
     }
 }
 
