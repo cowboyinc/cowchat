@@ -304,6 +304,13 @@ struct ChatRoomView: View {
         }
     }
 
+    /// Whether the feed draws the message as its own row, outside a closed fold.
+    private func isOwnRow(_ message: ChatMessage) -> Bool {
+        MessageFeed.items(store.messages, showsAll: store.showsAllMessages(in: room.id), openRuns: openRuns,
+                          tag: store.tagFilter(in: room.id))
+            .contains { if case .message(let shown, _) = $0 { return shown.id == message.id } else { return false } }
+    }
+
     private func toggleRun(_ run: HiddenMessageRun) {
         withAnimation(.easeInOut(duration: 0.16)) { openRuns.formSymmetricDifference([run.id]) }
     }
@@ -507,8 +514,8 @@ struct ChatRoomView: View {
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo("message-list-bottom", anchor: .bottom)
                         }
-                    } else if let latest = store.messages.last, store.showsInFeed(latest) {
-                        // A hidden arrival only joins a fold, so there is nothing new to read.
+                    } else if let latest = store.messages.last, isOwnRow(latest) {
+                        // A hidden arrival that joins a fold has nothing new to read.
                         newMessageCount += 1
                     }
                 }

@@ -175,15 +175,15 @@ public enum MessageVisibility {
     }
 }
 
-/// Messages a room hides, one after another between messages it shows, drawn as one quiet row that opens in place. It
-/// is named by its first message, so later messages join the same run.
+/// Messages a room hides, two or more one after another between messages it shows, drawn as one quiet row that opens
+/// in place. It is named by its first message, so later messages join the same run.
 public struct HiddenMessageRun: Identifiable, Equatable {
     public let id: String
     public let messages: [ChatMessage]
     public let isOpen: Bool
 
     // copy:
-    public var title: String { messages.count == 1 ? "1 agent message" : "\(messages.count) agent messages" }
+    public var title: String { "\(messages.count) agent messages" }
 }
 
 /// One row of a room's feed.
@@ -201,9 +201,11 @@ public enum MessageFeedItem: Identifiable, Equatable {
 }
 
 public enum MessageFeed {
-    /// A room's messages as feed rows: each message the room shows, each run of hidden ones as its row, and an open
-    /// run's messages after its row. With the switch on every message is a row, the hidden ones quiet. A tag narrows the
-    /// feed to the messages carrying it, whether or not the room hides them.
+    /// A room's messages as feed rows: each message the room shows, each run of two or more hidden ones as its row, and
+    /// an open run's messages after its row. A hidden message alone between shown ones is its own quiet row, since a
+    /// fold of one hides nothing worth folding. With the switch on every message is a row, the hidden ones quiet. A tag
+    /// narrows the feed to the messages carrying it, whether or not the room hides them. iOS folds its own feed
+    /// (`TimelineFeed`) and doesn't read this.
     public static func items(_ messages: [ChatMessage], showsAll: Bool, openRuns: Set<String>,
                              tag: String? = nil) -> [MessageFeedItem] {
         if let tag {
@@ -215,6 +217,11 @@ public enum MessageFeed {
         var run: [ChatMessage] = []
         func closeRun() {
             guard let first = run.first else { return }
+            guard run.count > 1 else {
+                items.append(.message(first, quiet: true))
+                run = []
+                return
+            }
             let isOpen = openRuns.contains(first.id)
             items.append(.run(HiddenMessageRun(id: first.id, messages: run, isOpen: isOpen)))
             if isOpen { items += run.map { .message($0, quiet: true) } }
