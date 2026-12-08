@@ -1,26 +1,61 @@
+import AppKit
 import SwiftUI
 import CowchatKit
 
-/// The Inbox page: the header with Mark all read, then one list of rows capped at the message column's width, open
-/// invitations first and then everything else, newest first. Before the first poll answers it draws only its header.
+/// The Inbox page, as Linear's inbox works: the list on the left at a fixed width, and the selected item on the right.
+/// The list's header has Mark all read and Clear all, and its rows are open invitations first and then everything
+/// else, newest first. Selecting a message shows its room on the right and reads it; selecting an open invitation shows
+/// its Join and Decline. Before the first poll answers the list draws only its header.
+///
+/// While the list has the keyboard, up and down move the selection, Return opens the selected message's room in the
+/// main window, and E marks it done. The room's message field keeps its own keys.
 struct InboxPage: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var inbox: InboxStore
     @ObservedObject var sessions: LiveSessions
     @ObservedObject var social: SocialStore
-    /// The rows' width with their insets, which the header takes.
-    @State private var rowsWidth: CGFloat?
+    @Binding var isSidebarVisible: Bool
+    @StateObject private var listKeys = InboxListKeys.Focus()
+
+    /// The list's column: its rows and the even margins at both sides.
+    static let listColumnWidth: CGFloat = 340
+    /// The margin at each side of the rows.
+    static let listMargin: CGFloat = 8
 
     var body: some View {
+        HStack(spacing: 0) {
+            listColumn
+                .frame(width: Self.listColumnWidth)
+                .frame(maxHeight: .infinity, alignment: .top)
+            Rectangle()
+                .fill(SemanticColor.borderDefault)
+                .frame(width: 0.5)
+                .accessibilityHidden(true)
+            InboxDetailPane(inbox: inbox, sessions: sessions, isSidebarVisible: $isSidebarVisible)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var listColumn: some View {
         VStack(alignment: .leading, spacing: 0) {
             // copy:
-            PageHeader(title: "Inbox", rowsWidth: rowsWidth) {
-                Button("Mark all read") { inbox.markAllRead() }
-                    .buttonStyle(CowchatPillButtonStyle())
-                    .disabled(!inbox.hasUnreadMessages)
-                    .macAccessibleAction(label: "Mark all read", isEnabled: inbox.hasUnreadMessages) {
-                        inbox.markAllRead()
-                    }
+            PageHeader(title: "Inbox") {
+                HStack(spacing: 8) {
+                    // copy:
+                    Button("Mark all read") { inbox.markAllRead() }
+                        .disabled(!inbox.hasUnreadMessages)
+                        .macAccessibleAction(label: "Mark all read", isEnabled: inbox.hasUnreadMessages) {
+                            inbox.markAllRead()
+                        }
+                    // copy:
+                    Button("Clear all") { Task { await workspace.clearInbox() } }
+                        .disabled(!inbox.hasClearable)
+                        .macAccessibleAction(label: "Clear all", isEnabled: inbox.hasClearable) {
+                            Task { await workspace.clearInbox() }
+                        }
+                }
+                .buttonStyle(CowchatPillButtonStyle())
             }
             if inbox.isLoaded {
                 if inbox.items.isEmpty {
@@ -35,56 +70,67 @@ struct InboxPage: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onPreferenceChange(PageRowsWidthKey.self) { rowsWidth = $0 }
-        .sheet(item: $inbox.joining) { item in
-            InboxJoinSheet(item: item, inbox: inbox, sessions: sessions)
-                .environmentObject(workspace)
-        }
+        .background(InboxListKeys(focus: listKeys, perform: perform))
+        .onAppear { listKeys.take() }
     }
 
     private var list: some View {
-        ScrollView {
-            TimelineView(.periodic(from: .now, by: 60)) { timeline in
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(inbox.items.enumerated()), id: \.element.id) { index, item in
-                        if index > 0 { PageRowSeam() }
-                        InboxRow(item: item, title: title(of: item), room: roomTitle(of: item),
-                                 isUnread: inbox.isUnread(item), now: timeline.date,
-                                 press: { press(item) },
-                                 toggleRead: { toggleRead(item) },
-                                 decline: item.isOpenInvitation ? { decline(item) } : nil)
+        ScrollViewReader { proxy in
+            ScrollView {
+                TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(inbox.items.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 { PageRowSeam() }
+                            row(item, now: timeline.date)
+                                .id(item.id)
+                        }
                     }
+                    // The header ends under its buttons, which reach past the title's line.
+                    .padding(.top, PageLayout.listTop(
+                        firstTextInset: InboxRow.textInset,
+                        belowLastText: PageLayout.belowLastText(hasCaption: false,
+                                                                accessoryHeight: CowchatPillButtonStyle.height)))
+                    .padding(.bottom, 16)
                 }
-                .frame(maxWidth: PageLayout.listWidth, alignment: .leading)
-                // The header ends under Mark all read, which reaches past the title's line.
-                .padding(.top, PageLayout.listTop(
-                    firstTextInset: InboxRow.textInset,
-                    belowLastText: PageLayout.belowLastText(hasCaption: false,
-                                                            accessoryHeight: CowchatPillButtonStyle.height)))
-                .padding(.bottom, 16)
+                .padding(.horizontal, Self.listMargin)
             }
-            .padding(.horizontal, PageLayout.listInset)
-            .reportsPageRowsWidth()
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .scrollIndicators(.automatic)
+            .onChange(of: inbox.selectedID) { id in
+                guard let id else { return }
+                proxy.scrollTo(id)
+            }
         }
-        .scrollIndicators(.automatic)
+    }
+
+    private func row(_ item: InboxItem, now: Date) -> some View {
+        InboxRow(item: item, title: title(of: item), room: item.roomColumn(rooms: social.rooms),
+                 isUnread: inbox.isUnread(item), isSelected: inbox.selectedID == item.id, now: now,
+                 select: { select(item) },
+                 toggleRead: { toggleRead(item) },
+                 done: item.isOpenInvitation ? nil : { done(item) },
+                 decline: item.isOpenInvitation ? { decline(item) } : nil)
     }
 
     private func title(of item: InboxItem) -> String {
         item.title { workspace.ownSessionName(of: $0) }
     }
 
-    private func roomTitle(of item: InboxItem) -> String {
-        item.roomColumn(rooms: social.rooms)
+    /// A row's press: the item is selected, and the list takes the keyboard.
+    private func select(_ item: InboxItem) {
+        listKeys.take()
+        Task { await workspace.selectInInbox(item) }
     }
 
-    /// A message opens its room; an open invitation opens the Join sheet and stays unread until it is answered.
-    private func press(_ item: InboxItem) {
-        if item.isOpenInvitation {
-            inbox.joining = item
-        } else {
-            Task { await workspace.open(item) }
+    private func perform(_ key: InboxListKeys.Key) {
+        switch key {
+        case .up, .down:
+            guard let next = inbox.item(movingBy: key == .up ? -1 : 1) else { return }
+            Task { await workspace.selectInInbox(next) }
+        case .open:
+            Task { await workspace.openInboxSelection() }
+        case .done:
+            guard let item = inbox.selected, !item.isOpenInvitation else { return }
+            Task { await workspace.markInboxDone([item]) }
         }
     }
 
@@ -92,81 +138,131 @@ struct InboxPage: View {
         if inbox.isUnread(item) { inbox.markRead(item) } else { inbox.markUnread(item) }
     }
 
+    private func done(_ item: InboxItem) {
+        Task { await workspace.markInboxDone([item]) }
+    }
+
     private func decline(_ item: InboxItem) {
         Task { await workspace.decline(item) }
     }
 }
 
-/// One Inbox row, laid on the notification history's columns: 74 tall, 16 in at both sides, the unread dot centred in
-/// a 20 box on the title line, 8, the title over the message line, then the Room column (160) and the When column
-/// (80), each right-aligned and centred on the row's height, 16 apart. The When column is the spec's 64 widened to
-/// hold the sidebar's longest times, "59 min ago" and "59 sec ago", in Body S. It is a button with the page row's hover and
-/// press, and a menu that marks it read or unread and declines an open invitation.
+/// One Inbox row in the list's column (`InboxRowFace`), with the pointer's hover, its menu, and its accessible press
+/// and Done. Its menu marks it read or unread, marks a message done, and declines an open invitation.
 struct InboxRow: View {
     let item: InboxItem
     let title: String
     let room: String
     let isUnread: Bool
+    let isSelected: Bool
     let now: Date
-    let press: () -> Void
+    let select: () -> Void
     let toggleRead: () -> Void
+    let done: (() -> Void)?
     let decline: (() -> Void)?
+    @State private var isHovering = false
 
     static let height: CGFloat = 74
     /// How far under the row's top its first line of text starts: the title's and the message's lines of 20, with 2
     /// between, are centred in the row.
     static var textInset: CGFloat { (height - 20 - 2 - 20) / 2 }
-    static let roomWidth: CGFloat = 160
-    static let whenWidth: CGFloat = 80
-    static let titleMinWidth: CGFloat = 240
 
     var body: some View {
-        Button(action: press) {
-            HStack(alignment: .center, spacing: 16) {
-                HStack(alignment: .top, spacing: 8) {
-                    InboxUnreadDot(isUnread: isUnread)
-                    VStack(alignment: .leading, spacing: 2) {
-                        InboxTitleLine(title: title, isUnread: isUnread)
-                        InboxMessageLine(message: item.message)
-                    }
-                }
-                .frame(minWidth: 20 + 8 + Self.titleMinWidth, maxWidth: .infinity, alignment: .leading)
-                Text(room)
-                    .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(width: Self.roomWidth, alignment: .trailing)
-                Text(when)
-                    .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                    .lineLimit(1)
-                    .frame(width: Self.whenWidth, alignment: .trailing)
+        InboxRowFace(item: item, title: title, room: room, isUnread: isUnread, isSelected: isSelected,
+                     isHovering: isHovering, now: now, select: select, done: done)
+            .onHover { isHovering = $0 }
+            .contextMenu {
+                InboxItemMenu(isUnread: isUnread, toggleRead: toggleRead, done: done, decline: decline)
             }
-            .padding(.horizontal, 16)
-            .frame(height: Self.height)
-        }
-        .buttonStyle(PageRowButtonStyle())
-        .contextMenu { InboxItemMenu(isUnread: isUnread, toggleRead: toggleRead, decline: decline) }
-        .macAccessibleAction(label: accessibilityLabel, value: isUnread ? "Unread" : nil, action: press)
+            .macAccessibleAction(label: accessibilityLabel, value: isUnread ? "Unread" : nil,
+                                 namedActions: done.map { [MacNamedAction(name: "Done", action: $0)] } ?? [],
+                                 action: select)
     }
-
-    private var when: String { InboxTime.relative(item.at, now: now) }
 
     // copy:
     /// "Logan's sign-in-field, cowboy-junction, 39m ago, could you review…"
     private var accessibilityLabel: String {
-        [title, room, when, item.message].filter { !$0.isEmpty }.joined(separator: ", ")
+        [title, room, InboxTime.relative(item.at, now: now), item.message].filter { !$0.isEmpty }
+            .joined(separator: ", ")
     }
 }
 
-/// The Inbox row's right-click menu: Mark as read or Mark as unread, and Decline on an open invitation.
+/// What an Inbox row draws, given apart from the pointer so its hover can be drawn on its own: 74 tall with 12 in at
+/// both sides, the unread dot centred in a 20 box on the title line, 8, then the title and the room, with the time at
+/// the end, over the message line. Under the pointer a message's row shows Done in place of the time, and its lines end
+/// before it. The row takes the page row's hover, and Button/Ghost/Pressed while it is selected.
+struct InboxRowFace: View {
+    let item: InboxItem
+    let title: String
+    let room: String
+    let isUnread: Bool
+    let isSelected: Bool
+    let isHovering: Bool
+    let now: Date
+    let select: () -> Void
+    let done: (() -> Void)?
+
+    static let inset: CGFloat = 12
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: select) {
+                HStack(alignment: .top, spacing: 8) {
+                    InboxUnreadDot(isUnread: isUnread)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            InboxTitleLine(title: title, isUnread: isUnread)
+                                .layoutPriority(1)
+                            if !room.isEmpty {
+                                Text(room)
+                                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer(minLength: 0)
+                            if !showsDone {
+                                Text(InboxTime.relative(item.at, now: now))
+                                    .gallopText(.bodyS, color: SemanticColor.textSecondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        }
+                        InboxMessageLine(message: item.message)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showsDone, let done {
+                // copy:
+                Button("Done", action: done)
+                    .buttonStyle(CowchatPillButtonStyle())
+            }
+        }
+        .padding(.horizontal, Self.inset)
+        .frame(height: InboxRow.height)
+        .background(PageRowBackground(isHovering: isHovering && !isSelected, isPressed: isSelected))
+    }
+
+    private var showsDone: Bool { isHovering && done != nil }
+}
+
+/// The Inbox row's right-click menu: Mark as read or Mark as unread, Done on a message, and Decline on an open
+/// invitation.
 struct InboxItemMenu: View {
     let isUnread: Bool
     let toggleRead: () -> Void
+    let done: (() -> Void)?
     let decline: (() -> Void)?
 
     var body: some View {
         // copy:
         Button(isUnread ? "Mark as read" : "Mark as unread", action: toggleRead)
+        if let done {
+            // copy:
+            Button("Done", action: done)
+        }
         if let decline {
             // copy:
             Button("Decline", role: .destructive, action: decline)
@@ -228,28 +324,273 @@ enum InboxTime {
     }
 }
 
-/// Pressing an open invitation: the app's invitation acceptance as the Join sheet, with the person's live sessions or
-/// none to join with, Decline at the left of its buttons, and Cancel and Join at the right.
-struct InboxJoinSheet: View {
+// MARK: The right side
+
+/// The Inbox's right side (`WorkspaceStore.InboxDetail`): the selected message's room, or an open invitation's Join and
+/// Decline, or one quiet line.
+struct InboxDetailPane: View {
     @EnvironmentObject private var workspace: WorkspaceStore
-    let item: InboxItem
     @ObservedObject var inbox: InboxStore
     @ObservedObject var sessions: LiveSessions
-    @State private var session: String?
+    @Binding var isSidebarVisible: Bool
 
     var body: some View {
-        if let invitation = inbox.invitation(for: item) {
-            SocialInvitationReview(
-                invitation: invitation, sessions: sessions.sessions, sessionName: sessions.name(of:),
-                selectedSession: $session, busy: workspace.social.busy, error: workspace.social.errorMessage,
-                onCancel: { inbox.joining = nil },
-                onDecline: {
-                    if await workspace.decline(item) { inbox.joining = nil }
-                },
-                onAccept: {
-                    let chosen = sessions.sessions.first { $0.id == session }
-                    if await workspace.accept(item, with: chosen) { inbox.joining = nil }
-                })
+        switch workspace.inboxDetail {
+        case .nothing:
+            // copy:
+            quietLine(inbox.items.isEmpty ? "" : "No item selected")
+        case let .invitation(item):
+            if let invitation = inbox.invitation(for: item) {
+                InboxInvitationPane(item: item, invitation: invitation, sessions: sessions)
+                    .id(item.id)
+            } else {
+                quietLine("")
+            }
+        case let .room(item, _, _), let .loading(item):
+            if let store = workspace.store(for: item.server) {
+                InboxRoomPane(item: item, store: store, isSidebarVisible: $isSidebarVisible)
+            }
+        case let .unavailable(_, message):
+            quietLine(message)
+        }
+    }
+
+    private func quietLine(_ text: String) -> some View {
+        Text(text)
+            .gallopText(.bodyS, color: SemanticColor.textTertiary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// A message's room on the Inbox's right side: the room view, on the store of the room's server, once that store has
+/// the room selected, so its feed, field and Send are that room's. Until then, the spinner. The field waits for a click
+/// before it takes the keyboard, so the list keeps its keys.
+private struct InboxRoomPane: View {
+    @EnvironmentObject private var workspace: WorkspaceStore
+    let item: InboxItem
+    @ObservedObject var store: ChatStore
+    @Binding var isSidebarVisible: Bool
+
+    var body: some View {
+        if case let .room(_, server, roomID) = workspace.inboxDetail, let room = store.selectedRoom, room.id == roomID {
+            ChatRoomView(room: room, isSidebarVisible: $isSidebarVisible)
+                .environmentObject(store)
+                .environment(\.composerFocusesOnAppear, false)
+                .id("\(server.rawValue).\(room.id)")
+        } else {
+            GallopSpinner()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+/// An open invitation on the Inbox's right side: the room's name with who invited under it, the person's live
+/// sessions to join with, and Decline and Join. No session is picked at first; pressing a session picks it and pressing
+/// it again unpicks it, and Join works with none picked. The room itself isn't shown, since the person may not be able
+/// to open it before they join.
+struct InboxInvitationPane: View {
+    @EnvironmentObject private var workspace: WorkspaceStore
+    let item: InboxItem
+    let invitation: SocialRoomInvitation
+    @ObservedObject var sessions: LiveSessions
+    @State private var session: String?
+    @State private var showsAllSessions = false
+    /// The request the person started here, which `busy`, shared with every request, can't tell apart.
+    @State private var running: Request?
+
+    private enum Request { case accept, decline }
+
+    /// The column's width, the Join sheet's.
+    static let width: CGFloat = 480
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            heading
+            if !sessions.sessions.isEmpty { sessionChoice }
+            VStack(alignment: .leading, spacing: 8) {
+                if let error = workspace.social.errorMessage {
+                    Text(error)
+                        .gallopText(.caption, color: SemanticColor.textError)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                buttons
+            }
+        }
+        .frame(maxWidth: Self.width, alignment: .leading)
+        .padding(.top, PageLayout.titleTop)
+        // Where a room's header puts its title, beside the list.
+        .padding(.leading, 18)
+        .padding(.trailing, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var heading: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(invitation.roomName)
+                .gallopText(.h4, color: SemanticColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            // copy:
+            Text("Invited by \(invitation.from.displayName)")
+                .gallopText(.bodyM, color: SemanticColor.textTertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if invitation.slackConnected {
+                // copy:
+                Text("Messages here also go to Slack")
+                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
+            }
+        }
+    }
+
+    private var sessionChoice: some View {
+        let all = sessions.sessions
+        let picked = LiveSessions.pick(from: all)
+        let hidden = all.count - picked.count
+        return VStack(alignment: .leading, spacing: 4) {
+            // copy:
+            Text("Add a session")
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+            VStack(spacing: 0) {
+                ForEach(Array((showsAllSessions ? all : picked).enumerated()), id: \.element.id) { index, live in
+                    if index > 0 { PageRowSeam() }
+                    SheetChoiceRow(name: sessions.name(of: live), fact: live.place, isChosen: session == live.id) {
+                        session = session == live.id ? nil : live.id
+                    } mark: {
+                        HarnessMark(harness: live.harness, size: 24)
+                    }
+                }
+                if hidden > 0 {
+                    SessionsMoreRow(title: LiveSessions.moreTitle(hidden: hidden, showsAll: showsAllSessions),
+                                    indent: SheetChoiceRow<EmptyView>.nameLeading, surface: .page) {
+                        showsAllSessions.toggle()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decline at the left and Join at the right, 36 pills. While the person's Join runs, Join shows a spinner before
+    /// its label. While either runs, or another account request does, both are disabled.
+    private var buttons: some View {
+        let accepting = running == .accept
+        let unavailable = workspace.social.busy || running != nil
+        return HStack(spacing: 10) {
+            // copy:
+            Button("Decline") { start(.decline) { _ = await workspace.decline(item) } }
+                .macAccessibleAction(label: "Decline", isEnabled: !unavailable) {
+                    start(.decline) { _ = await workspace.decline(item) }
+                }
+            Spacer(minLength: 0)
+            Button { start(.accept, accept) } label: {
+                HStack(spacing: 6) {
+                    if accepting {
+                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16)
+                    }
+                    // copy:
+                    Text("Join")
+                }
+            }
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: accepting))
+            .macAccessibleAction(label: "Join", isEnabled: !unavailable) { start(.accept, accept) }
+        }
+        .buttonStyle(CowchatPillButtonStyle())
+        .disabled(unavailable)
+    }
+
+    private func accept() async {
+        let chosen = sessions.sessions.first { $0.id == session }
+        _ = await workspace.accept(item, with: chosen)
+    }
+
+    /// Runs Join's or Decline's request, and remembers which until it ends.
+    private func start(_ request: Request, _ perform: @escaping () async -> Void) {
+        guard running == nil, !workspace.social.busy else { return }
+        running = request
+        Task {
+            await perform()
+            running = nil
+        }
+    }
+}
+
+// MARK: The list's keys
+
+/// The Inbox list's keys, from a view behind the list that takes the keyboard when a row is pressed or the page
+/// appears: up and down, Return and E. Only that view hears them, so a key typed in the room's message field, which
+/// then has the keyboard, never reaches the list.
+struct InboxListKeys: NSViewRepresentable {
+    enum Key: Equatable { case up, down, open, done }
+
+    /// Gives the keyboard to the list's view, at once or as soon as the view is in a window.
+    final class Focus: ObservableObject {
+        fileprivate weak var view: KeyView?
+        fileprivate var isWanted = false
+
+        func take() {
+            guard let view, let window = view.window else {
+                isWanted = true
+                return
+            }
+            isWanted = false
+            window.makeFirstResponder(view)
+        }
+    }
+
+    let focus: Focus
+    let perform: (Key) -> Void
+
+    func makeNSView(context: Context) -> KeyView {
+        let view = KeyView()
+        view.perform = perform
+        view.focus = focus
+        focus.view = view
+        return view
+    }
+
+    func updateNSView(_ view: KeyView, context: Context) {
+        view.perform = perform
+        view.focus = focus
+        focus.view = view
+    }
+
+    /// The key a key-down event names for the list, or nil for any other key or one with a modifier.
+    static func key(for event: NSEvent) -> Key? {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function, .capsLock])
+        guard modifiers.isEmpty else { return nil }
+        switch event.keyCode {
+        case 126: return .up
+        case 125: return .down
+        case 36, 76: return .open
+        default: return event.charactersIgnoringModifiers?.lowercased() == "e" ? .done : nil
+        }
+    }
+
+    final class KeyView: NSView {
+        var perform: (Key) -> Void = { _ in }
+        fileprivate weak var focus: Focus?
+
+        override var acceptsFirstResponder: Bool { true }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        /// Takes the keyboard the list asked for before the view was in a window.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, focus?.isWanted == true else { return }
+            DispatchQueue.main.async { [weak self] in self?.focus?.take() }
+        }
+
+        override func keyDown(with event: NSEvent) {
+            guard let key = InboxListKeys.key(for: event) else {
+                super.keyDown(with: event)
+                return
+            }
+            perform(key)
         }
     }
 }
