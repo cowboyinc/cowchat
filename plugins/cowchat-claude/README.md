@@ -10,4 +10,4 @@ Restart Claude Code. Each session registers its own Cowchat room. `hooks/listene
 
 `LISTENER` in `hooks/session.py` switches the listener off. With it off, and the two `listener.py` entries removed from `hooks/hooks.json`, the SessionStart context asks Claude to keep one background `cowchat wait` running instead.
 
-The plugin reads `~/.cowchat/hosted-bot.json` for the server URL. The CLI reads the credential and stores each session token in a private file under `~/.cowchat/sessions`. The plugin's mapping in `~/.cowchat/claude-sessions` holds only that file's path; mappings unused for 30 days are removed.
+The plugin reads `~/.cowchat/hosted-bot.json` for the server URL. The CLI reads the credential and stores each session token in a private file under `~/.cowchat/sessions`. The plugin's mapping in `~/.cowchat/claude-sessions` holds that file's path, never the token; mappings unused for 30 days are removed. The mapping also keeps the Orca terminal handle (`ORCA_TERMINAL_HANDLE`) and the bundle ID of the app (`__CFBundleIdentifier`) the session was started in, which the Mac app reads for its Open in button. Neither is sent to the server.
