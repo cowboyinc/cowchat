@@ -209,23 +209,31 @@ private struct AccountNavRows: View {
 }
 
 /// The row under Team while the account's connection is down (`SidebarAccountRow`, Mac redesign plan E2): "Offline"
-/// with the network-error glyph in Notification/Error/Text, or "Connecting…" with the small spinner while it retries.
-/// Pressing it reconnects the account. The account's cells keep their place icon, time and Reconnect item meanwhile.
+/// with the network-error glyph in Notification/Error/Text, through the store's own retries. Pressing it reconnects the
+/// account, and it shows "Connecting…" with the small spinner until that attempt connects or fails. The account's cells
+/// keep their place icon, time and Reconnect item meanwhile.
 private struct AccountConnectionRow: View {
     @ObservedObject var account: ChatStore
+    @State private var press = SidebarReconnectPress()
 
     var body: some View {
-        if let row = SidebarAccountRow(connection: SidebarConnection(of: account)) {
-            // copy:
-            SidebarNavRow(title: row.title, icon: .networkError, fallbackSystemName: "wifi.exclamationmark",
-                          iconColor: SemanticColor.notificationErrorTextDefault, isBusy: row == .connecting,
-                          accessibilityLabel: "Reconnect", accessibilityStatus: row.title, isSelected: false) {
-                account.reconnect()
+        // A stack, which stays in the view tree with no row in it, so it keeps following the store.
+        VStack(spacing: 0) {
+            if let row = SidebarAccountRow(connection: SidebarConnection(of: account), press: press) {
+                // copy:
+                SidebarNavRow(title: row.title, icon: .networkError, fallbackSystemName: "wifi.exclamationmark",
+                              iconColor: SemanticColor.notificationErrorTextDefault, isBusy: row == .connecting,
+                              accessibilityLabel: "Reconnect", accessibilityStatus: row.title, isSelected: false) {
+                    press.press()
+                    account.reconnect()
+                }
+                // copy:
+                .help("Reconnect")
+                .padding(.top, 2)
             }
-            // copy:
-            .help("Reconnect")
-            .padding(.top, 2)
         }
+        // Every status the store publishes, so an attempt that fails before the next redraw still ends the press.
+        .onReceive(account.$connectionStatus) { press.follow($0) }
     }
 }
 

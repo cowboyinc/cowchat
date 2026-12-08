@@ -183,18 +183,16 @@ enum SidebarConnection: Equatable {
 }
 
 /// The row under Team while the account's connection is down (Mac redesign plan, E2): "Offline" with the
-/// network-error glyph, or "Connecting…" with a spinner while it retries. It follows `SidebarConnection`, so it shows
-/// only once the connection has been down a while, and nothing while the connection is up.
+/// network-error glyph, or "Connecting…" with a spinner while the person's press of it is being tried. The store retries
+/// every 2 seconds on its own, and each of those tries reads Offline, so the row doesn't change by itself. It follows
+/// `SidebarConnection`, so it shows only once the connection has been down a while, and nothing while it is up.
 enum SidebarAccountRow: Equatable {
     case offline
     case connecting
 
-    init?(connection: SidebarConnection) {
-        switch connection {
-        case .up: return nil
-        case .connecting: self = .connecting
-        case .offline, .failed: self = .offline
-        }
+    init?(connection: SidebarConnection, press: SidebarReconnectPress = SidebarReconnectPress()) {
+        guard connection != .up else { return nil }
+        self = press.isPending ? .connecting : .offline
     }
 
     // copy:
@@ -202,6 +200,21 @@ enum SidebarAccountRow: Equatable {
         switch self {
         case .offline: return "Offline"
         case .connecting: return "Connecting…"
+        }
+    }
+}
+
+/// The person's press of the account's offline row, from the press until that attempt connects or fails. `follow` takes
+/// every status the store publishes; the store's own retries never start one.
+struct SidebarReconnectPress: Equatable {
+    private(set) var isPending = false
+
+    mutating func press() { isPending = true }
+
+    mutating func follow(_ status: ConnectionStatus) {
+        switch status {
+        case .connected, .failed: isPending = false
+        case .connecting, .disconnected: break
         }
     }
 }

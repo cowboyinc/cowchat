@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
@@ -153,31 +154,88 @@ final class RoomSidebarPresentationTests: XCTestCase {
         XCTAssertFalse(SidebarConnection.up.offersReconnect(on: .accountGlobal))
     }
 
+    /// The account's store, down, with the person's presses followed as the row follows them: through every status the
+    /// store publishes.
+    @MainActor
+    private final class DownAccount {
+        let store: ChatStore
+        var press = SidebarReconnectPress()
+        private var following: AnyCancellable?
+
+        init(test: XCTestCase) throws {
+            let suite = "RoomSidebarPresentationTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            test.addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+            let profile = try ConnectionProfile.cowchatCloud(urlString: "wss://account.invalid/ws", apiKey: "cagt_key")
+            store = ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: profile)
+            store.connectionDownDelay = .milliseconds(20)
+            following = store.$connectionStatus.sink { [unowned self] in press.follow($0) }
+        }
+
+        var row: SidebarAccountRow? { SidebarAccountRow(connection: SidebarConnection(of: store), press: press) }
+
+        func goDown() async throws {
+            store.connectionStatus = .failed("The network connection was lost.")
+            let deadline = Date().addingTimeInterval(5)
+            while !store.isConnectionDown, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(store.isConnectionDown)
+        }
+    }
+
     @MainActor
     func testTheOfflineRowFollowsTheAccountsConnection() async throws {
-        let suite = "RoomSidebarPresentationTests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let profile = try ConnectionProfile.cowchatCloud(urlString: "wss://account.invalid/ws", apiKey: "cagt_key")
-        let account = ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: profile)
-        account.connectionDownDelay = .milliseconds(20)
-        func row() -> SidebarAccountRow? { SidebarAccountRow(connection: SidebarConnection(of: account)) }
+        let account = try DownAccount(test: self)
+        account.store.connectionStatus = .connected
+        XCTAssertNil(account.row)
+        account.store.connectionStatus = .failed("The network connection was lost.")
+        XCTAssertNil(account.row, "Nothing until it has been down a while, so a quick reconnect shows no row")
+        try await account.goDown()
+        XCTAssertEqual(account.row, .offline)
+        XCTAssertEqual(account.row?.title, "Offline")
+        account.store.connectionStatus = .disconnected
+        XCTAssertEqual(account.row, .offline)
+        account.store.connectionStatus = .connected
+        XCTAssertNil(account.row)
+    }
 
-        account.connectionStatus = .connected
-        XCTAssertNil(row())
-        account.connectionStatus = .failed("The network connection was lost.")
-        XCTAssertNil(row(), "Nothing until it has been down a while, so a quick reconnect shows no row")
-        let deadline = Date().addingTimeInterval(5)
-        while !account.isConnectionDown, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(row(), .offline)
-        XCTAssertEqual(row()?.title, "Offline")
-        account.connectionStatus = .connecting
-        XCTAssertEqual(row(), .connecting, "A retry")
-        XCTAssertEqual(row()?.title, "Connecting…")
-        account.connectionStatus = .disconnected
-        XCTAssertEqual(row(), .offline)
-        account.connectionStatus = .connected
-        XCTAssertNil(row())
+    /// The store retries every 2 seconds while the account is down, and each try reads connecting until it fails. The
+    /// row doesn't change by itself.
+    @MainActor
+    func testBackgroundRetriesLeaveTheRowOnOffline() async throws {
+        let account = try DownAccount(test: self)
+        try await account.goDown()
+        for retry in 1...3 {
+            account.store.connectionStatus = .connecting
+            XCTAssertEqual(account.row, .offline, "Retry \(retry) while connecting")
+            account.store.connectionStatus = .failed("The network connection was lost.")
+            XCTAssertEqual(account.row, .offline, "Retry \(retry) after it fails")
+        }
+    }
+
+    /// Pressing the row shows Connecting… until that attempt connects or fails, and the retries after a failure read
+    /// Offline again.
+    @MainActor
+    func testAPressShowsConnectingUntilItsAttemptEnds() async throws {
+        let account = try DownAccount(test: self)
+        try await account.goDown()
+        // The row's action: the press, then `ChatStore.reconnect()`, which sets disconnected and starts an attempt.
+        account.press.press()
+        account.store.connectionStatus = .disconnected
+        XCTAssertEqual(account.row, .connecting)
+        XCTAssertEqual(account.row?.title, "Connecting…")
+        account.store.connectionStatus = .connecting
+        XCTAssertEqual(account.row, .connecting)
+        account.store.connectionStatus = .failed("The network connection was lost.")
+        XCTAssertEqual(account.row, .offline, "The attempt failed")
+        account.store.connectionStatus = .connecting
+        XCTAssertEqual(account.row, .offline, "The next retry is the store's own")
+
+        account.press.press()
+        account.store.connectionStatus = .disconnected
+        XCTAssertEqual(account.row, .connecting)
+        account.store.connectionStatus = .connected
+        XCTAssertNil(account.row)
+        XCTAssertFalse(account.press.isPending, "The attempt connected")
     }
 
     func testChatPresenceNamesOnlyActiveCollaboratorsAndNeverThisMacClient() throws {
