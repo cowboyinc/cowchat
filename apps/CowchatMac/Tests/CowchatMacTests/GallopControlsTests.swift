@@ -111,6 +111,31 @@ final class GallopControlsTests: XCTestCase {
         }
     }
 
+    /// The Join sheet's Join while it works: its spinner in its rest colours, unavailable to a screen reader, as
+    /// SheetButtons' act is.
+    @MainActor
+    func testTheJoinSheetsBusyJoinKeepsItsColours() throws {
+        let owner = SocialAccount(id: "owner", handle: "renzo", displayName: "Renzo Bianchi")
+        let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+        let invitation = SocialRoomInvitation(id: "invitation", roomId: "room", roomName: "Release planning", from: owner,
+                                              to: me, proposedAgents: [], members: [owner], agents: [],
+                                              historyPolicy: "full", encrypted: false, slackConnected: false,
+                                              status: "pending")
+        func host(busy: Bool) -> SheetHost<some View> {
+            SheetHost(SocialInvitationReview(invitation: invitation, sessions: [], sessionName: { $0.baseName },
+                                             selectedSession: .constant(nil), busy: busy, error: nil, onCancel: {},
+                                             onDecline: {}, onAccept: {}),
+                      size: CGSize(width: 480, height: 150))
+        }
+        let ready = host(busy: false), busy = host(busy: true)
+        try busy.snapshot("join-busy")
+        XCTAssertEqual(busy.actions.map(\.isEnabled), [false, false, false], "Decline, Cancel and Join")
+        for dark in [false, true] {
+            XCTAssertEqual(try busy.fill(of: busy.action("Join"), dark: dark), try ready.fill(of: ready.action("Join"),
+                                                                                           dark: dark), "Not dimmed")
+        }
+    }
+
     // MARK: The sheets moved to the starting sheets' frame
 
     @MainActor
@@ -374,6 +399,18 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertNotNil(GallopIcon.cloudDownload.image)
         try host.press("Save design-review.pdf")
         XCTAssertEqual(saved, ["design-review.pdf"])
+    }
+
+    /// A long message's "Show full response" under its text, with its speech bubble and chevron.
+    @MainActor
+    func testShowFullResponseDraws() throws {
+        let content = (1...12).map { "Line \($0) of the session's report." }.joined(separator: "\n")
+        let text = ExpandableMessageText(content: content).frame(width: 480, alignment: .leading).padding(20)
+            .background(SemanticColor.surface500)
+        let size = NSHostingView(rootView: text).fittingSize
+        let host = SheetHost(text, size: CGSize(width: 520, height: size.height))
+        try host.snapshot("show-full-response")
+        XCTAssertEqual(host.labels, ["Show full response"])
     }
 
     /// The Slack sheet's picture, with Gallop's Slack and message glyphs.
