@@ -399,9 +399,11 @@ final class InboxStore: ObservableObject {
 
     /// Asks the server for the account's items, page by page, and reads the community rooms that moved on for mentions
     /// of the person. `people` names the people a community message's sender may be, and `owner` says whose a
-    /// community room's session is. A list that crossed an answer to read or done is asked for again. A server older
-    /// than the Inbox answers 404: the Inbox then shows the open invitations the friends' poll loaded, with the community
-    /// mentions. Any other failure leaves the Inbox as it was.
+    /// community room's session is. A list that crossed an answer to read or done, while it was asked for or while the
+    /// community rooms were read after it, is asked for again, three times at most, and a list still older than an
+    /// answer is dropped, so a done item doesn't come back until the next poll. A server older than the Inbox answers
+    /// 404: the Inbox then shows the open invitations the friends' poll loaded, with the community mentions. Any other
+    /// failure leaves the Inbox as it was.
     func refresh(social: SocialStore, community: ChatStore?, people: [SocialAccount],
                  owner: @escaping (LiveSession) -> SocialAccount?) async {
         guard let account, social.savedSession?.account.id == account.id else { return }
@@ -409,21 +411,32 @@ final class InboxStore: ObservableObject {
         var wire: [InboxWireItem] = []
         var complete = false
         var olderServer = false
+        var mentions: [InboxItem] = []
+        var current = false
         do {
             for _ in 0..<3 {
                 let answered = marksAnswered
                 (wire, complete) = try await list(social.readingAPI())
                 guard ticket == generation else { return }
-                if answered == marksAnswered { break }
+                guard answered == marksAnswered else { continue }
+                mentions = await self.mentions(in: community, viewer: account, people: people, owner: owner,
+                                               ticket: ticket)
+                guard ticket == generation else { return }
+                // Nothing is awaited from here to the list's use, so no answer can land between.
+                if answered == marksAnswered {
+                    current = true
+                    break
+                }
             }
         } catch let error where SocialAPI.httpStatus(of: error) == 404 {
             guard ticket == generation else { return }
             olderServer = true
+            mentions = await self.mentions(in: community, viewer: account, people: people, owner: owner, ticket: ticket)
+            guard ticket == generation else { return }
         } catch {
             return
         }
-        let mentions = await mentions(in: community, viewer: account, people: people, owner: owner, ticket: ticket)
-        guard ticket == generation else { return }
+        guard olderServer || current else { return }
         if olderServer {
             let open = social.invitations.filter { $0.status == "pending" && $0.to.id == account.id }
             receive(open.map(invitationItem) + mentions, invitations: open, complete: false)

@@ -556,6 +556,47 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertNotNil(relaunched.workspace.inbox.items.first { $0.id == "message.m1" })
     }
 
+    // MARK: A poll that crosses a mark
+
+    /// A poll gets its list, then reads the community rooms, and Done is answered during that read. The list is older
+    /// than the answer and would bring the done item back, so the poll asks for the list again before using it.
+    func testAPollDoesntBringBackAnItemDoneDuringItsCommunityRead() async throws {
+        let server = InboxServer(rows: rows)
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let done = try item("message.m1", in: inbox)
+
+        // The community room moves on, so the next poll reads it again, and that read waits.
+        let moved = Room(roomID: "c1", name: "c1", description: nil, parentID: nil, createdAt: "2026-12-08T08:00:00Z",
+                         createdBy: nil, visibility: "private", lastActivity: "2026-12-08T10:00:00Z", memberCount: nil,
+                         encrypted: false)
+        setup.communityConnection.listedRooms = [moved]
+        try await setup.community.refreshRooms()
+        let reads = setup.communityConnection.historyRequests.filter { $0.limit == InboxStore.communityDepth }.count
+        let lists = self.server.calls("GET", "/social/v1/inbox").count
+        setup.communityConnection.blockedHistoryLimit = InboxStore.communityDepth
+        let polling = Task {
+            await inbox.refresh(social: setup.workspace.social, community: setup.community, people: [me],
+                                owner: { _ in nil })
+        }
+        try await until("the poll has its list and is reading the community room") {
+            setup.communityConnection.historyRequests.filter { $0.limit == InboxStore.communityDepth }.count > reads
+        }
+        XCTAssertEqual(self.server.calls("GET", "/social/v1/inbox").count, lists + 1)
+
+        await setup.workspace.markInboxDone([done])
+        await inbox.marksSettled()
+        XCTAssertEqual(server.doneIDs, ["message.m1"], "Done is answered during the community read")
+        setup.communityConnection.resumeBlockedHistory()
+        await polling.value
+        await inbox.marksSettled()
+        XCTAssertFalse(inbox.items.contains { $0.id == "message.m1" }, "The older list doesn't bring it back")
+        XCTAssertEqual(self.server.calls("GET", "/social/v1/inbox").count, lists + 2, "The list is asked for again")
+        XCTAssertNotNil(inbox.items.first { $0.id == "message.m2" })
+        XCTAssertNotNil(inbox.items.first { $0.id == "community.c1.cm1" })
+    }
+
     // MARK: An older server
 
     func testAServerWithoutReadAndDoneKeepsThemOnThisMac() async throws {
