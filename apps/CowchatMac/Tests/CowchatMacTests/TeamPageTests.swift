@@ -4,8 +4,8 @@ import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
 
-/// The Team page as it is drawn (note 10 of Patrick's 8 Dec feedback): one column at the Inbox's reading width with no
-/// column labels, each person's name over their rows, and rows as tall as the Inbox's text needs, with its seams.
+/// The Team page as it is drawn (note 10 of Patrick's 8 Dec feedback): one column of 600 with no column labels, each
+/// person's name over their rows, and rows as tall as the Inbox's text needs, with its seams.
 @MainActor
 final class TeamPageTests: XCTestCase {
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
@@ -85,9 +85,9 @@ final class TeamPageTests: XCTestCase {
         return (SheetHost(page, size: CGSize(width: width, height: 1040)), team)
     }
 
-    /// Only a row in one of the person's rooms is a button, as `TeamList.opensRoom` decides. It spans the column at
-    /// the Inbox's reading width, 4 in from the card, is 70 tall for its name over its repo and pull request, and is
-    /// 8 from the next row, where the Inbox's seam sits.
+    /// Only a row in one of the person's rooms is a button, as `TeamList.opensRoom` decides. It spans Team's column of
+    /// 600, so its state sits near its name, 4 in from the card, is 70 tall for its name over its repo and pull
+    /// request, and is 8 from the next row, where the Inbox's seam sits.
     func testOnlyRowsInThePersonsRoomsAreButtonsAndTheyAreInboxRows() throws {
         let (host, team) = try host(width: 1000)
         let patrick = try XCTUnwrap(team.groups.last)
@@ -98,7 +98,7 @@ final class TeamPageTests: XCTestCase {
         let first = try host.action(rows[0]).frame
         let second = try host.action(rows[1]).frame
         XCTAssertEqual(first.minX, PageLayout.listInset)
-        XCTAssertEqual(first.width, PageLayout.listWidth, "The Inbox's reading width")
+        XCTAssertEqual(first.width, 600, "Team's column, narrower than the message column")
         XCTAssertEqual(first.height, 70, "The name's 20, 2 and the caption's 16, with 16 above and below")
         XCTAssertEqual(second.height, 70)
         XCTAssertEqual(first.minY - second.maxY, 8, "The seam's 8 between two rows")
@@ -126,15 +126,15 @@ final class TeamPageTests: XCTestCase {
         XCTAssertNotNil(ledger.gitHubURL, "The name is a link")
         var presses = 0
         let host = SheetHost(TeamRow(branch: ledger, opens: true) { presses += 1 }
-            .frame(width: PageLayout.listWidth, height: TeamRow.height)
+            .frame(width: TeamPage.columnWidth, height: TeamRow.height)
             .background(SemanticColor.surface500),
-                             size: CGSize(width: PageLayout.listWidth, height: TeamRow.height))
+                             size: CGSize(width: TeamPage.columnWidth, height: TeamRow.height))
         // The window's origin is at its bottom left, and the detail line's 16 starts 38 under the row's top.
-        host.click(at: CGPoint(x: 400, y: 35))
+        host.click(at: CGPoint(x: 300, y: 35))
         XCTAssertEqual(presses, 1, "The empty middle")
         host.click(at: CGPoint(x: TeamRow.leading + 20, y: TeamRow.height - 46))
         XCTAssertEqual(presses, 2, "The repo and pull request")
-        host.click(at: CGPoint(x: PageLayout.listWidth - 16 - 16 - 16 - TeamRow.stateWidth + 24, y: 35))
+        host.click(at: CGPoint(x: TeamPage.columnWidth - 16 - 16 - 16 - TeamRow.stateWidth + 24, y: 35))
         XCTAssertEqual(presses, 3, "The state's word")
     }
 
@@ -149,11 +149,12 @@ final class TeamPageTests: XCTestCase {
         XCTAssertTrue(host.labels.contains("Hide 2"))
     }
 
-    /// Renders the page in light and dark when `COWCHAT_SHEET_SNAPSHOTS` names a folder: wide, narrow enough to cut a
-    /// long branch name, and narrowed by a search.
+    /// Renders the page in light and dark when `COWCHAT_SHEET_SNAPSHOTS` names a folder, on the card of a 1080 window
+    /// and of a 900 one, which is the window less the sidebar's 280 and the card's gutter of 8, and narrowed by a
+    /// search.
     func testRenders() throws {
-        try host(width: 1000).0.snapshot("team")
-        try host(width: 620).0.snapshot("team-narrow")
-        try host(width: 1000, query: "cowchat").0.snapshot("team-search")
+        try host(width: 1080 - 288).0.snapshot("team-1080")
+        try host(width: 900 - 288).0.snapshot("team-900")
+        try host(width: 1080 - 288, query: "cowchat").0.snapshot("team-search")
     }
 }

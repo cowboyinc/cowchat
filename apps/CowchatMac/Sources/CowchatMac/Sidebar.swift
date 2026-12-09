@@ -517,7 +517,7 @@ private struct SidebarList: View {
         return SidebarCell(
             name: room.room.name, placeIcon: placeIcon, connection: connection, mark: mark,
             time: room.time(relativeTo: now), isUnread: room.isUnread,
-            isSelected: workspace.isSelected(room.room, on: room.server),
+            isSelected: workspace.highlightsInSidebar(room.room, on: room.server),
             open: { Task { await workspace.select(room: room.room, on: room.server) } },
             addPerson: room.session.map { session in { workspace.presentAddPerson(to: session) } }
         ) {

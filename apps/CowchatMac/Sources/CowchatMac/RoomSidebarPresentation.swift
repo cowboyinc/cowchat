@@ -145,9 +145,9 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     }
 }
 
-/// What kind of room a cell holds, which its place slot shows (Patrick, 8 Dec): the room of one of the person's live
-/// sessions, by the session's harness; a room on this Mac's server; or any other room, which people share, on the
-/// account or the API key's server.
+/// What kind of room a cell holds, which its place slot shows (Patrick, 8 Dec): a room made for a session, by the
+/// session's harness, while the session is live and after it ends; a room on this Mac's server; or any other room,
+/// which people share, on the account or the API key's server.
 enum SidebarRoomKind: Equatable {
     case session(LiveSession.Harness)
     case thisMac
@@ -221,9 +221,10 @@ struct SidebarReconnectPress: Equatable {
     }
 }
 
-/// The icon in a cell's place slot (navigation note, sections 3.4 and 3.11; Patrick, 8 Dec): a live session's room
-/// draws its harness's mark, a room people share Gallop's people glyph, and a room on this Mac's server the laptop. The
-/// network marks take the place of the people glyph only while the API key's connection is down or has failed.
+/// The icon in a cell's place slot (navigation note, sections 3.4 and 3.11; Patrick, 8 Dec): a session's room, live or
+/// ended, draws its harness's mark, a room people share Gallop's people glyph, and a room on this Mac's server the
+/// laptop. The network marks take the place of the people glyph only while the API key's connection is down or has
+/// failed.
 enum SidebarPlaceIcon: Equatable {
     case session(LiveSession.Harness)
     case people
@@ -282,6 +283,8 @@ struct SidebarRoom: Identifiable, Equatable {
     let room: Room
     /// The person's live session the room was made for, while it is live.
     var session: LiveSession?
+    /// The harness of the session the room was made for, live or ended, from the account's room list.
+    var harness: LiveSession.Harness?
     var isArchived = false
     var isUnread = false
     /// Whether a message in the room matches the search (`ChatStore.messageSearchRoomIDs`).
@@ -294,7 +297,7 @@ struct SidebarRoom: Identifiable, Equatable {
 
     var kind: SidebarRoomKind {
         if server == .local { return .thisMac }
-        return session.map { .session($0.harness) } ?? .people
+        return (session?.harness ?? harness).map { .session($0) } ?? .people
     }
 
     /// The time the cell shows and the list orders by: the newest shown message, and for a live session's room also

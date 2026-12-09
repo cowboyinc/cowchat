@@ -167,8 +167,9 @@ final class RoomPageRenderTests: XCTestCase {
     }
 
     /// The room as the main card shows it at `width`, with the People panel open or closed, saved as `name`.
+    @discardableResult
     private func render(_ roomID: String, in workspace: WorkspaceStore, store: ChatStore, width: CGFloat = 800,
-                        people: Bool = false, name: String) async throws {
+                        people: Bool = false, name: String) async throws -> SheetHost<some View> {
         workspace.showRoomPeople(people, keep: false)
         let room = room(roomID)
         await workspace.select(room: room, on: .accountGlobal)
@@ -183,10 +184,11 @@ final class RoomPageRenderTests: XCTestCase {
         }
         host.settle(for: 0.6)
         try host.snapshot(name)
+        return host
     }
 
-    /// The shared room with the People panel closed and open, beside the feed at 1100 and over it at 760, a room with
-    /// no messages, and a session's room while its session works and once it has ended.
+    /// The shared room with the People panel closed and open, beside the feed at 1100 and over it at 760, and a
+    /// session's room while its session works and once it has ended.
     func testTheRoomPage() async throws {
         let server = AccountServer()
         defer { server.close() }
@@ -197,7 +199,6 @@ final class RoomPageRenderTests: XCTestCase {
                          name: "room-shared-people-beside")
         try await render("mac-launch", in: workspace, store: store, width: 760, people: true,
                          name: "room-shared-people-over")
-        try await render("standup", in: workspace, store: store, name: "room-empty")
         try await render("inbox-badges", in: workspace, store: store, name: "room-session-working")
         try await render("inbox-badges", in: workspace, store: store, width: 1100, people: true,
                          name: "room-session-people")
@@ -207,6 +208,25 @@ final class RoomPageRenderTests: XCTestCase {
         let ended = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":"2026-12-08T10:00:00Z","state":"idle"}"#
         let (endedWorkspace, endedStore) = try await signedIn(on: endedServer, session: ended)
         try await render("inbox-badges", in: endedWorkspace, store: endedStore, name: "room-session-ended")
+    }
+
+    /// A room with no messages: its one line, and Copy connect prompt as the secondary pill, which is no louder than
+    /// the line (Fable, 9).
+    func testTheEmptyRoomsButtonIsTheSecondaryPill() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
+        let (workspace, store) = try await signedIn(on: server, session: live)
+        let empty = try await render("standup", in: workspace, store: store, name: "room-empty")
+        let secondary = SheetHost(Button("Copy connect prompt") {}
+                                    .buttonStyle(CowchatPillButtonStyle())
+                                    .macAccessibleAction(label: "Copy connect prompt") {},
+                                  size: CGSize(width: 240, height: 60))
+        for dark in [false, true] {
+            XCTAssertEqual(try empty.fill(of: empty.action("Copy connect prompt"), dark: dark),
+                           try secondary.fill(of: secondary.action("Copy connect prompt"), dark: dark),
+                           dark ? "Dark" : "Light")
+        }
     }
 }
 

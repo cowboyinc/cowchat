@@ -291,11 +291,16 @@ struct SessionTerminalButton: View {
     }
 
     private func open() {
-        guard let session, let shown = target, !isOpening else { return }
+        guard let session, target != nil, !isOpening else { return }
         isOpening = true
         Task {
-            // The record may have changed since it was read, as when the session resumed in another tab.
-            let current = await terminals.target(for: session) ?? shown
+            // The record may have changed since it was read, as when the session resumed in another tab. With no live
+            // record now, as when the session ended, the button goes and nothing opens.
+            guard let current = await terminals.target(for: session) else {
+                if found?.sessionID == session.id { found = nil }
+                isOpening = false
+                return
+            }
             let outcome = await terminals.open(current)
             isOpening = false
             if case .failed(let message) = outcome { store.errorMessage = message }

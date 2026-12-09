@@ -223,6 +223,36 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(InboxDockBadge.label(for: inbox), "2", "The other message and the community mention")
     }
 
+    /// While the Inbox shows a message's room beside its list, the sidebar highlights the Inbox's row alone, though the
+    /// room still counts as open for the archive rule. Once the room fills the main area, its cell is the one
+    /// highlighted.
+    func testTheSidebarHighlightsOnlyTheInboxWhileItShowsAMessagesRoom() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let workspace = setup.workspace
+        await refresh(setup)
+        await workspace.selectInInbox(try item("message.m2", in: workspace.inbox))
+        XCTAssertTrue(workspace.isSelected(room("r2"), on: .accountGlobal), "The archive rule still counts it open")
+        let sidebar = SheetHost(SidebarView(isSidebarVisible: .constant(true)).environmentObject(workspace)
+                                    .background(SemanticColor.surface400),
+                                size: CGSize(width: 280, height: 360))
+        XCTAssertEqual(highlighted(in: sidebar), ["Open Inbox"])
+        try sidebar.snapshot("sidebar-inbox-shows-a-message")
+
+        await workspace.select(room: room("r2"), on: .accountGlobal)
+        sidebar.settle()
+        XCTAssertEqual(highlighted(in: sidebar), ["r2"])
+        try sidebar.snapshot("sidebar-room-open")
+    }
+
+    /// The sidebar's rows that say they are selected, by the first part of their accessible names.
+    private func highlighted<Sidebar: View>(in host: SheetHost<Sidebar>) -> [String] {
+        func actions(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
+            (view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? view.subviews.flatMap(actions(in:))
+        }
+        return actions(in: host.view).filter { $0.accessibilityValueText?.contains("selected") == true }
+            .map { $0.label.components(separatedBy: ", ")[0] }
+    }
+
     func testAnOpenInvitationShowsItsAnswerNotItsRoomAndStaysUnread() async throws {
         let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]))
         let inbox = setup.workspace.inbox
