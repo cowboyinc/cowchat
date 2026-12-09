@@ -1106,6 +1106,9 @@ def phase_seed_others(state: dict) -> None:
     start_session(state, "cal", "cal-pricing", "claude", "site", "cal/pricing-copy", "working")
     start_session(state, "cal", "cal-webhooks", "codex", "billing", "cal/stripe-webhooks", "idle")
     save_state(state)
+    # First run comes before the seed, and on a busy Mac it can take more than the five minutes after which the
+    # server ends a session it hasn't heard from, so these sessions are kept alive from here.
+    start_heartbeats(state)
 
 
 def phase_first_run(state: dict) -> None:
