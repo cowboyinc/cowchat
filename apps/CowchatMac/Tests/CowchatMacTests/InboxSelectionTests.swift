@@ -21,6 +21,8 @@ final class InboxServer: @unchecked Sendable {
     var takesMarks = true
     /// The mark requests, counted from 1, that fail as an unreachable server's do.
     var failing: Set<Int> = []
+    /// The mark requests, counted from 1, that the server carries out but whose reply is lost.
+    var losingReply: Set<Int> = []
     private let lock = NSLock()
     private var rows: [Row] = []
     private var invitations: [String] = []
@@ -36,6 +38,8 @@ final class InboxServer: @unchecked Sendable {
     var readIDs: Set<String> { lock.withLock { read } }
     /// Marks items read on the server, as another device would.
     func markRead(_ ids: [String]) { lock.withLock { read.formUnion(ids) } }
+    /// Marks items unread on the server, as another device would.
+    func markUnread(_ ids: [String]) { lock.withLock { read.subtract(ids) } }
     var doneIDs: Set<String> { lock.withLock { done } }
     /// Each mark request that reached the server: its path, its IDs, and its `done` when it sent one.
     var markRequests: [(path: String, ids: [String], done: Bool?)] { lock.withLock { requests } }
@@ -82,6 +86,7 @@ final class InboxServer: @unchecked Sendable {
                 }
                 changed.append(id)
             }
+            if losingReply.contains(requests.count) { return (500, #"{"error":"Request could not be completed"}"#) }
             let reply = try! JSONSerialization.data(withJSONObject: ["ids": changed])
             return (200, String(decoding: reply, as: UTF8.self))
         }
@@ -685,6 +690,98 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)))
     }
 
+    /// A read message marked unread, then selected again while the unread request is out, ends read. A poll that
+    /// lists it with the old `read: true` lands between: it can't confirm the read, since the unread request may still
+    /// change the row, so the read is kept and sent once the unread answers.
+    func testAPollDuringAnUnreadDoesntDropTheReadAfterIt() async throws {
+        let server = InboxServer(rows: rows)
+        server.markRead(["message.m1"])
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
+
+        // A poll asks for the list while the server still holds the message read, and its answer waits.
+        self.server.hold("GET /social/v1/inbox")
+        let lists = self.server.calls("GET", "/social/v1/inbox").count
+        let polling = Task {
+            await inbox.refresh(social: setup.workspace.social, community: setup.community, people: [me],
+                                owner: { _ in nil })
+        }
+        try await until("the poll's list is on its way") {
+            self.server.calls("GET", "/social/v1/inbox").count > lists
+        }
+        self.server.hold("POST /social/v1/inbox/read")
+        inbox.markUnread(try item("message.m1", in: inbox))
+        try await until("the unread is on its way") { server.markRequests.count == 1 }
+        await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)), "Read again at once")
+
+        self.server.release("GET /social/v1/inbox")
+        await polling.value
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)), "The poll's old read: true changes nothing")
+        self.server.release("POST /social/v1/inbox/read")
+        await inbox.marksSettled()
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)), "Read after the unread answers")
+        XCTAssertEqual(server.readIDs, ["message.m1"], "And read on the server")
+        await refresh(setup)
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
+    }
+
+    /// Another Mac marked a message unread first, so this Mac's unread changes nothing. Its mark is settled by that
+    /// answer and the list that agrees, so when the other Mac then reads the message, this Mac doesn't mark it unread
+    /// again.
+    func testAnUnreadTheServerAlreadyHeldIsntSentAgainAfterAnotherMacReads() async throws {
+        let server = InboxServer(rows: rows)
+        server.markRead(["message.m1"])
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        server.markUnread(["message.m1"])
+        inbox.markUnread(try item("message.m1", in: inbox))
+        await inbox.marksSettled()
+        XCTAssertEqual(server.markRequests.map(\.ids), [["message.m1"]], "The unread went, and changed nothing")
+        await refresh(setup)
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)))
+
+        server.markRead(["message.m1"])
+        await refresh(setup)
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)), "Read, as the other Mac left it")
+        XCTAssertEqual(server.markRequests.count, 1, "Nothing more is sent")
+        XCTAssertEqual(server.readIDs, ["message.m1"])
+    }
+
+    /// A server that lists `read: true` but answers 404 to the mark routes: once a 404 has said so, Mark as unread
+    /// still makes a server-read message unread, on this Mac, through a poll and a relaunch.
+    func testMarkAsUnreadWorksOnAServerReadMessageWhenTheRoutesAnswer404() async throws {
+        let defaults = try defaults()
+        let server = InboxServer(rows: rows)
+        server.markRead(["message.m1"])
+        server.takesMarks = false
+        let setup = try await setUp(server, defaults: defaults)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        XCTAssertEqual(try item("message.m1", in: inbox).readOnServer, true)
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
+        await setup.workspace.selectInInbox(try item("message.m2", in: inbox))
+        await inbox.marksSettled()
+        XCTAssertTrue(inbox.serverLacksMarks, "Reading m2 met the 404")
+
+        inbox.markUnread(try item("message.m1", in: inbox))
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)), "Unread at once")
+        await inbox.marksSettled()
+        XCTAssertTrue(inbox.serverLacksMarks)
+        await refresh(setup)
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)), "Still unread after a poll")
+        XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)))
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "2", "m1 and the community mention")
+
+        let relaunched = try await setUp(server, defaults: defaults)
+        await refresh(relaunched)
+        XCTAssertTrue(relaunched.workspace.inbox.isUnread(try item("message.m1", in: relaunched.workspace.inbox)),
+                      "And after a relaunch")
+    }
+
     // MARK: A poll that crosses a mark
 
     /// A poll gets its list, then reads the community rooms, and Done is answered during that read. The list is older
@@ -836,6 +933,56 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(server.doneIDs, [])
         await refresh(setup)
         XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)), "Listed by the server again")
+    }
+
+    /// The server carried out a Done but its reply was lost, so this Mac still holds the mark. Undo asks the server to
+    /// bring the message back all the same, and a poll then lists it.
+    func testUndoReachesTheServerWhenTheDonesReplyWasLost() async throws {
+        let server = InboxServer(rows: rows)
+        server.losingReply = [1]
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.markInboxDone([try item("message.m1", in: inbox)])
+        await inbox.marksSettled()
+        XCTAssertEqual(server.doneIDs, ["message.m1"], "The server did it")
+        XCTAssertTrue(inbox.doneIDs.contains("message.m1"), "Though this Mac never heard")
+
+        inbox.undoDone()
+        await inbox.marksSettled()
+        XCTAssertEqual(server.markRequests.map(\.done), [nil, false], "Undo goes to the server")
+        XCTAssertEqual(server.doneIDs, [])
+        await refresh(setup)
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)), "Listed again, unread as it was")
+    }
+
+    /// An Undo of Clear all whose request fails is kept on this Mac for the account: signing out and a fresh start
+    /// don't lose it, and the next poll after them sends it.
+    func testAFailedUndoOfClearAllIsKeptForTheNextStart() async throws {
+        let defaults = try defaults()
+        let server = InboxServer(rows: rows)
+        let setup = try await setUp(server, defaults: defaults)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.clearInbox()
+        await inbox.marksSettled()
+        XCTAssertEqual(server.doneIDs, ["message.m1", "message.m2"])
+
+        server.failing = [server.markRequests.count + 1]
+        inbox.undoDone()
+        await inbox.marksSettled()
+        XCTAssertEqual(server.markRequests.last?.done, false, "Undo's request went and failed")
+        XCTAssertEqual(server.doneIDs, ["message.m1", "message.m2"])
+        inbox.use(account: nil, scope: nil)
+
+        let relaunched = try await setUp(server, defaults: defaults)
+        await refresh(relaunched)
+        XCTAssertEqual(server.doneIDs, [], "The fresh start sent the saved Undo")
+        XCTAssertEqual(server.markRequests.last?.ids.sorted(), ["message.m1", "message.m2"])
+        await refresh(relaunched)
+        let back = relaunched.workspace.inbox
+        XCTAssertEqual(Set(back.items.map(\.id)), ["message.m1", "message.m2", "community.c1.cm1"])
+        XCTAssertTrue(back.undoneIDs.isEmpty)
     }
 
     /// The undo line: after a Done it offers Undo, which brings the item back. Command-Z does the same while the list has
