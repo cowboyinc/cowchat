@@ -668,6 +668,45 @@ def room_id(state: dict, room: str) -> str:
     return state["rooms"].get(room, room)
 
 
+# The Orca terminal handle the seed's session record names, in Orca's form: `term_` and letters, digits and dashes.
+# The run only shows Open in Orca and never presses it, so nothing is ever switched to it.
+ORCA_HANDLE = "term_mac-screens-tokens-sync"
+
+
+def write_terminal_record(session: dict, handle: str) -> Path:
+    """Writes the record a session's hook keeps on this Mac (plugins/cowchat-claude/hooks/session.py) into the app's
+    test home, with an Orca terminal handle, so the session room's header offers Open in Orca. The app reads each
+    record in the folder, private to the user and not a link, and matches it by `id`; it never opens `session_file`,
+    so the record names none. The hook names its files by a keyed hash, which the app doesn't read."""
+    folder = "claude-sessions" if session["harness"] == "claude" else "codex-sessions"
+    path = home(SIGNED_IN) / ".cowchat" / folder / f"{uuid.uuid4().hex}.json"
+    private_write(path, json.dumps({"id": session["id"], "room_id": session["room_id"], "started_at": time.time(),
+                                    "ended": False, "terminal": {"orca_handle": handle}}))
+    return path
+
+
+def newest_message_item(items: list, room: str) -> str | None:
+    """The ID of the newest message item from the room named `room`, among the items `GET /social/v1/inbox` lists: the
+    item `-debugScreen inbox:<room>` selects."""
+    found = [item for item in items if item.get("kind") != "invitation" and item.get("room_name") == room]
+    return max(found, key=lambda item: item.get("at") or "")["id"] if found else None
+
+
+def mark_inbox_unread(state: dict, room: str) -> None:
+    """Marks the signed-in person's newest Inbox item from `room` unread again on the account server, as the row's
+    Mark as unread does. Selecting it for a capture read it, and the later Inbox captures show the Inbox as the seed
+    left it. A failure is logged and the run goes on."""
+    key = person_key(SIGNED_IN)
+    status, listed, _ = request(state, "GET", "/social/v1/inbox", key)
+    item = newest_message_item(listed.get("items", []), room) if status == 200 and isinstance(listed, dict) else None
+    if not item:
+        log(f"warning: no Inbox item from {room} to mark unread ({status})")
+        return
+    status, answer, _ = request(state, "POST", "/social/v1/inbox/read", key, {"ids": [item], "read": False})
+    if status != 200:
+        log(f"warning: marking {item} unread failed: {status} {answer}")
+
+
 def heartbeat_forever(state: dict) -> None:
     """Keeps the live sessions alive and their state shown: the server ends a session it hasn't heard from in five
     minutes. `start_heartbeats` runs it in its own process."""
@@ -802,13 +841,16 @@ NOT_CAPTURED = [
     "it. `-debugScreen newMenu` still opens it, for a capture by hand when nobody is typing.",
     "Narrow versions of the New bot sheet, Settings, Connection after Connect, the dark captures and both servers "
     "stopped: the window was only captured at its default size for those.",
-    "Screens the redesign removed, which the base run captured: Codex's Start Codex service? confirmation (plan B3), "
-    "What's New and Settings, What's new (D6), and Settings, Room icons (D7).",
+    "Screens the redesign removed, which the run before the redesign captured: Codex's Start Codex service? "
+    "confirmation (plan B3), What's New and Settings, What's new (D6), and Settings, Room icons (D7).",
+    "Open in Orca pressed. Pressing it runs `orca terminal switch` against the Orca on this Mac and brings Orca "
+    "forward, so the run only shows the button.",
 ]
 
 # What each capture should show, by its name without the number, from docs/plans/mac-redesign.md and the groups'
-# reports in .superpowers/sdd/mac-redesign/reports/. Written before the run, so it is what to check each image
-# against, not what was seen. A narrow capture without its own entry takes its default-size capture's.
+# reports in .superpowers/sdd/mac-redesign/reports/, and from docs/plans/mac-feedback.md, whose tasks are T1 to T5.
+# Written before the run, so it is what to check each image against, not what was seen. A narrow capture without its
+# own entry takes its default-size capture's.
 EXPECTED: dict[str, str] = {
     "first-run-sign-in": "One door, GitHub, because the server lists only that provider.",
     "first-run-waiting-for-browser": "The door shows a spinner and Waiting for your browser. No browser opens, "
@@ -818,47 +860,89 @@ EXPECTED: dict[str, str] = {
     'Codex has one meta line, "Approves Cowchat\'s hooks and starts a 400 MB service", and with nothing connected the '
     "button under the card is Skip (B3, B4).",
     "first-run-agents-connected": "Both rows read Connected with a tick, the Codex row has no meta line, and the "
-    "button reads Continue. No dialog came up on the way (B3). The base run showed Trust in Codex and Open Codex here.",
+    "button reads Continue. No dialog came up on the way (B3). Before the redesign the run showed Trust in Codex and "
+    "Open Codex here.",
     "first-run-waiting-for-session": 'Titled Start a session, with the line "Run claude or codex in a project '
     'folder." The card holds only the waiting row, and the button is Skip (B4).',
     "first-run-done-session-room": "First run ends on the new session's room, inbox-badges, joined and empty, with No "
-    "messages yet (B5). The base run ended on the Inbox.",
-    "inbox-empty": "You're all caught up. The sidebar holds the new session's room and This Mac's lobby, with no "
-    "Chad_DePue_Home and no General (A1, B6), and the empty lobby sits last (E1).",
-    "inbox": 'Ryan\'s last mention reads "Merged. Can you cut the release notes?", with the leading @chad dropped and '
-    "the next word capitalised (C2). The sidebar has no Home room or General, and the empty lobby sits last (A1, B6, "
-    "E1). Session rooms carry a laptop and other account rooms a globe; inbox-badges shows the working spinner and "
-    "tokens-sync the waiting mark.",
-    "session-room": "The header line names Chad's session inbox-badges, and no name or header line holds a middle "
-    "dot or a trailing @handle, such as Claude · cowchat · @chad (C1, A2). The session's avatar is the 24 Claude Code "
-    "mark (C3).",
+    "messages yet in one quiet line and no icon above it (B5, T1). Before the redesign the run ended on the Inbox.",
+    "inbox-empty": "You're all caught up. The header's one button is Clear all, disabled with nothing to clear, and "
+    "the right side is blank (T4). The sidebar holds the new session's room, with Claude Code's mark, and This Mac's "
+    "lobby, with the laptop (T2), and no Chad_DePue_Home and no General (A1, B6); the empty lobby sits last (E1).",
+    "inbox": "The Inbox is a list 340 wide at the left, headed Inbox with Clear all as its only button, and the right "
+    "side reads No item selected (T4). Cal's invitation to pricing-page comes first, then the rest newest first. "
+    'Ryan\'s last mention reads "Merged. Can you cut the release notes?", with the leading @chad dropped and the next '
+    "word capitalised (C2), and the message inbox-badges marked shows no room name, since that room's own session sent "
+    "it. In the sidebar, Chad's live session rooms carry their agent's mark, Claude Code's on inbox-badges and "
+    "tokens-sync and Codex's on fix-reconnect; the other account rooms, such as mac-launch, Cowboy and standup, "
+    "carry Gallop's people glyph, and no room has a globe; This Mac's lobby keeps the laptop (T2). inbox-badges "
+    "shows the working spinner and tokens-sync the waiting mark. There is no Home room or General, and the empty "
+    "lobby sits last (A1, B6, E1).",
+    "session-room": "The header line reads Working, in the warning colour, since inbox-badges is working; main's run "
+    "said Active (T1). No name or header line holds a middle dot or a trailing @handle, such as Claude · cowchat · "
+    "@chad (C1, A2), and the session's avatar is the 24 Claude Code mark (C3). The session's first message, alone "
+    "before Chad's reply, shows as itself in quiet text where main's run showed 1 agent message, and the two after "
+    "the reply still fold into 2 agent messages (T1). The message field shows under the feed, with no pencil button "
+    "(T1). The header ends in the People button, with no Open in Orca, since this session has no record on this Mac "
+    "(T5).",
     "session-room-all-messages": "Show full response sits under the cut code block, with no lone … line. Inline code "
     "such as InboxStore.unreadCount is in Gallop's Code style, mono 14 at weight 500, lighter than before. The pull "
     "request #128 shows as a card (C3).",
-    "shared-room": "People read Chad DePue and Ryan Chan with no trailing @handle (C1, A2), and the sessions' messages "
-    "are folded. The feed's top 16 points fade under the header, so no row is cut there (C4).",
-    "shared-room-narrow": "After the window narrowed to 900, the feed is still at its newest message (C4). In the base "
-    "run it was not.",
+    "shared-room": "People read Chad DePue and Ryan Chan with no trailing @handle (C1, A2). Runs of two or more of the "
+    "sessions' unmarked messages fold into one quiet row, such as 3 agent messages above Ryan's note on the chart, "
+    "and the restart test log, a single session message between two people's, shows as itself in quiet text where "
+    "main's run showed 1 agent message (T1). The feed's top 16 points fade under the header, so no row is cut there "
+    "(C4). The message field shows under the feed, with no pencil button (T1).",
+    "shared-room-narrow": "After the window narrowed to 900, the feed is still at its newest message (C4). Before the "
+    "redesign it was not.",
     "shared-room-all-messages": "Ryan's session's messages read Ryan's sidebar-search and Chad's Codex session's read "
     "fix-reconnect, with one Codex mark as its avatar (C1, C3). The chart has the code block's frame (C3). Ryan's "
     "session posted pull request #126 near the top of the thread, above this view. The seed has Ryan's session post a "
     "CI time chart after saying it would show search timing, and Ryan points that out; the mismatch is in the seed "
     "text, not the app.",
-    "empty-room": "The header says No agents connected. The room was made three hours ago by the seed's clock.",
+    "empty-room": "The header says No agents connected. The feed shows one quiet line, No messages yet, with no icon "
+    "above it, and Copy connect prompt under it, since Chad owns the room (T1). The message field shows under the "
+    "feed. The room was made three hours ago by the seed's clock.",
     "add-person": "Both friends are listed; Add is disabled until one is picked.",
-    "room-participants": "People… as D2 draws it: a sheet titled mac-launch, People with Chad DePue and Ryan Chan "
-    "and their @handles, Agents with fix-reconnect and Ryan's sidebar-search, each with Remove since Chad owns the "
-    "room, and Done at the bottom right. There is no Add an agent, since the bot setup made is left out and Chad has "
-    "no other, and no Leave, since Chad owns the room. The room behind shows every message, because Show all "
-    "messages was turned on for it in an earlier capture and is kept.",
+    "room-participants": "People is a panel at the room's right, not a sheet: the header's People button, drawn on, "
+    "opens and closes it (T1). It lists People, Chad DePue and Ryan Chan with their @handles, and Agents, "
+    "fix-reconnect and Ryan's sidebar-search, which the panel's 300 width cuts short, each with Remove since Chad "
+    "owns the room. There is no Add an agent, since the bot setup made is left out and Chad has no other, no Leave, "
+    "since Chad owns the room, and no Done, so the panel has no buttons at its foot. At 1080 the panel takes a column "
+    "beside the feed and the message field; at 900 it covers the feed's right part and the field ends at its edge. "
+    "The room shows every message, because Show all messages was turned on for it in an earlier capture and is "
+    "kept.",
     "invites": "Invites as D3 draws it: titled Invites, No invites, then New invite at the left and Done at the right.",
     "new-room": "Where is Account, and the people area is one row tall, as many rows as it shows (D8). Create is "
     "disabled until a name is typed.",
     "friends": "There are no pending friend requests, so the page lists the two friends, with no group head above "
     "them (D8).",
-    "team": "Ryan's sidebar-search row shows #126, which the session posted in mac-launch, a room Chad shares (A3, "
-    "plan F). Cal's rows show no pull request, since Cal's sessions posted theirs only in rooms Chad isn't in. Chad's "
-    "inbox-badges shows #128. The ended session release-notes is not listed.",
+    "team": "One column at the Inbox's reading width, with no column labels: each person's name heads their rows, "
+    "and each row is a branch's name over its repo and pull request in Caption, ending in its state as a dot and a "
+    "word, Working, Waiting or Idle (T3). Ryan's sidebar-search row reads cowchat · #126, since the session posted "
+    "#126 in mac-launch, a room Chad shares (A3, plan F). Cal's rows show only their repos, site and billing, since "
+    "Cal's sessions posted their pull requests only in rooms Chad isn't in. Chad's inbox-badges reads cowchat · #128. "
+    "The ended session release-notes is not listed. Only a row that opens one of Chad's rooms, such as his own "
+    "sessions', ends in a chevron.",
+    "inbox-mention-selected": 'Ryan\'s "Merged. Can you cut the release notes?" row is selected, with the pressed '
+    "fill and no unread dot, since selecting an item reads it, and the sidebar's Inbox count is one lower than in "
+    "the inbox capture (T4). The right side is the mac-launch room, with its header, the People button and the "
+    "message field, at its newest message, Ryan's. It shows every message, because Show all messages was turned on "
+    "for mac-launch in an earlier capture and is kept. The script marks the mention unread again after this capture, "
+    "so the later Inbox captures show it unread.",
+    "inbox-mention-selected-narrow": "As at 1080, with the room beside the 340 list about 270 wide, so its lines "
+    "wrap more.",
+    "inbox-invitation-selected": "Cal's invitation row is selected and keeps its unread dot, since an open "
+    "invitation stays unread until it is answered (T4). The right side shows pricing-page with Invited by Cal Fisher "
+    "under it, then Add a session with Chad's three live sessions, inbox-badges, fix-reconnect and tokens-sync, none "
+    "picked: the Join sheet's No session row is gone, and pressing a session picks it (T2). Decline is at the left "
+    "and Join at the right. The room itself isn't shown, since Chad can't open it before he joins.",
+    "session-room-orca": "The header ends in Open in Orca, then the People button, both 36 tall, since the "
+    "session's record in the test home names an Orca terminal (T5). The header line reads Waiting on you, in the "
+    "warning colour (T1). The session's one message, unmarked, shows as itself in quiet text, with no fold (T1), and "
+    "the message field shows under the feed. The run never presses Open in Orca. It shows only when Orca's command "
+    "is on this Mac, at /Applications/Orca.app/Contents/Resources/bin/orca or on PATH; without it the header has "
+    "People alone.",
     "settings-account": "The list is headed Settings and holds six pages. No page title has a line under it, nothing "
     "is focused when Settings opens, so the name field's text is not selected (D5, D8), and Done is a 36 pill at the "
     "bottom right (D1).",
@@ -868,20 +952,22 @@ EXPECTED: dict[str, str] = {
     "settings-connection-api-key": "The API key row reads Connected, and Disconnect sits beside Connect (D5).",
     "settings-agents": "Claude Code and Codex both read Connected (B3). The Bots card holds only the New bot row, "
     "since the bot setup made is left out (D4). The Team switch follows.",
-    "settings-agents-new-bot": "New bot's sheet opens with an empty name field and Create disabled (D4). The base run "
-    "filled in Chad_DePue_bot.",
+    "settings-agents-new-bot": "New bot's sheet opens with an empty name field and Create disabled (D4). Before the "
+    "redesign the run filled in Chad_DePue_bot.",
     "settings-theme": "System, Light and Dark as tick rows, with no preview tiles and no Show onboarding again (D5).",
     "settings-notifications": "One card of switches: Mac notifications, Messages for you, Room invitations, Friend "
     "requests and Accepted requests (D5). Allow shows under it, because a bare `swift build` binary has no "
     "notification centre and its permission stays undecided (see Not captured).",
     "settings-updates": "The version with Check, then the two switches (D5). The version is empty and both switches "
     "are off and disabled, because the debug binary has no Info.plist and Sparkle runs only in the installed app.",
-    "dark-inbox": "The Inbox and sidebar as in light mode, in dark colours.",
+    "dark-inbox": "The Inbox and sidebar as in light mode, in dark colours, with nothing selected and Ryan's "
+    "mention unread again.",
     "dark-shared-room": "The chart image keeps its light background, now inside the code block's frame, so it reads "
     "as an image (C3).",
-    "disconnected-account": "Account rooms keep their laptop or globe icon and their time, and one row under Team "
-    "reads Offline with the network-error glyph (E2). The base run showed a red globe on every account room and "
-    "nothing saying the account was offline.",
+    "disconnected-account": "Account rooms keep their place marks, the agent's mark on Chad's live session rooms "
+    "and the people glyph on the others, and show their time, and one row under Team reads Offline with the "
+    "network-error glyph (E2, T2). Main's run showed the laptop and the globe here; before the redesign the run "
+    "showed a red globe on every account room and nothing saying the account was offline.",
     "disconnected-both": "With the local server stopped too, This Mac's lobby swaps its icon for the down mark, as "
     "before, and the Offline row stays.",
     "join-with-code": "The sheet has one field and Join, disabled until a code is typed.",
@@ -904,8 +990,8 @@ def write_manifest(state: dict) -> None:
              "Each PNG is one window read from its own backing store with `screencapture -o -x -l<id>`. A sheet, "
              "popover or menu is a separate window, so it is drawn over the main window at its place. The app was "
              "never brought forward, so the traffic lights are grey and no control shows focus.", "",
-             "Expected is what the redesign plan and the groups' reports say the capture should show, written before "
-             "the run. Noticed is what the run itself found.", ""]
+             "Expected is what the redesign plan, the feedback plan and the builders' reports say the capture should "
+             "show, written before the run. Noticed is what the run itself found.", ""]
     for entry in state["captures"]:
         slug = entry["file"][3:-4]
         expected = EXPECTED.get(slug) or EXPECTED.get(slug.removesuffix("-narrow"))
@@ -1114,6 +1200,8 @@ def phase_seed(state: dict) -> None:
     start_session(state, SIGNED_IN, "chad-reconnect", "codex", "cowchat", "chad/fix-reconnect", "idle")
     start_session(state, SIGNED_IN, "chad-tokens", "claude", "gallop", "chad/tokens-sync", "prompt")
     start_session(state, SIGNED_IN, "chad-release", "codex", "cowchat", "chad/release-notes", "idle")
+    # tokens-sync runs in an Orca terminal, as its hook would record it; no other session has a record.
+    write_terminal_record(state["sessions"]["chad-tokens"], ORCA_HANDLE)
 
     # The session room's thread (chad-badges), oldest first.
     badges = state["sessions"]["chad-badges"]["room"]
@@ -1276,25 +1364,39 @@ def phase_capture(state: dict) -> None:
     """The main window and every sheet, each opened by a launch argument."""
     sessions = state["sessions"]
     badges = sessions["chad-badges"]["room"]
-    screen(state, "inbox", "inbox", "The Inbox with a room invitation from Cal, mentions from Ryan and a message "
-           "Chad's session marked for him, and the sidebar's room list with live, idle and unread rooms.")
+    screen(state, "inbox", "inbox", "The Inbox with nothing selected: a room invitation from Cal, mentions from "
+           "Ryan and a message Chad's session marked for him, and the sidebar's room list with live, idle and unread "
+           "rooms.")
     screen(state, f"room:{badges}", "session-room", "A live Claude Code session's room with its thread: a plan, "
            "a code block, a pull request and a message marked for the owner.")
     screen(state, f"allMessages:{badges}", "session-room-all-messages", "The same session room with the room "
            "menu's Show all messages on, so the session's working messages, its code block and its pull request "
            "show.")
     screen(state, "room:mac-launch", "shared-room", "The room Chad shares with Ryan and a session each, as it "
-           "opens: what people wrote, with the sessions' messages folded.")
+           "opens: what people wrote, with runs of the sessions' messages folded and a lone one shown.")
     screen(state, "allMessages:mac-launch", "shared-room-all-messages", "The shared room's long thread with Show "
            "all messages on: mentions, code blocks, a chart and an attached test log, at the newest message.")
     screen(state, "room:standup", "empty-room", "An empty room Chad made.")
     screen(state, f"addPerson:{badges}", "add-person", "Add person on Chad's live session.")
-    screen(state, "people:mac-launch", "room-participants", "People… for the shared room Chad owns: Chad and Ryan, "
-           "and the two sessions in it.")
+    screen(state, "people:mac-launch", "room-participants", "The People panel at the right of the shared room Chad "
+           "owns: Chad and Ryan, and the two sessions in it.")
     screen(state, f"invites:{badges}", "invites", "Invites for a session room Chad owns, with no invite made yet.")
     screen(state, "newRoom", "new-room", "New room.")
     screen(state, "friends", "friends", "Friends: Ryan and Cal, with Add by handle and Copy link.")
-    screen(state, "team", "team", "Team: the Cowboy team's people and their sessions, with pull requests.")
+    screen(state, "team", "team", "Team: the Cowboy team's people, each over their branches, with repos, pull "
+           "requests and states.")
+    # The Inbox with an item selected, after the rooms' captures, so the room shown beside the list changes none of
+    # them. Selecting Ryan's mention reads it on the server, so it is marked unread again for the Inbox captures after.
+    screen(state, "inbox:mac-launch", "inbox-mention-selected", "The Inbox with Ryan's mention in mac-launch "
+           "selected: the list on the left and the mac-launch room on the right.")
+    quit_app(state)
+    mark_inbox_unread(state, "mac-launch")
+    screen(state, "inbox:pricing-page", "inbox-invitation-selected", "The Inbox with Cal's invitation to "
+           "pricing-page selected: the list on the left, and who invited Chad with the sessions to join with, Decline "
+           "and Join on the right.")
+    tokens = sessions["chad-tokens"]["room"]
+    screen(state, f"room:{tokens}", "session-room-orca", "Chad's tokens-sync session room. The session waits at a "
+           "prompt, and its record in the test home names an Orca terminal.")
     for page, shows in (("account", "Settings, Account."), ("connection", "Settings, Connection."),
                         ("agents", "Settings, Agents, with Claude Code and Codex connected."),
                         ("theme", "Settings, Theme."), ("notifications", "Settings, Notifications."),
