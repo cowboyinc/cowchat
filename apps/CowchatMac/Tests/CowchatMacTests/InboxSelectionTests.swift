@@ -273,6 +273,50 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(workspace.highlightsInSidebar(room("r2"), on: .accountGlobal))
     }
 
+    /// An invitation's Join and Decline stay in the window however many sessions its picker lists. With 16 live
+    /// sessions shown after Show more, in a window at its smallest, 900 by 600, the sessions scroll and the buttons stay
+    /// at the pane's foot. With three, the buttons sit under the sessions (Codex, round 2).
+    func testJoinAndDeclineStayInTheWindowWithManySessions() async throws {
+        let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        func live(_ count: Int) -> [SocialRoom] {
+            (0..<count).map { index in
+                SocialRoom(roomId: "s-room-\(index)", name: "session-\(index + 1)", ownerId: "me", kind: "session",
+                           session: .init(agentId: "s\(index)", harness: index.isMultiple(of: 2) ? "claude-code" : "codex",
+                                          folder: "cowchat", branch: "chad/session-\(index + 1)",
+                                          startedAt: "2026-12-08T08:\(String(format: "%02d", index)):00Z", endedAt: nil,
+                                          state: "idle"))
+            }
+        }
+        workspace.liveSessions.update(from: live(16), viewerID: "me")
+        await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
+        let size = CGSize(width: 900, height: 600)
+        let window = SheetHost(ContentView().environmentObject(workspace).environmentObject(workspace.activeStore),
+                               size: size)
+        for _ in 0..<100 where !window.labels.contains("Join") { window.settle(for: 0.05) }
+        try window.press("Show 11 more")
+        window.settle(for: 0.3)
+        XCTAssertTrue(window.labels.contains("Hide 11 sessions"))
+        for label in ["Decline", "Join"] {
+            let button = try window.action(label)
+            XCTAssertGreaterThanOrEqual(button.frame.minY, 8, "\(label) is inside the window's card")
+            XCTAssertLessThanOrEqual(button.frame.maxY, size.height - 8, label)
+            XCTAssertTrue(button.isEnabled, label)
+        }
+        try window.snapshot("inbox-invitation-sixteen-sessions")
+
+        let atTheFoot = try window.action("Join").frame
+
+        workspace.liveSessions.update(from: live(3), viewerID: "me")
+        window.settle(for: 0.3)
+        let join = try window.action("Join").frame
+        let lastSession = try XCTUnwrap(window.actions.first { $0.label.hasPrefix("session-1,") }).frame
+        XCTAssertLessThan(join.maxY, lastSession.minY, "With three sessions the buttons sit under them")
+        XCTAssertGreaterThan(join.minY, atTheFoot.minY + 100, "and not at the pane's foot")
+        try window.snapshot("inbox-invitation-three-sessions")
+    }
+
     /// The sidebar's rows that say they are selected, by the first part of their accessible names.
     private func highlighted<Sidebar: View>(in host: SheetHost<Sidebar>) -> [String] {
         func actions(in view: NSView) -> [AccessibleActionOverlay.ActionView] {

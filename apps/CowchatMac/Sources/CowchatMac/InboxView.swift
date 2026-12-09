@@ -457,7 +457,9 @@ private struct InboxRoomPane: View {
 /// An open invitation on the Inbox's right side: the room's name with who invited under it, the person's live
 /// sessions to join with, and Decline and Join. No session is picked at first; pressing a session picks it and pressing
 /// it again unpicks it, and Join works with none picked. The room itself isn't shown, since the person may not be able
-/// to open it before they join.
+/// to open it before they join. While everything fits, Decline and Join sit under the sessions. When the sessions run
+/// past the pane's height, as after Show more, they scroll between the heading and the buttons, which stay at the
+/// pane's foot.
 struct InboxInvitationPane: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     let item: InboxItem
@@ -474,25 +476,42 @@ struct InboxInvitationPane: View {
     static let width: CGFloat = 480
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            heading
-            if !sessions.sessions.isEmpty { sessionChoice }
-            VStack(alignment: .leading, spacing: 8) {
-                if let error = workspace.social.errorMessage {
-                    Text(error)
-                        .gallopText(.caption, color: SemanticColor.textError)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+        ViewThatFits(in: .vertical) {
+            VStack(alignment: .leading, spacing: 20) {
+                heading
+                if !sessions.sessions.isEmpty { sessionChoice }
+                foot
+            }
+            VStack(alignment: .leading, spacing: 20) {
+                heading
+                ScrollView {
+                    sessionChoice
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                buttons
+                .scrollIndicators(.automatic)
+                foot
             }
         }
         .frame(maxWidth: Self.width, alignment: .leading)
         .padding(.top, PageLayout.titleTop)
+        .padding(.bottom, 20)
         // Where a room's header puts its title, beside the list.
         .padding(.leading, 18)
         .padding(.trailing, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// The error, then Decline and Join.
+    private var foot: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let error = workspace.social.errorMessage {
+                Text(error)
+                    .gallopText(.caption, color: SemanticColor.textError)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            buttons
+        }
     }
 
     private var heading: some View {
