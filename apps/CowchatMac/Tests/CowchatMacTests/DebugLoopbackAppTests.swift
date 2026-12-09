@@ -180,6 +180,34 @@ final class DebugLoopbackAppTests: XCTestCase {
         XCTAssertEqual(SystemAgentHookInstaller.defaultHome, home)
     }
 
+    /// `-debugScreen inbox:<room>` picks the newest message from the room, whatever the list's order, and only when
+    /// the room has none, the open invitation to it. An answered invitation is never picked.
+    func testTheInboxScreenPicksTheRoomsNewestMessageOrItsOpenInvitation() {
+        let arguments = ["CowchatMac", "-debugScreen", "inbox:mac-launch"]
+        XCTAssertEqual(DebugScreens.screen(in: arguments, loopbackIsOn: true), "inbox:mac-launch")
+        XCTAssertNil(DebugScreens.screen(in: arguments, loopbackIsOn: false))
+
+        func item(_ id: String, _ room: String, minutesAgo: Double, invitation: Bool = false,
+                  open: Bool = false) -> InboxItem {
+            InboxItem(id: id, sender: .person("Ryan Chan"), roomID: "\(room)-id", roomName: room, server: .accountGlobal,
+                      at: Date(timeIntervalSince1970: 1_800_000_000 - minutesAgo * 60), message: "",
+                      invitationID: invitation ? id : nil, isOpen: open)
+        }
+        let items = [
+            item("invitation.open", "pricing-page", minutesAgo: 16, invitation: true, open: true),
+            item("invitation.answered", "standup", minutesAgo: 30, invitation: true),
+            item("invitation.launch", "mac-launch", minutesAgo: 1, invitation: true, open: true),
+            item("message.older", "mac-launch", minutesAgo: 41),
+            item("message.newest", "mac-launch", minutesAgo: 6),
+            item("message.other", "inbox-badges", minutesAgo: 2),
+        ]
+        XCTAssertEqual(DebugScreens.inboxItem(inRoom: "mac-launch", among: items)?.id, "message.newest",
+                       "A message before the room's open invitation, and the newest, not the first listed")
+        XCTAssertEqual(DebugScreens.inboxItem(inRoom: "pricing-page", among: items)?.id, "invitation.open")
+        XCTAssertNil(DebugScreens.inboxItem(inRoom: "standup", among: items), "An answered invitation isn't picked")
+        XCTAssertNil(DebugScreens.inboxItem(inRoom: "nowhere", among: items))
+    }
+
     func testScreenArgumentsAreRead() {
         let arguments = ["CowchatMac", "-debugScreen", "settings:agents", "-debugWindowSize", "900x740"]
         XCTAssertEqual(DebugScreens.value(after: "-debugScreen", in: arguments), "settings:agents")

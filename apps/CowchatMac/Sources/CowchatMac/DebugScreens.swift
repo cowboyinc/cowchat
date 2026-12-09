@@ -11,7 +11,8 @@ import CowchatKit
 ///   step of first run can be captured at two widths.
 /// - `-debugNoActivate` keeps the app from bringing itself forward when it launches, so a capture run never takes the
 ///   person's focus, and keeps the window from taking pointer events.
-/// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `team`, `friends`,
+/// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `inbox:<room>` (the Inbox
+///   with the newest message from that room selected, or else the open invitation to it), `team`, `friends`,
 ///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
 ///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`,
@@ -73,6 +74,28 @@ enum DebugScreens {
         guard let screen, screen.hasPrefix("settings:") else { return nil }
         return String(screen.dropFirst("settings:".count))
     }
+
+    /// The Inbox item `inbox:<room>` selects: the newest message from the room named `roomName`, or else the open
+    /// invitation to that room. Nil when the Inbox holds neither.
+    static func inboxItem(inRoom roomName: String, among items: [InboxItem]) -> InboxItem? {
+        let messages = items.filter { !$0.isInvitation && $0.roomName == roomName }
+        return messages.max { $0.at < $1.at } ?? items.first { $0.isOpenInvitation && $0.roomName == roomName }
+    }
+
+    /// `inbox:<room>`: shows the Inbox and, once its poll has brought the item `inboxItem(inRoom:among:)` finds,
+    /// selects it as a press on its row does, so a message's room shows beside the list and an open invitation's Join
+    /// and Decline do. Waits up to `attempts` times 250 milliseconds, and says whether it found the item.
+    @MainActor @discardableResult
+    static func openInbox(selectingFrom roomName: String, in workspace: WorkspaceStore,
+                          attempts: Int = 240) async -> Bool {
+        workspace.show(.inbox)
+        for _ in 0..<attempts where inboxItem(inRoom: roomName, among: workspace.inbox.items) == nil {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard let item = inboxItem(inRoom: roomName, among: workspace.inbox.items) else { return false }
+        await workspace.selectInInbox(item)
+        return true
+    }
 }
 
 extension DebugScreens {
@@ -125,12 +148,22 @@ struct DebugScreenOpener: ViewModifier {
         guard let screen = DebugScreens.screen else { return }
         let (kind, argument) = split(screen)
         if kind != "settings" {
-            // An account screen waits for the account's rooms, and a session's for its live session.
-            for _ in 0..<240 where !isReady(for: argument) { try? await Task.sleep(for: .milliseconds(250)) }
+            // An account screen waits for the account's rooms, and a room's screen for that room's cell. The Inbox's
+            // argument names a room that may have no cell yet, such as one the person is invited to, so it waits for
+            // the Inbox item instead.
+            let room = kind == "inbox" ? nil : argument
+            for _ in 0..<240 where !isReady(for: room) { try? await Task.sleep(for: .milliseconds(250)) }
         }
         try? await Task.sleep(for: .milliseconds(500))
         switch kind {
-        case "inbox": workspace.show(.inbox)
+        case "inbox":
+            if let argument {
+                if !(await DebugScreens.openInbox(selectingFrom: argument, in: workspace)) {
+                    NSLog("Cowchat -debugScreen: no Inbox item from %@", argument)
+                }
+            } else {
+                workspace.show(.inbox)
+            }
         case "team": workspace.show(.team)
         case "friends": workspace.show(.friends)
         case "room": await select(argument)

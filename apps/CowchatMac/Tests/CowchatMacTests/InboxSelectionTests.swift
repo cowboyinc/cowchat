@@ -529,6 +529,36 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(server.markRequests.allSatisfy { $0.ids.count <= InboxMarkReply.batch })
     }
 
+    #if DEBUG
+    // MARK: The capture run's screen
+
+    /// `-debugScreen inbox:<room>` waits for the Inbox's poll, then selects the room's newest message as a press on its
+    /// row does, so its room shows beside the list and it is read; for a room with only an open invitation it shows the
+    /// invitation's Join and Decline.
+    func testTheInboxDebugScreenSelectsARoomsItemOnceThePollBringsIt() async throws {
+        let server = InboxServer(rows: rows + [.init(id: "m3", room: "r1", at: "2026-12-08T09:05:00Z")],
+                                 invitations: [invitation("inv1")])
+        let setup = try await setUp(server)
+        let workspace = setup.workspace
+        XCTAssertFalse(workspace.inbox.isLoaded)
+        let opening = Task { await DebugScreens.openInbox(selectingFrom: "r1", in: workspace) }
+        await refresh(setup)
+        let opened = await opening.value
+        XCTAssertTrue(opened)
+        XCTAssertEqual(workspace.page, .inbox)
+        XCTAssertEqual(shown(workspace), "room message.m1 accountGlobal r1", "r1's newest message, beside the list")
+        XCTAssertFalse(workspace.inbox.isUnread(try item("message.m1", in: workspace.inbox)), "Selected, it is read")
+        XCTAssertTrue(workspace.inbox.isUnread(try item("message.m3", in: workspace.inbox)))
+
+        let invited = await DebugScreens.openInbox(selectingFrom: "launch-plan", in: workspace)
+        XCTAssertTrue(invited)
+        XCTAssertEqual(shown(workspace), "invitation invitation.inv1")
+        let missing = await DebugScreens.openInbox(selectingFrom: "nowhere", in: workspace, attempts: 2)
+        XCTAssertFalse(missing)
+        XCTAssertEqual(shown(workspace), "invitation invitation.inv1", "Nothing found, the selection stays")
+    }
+    #endif
+
     // MARK: Renders
 
     /// Draws the Inbox with nothing selected, a message selected and an invitation selected, in light and dark, into
