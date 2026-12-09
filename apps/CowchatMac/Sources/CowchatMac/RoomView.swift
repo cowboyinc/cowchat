@@ -25,6 +25,8 @@ struct ChatRoomView: View {
     /// The list is revealed only after the initial bottom-anchor scroll, so a
     /// room switch never paints top-anchored content and animates it away.
     @State private var hasPositionedInitialScroll = false
+    /// The newest message the feed has acted on, so an update that brings several messages is judged by all of them.
+    @State private var actedOnArrival: MessageArrivalIdentity?
     /// The runs of hidden agent messages opened in place, by their first message.
     @State private var openRuns: Set<String> = []
 
@@ -520,11 +522,13 @@ struct ChatRoomView: View {
                         .padding(.bottom, 12)
                     }
                 }
-                .onChange(of: MessageArrivalIdentity.latest(in: store.messages)) { _ in
+                .onChange(of: MessageArrivalIdentity.latest(in: store.messages)) { newest in
                     guard let latest = store.messages.last else { return }
+                    let arrived = FeedArrival.arrivals(in: store.messages, after: actedOnArrival)
+                    actedOnArrival = newest
                     switch FeedArrival.action(hasPositioned: hasPositionedInitialScroll,
                                               isNearEnd: isMessageListNearBottom,
-                                              isFromViewer: latest.agentID == store.agentID,
+                                              isFromViewer: arrived.contains { $0.agentID == store.agentID },
                                               isOwnRow: { isOwnRow(latest) }) {
                     case .position:
                         // First population after a room switch: jump to the
@@ -560,6 +564,7 @@ struct ChatRoomView: View {
                     }
                 }
                 .onAppear {
+                    actedOnArrival = MessageArrivalIdentity.latest(in: store.messages)
                     if !store.messages.isEmpty {
                         proxy.scrollTo("message-list-bottom", anchor: .bottom)
                         hasPositionedInitialScroll = true
@@ -769,13 +774,23 @@ enum FeedArrival: Equatable {
     case stay
 
     /// A message the person sent always takes the feed to it, wherever the feed was (Patrick, 8 Dec). Another arrival
-    /// is followed only by a feed at its end. `isOwnRow` says whether the feed draws the message as its own row, outside
-    /// a closed fold, and is asked only for an arrival the feed doesn't follow.
+    /// is followed only by a feed at its end. `isFromViewer` says whether any message that arrived in the update is the
+    /// person's, since a send can land with a newer message from someone else. `isOwnRow` says whether the feed draws
+    /// the newest message as its own row, outside a closed fold, and is asked only for an arrival the feed doesn't
+    /// follow.
     static func action(hasPositioned: Bool, isNearEnd: Bool, isFromViewer: Bool,
                        isOwnRow: () -> Bool) -> FeedArrival {
         guard hasPositioned else { return .position }
         if isFromViewer || isNearEnd { return .follow }
         return isOwnRow() ? .count : .stay
+    }
+
+    /// The messages that arrived since the feed last acted, which was on `acted`: those after it in the feed's order.
+    /// With nothing acted on yet, every message. When `acted` is no longer in the feed, the newest message alone.
+    static func arrivals(in messages: [ChatMessage], after acted: MessageArrivalIdentity?) -> ArraySlice<ChatMessage> {
+        guard let acted else { return messages[...] }
+        guard let index = messages.lastIndex(where: { $0.id == acted.messageID }) else { return messages.suffix(1) }
+        return messages[(index + 1)...]
     }
 }
 
