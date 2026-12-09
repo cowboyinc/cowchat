@@ -282,6 +282,43 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(setup.communityConnection.operations.filter { $0.hasPrefix("send:") }, ["send:c1:to the community"])
     }
 
+    /// With People left open in a room, and so saved on this Mac, the Inbox's right side still shows no People button
+    /// and no panel, so its feed and message field keep the whole side. The same room in the main window keeps both.
+    func testPeopleLeftOpenNeverCoversTheRightSide() async throws {
+        let defaults = try defaults()
+        defaults.set(true, forKey: "CowchatMac.showsRoomPeople")
+        let setup = try await setUp(InboxServer(rows: rows), defaults: defaults)
+        let workspace = setup.workspace
+        XCTAssertTrue(workspace.showsRoomPeople, "People was left open")
+        await refresh(setup)
+        await workspace.selectInInbox(try item("message.m1", in: workspace.inbox))
+        // The page beside the sidebar in the narrowest window.
+        let size = CGSize(width: 612, height: 640)
+        let inboxHost = SheetHost(InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions,
+                                            social: workspace.social, isSidebarVisible: .constant(true))
+                                     .environmentObject(workspace)
+                                     .environmentObject(workspace.local)
+                                     .environmentObject(workspace.liveSessions),
+                                  size: size)
+        try await until("the room shows") { inboxHost.labels.contains("Send message") }
+        inboxHost.settle(for: 0.3)
+        XCTAssertFalse(inboxHost.labels.contains("People"), "\(inboxHost.labels)")
+        XCTAssertGreaterThan(try inboxHost.action("Send message").frame.maxX, size.width - RoomPeoplePanel.width,
+                             "Send isn't pushed in by a panel")
+
+        let room = try XCTUnwrap(setup.account.selectedRoom)
+        let roomHost = SheetHost(ChatRoomView(room: room, isSidebarVisible: .constant(true))
+                                    .environmentObject(setup.account)
+                                    .environmentObject(workspace)
+                                    .environmentObject(workspace.liveSessions),
+                                 size: CGSize(width: 800, height: 640))
+        try await until("the room shows") { roomHost.labels.contains("Send message") }
+        roomHost.settle(for: 0.3)
+        XCTAssertTrue(roomHost.labels.contains("People"), "\(roomHost.labels)")
+        XCTAssertLessThan(try roomHost.action("Send message").frame.maxX, 800 - RoomPeoplePanel.width,
+                          "In the main window the panel is open")
+    }
+
     // MARK: Keys
 
     /// Presses a key as AppKit hands it on: to the window's key equivalents first, then to whoever has the keyboard.

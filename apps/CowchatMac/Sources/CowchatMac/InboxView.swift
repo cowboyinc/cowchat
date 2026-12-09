@@ -358,7 +358,8 @@ struct InboxDetailPane: View {
 
 /// A message's room on the Inbox's right side: the room view, on the store of the room's server, once that store has
 /// the room selected, so its feed, field and Send are that room's. Until then, the spinner. The field waits for a click
-/// before it takes the keyboard, so the list keeps its keys.
+/// before it takes the keyboard, so the list keeps its keys, and the room has no People button or panel, which would
+/// cover most of this narrow side; the room keeps them when it is opened from the sidebar.
 private struct InboxRoomPane: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     let item: InboxItem
@@ -370,6 +371,7 @@ private struct InboxRoomPane: View {
             ChatRoomView(room: room, isSidebarVisible: $isSidebarVisible)
                 .environmentObject(store)
                 .environment(\.composerFocusesOnAppear, false)
+                .environment(\.roomOffersPeople, false)
                 .id("\(server.rawValue).\(room.id)")
         } else {
             GallopSpinner()
@@ -506,6 +508,19 @@ struct InboxInvitationPane: View {
             await perform()
             running = nil
         }
+    }
+}
+
+private struct RoomOffersPeopleKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Whether a room view offers its People button and panel, as it does in the main window. The Inbox's right side
+    /// turns them off, whatever the saved People choice is.
+    var roomOffersPeople: Bool {
+        get { self[RoomOffersPeopleKey.self] }
+        set { self[RoomOffersPeopleKey.self] = newValue }
     }
 }
 
