@@ -352,6 +352,23 @@ final class SessionTerminalTests: XCTestCase {
         XCTAssertEqual(activated, [orcaApp])
     }
 
+    /// A session that ends between the button's drawing and its press has no live record when pressed, so the press
+    /// opens nothing and the button goes, with no error (Codex, 7).
+    func testARecordThatEndsBeforeThePressOpensNothingAndHidesTheButton() async throws {
+        let file = try writeRecord(record())
+        let (host, store) = try host(session(), terminals: try terminals())
+        try await until { host.settle(for: 0.02); return host.labels == ["Open in Orca"] }
+        let ended = try JSONSerialization.data(withJSONObject: record(ended: true))
+        try ended.write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try host.press("Open in Orca")
+        try await until(1) { host.settle(for: 0.02); return host.labels.isEmpty }
+        XCTAssertEqual(host.labels, [], "The button goes")
+        XCTAssertNil(orcaRan(), "Orca's switch never ran with the old handle")
+        XCTAssertEqual(activated, [], "Nothing came forward")
+        XCTAssertNil(store.errorMessage)
+    }
+
     func testNoSessionOrNoRecordShowsNoButton() async throws {
         let (none, _) = try host(nil, terminals: try terminals())
         none.settle(for: 0.3)
