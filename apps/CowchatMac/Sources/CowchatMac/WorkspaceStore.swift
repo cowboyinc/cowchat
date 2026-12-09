@@ -562,17 +562,32 @@ final class WorkspaceStore: ObservableObject {
 
     // MARK: The sidebar
 
-    /// Every room of the three connections as the sidebar's list holds them, each with its live session.
+    /// Every room of the three connections as the sidebar's list holds them, each with its live session and, for a
+    /// room made for a session, that session's harness, live or ended.
     var sidebarRooms: [SidebarRoom] {
         Server.allCases.flatMap { server -> [SidebarRoom] in
             guard let store = store(for: server) else { return [] }
+            let harnesses = server == .accountGlobal ? sessionHarnesses : [:]
             return RoomSidebarPresentation.listedRooms(store.rooms, on: server).map { room in
                 SidebarRoom(server: server, room: store.roomAsShown(room),
                             session: server == .accountGlobal ? liveSessions.session(inRoom: room.id) : nil,
+                            harness: harnesses[room.id],
                             isArchived: store.isArchived(room), isUnread: store.isUnread(room),
                             matchesMessages: store.messageSearchRoomIDs.contains(room.id))
             }
         }
+    }
+
+    /// The harness of the session each account room was made for, live or ended, by room ID, as the account's room
+    /// list gives it.
+    private var sessionHarnesses: [String: LiveSession.Harness] {
+        var harnesses: [String: LiveSession.Harness] = [:]
+        for room in social.rooms {
+            if let harness = room.session.flatMap({ LiveSession.Harness(rawValue: $0.harness) }) {
+                harnesses[room.roomId] = harness
+            }
+        }
+        return harnesses
     }
 
     /// The rooms the sidebar's search offers under To join: the Inbox's open invitations, and the rooms the API key may

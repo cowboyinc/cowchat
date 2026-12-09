@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
@@ -14,12 +15,14 @@ final class SidebarListTests: XCTestCase {
 
     private func room(_ id: String, on server: WorkspaceStore.Server = .accountGlobal, minutesAgo: Double,
                       parent: String? = nil, description: String? = nil, session: LiveSession? = nil,
-                      archived: Bool = false, unread: Bool = false, messages: Bool = false) -> SidebarRoom {
+                      harness: LiveSession.Harness? = nil, archived: Bool = false, unread: Bool = false,
+                      messages: Bool = false) -> SidebarRoom {
         SidebarRoom(server: server,
                     room: Room(roomID: id, name: id, description: description, parentID: parent,
                                createdAt: stamp(10_000), createdBy: nil, visibility: "public",
                                lastActivity: stamp(minutesAgo), memberCount: nil, encrypted: false),
-                    session: session, isArchived: archived, isUnread: unread, matchesMessages: messages)
+                    session: session, harness: harness, isArchived: archived, isUnread: unread,
+                    matchesMessages: messages)
     }
 
     private func session(_ id: String, folder: String = "cowchat", branch: String = "main",
@@ -132,11 +135,62 @@ final class SidebarListTests: XCTestCase {
 
     // MARK: Places
 
-    func testALiveSessionsRoomIsItsHarnessesAndOtherRoomsArePeoplesOnceItEnds() {
-        XCTAssertEqual(room("live", minutesAgo: 1, session: session("a")).kind, .session(.codex))
-        XCTAssertEqual(room("ended", minutesAgo: 1).kind, .people, "An ended session's room, or a teammate's")
+    func testASessionsRoomIsItsHarnessesLiveOrEndedAndOtherRoomsArePeoples() {
+        XCTAssertEqual(room("live", minutesAgo: 1, session: session("a"), harness: .codex).kind, .session(.codex))
+        XCTAssertEqual(room("ended", minutesAgo: 1, harness: .claudeCode).kind, .session(.claudeCode),
+                       "An ended session's room keeps its harness")
+        XCTAssertEqual(room("standup", minutesAgo: 1).kind, .people, "A room made for no session")
         XCTAssertEqual(room("scratch", on: .local, minutesAgo: 1).kind, .thisMac)
         XCTAssertEqual(room("junction", on: .global, minutesAgo: 1).kind, .people)
+    }
+
+    /// The account's room list names the harness of every session's room, live or ended, so a session's room keeps its
+    /// harness's mark once the session ends, while only a live session gets the cell's state and Add person (Fable, 7).
+    @MainActor
+    func testASessionsRoomKeepsItsHarnessesMarkOnceTheSessionEnds() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "agents": "agents",
+                     "room-invitations": "invitations"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        func sessionRoom(_ id: String, owner: String = "me", harness: String, ended: Bool) -> String {
+            let endedAt = ended ? #""2026-12-08T10:00:00Z""# : "null"
+            return #"{"room_id":"\#(id)","name":"\#(id)","owner_id":"\#(owner)","kind":"session","session":{"agent_id":"s-\#(id)","harness":"\#(harness)","folder":"cowchat","branch":"chad/\#(id)","started_at":"2026-12-08T09:00:00Z","ended_at":\#(endedAt)}}"#
+        }
+        let listed = [sessionRoom("inbox-badges", harness: "claude-code", ended: false),
+                      sessionRoom("fix-reconnect", harness: "codex", ended: true),
+                      sessionRoom("parity-sign-in", harness: "claude", ended: true),
+                      sessionRoom("sidebar-search", owner: "ryan", harness: "codex", ended: false),
+                      #"{"room_id":"standup","name":"standup","owner_id":"me","kind":"chat","session":null}"#]
+        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[\#(listed.joined(separator: ","))]}"#) }
+        let connection = QuietConnection()
+        connection.rooms = ["inbox-badges", "fix-reconnect", "parity-sign-in", "sidebar-search", "standup"].map {
+            Room(roomID: $0, name: $0, description: nil, parentID: nil, createdAt: stamp(100), createdBy: nil,
+                 visibility: "private", lastActivity: stamp(10), memberCount: nil, encrypted: false)
+        }
+        let workspace = try AccountWorkspace.make(server: server, accountConnection: connection,
+                                                  credentials: .signedIn(me, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
+        await workspace.social.refresh()
+        let store = try XCTUnwrap(workspace.accountGlobal)
+        for _ in 0..<500 where store.rooms.count < 5 { try await Task.sleep(nanoseconds: 2_000_000) }
+
+        let cells = workspace.sidebarRooms.filter { $0.server == .accountGlobal }
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: cells.map { ($0.room.name, $0.kind) }),
+                       ["inbox-badges": .session(.claudeCode), "fix-reconnect": .session(.codex),
+                        "parity-sign-in": .session(.claudeCode), "sidebar-search": .session(.codex),
+                        "standup": .people])
+        XCTAssertEqual(cells.filter { $0.session != nil }.map(\.room.name), ["inbox-badges"],
+                       "Only the person's live session has a state and Add person")
+        try SheetHost(SidebarView(isSidebarVisible: .constant(true)).environmentObject(workspace)
+                          .background(SemanticColor.surface400),
+                      size: CGSize(width: 280, height: 420)).snapshot("sidebar-ended-sessions")
     }
 
     /// The help each place icon gives. Which icon each kind of room draws on each connection is in

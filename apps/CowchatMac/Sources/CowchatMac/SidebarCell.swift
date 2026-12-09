@@ -37,9 +37,9 @@ enum SidebarCellEnd: Equatable {
 /// (`SidebarCellEnd`): a mark or the dot centred in a 16 square at its end, so on row x 246, or the time in Caption
 /// ending at 254. A date wider than 40 grows the slot leftwards and the name gives way.
 ///
-/// The place slot says what kind of room the cell holds (`SidebarPlaceIcon`): a live session's room draws its harness's
-/// mark at 16, a room people share Gallop's 16 people glyph (Posse), and a room on this Mac's server SF Symbol
-/// `laptopcomputer`, since the Mac's Gallop set has no device glyph (`Bundled/Icons/svg`).
+/// The place slot says what kind of room the cell holds (`SidebarPlaceIcon`): a session's room, live or ended, draws
+/// its harness's mark at 16, a room people share Gallop's 16 people glyph (Posse), and a room on this Mac's server SF
+/// Symbol `laptopcomputer`, since the Mac's Gallop set has no device glyph (`Bundled/Icons/svg`).
 ///
 /// A live session's cell under the pointer hides its end slot and shows the Add person button there (navigation note,
 /// section 7.4), as Cowboy's rail swaps its end slot for the row's ⋯. The button sits over the cell, outside its
