@@ -276,12 +276,13 @@ final class WorkspaceStore: ObservableObject {
         return social.rooms.first { $0.ownerId == viewer && $0.session?.agentId == agentID }?.name
     }
 
-    /// Opens a session's room, as Add person and Add to session do once the invitation is sent. Nothing is drafted.
+    /// Opens a session's room in the main area, as Add person and Add to session do once the invitation is sent, unless
+    /// it fills the main area already. The Inbox showing it beside its list doesn't count. Nothing is drafted.
     func openSession(_ session: LiveSession) async {
         guard let store = accountGlobal else { return }
         if !store.rooms.contains(where: { $0.id == session.roomID }) { try? await store.refreshRooms() }
         guard accountGlobal === store, let room = store.rooms.first(where: { $0.id == session.roomID }) else { return }
-        if !isSelected(room, on: .accountGlobal) { await select(room: room, on: .accountGlobal) }
+        if !highlightsInSidebar(room, on: .accountGlobal) { await select(room: room, on: .accountGlobal) }
     }
 
     /// Hands the account store's `session_state` frames to the live sessions, lists the rooms again when one names a

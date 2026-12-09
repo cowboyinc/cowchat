@@ -246,6 +246,33 @@ final class InboxSelectionTests: XCTestCase {
         try sidebar.snapshot("sidebar-room-open")
     }
 
+    /// Add person on one of the person's sessions opens the session's room in the main area once the invitation is
+    /// sent, even while the Inbox shows that room beside its list (Fable, round 2).
+    func testAddPersonOpensTheSessionsRoomFromTheInbox() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let workspace = setup.workspace
+        await refresh(setup)
+        await workspace.selectInInbox(try item("message.m2", in: workspace.inbox))
+        XCTAssertEqual(workspace.page, .inbox)
+        XCTAssertTrue(workspace.isSelected(room("r2"), on: .accountGlobal), "The Inbox shows r2 beside its list")
+        server.routes["POST /social/v1/rooms/r2/invitations"] = { _ in
+            (200, #"""
+            {"id":"inv-renzo","room_id":"r2","room_name":"r2","from":{"id":"me","handle":"chad","display_name":"Chad DePue"},
+             "to":{"id":"renzo","handle":"renzo","display_name":"Renzo Bianchi"},"proposed_agents":[],
+             "members":[{"id":"me","handle":"chad","display_name":"Chad DePue"}],"agents":[],"history_policy":"full",
+             "encrypted":false,"slack_connected":false,"status":"pending"}
+            """#)
+        }
+        let session = LiveSession(id: "s-r2", harness: .claudeCode, folder: "cowchat", branch: "chad/r2",
+                                  startedAt: Date(), roomID: "r2")
+
+        let failed = await workspace.addPeople(["renzo"], to: session)
+        XCTAssertEqual(failed, [])
+        XCTAssertNil(workspace.page, "The session's room fills the main area")
+        XCTAssertEqual(setup.account.selectedRoomID, "r2")
+        XCTAssertTrue(workspace.highlightsInSidebar(room("r2"), on: .accountGlobal))
+    }
+
     /// The sidebar's rows that say they are selected, by the first part of their accessible names.
     private func highlighted<Sidebar: View>(in host: SheetHost<Sidebar>) -> [String] {
         func actions(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
