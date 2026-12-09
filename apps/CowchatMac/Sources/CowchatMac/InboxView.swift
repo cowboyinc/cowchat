@@ -152,8 +152,8 @@ struct InboxPage: View {
     }
 }
 
-/// One Inbox row in the list's column (`InboxRowFace`), with the pointer's hover, its menu, and its accessible press
-/// and Done. Its menu marks it read or unread, marks a message done, and declines an open invitation.
+/// One Inbox row in the list's column (`InboxRowFace`), with the pointer's hover, its menu (`InboxItemMenu`), and its
+/// accessible press and Done.
 struct InboxRow: View {
     let item: InboxItem
     let title: String
@@ -177,7 +177,13 @@ struct InboxRow: View {
                      isHovering: isHovering, now: now, select: select, done: done)
             .onHover { isHovering = $0 }
             .contextMenu {
-                InboxItemMenu(isUnread: isUnread, toggleRead: toggleRead, done: done, decline: decline)
+                InboxItemMenu(actions: InboxItemMenu.actions(for: item, isUnread: isUnread)) { action in
+                    switch action {
+                    case .markRead, .markUnread: toggleRead()
+                    case .done: done?()
+                    case .decline: decline?()
+                    }
+                }
             }
             .macAccessibleAction(label: accessibilityLabel, value: isUnread ? "Unread" : nil,
                                  namedActions: done.map { [MacNamedAction(name: "Done", action: $0)] } ?? [],
@@ -253,24 +259,35 @@ struct InboxRowFace: View {
     private var showsDone: Bool { isHovering && done != nil }
 }
 
-/// The Inbox row's right-click menu: Mark as read or Mark as unread, Done on a message, and Decline on an open
-/// invitation.
+/// The Inbox row's right-click menu (`actions(for:isUnread:)`).
 struct InboxItemMenu: View {
-    let isUnread: Bool
-    let toggleRead: () -> Void
-    let done: (() -> Void)?
-    let decline: (() -> Void)?
+    enum Action: Hashable { case markRead, markUnread, done, decline }
+
+    let actions: [Action]
+    let perform: (Action) -> Void
+
+    /// What an item's menu offers: Mark as read or Mark as unread and Done on a message, and Decline alone on an open
+    /// invitation, which counts as unread until it is answered.
+    static func actions(for item: InboxItem, isUnread: Bool) -> [Action] {
+        item.isOpenInvitation ? [.decline] : [isUnread ? .markRead : .markUnread, .done]
+    }
 
     var body: some View {
-        // copy:
-        Button(isUnread ? "Mark as read" : "Mark as unread", action: toggleRead)
-        if let done {
-            // copy:
-            Button("Done", action: done)
-        }
-        if let decline {
-            // copy:
-            Button("Decline", role: .destructive, action: decline)
+        ForEach(actions, id: \.self) { action in
+            switch action {
+            case .markRead:
+                // copy:
+                Button("Mark as read") { perform(action) }
+            case .markUnread:
+                // copy:
+                Button("Mark as unread") { perform(action) }
+            case .done:
+                // copy:
+                Button("Done") { perform(action) }
+            case .decline:
+                // copy:
+                Button("Decline", role: .destructive) { perform(action) }
+            }
         }
     }
 }

@@ -228,8 +228,10 @@ final class InboxStore: ObservableObject {
 
     // MARK: Read and done
 
+    /// Whether an item shows and counts as unread. An open invitation always does until it is answered, whatever read
+    /// mark this Mac holds for it.
     func isUnread(_ item: InboxItem) -> Bool {
-        if unreadIDs.contains(item.id) { return true }
+        if item.isOpenInvitation || unreadIDs.contains(item.id) { return true }
         return !readIDs.contains(item.id) && item.readOnServer != true
     }
 

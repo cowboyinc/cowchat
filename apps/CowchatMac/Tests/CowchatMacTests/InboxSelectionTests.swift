@@ -237,6 +237,31 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(setup.workspace.page, .inbox, "Return has no room to open")
     }
 
+    /// An open invitation counts as unread until it is answered. Its menu has no Mark as read, and a read mark this Mac
+    /// holds for it, as the menu could leave before, doesn't take it out of the Inbox's count, which the sidebar shows,
+    /// or the Dock's.
+    func testAnOpenInvitationCountsUntilItIsAnswered() async throws {
+        let defaults = try defaults()
+        let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]), defaults: defaults)
+        let inbox = setup.workspace.inbox
+        let scope = try XCTUnwrap(setup.workspace.social.savedSession.map(WorkspaceStore.accountScope))
+        defaults.set(["invitation.inv1"], forKey: InboxStore.readStateKey(accountScope: scope))
+        inbox.use(account: nil, scope: nil)
+        inbox.use(account: me, scope: scope)
+        await refresh(setup)
+        let invitation = try item("invitation.inv1", in: inbox)
+        XCTAssertTrue(inbox.isUnread(invitation), "The stored read mark doesn't count while it is open")
+        XCTAssertEqual(inbox.unreadCount, 4, "The invitation, two messages and the community mention")
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "4")
+        inbox.markRead(invitation)
+        XCTAssertTrue(inbox.isUnread(invitation))
+        XCTAssertEqual(InboxItemMenu.actions(for: invitation, isUnread: true), [.decline], "No Mark as read")
+
+        let message = try item("message.m1", in: inbox)
+        XCTAssertEqual(InboxItemMenu.actions(for: message, isUnread: true), [.markRead, .done])
+        XCTAssertEqual(InboxItemMenu.actions(for: message, isUnread: false), [.markUnread, .done])
+    }
+
     /// The right side's Send reaches the room it shows, after the selection moves between an account item and a
     /// community item, whose rooms are on different stores.
     func testASendFromTheRightSideReachesTheShownRoomAcrossAccountAndCommunityItems() async throws {
