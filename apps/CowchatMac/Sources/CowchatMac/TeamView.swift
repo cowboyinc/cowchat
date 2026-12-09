@@ -3,8 +3,11 @@ import CowchatKit
 
 /// The Team page: the header with the count under the title and the team field and the search at its end, then one
 /// group per person who shares their work, 32 apart, each with a head, up to five rows with the Inbox's seams between
-/// them and a row for the rest, in one column at the Inbox's reading width of 760.
+/// them and a row for the rest, in one column of 600.
 struct TeamPage: View {
+    /// The column's width: narrower than the message column's 760, so a row's state sits near its branch's name.
+    static let columnWidth: CGFloat = 600
+
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var team: TeamStore
     /// The account's rooms, which say which rows open a room.
@@ -15,7 +18,8 @@ struct TeamPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            PageHeader(title: "Team", caption: caption, rowsWidth: rowsWidth) {
+            PageHeader(title: "Team", caption: caption,
+                       rowsWidth: rowsWidth ?? Self.columnWidth + PageLayout.listInset * 2) {
                 HStack(spacing: 8) {
                     // Switching keeps the typed search, so the caption's count is the new team's.
                     TeamMenuField(teams: workspace.teams)
@@ -76,7 +80,7 @@ struct TeamPage: View {
                     }
                 }
             }
-            .frame(maxWidth: PageLayout.listWidth, alignment: .leading)
+            .frame(maxWidth: Self.columnWidth, alignment: .leading)
             // The list starts with a head, as Friends' does, and the header with its count ends a little under it.
             .padding(.top, PageLayout.listTop(firstTextInset: TeamGroupHead.textInset,
                                               belowLastText: PageLayout.belowLastText(hasCaption: true)))
