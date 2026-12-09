@@ -188,6 +188,8 @@ struct SheetChoiceRow<Mark: View>: View {
     private var hasMarkSlot = true
     /// Whether the row ends at its 16 inset, with no 12 and 16 slot (`endingAtEdge()`).
     private var endsAtEdge = false
+    /// Whether the name keeps its whole width before the fact does (`namingFirst()`).
+    private var namesFirst = false
     @ViewBuilder let mark: () -> Mark
 
     init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true,
@@ -225,6 +227,15 @@ struct SheetChoiceRow<Mark: View>: View {
     func endingAtEdge() -> Self {
         var row = self
         row.endsAtEdge = true
+        return row
+    }
+
+    /// The row with its name kept whole while there is room for it: when the row is short of width the fact is cut
+    /// with "…" first, and the name only once the fact has given up all it can. The Inbox's session picker, beside the
+    /// list in a narrow window, draws its rows so, since the session's name tells sessions in one repo apart.
+    func namingFirst() -> Self {
+        var row = self
+        row.namesFirst = true
         return row
     }
 
@@ -269,17 +280,31 @@ struct SheetChoiceRow<Mark: View>: View {
                     .frame(width: 24, height: 24)
                 Spacer().frame(width: 12)
             }
-            Text(name)
-                .gallopText(.bodyM, color: SemanticColor.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let fact {
+            if namesFirst, let fact {
+                Text(name)
+                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                Spacer(minLength: 12)
                 Text(fact)
                     .gallopText(.bodyS, color: SemanticColor.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(width: 100, alignment: .trailing)
+                    .frame(maxWidth: 100, alignment: .trailing)
+            } else {
+                Text(name)
+                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let fact {
+                    Text(fact)
+                        .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: 100, alignment: .trailing)
+                }
             }
             if endsAtEdge {
                 end()

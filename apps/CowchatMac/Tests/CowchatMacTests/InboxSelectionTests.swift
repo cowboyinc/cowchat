@@ -419,7 +419,80 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(header.map(\.label), ["Clear all"])
         let clear = try host.action("Clear all")
         XCTAssertTrue(clear.isEnabled)
-        XCTAssertEqual(clear.frame.maxX, InboxPage.listColumnWidth - 20, accuracy: 1, "At the header's end")
+        XCTAssertEqual(clear.frame.maxX, InboxPage.listColumnMaxWidth - 20, accuracy: 1, "At the header's end")
+    }
+
+    // MARK: The narrow window
+
+    /// The list narrows with the window, from 340 down to 260, and the right side gets the rest. In the narrowest
+    /// window the page beside the sidebar is 612 wide, so the list is 260 and the right side about 350.
+    func testTheListNarrowsWithTheWindow() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        await refresh(setup)
+        let workspace = setup.workspace
+        await workspace.selectInInbox(try item("message.m1", in: workspace.inbox))
+        for (page, list) in [(612, 260), (700, 260), (740, 300), (792, 340), (1_000, 340)] as [(CGFloat, CGFloat)] {
+            let host = SheetHost(InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions,
+                                           social: workspace.social, isSidebarVisible: .constant(true))
+                                    .environmentObject(workspace)
+                                    .environmentObject(workspace.local)
+                                    .environmentObject(workspace.liveSessions),
+                                 size: CGSize(width: page, height: 640))
+            try await until("the room shows") { host.labels.contains("Send message") }
+            host.settle(for: 0.2)
+            XCTAssertEqual(try host.action("Clear all").frame.maxX, list - 20, accuracy: 1, "A page \(page) wide")
+            let send = try host.action("Send message")
+            XCTAssertEqual(send.frame.maxX, page - 14, accuracy: 2, "The right side reaches the page's end")
+        }
+    }
+
+    /// A message's name and time stay on one line in a narrow room, as beside the list: a long name is cut with "…"
+    /// and the time stays whole, so its row is as tall as one with a short name.
+    func testANarrowRoomKeepsTheNameAndTimeOnOneLine() throws {
+        let message = try message("m", in: "r1", content: "Test log for the restart case")
+        let now = try XCTUnwrap(message.timestamp.cowchatDate).addingTimeInterval(24 * 60)
+        func height(_ name: String, width: CGFloat) -> CGFloat {
+            let row = MessageFeedRow(message: message, isMine: false, now: now, senderName: name)
+            return NSHostingController(rootView: row).sizeThatFits(in: CGSize(width: width, height: 2_000)).height
+        }
+        for width: CGFloat in [200, 240, 320] {
+            XCTAssertEqual(height("fix-reconnect-after-sleep", width: width), height("Ryan", width: width),
+                           accuracy: 0.5, "\(width) wide")
+        }
+    }
+
+    /// In the invitation pane's session picker a session's name keeps its whole width before the repo does: in a row
+    /// too narrow for both at their widths, the repo is cut first, so the name draws as it does with no repo beside it.
+    func testThePickersSessionNameKeepsItsWidthBeforeTheRepo() throws {
+        let width: CGFloat = 250
+        func drawing(fact: String?) throws -> NSBitmapImageRep {
+            let row = SheetChoiceRow(name: "tokens-sync", fact: fact, isChosen: false, choose: {}) {
+                HarnessMark(harness: .claudeCode, size: 24)
+            }
+            .namingFirst()
+            .background(SemanticColor.surface500)
+            let host = SheetHost(row, size: CGSize(width: width, height: 44))
+            let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
+            host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+            return bitmap
+        }
+        let alone = try drawing(fact: nil)
+        let beside = try drawing(fact: "gallop")
+        let name = NSHostingView(rootView: Text("tokens-sync").gallopText(.bodyM, color: SemanticColor.textPrimary))
+            .fittingSize.width
+        let leading = SheetChoiceRow<EmptyView>.nameLeading
+        XCTAssertGreaterThan(leading + name, width - 16 - 28 - 100, "Too narrow for the name beside a 100 repo column")
+        let scale = CGFloat(alone.pixelsWide) / width
+        var differing = 0
+        for x in Int(leading * scale)..<Int((leading + name) * scale) {
+            for y in 0..<alone.pixelsHigh {
+                guard let one = alone.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                      let other = beside.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                if abs(one.redComponent - other.redComponent) + abs(one.greenComponent - other.greenComponent)
+                    + abs(one.blueComponent - other.blueComponent) > 0.06 { differing += 1 }
+            }
+        }
+        XCTAssertEqual(differing, 0, "The name is drawn whole beside the repo")
     }
 
     func testDoneAndClearAllOnEachKindOfItem() async throws {
@@ -627,6 +700,7 @@ final class InboxSelectionTests: XCTestCase {
         let feed: [(String, String, String)] = [
             ("nico-mac", "Nico Alvarez", "I moved the ledger to integer cents, so the totals no longer drift by a cent."),
             ("chad-mac", "Chad DePue", "Good. Does the export still show dollars?"),
+            ("s-fix", "fix-reconnect-after-sleep", "Test log for the restart case: the totals match after a reconnect."),
             ("nico-mac", "Nico Alvarez", "Yes, the export formats them back. The ledger rounds to cents now. "
                 + "Can you check the totals before I merge?"),
         ]
@@ -658,6 +732,10 @@ final class InboxSelectionTests: XCTestCase {
             SocialRoom(roomId: "s-room-2", name: "release-notes", ownerId: "me", kind: "session",
                        session: .init(agentId: "s2", harness: "codex", folder: "cowchat", branch: "pmandia/release-notes",
                                       startedAt: at(minutesAgo: 20), endedAt: nil, state: "idle")),
+            SocialRoom(roomId: "s-room-3", name: "tokens-sync-after-rename", ownerId: "me", kind: "session",
+                       session: .init(agentId: "s3", harness: "claude-code", folder: "gallop-foundations",
+                                      branch: "pmandia/tokens-sync", startedAt: at(minutesAgo: 10), endedAt: nil,
+                                      state: "working")),
         ], viewerID: "me")
         await workspace.inbox.refresh(social: workspace.social, community: community, people: [me], owner: { _ in nil })
         await workspace.inbox.marksSettled()
@@ -692,10 +770,26 @@ final class InboxSelectionTests: XCTestCase {
             }
         }
         .padding(.horizontal, InboxPage.listMargin)
-        .frame(width: InboxPage.listColumnWidth)
+        .frame(width: InboxPage.listColumnMaxWidth)
         .background(SemanticColor.surface500)
-        let hovered = SheetHost(rows, size: CGSize(width: InboxPage.listColumnWidth, height: 240))
+        let hovered = SheetHost(rows, size: CGSize(width: InboxPage.listColumnMaxWidth, height: 240))
         try hovered.snapshot("inbox-rows-hovered")
+
+        // The narrowest window, 900 wide with the sidebar, with People left open in a room: a message selected, then
+        // the invitation.
+        workspace.showRoomPeople(true, keep: false)
+        workspace.show(.inbox)
+        await workspace.selectInInbox(try item("message.m1", in: workspace.inbox))
+        let window = SheetHost(ContentView()
+                                   .environmentObject(workspace)
+                                   .environmentObject(workspace.activeStore),
+                               size: CGSize(width: 900, height: 640))
+        for _ in 0..<6 { window.settle(for: 0.15) }
+        try window.snapshot("inbox-narrow-message-selected")
+        await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
+        for _ in 0..<3 { window.settle(for: 0.15) }
+        try window.snapshot("inbox-narrow-invitation-selected")
+        workspace.showRoomPeople(false, keep: false)
 
         await workspace.selectInInbox(nil)
         await workspace.clearInbox()

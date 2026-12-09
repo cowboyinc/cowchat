@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 import CowchatKit
 
-/// The Inbox page, as Linear's inbox works: the list on the left at a fixed width, and the selected item on the right.
+/// The Inbox page, as Linear's inbox works: the list on the left, and the selected item on the right. The list is 340
+/// wide and narrows with the window down to 260, so the right side keeps room for a feed in the narrowest window.
 /// The list's header has Clear all, and its rows are open invitations first and then everything else, newest first.
 /// Selecting a message shows its room on the right and reads it, so the header has no Mark all read; selecting an open
 /// invitation shows its Join and Decline. Before the first poll answers the list draws only its header.
@@ -17,24 +18,36 @@ struct InboxPage: View {
     @Binding var isSidebarVisible: Bool
     @StateObject private var listKeys = InboxListKeys.Focus()
 
-    /// The list's column: its rows and the even margins at both sides.
-    static let listColumnWidth: CGFloat = 340
+    /// The list's column, its rows and the even margins at both sides, at its widest and at its narrowest.
+    static let listColumnMaxWidth: CGFloat = 340
+    static let listColumnMinWidth: CGFloat = 260
+    /// How wide the right side stays while the list can still narrow: what it has at the default window.
+    static let detailKeptWidth: CGFloat = 440
     /// The margin at each side of the rows.
     static let listMargin: CGFloat = 8
 
+    /// The list's width on a page `width` wide. The list gives up width before the right side does: the right side
+    /// keeps 440 until the list is down to 260, and then takes the rest. At the narrowest window, whose page is 612
+    /// beside the sidebar, the list is 260 and the right side about 350.
+    static func listColumnWidth(page width: CGFloat) -> CGFloat {
+        min(listColumnMaxWidth, max(listColumnMinWidth, width - detailKeptWidth))
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            listColumn
-                .frame(width: Self.listColumnWidth)
-                .frame(maxHeight: .infinity, alignment: .top)
-            Rectangle()
-                .fill(SemanticColor.borderDefault)
-                .frame(width: 0.5)
-                .accessibilityHidden(true)
-            InboxDetailPane(inbox: inbox, sessions: sessions, isSidebarVisible: $isSidebarVisible)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        GeometryReader { page in
+            HStack(spacing: 0) {
+                listColumn
+                    .frame(width: Self.listColumnWidth(page: page.size.width))
+                    .frame(maxHeight: .infinity, alignment: .top)
+                Rectangle()
+                    .fill(SemanticColor.borderDefault)
+                    .frame(width: 0.5)
+                    .accessibilityHidden(true)
+                InboxDetailPane(inbox: inbox, sessions: sessions, isSidebarVisible: $isSidebarVisible)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var listColumn: some View {
@@ -456,6 +469,7 @@ struct InboxInvitationPane: View {
                     } mark: {
                         HarnessMark(harness: live.harness, size: 24)
                     }
+                    .namingFirst()
                 }
                 if hidden > 0 {
                     SessionsMoreRow(title: LiveSessions.moreTitle(hidden: hidden, showsAll: showsAllSessions),

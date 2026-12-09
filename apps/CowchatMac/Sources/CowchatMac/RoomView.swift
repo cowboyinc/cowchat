@@ -913,13 +913,20 @@ struct MessageFeedRow: View, Equatable {
             HStack(alignment: .top, spacing: 11) {
                 AgentAvatar(name: senderName, harness: harness, size: 24)
                 VStack(alignment: .leading, spacing: 7) {
+                    // One line: in a narrow room, such as beside the Inbox's list, the name is cut with "…" so the
+                    // time and the chip keep their whole width.
                     HStack(spacing: 8) {
                         Text(senderName)
                             .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Text(relativeTimestamp)
                             .gallopText(.caption, color: SemanticColor.textTertiary)
+                            .lineLimit(1)
+                            .fixedSize()
                         if let resolvedApp {
                             OpenInAgentAppChip(app: resolvedApp, isVisible: isHovering)
+                                .fixedSize()
                         }
                     }
                     .modifier(OpenInAppAccessibility(label: openInLabel, value: relativeTimestamp, action: openInApp))
