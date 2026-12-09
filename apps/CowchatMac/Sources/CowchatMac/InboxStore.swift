@@ -166,6 +166,10 @@ final class InboxStore: ObservableObject {
     /// The requests handing the server its marks, and whether another pass is wanted when they end.
     private var syncing: Task<Void, Never>?
     private var syncsAgain = false
+    /// The read or unread request the server is answering now: each of its items with the state it asks for. A mark
+    /// made meanwhile is judged against that state, which the server will hold once it answers, so the person's last
+    /// choice is sent after it.
+    private var readsInFlight: [String: Bool] = [:]
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -190,6 +194,7 @@ final class InboxStore: ObservableObject {
         unreadIDs = []
         syncing = nil
         syncsAgain = false
+        readsInFlight = [:]
         readIDs = scope.flatMap { defaults.array(forKey: Self.readStateKey(accountScope: $0)) as? [String] }
             .map(Set.init) ?? []
         doneIDs = scope.flatMap { defaults.array(forKey: Self.doneStateKey(accountScope: $0)) as? [String] }
@@ -235,7 +240,7 @@ final class InboxStore: ObservableObject {
 
     func markUnread(_ item: InboxItem) {
         setRead(readIDs.subtracting([item.id]))
-        guard item.readOnServer == true, !serverLacksMarks else { return }
+        guard serverHoldsRead(item) == true, !serverLacksMarks else { return }
         unreadIDs.insert(item.id)
         syncMarks()
     }
@@ -243,8 +248,15 @@ final class InboxStore: ObservableObject {
     private func markRead(_ targets: [InboxItem]) {
         let ids = Set(targets.map(\.id))
         unreadIDs.subtract(ids)
-        setRead(readIDs.union(targets.filter { $0.readOnServer != true }.map(\.id)))
+        setRead(readIDs.union(targets.filter { serverHoldsRead($0) != true }.map(\.id)))
         if targets.contains(where: { $0.readOnServer != nil }) { syncMarks() }
+    }
+
+    /// Whether the server holds an item as read once the request it is answering now ends: that request's state for
+    /// the item, or else the state it last gave. Nil for an item it keeps nothing for.
+    private func serverHoldsRead(_ item: InboxItem) -> Bool? {
+        guard let held = found.first(where: { $0.id == item.id })?.readOnServer ?? item.readOnServer else { return nil }
+        return readsInFlight[item.id] ?? held
     }
 
     /// Marks messages done, which takes them out of the list. An open invitation has no Done; it waits for an answer.
@@ -287,7 +299,8 @@ final class InboxStore: ObservableObject {
     }
 
     /// Hands the server the marks it should hold and doesn't yet, for the items it last listed: done first, then
-    /// read, then unread, 100 IDs a request. Each mark goes once the server answers with it. A failed request keeps
+    /// read, then unread, 100 IDs a request. Each request takes the marks as they are when it goes, so one the person
+    /// changed meanwhile goes as they left it. Each mark goes once the server answers with it. A failed request keeps
     /// its marks and the rest for the next poll, and a 404 keeps every mark on this Mac from then on.
     func syncMarks() {
         guard syncing == nil else {
@@ -313,30 +326,46 @@ final class InboxStore: ObservableObject {
     private func sendMarks() async {
         guard !serverLacksMarks, let api = try? api?() else { return }
         let ticket = generation
-        let rows = found.filter { $0.readOnServer != nil }
-        let passes: [(path: String, read: Bool?, ids: [String])] = [
-            ("done", nil, rows.map(\.id).filter(doneIDs.contains)),
-            ("read", true, rows.filter { $0.readOnServer == false }.map(\.id).filter(readIDs.contains)),
-            ("read", false, rows.filter { $0.readOnServer == true }.map(\.id).filter(unreadIDs.contains)),
-        ]
-        for pass in passes {
-            for start in stride(from: 0, to: pass.ids.count, by: InboxMarkReply.batch) {
-                let batch = Array(pass.ids[start..<min(start + InboxMarkReply.batch, pass.ids.count)])
+        for read in [nil, true, false] as [Bool?] {
+            var sent: Set<String> = []
+            while true {
+                let batch = Array(waitingMarks(read: read).filter { !sent.contains($0) }.prefix(InboxMarkReply.batch))
+                guard !batch.isEmpty else { break }
+                sent.formUnion(batch)
                 var body: [String: Any] = ["ids": batch]
-                if let read = pass.read { body["read"] = read }
-                let reply: InboxMarkReply
+                if let read {
+                    body["read"] = read
+                    for id in batch { readsInFlight[id] = read }
+                }
+                let reply: Result<InboxMarkReply, Error>
                 do {
-                    reply = try await api.social(["inbox", pass.path], method: "POST", body: body)
-                } catch let error where SocialAPI.httpStatus(of: error) == 404 {
-                    if ticket == generation { serverLacksMarks = true }
-                    return
+                    reply = .success(try await api.social(["inbox", read == nil ? "done" : "read"], method: "POST",
+                                                          body: body))
                 } catch {
-                    return
+                    reply = .failure(error)
                 }
                 guard ticket == generation else { return }
-                marksAnswered += 1
-                settle(Set(reply.ids), done: pass.read == nil, read: pass.read)
+                for id in batch { readsInFlight[id] = nil }
+                switch reply {
+                case let .success(answer):
+                    marksAnswered += 1
+                    settle(Set(answer.ids), done: read == nil, read: read)
+                case let .failure(error):
+                    if SocialAPI.httpStatus(of: error) == 404 { serverLacksMarks = true }
+                    return
+                }
             }
+        }
+    }
+
+    /// The marks the server should hold and doesn't, for the items it last listed: done when `read` is nil, else read
+    /// or unread.
+    private func waitingMarks(read: Bool?) -> [String] {
+        let rows = found.filter { $0.readOnServer != nil }
+        switch read {
+        case nil: return rows.map(\.id).filter(doneIDs.contains)
+        case true?: return rows.filter { $0.readOnServer == false }.map(\.id).filter(readIDs.contains)
+        case false?: return rows.filter { $0.readOnServer == true }.map(\.id).filter(unreadIDs.contains)
         }
     }
 

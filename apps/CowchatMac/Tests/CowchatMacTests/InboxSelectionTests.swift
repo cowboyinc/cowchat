@@ -556,6 +556,44 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertNotNil(relaunched.workspace.inbox.items.first { $0.id == "message.m1" })
     }
 
+    // MARK: Read and unread on their way
+
+    /// Selecting an unread message asks the server to read it. Marked unread before that answer comes, it stays
+    /// unread, here and on the server. The other way round, marked read while its unread is on its way, it ends read.
+    func testTheLastReadOrUnreadWinsOverARequestOnItsWay() async throws {
+        let server = InboxServer(rows: rows)
+        server.markRead(["message.m2"])
+        let setup = try await setUp(server)
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+
+        self.server.hold("POST /social/v1/inbox/read")
+        await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        try await until("the read is on its way") { server.markRequests.count == 1 }
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
+        inbox.markUnread(try item("message.m1", in: inbox))
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)), "Unread at once")
+        self.server.release("POST /social/v1/inbox/read")
+        await inbox.marksSettled()
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)), "The read's answer doesn't undo it")
+        XCTAssertEqual(server.readIDs, ["message.m2"], "The server holds it unread")
+        XCTAssertEqual(server.markRequests.map(\.ids), [["message.m1"], ["message.m1"]], "Read, then unread")
+
+        self.server.hold("POST /social/v1/inbox/read")
+        inbox.markUnread(try item("message.m2", in: inbox))
+        try await until("the unread is on its way") { server.markRequests.count == 3 }
+        inbox.markRead(try item("message.m2", in: inbox))
+        XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)), "Read at once")
+        self.server.release("POST /social/v1/inbox/read")
+        await inbox.marksSettled()
+        XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)), "The unread's answer doesn't undo it")
+        XCTAssertEqual(server.readIDs, ["message.m2"], "The server holds it read")
+
+        await refresh(setup)
+        XCTAssertTrue(inbox.isUnread(try item("message.m1", in: inbox)), "The next poll agrees")
+        XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)))
+    }
+
     // MARK: A poll that crosses a mark
 
     /// A poll gets its list, then reads the community rooms, and Done is answered during that read. The list is older
