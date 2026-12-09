@@ -319,6 +319,36 @@ final class InboxSelectionTests: XCTestCase {
                           "In the main window the panel is open")
     }
 
+    /// Choosing an invitation under To join in the sidebar's search shows the Inbox, which queues putting back the
+    /// room of the message it showed last, and then selects the invitation. The queued restore is older than that
+    /// selection, so it is dropped and the invitation's Join and Decline stay.
+    func testAnInvitationChosenFromSearchStaysSelected() async throws {
+        let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        await workspace.selectInInbox(try item("message.m1", in: workspace.inbox))
+        XCTAssertEqual(shown(workspace), "room message.m1 accountGlobal r1")
+        let other = try XCTUnwrap(setup.account.rooms.first { $0.id == "r2" })
+        await workspace.select(room: other, on: .accountGlobal)
+        XCTAssertNil(workspace.page, "Another room is open in the main window")
+
+        await workspace.openInvitation(itemID: "invitation.inv1")
+        for _ in 0..<5 {
+            await Task.yield()
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(workspace.page, .inbox)
+        XCTAssertEqual(workspace.inbox.selectedID, "invitation.inv1")
+        XCTAssertEqual(shown(workspace), "invitation invitation.inv1")
+        XCTAssertEqual(setup.account.selectedRoomID, "r2", "The message's room wasn't put back")
+
+        // With no newer selection, showing the Inbox puts its message's room back.
+        await workspace.selectInInbox(try item("message.m1", in: workspace.inbox))
+        await workspace.select(room: other, on: .accountGlobal)
+        workspace.show(.inbox)
+        try await until("the message's room is back") { shown(workspace) == "room message.m1 accountGlobal r1" }
+    }
+
     // MARK: Keys
 
     /// Presses a key as AppKit hands it on: to the window's key equivalents first, then to whoever has the keyboard.

@@ -603,12 +603,17 @@ final class WorkspaceStore: ObservableObject {
     // MARK: The Inbox and Team
 
     /// Shows a page in the main area in place of the room, which stays open under it. The Inbox shows its selected
-    /// message's room again, which another room may have replaced in its store since.
+    /// message's room again, which another room may have replaced in its store since. That waits its turn, and a
+    /// selection made meanwhile, such as an invitation chosen from the sidebar's search, drops it.
     func show(_ page: Page) {
         self.page = page
         scheduleSessionRoomArchive()
         if page == .inbox, let item = inbox.selected, !item.isOpenInvitation, !showsSelectedRoom(of: item.server) {
-            Task { await selectInInbox(item) }
+            let selection = inbox.selectionCount
+            Task { [weak self] in
+                guard let self, self.inbox.selectionCount == selection else { return }
+                await self.selectInInbox(item)
+            }
         }
     }
 

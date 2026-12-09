@@ -142,6 +142,8 @@ final class InboxStore: ObservableObject {
     @Published private(set) var unreadIDs: Set<String> = []
     /// The item the Inbox's right side shows.
     @Published private(set) var selectedID: String?
+    /// How many times the selection has changed, so work queued for one selection can tell a newer one replaced it.
+    private(set) var selectionCount = 0
     /// Called when the selection changes, after it has.
     var onSelectionChanged: (() -> Void)?
     /// The account's API for read and done, which the workspace sets. It throws while another account, or none, is
@@ -210,6 +212,7 @@ final class InboxStore: ObservableObject {
     func select(_ item: InboxItem?) {
         guard item?.id != selectedID else { return }
         selectedID = item?.id
+        selectionCount += 1
         onSelectionChanged?()
     }
 
