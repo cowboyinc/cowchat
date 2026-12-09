@@ -3,9 +3,9 @@ import SwiftUI
 import CowchatKit
 
 /// The Inbox page, as Linear's inbox works: the list on the left at a fixed width, and the selected item on the right.
-/// The list's header has Mark all read and Clear all, and its rows are open invitations first and then everything
-/// else, newest first. Selecting a message shows its room on the right and reads it; selecting an open invitation shows
-/// its Join and Decline. Before the first poll answers the list draws only its header.
+/// The list's header has Clear all, and its rows are open invitations first and then everything else, newest first.
+/// Selecting a message shows its room on the right and reads it, so the header has no Mark all read; selecting an open
+/// invitation shows its Join and Decline. Before the first poll answers the list draws only its header.
 ///
 /// While the list has the keyboard, up and down move the selection, Return opens the selected message's room in the
 /// main window, and E marks it done. The room's message field keeps its own keys.
@@ -41,21 +41,13 @@ struct InboxPage: View {
         VStack(alignment: .leading, spacing: 0) {
             // copy:
             PageHeader(title: "Inbox") {
-                HStack(spacing: 8) {
-                    // copy:
-                    Button("Mark all read") { inbox.markAllRead() }
-                        .disabled(!inbox.hasUnreadMessages)
-                        .macAccessibleAction(label: "Mark all read", isEnabled: inbox.hasUnreadMessages) {
-                            inbox.markAllRead()
-                        }
-                    // copy:
-                    Button("Clear all") { Task { await workspace.clearInbox() } }
-                        .disabled(!inbox.hasClearable)
-                        .macAccessibleAction(label: "Clear all", isEnabled: inbox.hasClearable) {
-                            Task { await workspace.clearInbox() }
-                        }
-                }
-                .buttonStyle(CowchatPillButtonStyle())
+                // copy:
+                Button("Clear all") { Task { await workspace.clearInbox() } }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(!inbox.hasClearable)
+                    .macAccessibleAction(label: "Clear all", isEnabled: inbox.hasClearable) {
+                        Task { await workspace.clearInbox() }
+                    }
             }
             if inbox.isLoaded {
                 if inbox.items.isEmpty {

@@ -20,7 +20,7 @@ final class PageLayoutTests: XCTestCase {
     func testEachListsFirstLineOfTextSits32UnderTheHeadersLastText() {
         XCTAssertEqual(InboxRow.textInset, 16)
         XCTAssertEqual(PageLayout.belowLastText(hasCaption: false, accessoryHeight: CowchatPillButtonStyle.height), 8,
-                       "Mark all read reaches 8 under the Inbox title's line")
+                       "Clear all reaches 8 under the Inbox title's line")
         XCTAssertEqual(PageLayout.belowLastText(hasCaption: false, accessoryHeight: 20), 0,
                        "A shorter accessory adds nothing")
         XCTAssertEqual(PageLayout.belowLastText(hasCaption: true), 1.5, "The 58 header ends 1.5 under its line")

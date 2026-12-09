@@ -57,7 +57,7 @@ struct PageHeader<Accessory: View>: View {
     }
 
     var body: some View {
-        // Top-aligned, so a taller accessory such as Mark all read does not move the title.
+        // Top-aligned, so a taller accessory such as Clear all does not move the title.
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)

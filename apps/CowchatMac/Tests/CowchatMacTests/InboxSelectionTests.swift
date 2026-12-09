@@ -363,6 +363,28 @@ final class InboxSelectionTests: XCTestCase {
 
     // MARK: Done and Clear all
 
+    /// The list's header holds Clear all alone, at its end: the list is 340 wide, and selecting an item already reads
+    /// it, so there is no Mark all read beside it.
+    func testTheListsHeaderHoldsOnlyClearAll() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        await refresh(setup)
+        let workspace = setup.workspace
+        let size = CGSize(width: 800, height: 640)
+        let host = SheetHost(InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions,
+                                       social: workspace.social, isSidebarVisible: .constant(true))
+                                .environmentObject(workspace)
+                                .environmentObject(workspace.local)
+                                .environmentObject(workspace.liveSessions),
+                             size: size)
+        host.settle(for: 0.3)
+        XCTAssertFalse(host.labels.contains("Mark all read"))
+        let header = host.actions.filter { $0.frame.minY > size.height - PageLayout.titleTop - 40 }
+        XCTAssertEqual(header.map(\.label), ["Clear all"])
+        let clear = try host.action("Clear all")
+        XCTAssertTrue(clear.isEnabled)
+        XCTAssertEqual(clear.frame.maxX, InboxPage.listColumnWidth - 20, accuracy: 1, "At the header's end")
+    }
+
     func testDoneAndClearAllOnEachKindOfItem() async throws {
         let server = InboxServer(rows: rows + [.init(id: "m3", room: "r1", at: "2026-12-08T09:05:00Z")],
                                  invitations: [invitation("inv1")])

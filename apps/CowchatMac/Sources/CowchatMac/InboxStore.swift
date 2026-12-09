@@ -228,9 +228,6 @@ final class InboxStore: ObservableObject {
     /// Every unread item that is not done, open invitations included, which the sidebar and the Dock show.
     var unreadCount: Int { items.filter(isUnread).count }
 
-    /// Whether Mark all read has anything to do: an unread item that is not an open invitation.
-    var hasUnreadMessages: Bool { items.contains { !$0.isOpenInvitation && isUnread($0) } }
-
     /// Whether Clear all has anything to do: an item that is not an open invitation, which waits for an answer.
     var hasClearable: Bool { items.contains { !$0.isOpenInvitation } }
 
@@ -242,9 +239,6 @@ final class InboxStore: ObservableObject {
         unreadIDs.insert(item.id)
         syncMarks()
     }
-
-    /// Marks every unread message read. Open invitations stay unread, since they wait for an answer.
-    func markAllRead() { markRead(items.filter { !$0.isOpenInvitation }) }
 
     private func markRead(_ targets: [InboxItem]) {
         let ids = Set(targets.map(\.id))
