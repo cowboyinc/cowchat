@@ -578,7 +578,8 @@ struct ChatRoomView: View {
     }
 
     /// A connected room with no messages: one quiet line, "No messages yet" in Body S and Text/Tertiary with no glyph
-    /// (Patrick, 8 Dec), centred in the feed above the field, with Copy connect prompt below it.
+    /// (Patrick, 8 Dec), centred in the feed above the field, with Copy connect prompt below it as the secondary pill,
+    /// so the button is no louder than the line.
     private var emptyRoom: some View {
         VStack(spacing: 0) {
             // copy:
@@ -604,7 +605,7 @@ struct ChatRoomView: View {
                 Text(hasCopiedEmptyRoomPrompt ? "Copied" : "Copy connect prompt")
             }
         }
-        .buttonStyle(CowchatPillButtonStyle(prominent: true))
+        .buttonStyle(CowchatPillButtonStyle())
         .macAccessibleAction(label: "Copy connect prompt") {
             copyConnectPrompt()
         }
