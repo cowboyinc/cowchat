@@ -207,10 +207,15 @@ struct InboxRow: View {
                                  action: select)
     }
 
-    // copy:
-    /// "Logan's sign-in-field, cowboy-junction, 39m ago, could you review…"
     private var accessibilityLabel: String {
-        [title, room, InboxTime.relative(item.at, now: now), item.message].filter { !$0.isEmpty }
+        Self.accessibilityLabel(title: title, room: room, at: item.at, now: now, message: item.message)
+    }
+
+    // copy:
+    /// "Logan's sign-in-field, in cowboy-junction, 39 minutes ago, could you review…": the time spelled out, since
+    /// VoiceOver can read the row's "39m" as metres.
+    static func accessibilityLabel(title: String, room: String, at: Date, now: Date, message: String) -> String {
+        [title, room.isEmpty ? "" : "in \(room)", InboxTime.spoken(at, now: now), message].filter { !$0.isEmpty }
             .joined(separator: ", ")
     }
 }
@@ -283,8 +288,8 @@ struct InboxItemMenu: View {
     let actions: [Action]
     let perform: (Action) -> Void
 
-    /// What an item's menu offers: Mark as read or Mark as unread and Done on a message, and Decline alone on an open
-    /// invitation, which counts as unread until it is answered.
+    /// What an item's menu offers: Mark as read or Mark as unread and Mark as done on a message, and Decline alone on an
+    /// open invitation, which counts as unread until it is answered.
     static func actions(for item: InboxItem, isUnread: Bool) -> [Action] {
         item.isOpenInvitation ? [.decline] : [isUnread ? .markRead : .markUnread, .done]
     }
@@ -300,7 +305,7 @@ struct InboxItemMenu: View {
                 Button("Mark as unread") { perform(action) }
             case .done:
                 // copy:
-                Button("Done") { perform(action) }
+                Button("Mark as done") { perform(action) }
             case .decline:
                 // copy:
                 Button("Decline", role: .destructive) { perform(action) }
@@ -388,6 +393,15 @@ enum InboxTime {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter.string(from: date).cowchatRelativeTime(relativeTo: now)
     }
+
+    /// The same time for VoiceOver, spelled out: "39 minutes ago", and "now" under a second.
+    static func spoken(_ date: Date, now: Date) -> String {
+        guard now.timeIntervalSince(date) >= 1 else { return "now" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.dateTimeStyle = .numeric
+        formatter.unitsStyle = .full
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
 }
 
 // MARK: The right side
@@ -404,7 +418,7 @@ struct InboxDetailPane: View {
         switch workspace.inboxDetail {
         case .nothing:
             // copy:
-            quietLine(inbox.items.isEmpty ? "" : "No item selected")
+            quietLine(inbox.items.isEmpty ? "" : "Nothing selected")
         case let .invitation(item):
             if let invitation = inbox.invitation(for: item) {
                 InboxInvitationPane(item: item, invitation: invitation, sessions: sessions, social: workspace.social)

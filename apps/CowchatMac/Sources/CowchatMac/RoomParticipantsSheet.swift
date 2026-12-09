@@ -143,7 +143,7 @@ private struct RoomPeoplePanelBody: View {
                 Group {
                     if couldNotLoad {
                         // copy:
-                        Text("Couldn't load the people in this room.")
+                        Text("Couldn't load people.")
                             .gallopText(.bodyS, color: SemanticColor.textTertiary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)

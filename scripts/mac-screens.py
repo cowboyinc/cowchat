@@ -870,7 +870,7 @@ EXPECTED: dict[str, str] = {
     "the right side is blank (T4). The sidebar holds the new session's room, with Claude Code's mark, and This Mac's "
     "lobby, with the laptop (T2), and no Chad_DePue_Home and no General (A1, B6); the empty lobby sits last (E1).",
     "inbox": "The Inbox is a list 340 wide at the left, headed Inbox with Clear all as its only button, and the right "
-    "side reads No item selected (T4). Cal's invitation to pricing-page comes first, then the rest newest first. "
+    "side reads Nothing selected (T4). Cal's invitation to pricing-page comes first, then the rest newest first. "
     'Ryan\'s last mention reads "Merged. Can you cut the release notes?", with the leading @chad dropped and the next '
     "word capitalised (C2), and the message inbox-badges marked shows no room name, since that room's own session sent "
     "it. In the sidebar, Chad's live session rooms carry their agent's mark, Claude Code's on inbox-badges and "

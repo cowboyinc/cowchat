@@ -421,6 +421,18 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(InboxItemMenu.actions(for: message, isUnread: false), [.markUnread, .done])
     }
 
+    /// VoiceOver hears a row's time spelled out, since it can read the row's "39m" as metres, and the room after "in".
+    func testARowsSpokenLabelSpellsOutItsTimeAndNamesItsRoom() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let at = now.addingTimeInterval(-39 * 60)
+        XCTAssertEqual(InboxRow.accessibilityLabel(title: "Logan's sign-in-field", room: "cowboy-junction", at: at,
+                                                   now: now, message: "could you review…"),
+                       "Logan's sign-in-field, in cowboy-junction, 39 minutes ago, could you review…")
+        XCTAssertEqual(InboxRow.accessibilityLabel(title: "inbox-badges", room: "", at: now, now: now,
+                                                   message: "Ready for your review"),
+                       "inbox-badges, now, Ready for your review", "A session's own message names no room")
+    }
+
     /// The right side's Send reaches the room it shows, after the selection moves between an account item and a
     /// community item, whose rooms are on different stores.
     func testASendFromTheRightSideReachesTheShownRoomAcrossAccountAndCommunityItems() async throws {
@@ -581,7 +593,7 @@ final class InboxSelectionTests: XCTestCase {
         try await until("Return sends the field's text") { setup.accountConnection.operations.contains("send:r1:e") }
 
         // A click on a row gives the list the keyboard.
-        let row = try XCTUnwrap(host.actions.first { $0.label.hasPrefix("Renzo Bianchi, r2") }, "\(host.labels)")
+        let row = try XCTUnwrap(host.actions.first { $0.label.hasPrefix("Renzo Bianchi, in r2") }, "\(host.labels)")
         host.click(at: CGPoint(x: row.frame.minX + 40, y: row.frame.midY))
         try await until("the click selects the row") { inbox.selectedID == "message.m2" }
         XCTAssertFalse(host.window.firstResponder === field)
@@ -1132,7 +1144,7 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertFalse(host.labels.contains("Undo"))
 
         // E and then Command-Z, with the list holding the keyboard after a click on a row.
-        let row = try XCTUnwrap(host.actions.first { $0.label.hasPrefix("Renzo Bianchi, r1") }, "\(host.labels)")
+        let row = try XCTUnwrap(host.actions.first { $0.label.hasPrefix("Renzo Bianchi, in r1") }, "\(host.labels)")
         host.click(at: CGPoint(x: row.frame.minX + 40, y: row.frame.midY))
         try await until("the click selects the row") { inbox.selectedID == "message.m1" }
         key("e", code: 14, in: host.window)

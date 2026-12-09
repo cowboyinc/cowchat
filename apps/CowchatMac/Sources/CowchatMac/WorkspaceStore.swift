@@ -690,7 +690,7 @@ final class WorkspaceStore: ObservableObject {
         guard let room = store.rooms.first(where: { $0.id == item.roomID }) else {
             // copy:
             inboxRoomProblem = InboxRoomProblem(itemID: item.id,
-                                                message: "This room can't be opened. You may no longer be in it.")
+                                                message: "Can't open this room. You may no longer be in it.")
             return
         }
         activeServer = item.server
@@ -754,7 +754,7 @@ final class WorkspaceStore: ObservableObject {
         if !store.rooms.contains(where: { $0.id == item.roomID }) { try? await store.refreshRooms() }
         guard let room = store.rooms.first(where: { $0.id == item.roomID }) else {
             // copy:
-            activeStore.errorMessage = "This room can't be opened. You may no longer be in it."
+            activeStore.errorMessage = "Can't open this room. You may no longer be in it."
             return
         }
         await select(room: room, on: item.server)
