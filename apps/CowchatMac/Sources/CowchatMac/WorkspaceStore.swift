@@ -538,6 +538,12 @@ final class WorkspaceStore: ObservableObject {
         showsSelectedRoom(of: server) && store(for: server)?.selectedRoomID == room.id
     }
 
+    /// Whether the sidebar highlights a room's cell: only while the room fills the main area with no page over it.
+    /// While the Inbox shows its selected message's room beside its list, the Inbox's row is the one highlighted.
+    func highlightsInSidebar(_ room: Room, on server: Server) -> Bool {
+        page == nil && isSelected(room, on: server)
+    }
+
     /// Makes a server's selection the one the chat pane shows (e.g. after
     /// creating a room on the non-active server).
     func activate(server: Server) {
