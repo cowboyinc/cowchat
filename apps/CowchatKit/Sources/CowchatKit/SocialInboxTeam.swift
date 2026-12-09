@@ -63,10 +63,11 @@ public struct InboxWireItem: Decodable {
     }
 }
 
-/// The reply to `POST /social/v1/inbox/read` with `{ids, read}` and `POST /social/v1/inbox/done` with `{ids}`: the
-/// items whose state the request changed. An ID that names none of the person's rows, such as a community item's or an
-/// invitation's, is left out, and so is one already in the state asked for. A server older than these routes answers
-/// 404.
+/// The reply to `POST /social/v1/inbox/read` with `{ids, read}` and `POST /social/v1/inbox/done` with `{ids}`, or with
+/// `{ids, done: false}` to bring done items back as Undo does: the items whose state the request changed. An ID that
+/// names none of the person's rows, such as a community item's or an invitation's, is left out, and so is one already
+/// in the state asked for. A server older than these routes answers 404, and one older than `done: false` ignores it
+/// and answers with no IDs, since the items it names are done already.
 public struct InboxMarkReply: Decodable, Equatable {
     public let ids: [String]
 

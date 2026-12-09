@@ -117,7 +117,7 @@ extension InboxItem {
 }
 
 /// The person's Inbox: the server's items and the community rooms' mentions, polled with the friends every 30
-/// seconds, which item is selected, and which the person has read and marked done.
+/// seconds, which item is selected, which the person has read and marked done, and the last Done to undo.
 ///
 /// A server that keeps read and done holds them for its own items (`InboxItem.readOnServer`). Everything else keeps
 /// its marks on this Mac, for each account: community mentions, invitations, and every item when the server is older
@@ -142,6 +142,13 @@ final class InboxStore: ObservableObject {
     @Published private(set) var unreadIDs: Set<String> = []
     /// The item the Inbox's right side shows.
     @Published private(set) var selectedID: String?
+    /// What the last Done, E or Clear all took out of the list, which Undo brings back, until `undoLifetime` has passed
+    /// or the next Done replaces it.
+    @Published private(set) var lastDone: DoneItems?
+    /// How long Undo is offered after a Done, in seconds.
+    var undoLifetime: TimeInterval = 8
+    /// How many times the selection has changed, so work queued for one selection can tell a newer one replaced it.
+    private(set) var selectionCount = 0
     /// Called when the selection changes, after it has.
     var onSelectionChanged: (() -> Void)?
     /// The account's API for read and done, which the workspace sets. It throws while another account, or none, is
@@ -166,6 +173,17 @@ final class InboxStore: ObservableObject {
     /// The requests handing the server its marks, and whether another pass is wanted when they end.
     private var syncing: Task<Void, Never>?
     private var syncsAgain = false
+    /// The read or unread request the server is answering now: each of its items with the state it asks for. A mark
+    /// made meanwhile is judged against that state, which the server will hold once it answers, so the person's last
+    /// choice is sent after it.
+    private var readsInFlight: [String: Bool] = [:]
+    /// The done request the server is answering now.
+    private var donesInFlight: Set<String> = []
+    /// The server's items Undo brought back while the server holds them done, or is being asked to: they show, whatever
+    /// a poll lists, until the server answers that they are no longer done.
+    private var restored: [String: InboxItem] = [:]
+    private var doneCount = 0
+    private var undoExpiry: Task<Void, Never>?
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -190,6 +208,10 @@ final class InboxStore: ObservableObject {
         unreadIDs = []
         syncing = nil
         syncsAgain = false
+        readsInFlight = [:]
+        donesInFlight = []
+        restored = [:]
+        forgetDone()
         readIDs = scope.flatMap { defaults.array(forKey: Self.readStateKey(accountScope: $0)) as? [String] }
             .map(Set.init) ?? []
         doneIDs = scope.flatMap { defaults.array(forKey: Self.doneStateKey(accountScope: $0)) as? [String] }
@@ -205,6 +227,7 @@ final class InboxStore: ObservableObject {
     func select(_ item: InboxItem?) {
         guard item?.id != selectedID else { return }
         selectedID = item?.id
+        selectionCount += 1
         onSelectionChanged?()
     }
 
@@ -220,8 +243,10 @@ final class InboxStore: ObservableObject {
 
     // MARK: Read and done
 
+    /// Whether an item shows and counts as unread. An open invitation always does until it is answered, whatever read
+    /// mark this Mac holds for it.
     func isUnread(_ item: InboxItem) -> Bool {
-        if unreadIDs.contains(item.id) { return true }
+        if item.isOpenInvitation || unreadIDs.contains(item.id) { return true }
         return !readIDs.contains(item.id) && item.readOnServer != true
     }
 
@@ -235,7 +260,7 @@ final class InboxStore: ObservableObject {
 
     func markUnread(_ item: InboxItem) {
         setRead(readIDs.subtracting([item.id]))
-        guard item.readOnServer == true, !serverLacksMarks else { return }
+        guard serverHoldsRead(item) == true, !serverLacksMarks else { return }
         unreadIDs.insert(item.id)
         syncMarks()
     }
@@ -243,17 +268,76 @@ final class InboxStore: ObservableObject {
     private func markRead(_ targets: [InboxItem]) {
         let ids = Set(targets.map(\.id))
         unreadIDs.subtract(ids)
-        setRead(readIDs.union(targets.filter { $0.readOnServer != true }.map(\.id)))
+        setRead(readIDs.union(targets.filter { serverHoldsRead($0) != true }.map(\.id)))
         if targets.contains(where: { $0.readOnServer != nil }) { syncMarks() }
     }
 
-    /// Marks messages done, which takes them out of the list. An open invitation has no Done; it waits for an answer.
+    /// Whether the server holds an item as read once the request it is answering now ends: that request's state for
+    /// the item, or else the state it last gave. Nil for an item it keeps nothing for.
+    private func serverHoldsRead(_ item: InboxItem) -> Bool? {
+        guard let held = found.first(where: { $0.id == item.id })?.readOnServer ?? item.readOnServer else { return nil }
+        return readsInFlight[item.id] ?? held
+    }
+
+    /// Marks messages done, which takes them out of the list, and offers Undo for them in place of the last Done. An
+    /// open invitation has no Done; it waits for an answer.
     func markDone(_ targets: [InboxItem]) {
         let ids = Set(targets.filter { !$0.isOpenInvitation }.map(\.id))
         guard !ids.isEmpty else { return }
+        offerUndo(items.filter { ids.contains($0.id) })
         unreadIDs.subtract(ids)
+        for id in ids { restored[id] = nil }
         setDone(doneIDs.union(ids))
         if targets.contains(where: { ids.contains($0.id) && $0.readOnServer != nil }) { syncMarks() }
+    }
+
+    /// Items one Done, E or Clear all took out of the list, as they were, and which of them were unread.
+    struct DoneItems: Equatable {
+        let id: Int
+        let items: [InboxItem]
+        let unread: Set<String>
+    }
+
+    private func offerUndo(_ done: [InboxItem]) {
+        guard !done.isEmpty else { return }
+        doneCount += 1
+        let batch = DoneItems(id: doneCount, items: done, unread: Set(done.filter(isUnread).map(\.id)))
+        lastDone = batch
+        undoExpiry?.cancel()
+        let lifetime = undoLifetime
+        undoExpiry = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(lifetime * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.lastDone?.id == batch.id else { return }
+            self.forgetDone()
+        }
+    }
+
+    /// Stops offering Undo.
+    private func forgetDone() {
+        undoExpiry?.cancel()
+        undoExpiry = nil
+        lastDone = nil
+    }
+
+    /// Undo: the last Done's items come back to the list with the read state they had. One the server holds done, or
+    /// is being asked to hold done, is asked to bring it back; anything else is undone on this Mac, as a community
+    /// item's done always is.
+    func undoDone() {
+        guard let batch = lastDone else { return }
+        forgetDone()
+        let ids = Set(batch.items.map(\.id))
+        for item in batch.items {
+            if item.readOnServer != nil, !serverLacksMarks,
+               !doneIDs.contains(item.id) || donesInFlight.contains(item.id) {
+                restored[item.id] = item
+            }
+            if !found.contains(where: { $0.id == item.id }) { found.append(item) }
+        }
+        setDone(doneIDs.subtracting(ids))
+        show()
+        markRead(batch.items.filter { !batch.unread.contains($0.id) })
+        for item in batch.items where batch.unread.contains(item.id) && !isUnread(item) { markUnread(item) }
+        if !restored.isEmpty { syncMarks() }
     }
 
     /// The item to select once `targets` are done, when the selected one is among them: the item after it that stays,
@@ -286,9 +370,10 @@ final class InboxStore: ObservableObject {
         if let selectedID, !items.contains(where: { $0.id == selectedID }) { select(nil) }
     }
 
-    /// Hands the server the marks it should hold and doesn't yet, for the items it last listed: done first, then
-    /// read, then unread, 100 IDs a request. Each mark goes once the server answers with it. A failed request keeps
-    /// its marks and the rest for the next poll, and a 404 keeps every mark on this Mac from then on.
+    /// Hands the server the marks it should hold and doesn't yet, for the items it last listed: Undo's first, then
+    /// done, read and unread, 100 IDs a request. Each request takes the marks as they are when it goes, so one the
+    /// person changed meanwhile goes as they left it. Each mark goes once the server answers with it. A failed request
+    /// keeps its marks and the rest for the next poll, and a 404 keeps every mark on this Mac from then on.
     func syncMarks() {
         guard syncing == nil else {
             syncsAgain = true
@@ -310,48 +395,87 @@ final class InboxStore: ObservableObject {
         while let syncing { await syncing.value }
     }
 
-    private func sendMarks() async {
-        guard !serverLacksMarks, let api = try? api?() else { return }
-        let ticket = generation
-        let rows = found.filter { $0.readOnServer != nil }
-        let passes: [(path: String, read: Bool?, ids: [String])] = [
-            ("done", nil, rows.map(\.id).filter(doneIDs.contains)),
-            ("read", true, rows.filter { $0.readOnServer == false }.map(\.id).filter(readIDs.contains)),
-            ("read", false, rows.filter { $0.readOnServer == true }.map(\.id).filter(unreadIDs.contains)),
-        ]
-        for pass in passes {
-            for start in stride(from: 0, to: pass.ids.count, by: InboxMarkReply.batch) {
-                let batch = Array(pass.ids[start..<min(start + InboxMarkReply.batch, pass.ids.count)])
-                var body: [String: Any] = ["ids": batch]
-                if let read = pass.read { body["read"] = read }
-                let reply: InboxMarkReply
-                do {
-                    reply = try await api.social(["inbox", pass.path], method: "POST", body: body)
-                } catch let error where SocialAPI.httpStatus(of: error) == 404 {
-                    if ticket == generation { serverLacksMarks = true }
-                    return
-                } catch {
-                    return
-                }
-                guard ticket == generation else { return }
-                marksAnswered += 1
-                settle(Set(reply.ids), done: pass.read == nil, read: pass.read)
+    /// A mark the server holds for its items: `inbox/done` with `done` true or false, and `inbox/read` with `read`.
+    private enum Mark: CaseIterable {
+        case undone, done, read, unread
+
+        var path: String { self == .undone || self == .done ? "done" : "read" }
+        var field: (name: String, value: Bool)? {
+            switch self {
+            case .undone: return ("done", false)
+            case .done: return nil
+            case .read: return ("read", true)
+            case .unread: return ("read", false)
             }
         }
     }
 
-    /// Takes the server's answer: each mark it now holds leaves this Mac, and the items show its state.
-    private func settle(_ ids: Set<String>, done: Bool, read: Bool?) {
-        guard !ids.isEmpty else { return }
-        if done {
-            found.removeAll { ids.contains($0.id) }
+    private func sendMarks() async {
+        guard !serverLacksMarks, let api = try? api?() else { return }
+        let ticket = generation
+        for mark in Mark.allCases {
+            var sent: Set<String> = []
+            while true {
+                let batch = Array(waiting(mark).filter { !sent.contains($0) }.prefix(InboxMarkReply.batch))
+                guard !batch.isEmpty else { break }
+                sent.formUnion(batch)
+                var body: [String: Any] = ["ids": batch]
+                if let field = mark.field { body[field.name] = field.value }
+                switch mark {
+                case .read, .unread: for id in batch { readsInFlight[id] = mark == .read }
+                case .done: donesInFlight.formUnion(batch)
+                case .undone: break
+                }
+                let reply: Result<InboxMarkReply, Error>
+                do {
+                    reply = .success(try await api.social(["inbox", mark.path], method: "POST", body: body))
+                } catch {
+                    reply = .failure(error)
+                }
+                guard ticket == generation else { return }
+                for id in batch { readsInFlight[id] = nil }
+                donesInFlight.subtract(batch)
+                switch reply {
+                case let .success(answer):
+                    marksAnswered += 1
+                    settle(mark, batch: batch, changed: Set(answer.ids))
+                case let .failure(error):
+                    if SocialAPI.httpStatus(of: error) == 404 { serverLacksMarks = true }
+                    return
+                }
+            }
+        }
+    }
+
+    /// The marks the server should hold and doesn't, for the items it last listed and the items Undo brought back.
+    private func waiting(_ mark: Mark) -> [String] {
+        let rows = found.filter { $0.readOnServer != nil }
+        switch mark {
+        case .undone: return rows.map(\.id).filter { restored[$0] != nil }
+        case .done: return rows.map(\.id).filter(doneIDs.contains)
+        case .read: return rows.filter { $0.readOnServer == false }.map(\.id).filter(readIDs.contains)
+        case .unread: return rows.filter { $0.readOnServer == true }.map(\.id).filter(unreadIDs.contains)
+        }
+    }
+
+    /// Takes the server's answer to a request for `batch`: each mark it now holds leaves this Mac, and the items show its
+    /// state. Every item of an Undo request is no longer done on the server, whether the request changed it or not.
+    private func settle(_ mark: Mark, batch: [String], changed ids: Set<String>) {
+        switch mark {
+        case .undone:
+            for id in batch { restored[id] = nil }
+        case .done:
+            guard !ids.isEmpty else { return }
+            // An item Undo brought back while this request ran stays, and is brought back on the server next.
+            found.removeAll { ids.contains($0.id) && restored[$0.id] == nil }
             setDone(doneIDs.subtracting(ids))
             show()
-            return
+        case .read, .unread:
+            guard !ids.isEmpty else { return }
+            for index in found.indices where ids.contains(found[index].id) { found[index].readOnServer = mark == .read }
+            if mark == .read { setRead(readIDs.subtracting(ids)) } else { unreadIDs.subtract(ids) }
+            show()
         }
-        for index in found.indices where ids.contains(found[index].id) { found[index].readOnServer = read }
-        if read == true { setRead(readIDs.subtracting(ids)) } else { unreadIDs.subtract(ids) }
-        show()
     }
 
     /// Drops marks the server needs no more, after a whole list from a server that keeps read and done: a read of an
@@ -383,6 +507,8 @@ final class InboxStore: ObservableObject {
         }
         var seen: Set<String> = []
         found = fresh.filter { seen.insert($0.id).inserted }
+        // Items Undo brought back stay until the server says they are no longer done, which a poll may not know yet.
+        found += restored.values.filter { seen.insert($0.id).inserted }
         self.invitations = Dictionary(invitations.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         dropSettledMarks(complete: complete)
         show()
@@ -399,9 +525,11 @@ final class InboxStore: ObservableObject {
 
     /// Asks the server for the account's items, page by page, and reads the community rooms that moved on for mentions
     /// of the person. `people` names the people a community message's sender may be, and `owner` says whose a
-    /// community room's session is. A list that crossed an answer to read or done is asked for again. A server older
-    /// than the Inbox answers 404: the Inbox then shows the open invitations the friends' poll loaded, with the community
-    /// mentions. Any other failure leaves the Inbox as it was.
+    /// community room's session is. A list that crossed an answer to read or done, while it was asked for or while the
+    /// community rooms were read after it, is asked for again, three times at most, and a list still older than an
+    /// answer is dropped, so a done item doesn't come back until the next poll. A server older than the Inbox answers
+    /// 404: the Inbox then shows the open invitations the friends' poll loaded, with the community mentions. Any other
+    /// failure leaves the Inbox as it was.
     func refresh(social: SocialStore, community: ChatStore?, people: [SocialAccount],
                  owner: @escaping (LiveSession) -> SocialAccount?) async {
         guard let account, social.savedSession?.account.id == account.id else { return }
@@ -409,21 +537,32 @@ final class InboxStore: ObservableObject {
         var wire: [InboxWireItem] = []
         var complete = false
         var olderServer = false
+        var mentions: [InboxItem] = []
+        var current = false
         do {
             for _ in 0..<3 {
                 let answered = marksAnswered
                 (wire, complete) = try await list(social.readingAPI())
                 guard ticket == generation else { return }
-                if answered == marksAnswered { break }
+                guard answered == marksAnswered else { continue }
+                mentions = await self.mentions(in: community, viewer: account, people: people, owner: owner,
+                                               ticket: ticket)
+                guard ticket == generation else { return }
+                // Nothing is awaited from here to the list's use, so no answer can land between.
+                if answered == marksAnswered {
+                    current = true
+                    break
+                }
             }
         } catch let error where SocialAPI.httpStatus(of: error) == 404 {
             guard ticket == generation else { return }
             olderServer = true
+            mentions = await self.mentions(in: community, viewer: account, people: people, owner: owner, ticket: ticket)
+            guard ticket == generation else { return }
         } catch {
             return
         }
-        let mentions = await mentions(in: community, viewer: account, people: people, owner: owner, ticket: ticket)
-        guard ticket == generation else { return }
+        guard olderServer || current else { return }
         if olderServer {
             let open = social.invitations.filter { $0.status == "pending" && $0.to.id == account.id }
             receive(open.map(invitationItem) + mentions, invitations: open, complete: false)

@@ -1512,12 +1512,14 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         }
         Ok(json!({"items":items,"next_cursor":next_cursor}))
     }
-    /// `POST inbox/read` with `{ids, read}` and `POST inbox/done` with `{ids}`:
-    /// marks the person's own Inbox rows read, unread or done. `ids` are item
-    /// IDs as `GET inbox` lists them, at most 100. An ID that names no row of
-    /// the person's that the list shows, such as an invitation's, another
-    /// person's row or a done row, is ignored. Answers `{ids}`, the items whose
-    /// state changed, so a repeated request answers none.
+    /// `POST inbox/read` with `{ids, read}` and `POST inbox/done` with `{ids}`
+    /// or `{ids, done}`: marks the person's own Inbox rows read, unread or
+    /// done, and with `done: false` brings done rows back, with the read state
+    /// they had, as Undo does. `ids` are item IDs as `GET inbox` lists them, at
+    /// most 100. An ID that names no row of the person's in a room they are in,
+    /// such as an invitation's or another person's row, is ignored, and so is
+    /// a done row for read and unread. Answers `{ids}`, the items whose state
+    /// changed, so a repeated request answers none.
     pub fn social_inbox_mark(
         &self,
         key: &str,
@@ -1536,19 +1538,24 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             .iter()
             .map(|id| id.as_str().ok_or_else(|| anyhow::anyhow!("invalid ids")))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let set = match change {
+        let (set, from) = match change {
             InboxChange::Read => match body.get("read").and_then(Value::as_bool) {
-                Some(true) => "read_at=unixepoch() WHERE read_at IS NULL AND",
-                Some(false) => "read_at=NULL WHERE read_at IS NOT NULL AND",
+                Some(true) => ("read_at=unixepoch()", "read_at IS NULL AND done_at IS NULL"),
+                Some(false) => ("read_at=NULL", "read_at IS NOT NULL AND done_at IS NULL"),
                 None => anyhow::bail!("invalid read"),
             },
-            InboxChange::Done => "done_at=unixepoch() WHERE",
+            // `done` is optional, and true when left out.
+            InboxChange::Done => match body.get("done").map(Value::as_bool) {
+                None | Some(Some(true)) => ("done_at=unixepoch()", "done_at IS NULL"),
+                Some(Some(false)) => ("done_at=NULL", "done_at IS NOT NULL"),
+                Some(None) => anyhow::bail!("invalid done"),
+            },
         };
         let tx = conn.transaction()?;
         let mut changed = Vec::new();
         {
             let mut update = tx.prepare(&format!(
-                "UPDATE social_inbox SET {set} done_at IS NULL AND account_id=?1 AND message_id=?2 \
+                "UPDATE social_inbox SET {set} WHERE {from} AND account_id=?1 AND message_id=?2 \
                  AND EXISTS(SELECT 1 FROM social_members sm WHERE sm.room_id=social_inbox.room_id AND sm.account_id=social_inbox.account_id) \
                  AND EXISTS(SELECT 1 FROM messages m WHERE m.message_id=social_inbox.message_id AND m.room_id=social_inbox.room_id)"
             ))?;

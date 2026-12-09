@@ -15,7 +15,7 @@ mkdir "$COWCHAT_CONTRACT_FIXTURES_DIR"
 cd "$repository_root"
 cargo test --locked -p cowchat-server --lib -- social::tests social::contract_tests
 test -s "$COWCHAT_SOCIAL_CALLBACK_FIXTURE"
-for reply in rooms participants invitation-create inbox inbox-read inbox-done team setup credential-create credential-handover; do
+for reply in rooms participants invitation-create inbox inbox-read inbox-done inbox-undone team setup credential-create credential-handover; do
   test -s "$COWCHAT_CONTRACT_FIXTURES_DIR/$reply.json"
 done
 

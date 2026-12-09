@@ -1181,6 +1181,7 @@ async fn only_the_person_marks_their_inbox_read_or_done() {
         for (path, body) in [
             ("inbox/read", json!({"ids":[item],"read":true})),
             ("inbox/done", json!({"ids":[item]})),
+            ("inbox/done", json!({"ids":[item],"done":false})),
         ] {
             assert_eq!(
                 status(&base, credential, "POST", path, body).await,
@@ -1194,13 +1195,17 @@ async fn only_the_person_marks_their_inbox_read_or_done() {
         [(item.clone(), false)]
     );
 
-    // More than 100 IDs, an ID that isn't text, and no `read` are refused.
+    // More than 100 IDs, an ID that isn't text, no `read`, and a `done` that
+    // isn't true or false are refused.
     let many: Vec<String> = (0..101).map(|n| format!("message.{n}")).collect();
     for (path, body) in [
         ("inbox/read", json!({"ids":many,"read":true})),
         ("inbox/done", json!({"ids":many})),
+        ("inbox/done", json!({"ids":many,"done":false})),
         ("inbox/done", json!({"ids":[1]})),
         ("inbox/read", json!({"ids":[item]})),
+        ("inbox/done", json!({"ids":[item],"done":"no"})),
+        ("inbox/done", json!({"ids":[item],"done":null})),
     ] {
         assert_eq!(
             status(&base, key(&alice), "POST", path, body).await,
@@ -1306,6 +1311,25 @@ async fn marking_an_item_changes_only_the_persons_own_row() {
     );
     assert_eq!(bobs().await, untouched);
     assert!(messages(&inbox(&base, key(&alice), "").await).is_empty());
+
+    // Bob marks his row of "both" done too. Alice brings hers back with
+    // `done: false`, as Undo does: it returns read, as she left it, and Bob's
+    // stays done. A repeated request changes nothing new.
+    assert_eq!(
+        mark(&base, key(&bob), "done", json!({"ids":["message.both"]})).await,
+        ["message.both"]
+    );
+    let undo = json!({"ids":ids,"done":false});
+    assert_eq!(
+        mark(&base, key(&alice), "done", undo.clone()).await,
+        ["message.both"]
+    );
+    assert_eq!(
+        read_states(&inbox(&base, key(&alice), "").await),
+        [("message.both".to_owned(), true)]
+    );
+    assert_eq!(bobs().await, [("message.to-bob".to_owned(), false)]);
+    assert!(mark(&base, key(&alice), "done", undo).await.is_empty());
     for task in tasks {
         task.abort();
     }
@@ -1754,6 +1778,16 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
     )
     .await;
     assert_eq!(done["ids"], json!([marked]));
+    let undone = recorded(
+        &base,
+        key(&alice),
+        "POST",
+        "inbox/done",
+        json!({"ids":[marked],"done":false}),
+        "inbox-undone.json",
+    )
+    .await;
+    assert_eq!(undone["ids"], json!([marked]));
 
     let team = recorded(&base, key(&alice), "GET", "team", json!({}), "team.json").await;
     assert_eq!(team["people"][0]["sessions"][0]["id"], live_id, "{team}");

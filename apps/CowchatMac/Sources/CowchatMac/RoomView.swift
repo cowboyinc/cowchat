@@ -6,6 +6,7 @@ struct ChatRoomView: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var workspace: WorkspaceStore
     @EnvironmentObject private var sessions: LiveSessions
+    @Environment(\.roomOffersPeople) private var roomOffersPeople
     let room: Room
     @Binding var isSidebarVisible: Bool
     @State private var isRoomKeyPresented = false
@@ -40,9 +41,10 @@ struct ChatRoomView: View {
 
     private var isAccountRoom: Bool { workspace.activeServer == .accountGlobal }
 
-    /// Whether the room offers its People panel, from the header's people button.
+    /// Whether the room offers its People panel, from the header's people button. Beside the Inbox's list it doesn't.
     private var offersPeople: Bool {
-        RoomPeople.isOffered(isLocal: store.isLocalConnection, apiKey: store.connectionProfile.apiKey)
+        roomOffersPeople
+            && RoomPeople.isOffered(isLocal: store.isLocalConnection, apiKey: store.connectionProfile.apiKey)
     }
 
     /// Whether the People panel shows at the room's right: where the room offers it, while the person has it open.
@@ -927,13 +929,20 @@ struct MessageFeedRow: View, Equatable {
             HStack(alignment: .top, spacing: 11) {
                 AgentAvatar(name: senderName, harness: harness, size: 24)
                 VStack(alignment: .leading, spacing: 7) {
+                    // One line: in a narrow room, such as beside the Inbox's list, the name is cut with "…" so the
+                    // time and the chip keep their whole width.
                     HStack(spacing: 8) {
                         Text(senderName)
                             .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Text(relativeTimestamp)
                             .gallopText(.caption, color: SemanticColor.textTertiary)
+                            .lineLimit(1)
+                            .fixedSize()
                         if let resolvedApp {
                             OpenInAgentAppChip(app: resolvedApp, isVisible: isHovering)
+                                .fixedSize()
                         }
                     }
                     .modifier(OpenInAppAccessibility(label: openInLabel, value: relativeTimestamp, action: openInApp))

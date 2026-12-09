@@ -2,13 +2,17 @@ import AppKit
 import SwiftUI
 import CowchatKit
 
-/// The Inbox page, as Linear's inbox works: the list on the left at a fixed width, and the selected item on the right.
+/// The Inbox page, as Linear's inbox works: the list on the left, and the selected item on the right. The list is 340
+/// wide and narrows with the window down to 260, so the right side keeps room for a feed in the narrowest window.
 /// The list's header has Clear all, and its rows are open invitations first and then everything else, newest first.
 /// Selecting a message shows its room on the right and reads it, so the header has no Mark all read; selecting an open
 /// invitation shows its Join and Decline. Before the first poll answers the list draws only its header.
 ///
+/// After Done, E or Clear all, a quiet line at the foot of the list says what left it, with Undo, for 8 seconds or until
+/// the next Done.
+///
 /// While the list has the keyboard, up and down move the selection, Return opens the selected message's room in the
-/// main window, and E marks it done. The room's message field keeps its own keys.
+/// main window, E marks it done, and Command-Z undoes the last Done. The room's message field keeps its own keys.
 struct InboxPage: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var inbox: InboxStore
@@ -17,24 +21,36 @@ struct InboxPage: View {
     @Binding var isSidebarVisible: Bool
     @StateObject private var listKeys = InboxListKeys.Focus()
 
-    /// The list's column: its rows and the even margins at both sides.
-    static let listColumnWidth: CGFloat = 340
+    /// The list's column, its rows and the even margins at both sides, at its widest and at its narrowest.
+    static let listColumnMaxWidth: CGFloat = 340
+    static let listColumnMinWidth: CGFloat = 260
+    /// How wide the right side stays while the list can still narrow: what it has at the default window.
+    static let detailKeptWidth: CGFloat = 440
     /// The margin at each side of the rows.
     static let listMargin: CGFloat = 8
 
+    /// The list's width on a page `width` wide. The list gives up width before the right side does: the right side
+    /// keeps 440 until the list is down to 260, and then takes the rest. At the narrowest window, whose page is 612
+    /// beside the sidebar, the list is 260 and the right side about 350.
+    static func listColumnWidth(page width: CGFloat) -> CGFloat {
+        min(listColumnMaxWidth, max(listColumnMinWidth, width - detailKeptWidth))
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            listColumn
-                .frame(width: Self.listColumnWidth)
-                .frame(maxHeight: .infinity, alignment: .top)
-            Rectangle()
-                .fill(SemanticColor.borderDefault)
-                .frame(width: 0.5)
-                .accessibilityHidden(true)
-            InboxDetailPane(inbox: inbox, sessions: sessions, isSidebarVisible: $isSidebarVisible)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        GeometryReader { page in
+            HStack(spacing: 0) {
+                listColumn
+                    .frame(width: Self.listColumnWidth(page: page.size.width))
+                    .frame(maxHeight: .infinity, alignment: .top)
+                Rectangle()
+                    .fill(SemanticColor.borderDefault)
+                    .frame(width: 0.5)
+                    .accessibilityHidden(true)
+                InboxDetailPane(inbox: inbox, sessions: sessions, isSidebarVisible: $isSidebarVisible)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var listColumn: some View {
@@ -61,9 +77,21 @@ struct InboxPage: View {
                 }
             }
             Spacer(minLength: 0)
+            if let done = inbox.lastDone {
+                InboxUndoLine(text: undoLine(for: done)) { inbox.undoDone() }
+                    .id(done.id)
+            }
         }
-        .background(InboxListKeys(focus: listKeys, perform: perform))
+        .background(InboxListKeys(focus: listKeys, canUndo: { [inbox] in inbox.lastDone != nil }, perform: perform))
         .onAppear { listKeys.take() }
+    }
+
+    // copy:
+    /// What the undo line says the last Done took out of the list: "Done: Renzo Bianchi" for one item, by its title,
+    /// and "4 items done" for more. Short, so the narrow list shows a name whole beside Undo.
+    private func undoLine(for done: InboxStore.DoneItems) -> String {
+        guard done.items.count == 1, let item = done.items.first else { return "\(done.items.count) items done" }
+        return "Done: \(title(of: item))"
     }
 
     private var list: some View {
@@ -123,6 +151,8 @@ struct InboxPage: View {
         case .done:
             guard let item = inbox.selected, !item.isOpenInvitation else { return }
             Task { await workspace.markInboxDone([item]) }
+        case .undo:
+            inbox.undoDone()
         }
     }
 
@@ -139,8 +169,8 @@ struct InboxPage: View {
     }
 }
 
-/// One Inbox row in the list's column (`InboxRowFace`), with the pointer's hover, its menu, and its accessible press
-/// and Done. Its menu marks it read or unread, marks a message done, and declines an open invitation.
+/// One Inbox row in the list's column (`InboxRowFace`), with the pointer's hover, its menu (`InboxItemMenu`), and its
+/// accessible press and Done.
 struct InboxRow: View {
     let item: InboxItem
     let title: String
@@ -164,7 +194,13 @@ struct InboxRow: View {
                      isHovering: isHovering, now: now, select: select, done: done)
             .onHover { isHovering = $0 }
             .contextMenu {
-                InboxItemMenu(isUnread: isUnread, toggleRead: toggleRead, done: done, decline: decline)
+                InboxItemMenu(actions: InboxItemMenu.actions(for: item, isUnread: isUnread)) { action in
+                    switch action {
+                    case .markRead, .markUnread: toggleRead()
+                    case .done: done?()
+                    case .decline: decline?()
+                    }
+                }
             }
             .macAccessibleAction(label: accessibilityLabel, value: isUnread ? "Unread" : nil,
                                  namedActions: done.map { [MacNamedAction(name: "Done", action: $0)] } ?? [],
@@ -240,25 +276,63 @@ struct InboxRowFace: View {
     private var showsDone: Bool { isHovering && done != nil }
 }
 
-/// The Inbox row's right-click menu: Mark as read or Mark as unread, Done on a message, and Decline on an open
-/// invitation.
+/// The Inbox row's right-click menu (`actions(for:isUnread:)`).
 struct InboxItemMenu: View {
-    let isUnread: Bool
-    let toggleRead: () -> Void
-    let done: (() -> Void)?
-    let decline: (() -> Void)?
+    enum Action: Hashable { case markRead, markUnread, done, decline }
+
+    let actions: [Action]
+    let perform: (Action) -> Void
+
+    /// What an item's menu offers: Mark as read or Mark as unread and Done on a message, and Decline alone on an open
+    /// invitation, which counts as unread until it is answered.
+    static func actions(for item: InboxItem, isUnread: Bool) -> [Action] {
+        item.isOpenInvitation ? [.decline] : [isUnread ? .markRead : .markUnread, .done]
+    }
 
     var body: some View {
-        // copy:
-        Button(isUnread ? "Mark as read" : "Mark as unread", action: toggleRead)
-        if let done {
-            // copy:
-            Button("Done", action: done)
+        ForEach(actions, id: \.self) { action in
+            switch action {
+            case .markRead:
+                // copy:
+                Button("Mark as read") { perform(action) }
+            case .markUnread:
+                // copy:
+                Button("Mark as unread") { perform(action) }
+            case .done:
+                // copy:
+                Button("Done") { perform(action) }
+            case .decline:
+                // copy:
+                Button("Decline", role: .destructive) { perform(action) }
+            }
         }
-        if let decline {
-            // copy:
-            Button("Decline", role: .destructive, action: decline)
+    }
+}
+
+/// The quiet line at the foot of the Inbox's list after a Done, under the rows' seam: what left the list in Body S and
+/// Text/Tertiary, and Undo at its end, a 36 pill as the list's other buttons are, at the rows' insets.
+struct InboxUndoLine: View {
+    let text: String
+    let undo: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PageRowSeam()
+            HStack(spacing: 12) {
+                Text(text)
+                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+                // copy:
+                Button("Undo", action: undo)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Undo", action: undo)
+            }
+            .padding(.horizontal, InboxRowFace.inset)
+            .padding(.vertical, 12)
         }
+        .padding(.horizontal, InboxPage.listMargin)
     }
 }
 
@@ -358,7 +432,8 @@ struct InboxDetailPane: View {
 
 /// A message's room on the Inbox's right side: the room view, on the store of the room's server, once that store has
 /// the room selected, so its feed, field and Send are that room's. Until then, the spinner. The field waits for a click
-/// before it takes the keyboard, so the list keeps its keys.
+/// before it takes the keyboard, so the list keeps its keys, and the room has no People button or panel, which would
+/// cover most of this narrow side; the room keeps them when it is opened from the sidebar.
 private struct InboxRoomPane: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     let item: InboxItem
@@ -370,6 +445,7 @@ private struct InboxRoomPane: View {
             ChatRoomView(room: room, isSidebarVisible: $isSidebarVisible)
                 .environmentObject(store)
                 .environment(\.composerFocusesOnAppear, false)
+                .environment(\.roomOffersPeople, false)
                 .id("\(server.rawValue).\(room.id)")
         } else {
             GallopSpinner()
@@ -454,6 +530,7 @@ struct InboxInvitationPane: View {
                     } mark: {
                         HarnessMark(harness: live.harness, size: 24)
                     }
+                    .namingFirst()
                 }
                 if hidden > 0 {
                     SessionsMoreRow(title: LiveSessions.moreTitle(hidden: hidden, showsAll: showsAllSessions),
@@ -509,13 +586,26 @@ struct InboxInvitationPane: View {
     }
 }
 
+private struct RoomOffersPeopleKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Whether a room view offers its People button and panel, as it does in the main window. The Inbox's right side
+    /// turns them off, whatever the saved People choice is.
+    var roomOffersPeople: Bool {
+        get { self[RoomOffersPeopleKey.self] }
+        set { self[RoomOffersPeopleKey.self] = newValue }
+    }
+}
+
 // MARK: The list's keys
 
 /// The Inbox list's keys, from a view behind the list that takes the keyboard when a row is pressed or the page
-/// appears: up and down, Return and E. Only that view hears them, so a key typed in the room's message field, which
-/// then has the keyboard, never reaches the list.
+/// appears: up and down, Return, E, and Command-Z while there is a Done to undo. Only that view hears them, so a key
+/// typed in the room's message field, which then has the keyboard, never reaches the list.
 struct InboxListKeys: NSViewRepresentable {
-    enum Key: Equatable { case up, down, open, done }
+    enum Key: Equatable { case up, down, open, done, undo }
 
     /// Gives the keyboard to the list's view, at once or as soon as the view is in a window.
     final class Focus: ObservableObject {
@@ -533,26 +623,28 @@ struct InboxListKeys: NSViewRepresentable {
     }
 
     let focus: Focus
+    /// Whether Command-Z has a Done to undo, asked as the key comes. Without one the key goes on to the app's Undo.
+    var canUndo: () -> Bool = { false }
     let perform: (Key) -> Void
 
     func makeNSView(context: Context) -> KeyView {
         let view = KeyView()
-        view.perform = perform
-        view.focus = focus
-        focus.view = view
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: KeyView, context: Context) {
         view.perform = perform
+        view.canUndo = canUndo
         view.focus = focus
         focus.view = view
     }
 
-    /// The key a key-down event names for the list, or nil for any other key or one with a modifier.
+    /// The key a key-down event names for the list: Command-Z, or a key with no modifier. Nil for any other.
     static func key(for event: NSEvent) -> Key? {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.numericPad, .function, .capsLock])
+        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "z" { return .undo }
         guard modifiers.isEmpty else { return nil }
         switch event.keyCode {
         case 126: return .up
@@ -564,9 +656,30 @@ struct InboxListKeys: NSViewRepresentable {
 
     final class KeyView: NSView {
         var perform: (Key) -> Void = { _ in }
+        var canUndo: () -> Bool = { false }
         fileprivate weak var focus: Focus?
 
         override var acceptsFirstResponder: Bool { true }
+
+        /// Command-Z, which the window offers its views before the menu bar, while the list has the keyboard.
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard window?.firstResponder === self, canUndo(), InboxListKeys.key(for: event) == .undo else {
+                return super.performKeyEquivalent(with: event)
+            }
+            perform(.undo)
+            return true
+        }
+
+        /// Edit > Undo, should the menu bar take Command-Z first, or the person choose it there, while the list has
+        /// the keyboard. With no Done to undo the view doesn't answer to it, so the window's own Undo does.
+        @objc func undo(_ sender: Any?) {
+            guard canUndo() else { return }
+            perform(.undo)
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            selector == #selector(undo(_:)) ? canUndo() : super.responds(to: selector)
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -578,7 +691,7 @@ struct InboxListKeys: NSViewRepresentable {
         }
 
         override func keyDown(with event: NSEvent) {
-            guard let key = InboxListKeys.key(for: event) else {
+            guard let key = InboxListKeys.key(for: event), key != .undo else {
                 super.keyDown(with: event)
                 return
             }
