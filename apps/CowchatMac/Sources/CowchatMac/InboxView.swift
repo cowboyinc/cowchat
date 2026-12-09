@@ -8,8 +8,11 @@ import CowchatKit
 /// Selecting a message shows its room on the right and reads it, so the header has no Mark all read; selecting an open
 /// invitation shows its Join and Decline. Before the first poll answers the list draws only its header.
 ///
+/// After Done, E or Clear all, a quiet line at the foot of the list says what left it, with Undo, for 8 seconds or until
+/// the next Done.
+///
 /// While the list has the keyboard, up and down move the selection, Return opens the selected message's room in the
-/// main window, and E marks it done. The room's message field keeps its own keys.
+/// main window, E marks it done, and Command-Z undoes the last Done. The room's message field keeps its own keys.
 struct InboxPage: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var inbox: InboxStore
@@ -74,9 +77,21 @@ struct InboxPage: View {
                 }
             }
             Spacer(minLength: 0)
+            if let done = inbox.lastDone {
+                InboxUndoLine(text: undoLine(for: done)) { inbox.undoDone() }
+                    .id(done.id)
+            }
         }
-        .background(InboxListKeys(focus: listKeys, perform: perform))
+        .background(InboxListKeys(focus: listKeys, canUndo: { [inbox] in inbox.lastDone != nil }, perform: perform))
         .onAppear { listKeys.take() }
+    }
+
+    // copy:
+    /// What the undo line says the last Done took out of the list: "Done: Renzo Bianchi" for one item, by its title,
+    /// and "4 items done" for more. Short, so the narrow list shows a name whole beside Undo.
+    private func undoLine(for done: InboxStore.DoneItems) -> String {
+        guard done.items.count == 1, let item = done.items.first else { return "\(done.items.count) items done" }
+        return "Done: \(title(of: item))"
     }
 
     private var list: some View {
@@ -136,6 +151,8 @@ struct InboxPage: View {
         case .done:
             guard let item = inbox.selected, !item.isOpenInvitation else { return }
             Task { await workspace.markInboxDone([item]) }
+        case .undo:
+            inbox.undoDone()
         }
     }
 
@@ -289,6 +306,33 @@ struct InboxItemMenu: View {
                 Button("Decline", role: .destructive) { perform(action) }
             }
         }
+    }
+}
+
+/// The quiet line at the foot of the Inbox's list after a Done, under the rows' seam: what left the list in Body S and
+/// Text/Tertiary, and Undo at its end, a 36 pill as the list's other buttons are, at the rows' insets.
+struct InboxUndoLine: View {
+    let text: String
+    let undo: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PageRowSeam()
+            HStack(spacing: 12) {
+                Text(text)
+                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+                // copy:
+                Button("Undo", action: undo)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Undo", action: undo)
+            }
+            .padding(.horizontal, InboxRowFace.inset)
+            .padding(.vertical, 12)
+        }
+        .padding(.horizontal, InboxPage.listMargin)
     }
 }
 
@@ -558,10 +602,10 @@ extension EnvironmentValues {
 // MARK: The list's keys
 
 /// The Inbox list's keys, from a view behind the list that takes the keyboard when a row is pressed or the page
-/// appears: up and down, Return and E. Only that view hears them, so a key typed in the room's message field, which
-/// then has the keyboard, never reaches the list.
+/// appears: up and down, Return, E, and Command-Z while there is a Done to undo. Only that view hears them, so a key
+/// typed in the room's message field, which then has the keyboard, never reaches the list.
 struct InboxListKeys: NSViewRepresentable {
-    enum Key: Equatable { case up, down, open, done }
+    enum Key: Equatable { case up, down, open, done, undo }
 
     /// Gives the keyboard to the list's view, at once or as soon as the view is in a window.
     final class Focus: ObservableObject {
@@ -579,26 +623,28 @@ struct InboxListKeys: NSViewRepresentable {
     }
 
     let focus: Focus
+    /// Whether Command-Z has a Done to undo, asked as the key comes. Without one the key goes on to the app's Undo.
+    var canUndo: () -> Bool = { false }
     let perform: (Key) -> Void
 
     func makeNSView(context: Context) -> KeyView {
         let view = KeyView()
-        view.perform = perform
-        view.focus = focus
-        focus.view = view
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: KeyView, context: Context) {
         view.perform = perform
+        view.canUndo = canUndo
         view.focus = focus
         focus.view = view
     }
 
-    /// The key a key-down event names for the list, or nil for any other key or one with a modifier.
+    /// The key a key-down event names for the list: Command-Z, or a key with no modifier. Nil for any other.
     static func key(for event: NSEvent) -> Key? {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.numericPad, .function, .capsLock])
+        if modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "z" { return .undo }
         guard modifiers.isEmpty else { return nil }
         switch event.keyCode {
         case 126: return .up
@@ -610,9 +656,30 @@ struct InboxListKeys: NSViewRepresentable {
 
     final class KeyView: NSView {
         var perform: (Key) -> Void = { _ in }
+        var canUndo: () -> Bool = { false }
         fileprivate weak var focus: Focus?
 
         override var acceptsFirstResponder: Bool { true }
+
+        /// Command-Z, which the window offers its views before the menu bar, while the list has the keyboard.
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard window?.firstResponder === self, canUndo(), InboxListKeys.key(for: event) == .undo else {
+                return super.performKeyEquivalent(with: event)
+            }
+            perform(.undo)
+            return true
+        }
+
+        /// Edit > Undo, should the menu bar take Command-Z first, or the person choose it there, while the list has
+        /// the keyboard. With no Done to undo the view doesn't answer to it, so the window's own Undo does.
+        @objc func undo(_ sender: Any?) {
+            guard canUndo() else { return }
+            perform(.undo)
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            selector == #selector(undo(_:)) ? canUndo() : super.responds(to: selector)
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -624,7 +691,7 @@ struct InboxListKeys: NSViewRepresentable {
         }
 
         override func keyDown(with event: NSEvent) {
-            guard let key = InboxListKeys.key(for: event) else {
+            guard let key = InboxListKeys.key(for: event), key != .undo else {
                 super.keyDown(with: event)
                 return
             }

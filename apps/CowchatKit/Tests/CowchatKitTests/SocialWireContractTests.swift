@@ -296,6 +296,9 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertEqual(read.ids.count, 1)
         XCTAssertTrue(read.ids.allSatisfy { $0.hasPrefix("message.") })
         XCTAssertEqual(try fixture("inbox-done.json", as: InboxMarkReply.self).ids.count, 1)
+        // `inbox/done` with `done: false`, Undo's request, answers with the same shape.
+        XCTAssertEqual(try fixture("inbox-undone.json", as: InboxMarkReply.self).ids,
+                       try fixture("inbox-done.json", as: InboxMarkReply.self).ids)
         _ = try fixture("team.json", as: TeamReply.self)
         _ = try fixture("setup.json", as: SocialSetupReply.self)
         let credential = try fixture("credential-create.json", as: SocialCreatedAgent.self)
