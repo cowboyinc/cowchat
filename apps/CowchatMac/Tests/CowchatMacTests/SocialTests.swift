@@ -891,8 +891,8 @@ final class SocialTests: XCTestCase {
                                       agents: [coordinator, own])
         let signedOut = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: SocialMemoryCredentials(),
                                     hostedCredentialFile: .temporary())
-        try render(RoomPeoplePanel(social: signedOut, roomID: room.roomId, participants: room, reload: { _ in room },
-                                   close: {}), name: "mac-room-people")
+        try render(RoomPeoplePanel(social: signedOut, roomID: room.roomId, participants: room, reload: { _ in room }),
+                   name: "mac-room-people")
     }
 
     /// Friends draws a group's head only with two or more groups, since one group's head repeats the page's title
@@ -966,11 +966,10 @@ final class SocialTests: XCTestCase {
     /// The People panel for `sharedRoom`, as the room view draws it, its people reloaded from the server.
     @MainActor
     private func panel(_ social: SocialStore, room: SocialParticipants? = nil,
-                       harnesses: [String: LiveSession.Harness] = [:], close: @escaping () -> Void = {}) -> RoomPeoplePanel {
+                       harnesses: [String: LiveSession.Harness] = [:]) -> RoomPeoplePanel {
         let room = room ?? sharedRoom
         return RoomPeoplePanel(social: social, roomID: room.roomId, participants: room, harnesses: harnesses,
-                               reload: { id in try? await social.readingAPI().social(["rooms", id, "participants"]) },
-                               close: close)
+                               reload: { id in try? await social.readingAPI().social(["rooms", id, "participants"]) })
     }
 
     private static let panelSize = CGSize(width: RoomPeoplePanel.width, height: 700)
@@ -982,11 +981,11 @@ final class SocialTests: XCTestCase {
             .map(\.label)
     }
 
-    /// How many pixels in the 24-point strip above a panel's buttons differ from the panel's own colour, which is
-    /// where the panel's error line sits. A strip with no line in it has none.
+    /// How many pixels in the 24-point strip above the panel's 12 bottom margin differ from the panel's own colour. For
+    /// an owner with no bot ticked the panel has no buttons at its foot, so the strip holds only the panel's error line,
+    /// and a panel with no error has none.
     @MainActor
-    private func inkAboveButtons<Content: View>(_ host: SheetHost<Content>) throws -> Int {
-        let done = try host.action("Done")
+    private func inkAtTheFoot<Content: View>(_ host: SheetHost<Content>) throws -> Int {
         host.settle()
         let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
         host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
@@ -994,9 +993,9 @@ final class SocialTests: XCTestCase {
         func color(_ x: CGFloat, _ y: CGFloat) -> NSColor? {
             bitmap.colorAt(x: Int(x * scale), y: Int((host.view.bounds.height - y) * scale))?.usingColorSpace(.sRGB)
         }
-        let paper = try XCTUnwrap(color(host.view.bounds.width - 4, done.frame.maxY + 12))
+        let paper = try XCTUnwrap(color(host.view.bounds.width - 4, 24))
         var ink = 0
-        for y in stride(from: done.frame.maxY + 1, to: done.frame.maxY + 25, by: 0.5) {
+        for y in stride(from: 12.0, to: 36, by: 0.5) {
             for x in stride(from: 12.0, to: host.view.bounds.width - 12, by: 0.5) {
                 guard let pixel = color(x, y) else { continue }
                 if abs(pixel.redComponent - paper.redComponent) + abs(pixel.greenComponent - paper.greenComponent)
@@ -1043,19 +1042,19 @@ final class SocialTests: XCTestCase {
         let social = try await peopleStore(chad, on: server)
         server.routes["DELETE /social/v1/rooms/room/agents/search"] = { _ in (200, #"{"ok":true}"#) }
         server.routes["POST /social/v1/rooms/room/agents"] = { _ in (200, #"{"ok":true}"#) }
-        var closed = 0
-        let host = SheetHost(panel(social, close: { closed += 1 }), size: Self.panelSize)
+        let host = SheetHost(panel(social), size: Self.panelSize)
         try host.snapshot("people-owner")
-        XCTAssertEqual(reading(host), ["Remove fix-reconnect", "Remove Ryan's sidebar-search", "Release bot", "Done"],
-                       "No Leave for the owner, and the bot setup made isn't offered")
-        let done = try host.action("Done")
-        XCTAssertEqual(done.frame.maxX, RoomPeoplePanel.width - 12, accuracy: 1, "Done at the bottom right")
-        XCTAssertTrue(host.actions.allSatisfy { $0.frame.minY >= done.frame.minY })
+        XCTAssertEqual(reading(host), ["Remove fix-reconnect", "Remove Ryan's sidebar-search", "Release bot"],
+                       "No Leave for the owner, the bot setup made isn't offered, and no Done: the room header's "
+                       + "People button closes the panel")
 
         try host.press("Release bot")
         host.settle()
         try host.snapshot("people-owner-ticked")
-        XCTAssertEqual(reading(host).suffix(2), ["Done", "Add"], "Add follows Done once a bot is ticked")
+        XCTAssertEqual(reading(host).last, "Add", "Add once a bot is ticked")
+        let add = try host.action("Add")
+        XCTAssertEqual(add.frame.maxX, RoomPeoplePanel.width - 12, accuracy: 1, "Add at the bottom right")
+        XCTAssertTrue(host.actions.allSatisfy { $0.frame.minY >= add.frame.minY })
         try host.press("Add")
         try await until { !server.calls("POST", "/social/v1/rooms/room/agents").isEmpty && !social.busy }
         XCTAssertEqual(server.calls("POST", "/social/v1/rooms/room/agents").first?.body["agent_ids"] as? [String], ["release"])
@@ -1066,9 +1065,6 @@ final class SocialTests: XCTestCase {
         try await until { server.calls("GET", "/social/v1/rooms/room/participants").count >= 3 }
         XCTAssertEqual(server.calls("GET", "/social/v1/rooms/room/participants").count, 3,
                        "The panel's people loaded as it opened, and again after Add and after Remove")
-        XCTAssertEqual(closed, 0)
-        try host.press("Done")
-        XCTAssertEqual(closed, 1, "Done closes the panel")
     }
 
     /// Add shows its spinner while its own request runs, and not while Remove's does, though `social.busy` holds for
@@ -1113,10 +1109,9 @@ final class SocialTests: XCTestCase {
         defer { server.close() }
         let social = try await peopleStore(ryan, on: server)
         server.routes["DELETE /social/v1/rooms/room/membership"] = { _ in (200, #"{"ok":true}"#) }
-        var closed = 0
-        let host = SheetHost(panel(social, close: { closed += 1 }), size: Self.panelSize)
+        let host = SheetHost(panel(social), size: Self.panelSize)
         try host.snapshot("people-member")
-        XCTAssertEqual(reading(host), ["Remove sidebar-search", "Release bot", "Leave", "Done"])
+        XCTAssertEqual(reading(host), ["Remove sidebar-search", "Release bot", "Leave"])
         let leave = try host.action("Leave")
         XCTAssertLessThan(leave.frame.minX, 12 + 1, "Leave at the left")
         try host.press("Leave")
@@ -1124,7 +1119,6 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/membership").count, 1)
         XCTAssertEqual(server.calls("GET", "/social/v1/rooms").count, 2,
                        "Leaving lists the account's rooms again, which takes the room away")
-        XCTAssertEqual(closed, 0, "The panel stays open for the next room")
     }
 
     /// An agent's row ends in Remove, a 36 pill the size of the panel's other buttons rather than a bare mark, at the
@@ -1175,7 +1169,7 @@ final class SocialTests: XCTestCase {
         try await until { participants["other"] != nil }
         host.settle()
         let other = reading(host)
-        XCTAssertEqual(other, ["Remove notes", "Release bot", "Done"], "The room moved to")
+        XCTAssertEqual(other, ["Remove notes", "Release bot"], "The room moved to")
 
         serve(SocialParticipants(roomId: "room", name: "mac-launch", ownerId: "chad", historyPolicy: "full",
                                  encrypted: false, slackConnected: false, members: [chad, ryan],
@@ -1189,7 +1183,7 @@ final class SocialTests: XCTestCase {
     }
 
     /// The same Remove failing after the person moved to another room: its error is its own room's, so the panel of the
-    /// room now shown shows none. A Remove that fails in the room shown shows its error above the buttons.
+    /// room now shown shows none. A Remove that fails in the room shown shows its error at the panel's foot.
     @MainActor
     func testALateRemoveErrorAfterARoomSwitchShowsInNoOtherRoom() async throws {
         let server = AccountServer()
@@ -1211,18 +1205,18 @@ final class SocialTests: XCTestCase {
         shown.roomID = "other"
         try await until { participants["other"] != nil }
         host.settle()
-        XCTAssertEqual(try inkAboveButtons(host), 0, "No error line before")
+        XCTAssertEqual(try inkAtTheFoot(host), 0, "No error line before")
         server.release("DELETE /social/v1/rooms/room/agents/search")
         try await until { !social.busy }
         host.settle()
         XCTAssertNotNil(social.errorMessage, "The Remove failed")
-        XCTAssertEqual(try inkAboveButtons(host), 0, "The room moved to shows no error line")
+        XCTAssertEqual(try inkAtTheFoot(host), 0, "The room moved to shows no error line")
 
         try host.press("Remove notes")
         try await until { !server.calls("DELETE", "/social/v1/rooms/other/agents/notes").isEmpty && !social.busy }
         host.settle()
         try host.snapshot("people-error")
-        XCTAssertGreaterThan(try inkAboveButtons(host), 20, "This room's own error shows above its buttons")
+        XCTAssertGreaterThan(try inkAtTheFoot(host), 20, "This room's own error shows at the panel's foot")
     }
 
     /// The room header's people button opens and closes the panel at the room's right, which stays open from room to
@@ -1259,15 +1253,16 @@ final class SocialTests: XCTestCase {
         XCTAssertFalse(workspace.showsRoomPeople, "Closed on a first launch")
         let wide = await host("room", "mac-launch", width: 1000)
         XCTAssertTrue(wide.labels.contains("People"))
-        XCTAssertFalse(wide.labels.contains("Done"), "No panel yet")
+        XCTAssertFalse(wide.labels.contains("Remove Ryan's sidebar-search"), "No panel yet")
         let send = try wide.action("Send message")
         XCTAssertEqual(send.frame.maxX, 1000 - 14, accuracy: 1)
         try wide.press("People")
         try await until { workspace.participants["room"] != nil }
         wide.settle(for: 0.5)
         XCTAssertTrue(workspace.showsRoomPeople)
-        XCTAssertTrue(wide.labels.contains("Remove Ryan's sidebar-search"))
-        XCTAssertEqual(try wide.action("Done").frame.maxX, 1000 - 12, accuracy: 1, "At the room's right")
+        XCTAssertEqual(try wide.action("Remove Ryan's sidebar-search").frame.maxX, 1000 - 12 - 16, accuracy: 1,
+                       "At the room's right")
+        XCTAssertFalse(wide.labels.contains("Done"), "The panel has no Done: the People button closes it")
         XCTAssertEqual(try wide.action("Send message").frame.maxX, 1000 - 14 - RoomPeoplePanel.width, accuracy: 1,
                        "Beside the feed and field, which give it its width")
 
@@ -1280,20 +1275,20 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(feedWidth(next), 1000 - RoomPeoplePanel.width, accuracy: 1)
         let narrow = await host("room", "mac-launch", width: 700)
         narrow.settle()
-        XCTAssertTrue(narrow.labels.contains("Done"))
+        XCTAssertTrue(narrow.labels.contains("Remove Ryan's sidebar-search"))
         XCTAssertEqual(feedWidth(narrow), 700, accuracy: 1,
                        "Too narrow for both: the feed keeps its width under the panel")
         XCTAssertEqual(try narrow.action("Send message").frame.maxX, 700 - 14 - RoomPeoplePanel.width, accuracy: 1,
                        "and the field ends at the panel, so Send stays in reach")
 
         XCTAssertTrue(try relaunched().showsRoomPeople, "Kept on this Mac")
-        try next.press("Done")
-        XCTAssertFalse(workspace.showsRoomPeople, "Done closes it")
+        try next.press("People")
+        XCTAssertFalse(workspace.showsRoomPeople, "The button closes it")
         XCTAssertFalse(try relaunched().showsRoomPeople)
         try next.press("People")
-        XCTAssertTrue(workspace.showsRoomPeople)
+        XCTAssertTrue(workspace.showsRoomPeople, "and opens it again")
         try next.press("People")
-        XCTAssertFalse(workspace.showsRoomPeople, "The button closes it too")
+        XCTAssertFalse(workspace.showsRoomPeople)
         workspace.showRoomPeople(true, keep: false)
         XCTAssertFalse(try relaunched().showsRoomPeople, "A capture run's opening isn't kept")
     }
@@ -1384,6 +1379,6 @@ private struct PeoplePanelHarness: View {
 
     var body: some View {
         RoomPeoplePanel(social: social, roomID: shown.roomID, participants: participants[shown.roomID],
-                        reload: { await participants.refresh($0) }, close: {})
+                        reload: { await participants.refresh($0) })
     }
 }

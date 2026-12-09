@@ -304,8 +304,7 @@ struct ChatRoomView: View {
         return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants[room.id],
                                ownAgentNames: sessions.roomNames,
                                harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
-                               reload: { await workspace.participants.refresh($0) },
-                               close: { workspace.showRoomPeople(false) })
+                               reload: { await workspace.participants.refresh($0) })
     }
 
     private func copyConnectPrompt() {

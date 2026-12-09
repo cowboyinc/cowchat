@@ -71,14 +71,13 @@ struct RoomPeopleRequest: Equatable {
 }
 
 /// The People panel at an account room's right (Patrick, 8 Dec), which the room header's people button opens and
-/// closes. It lists what People… listed, drawn from Add person and the Join sheet: "People" with a row per member and
-/// their @handle, "Agents" with a row per agent, its Claude or Codex mark, and Remove on those the viewer may take
-/// out, and "Add an agent" with a tick row per bot of the viewer's that isn't in the room. The @handles, the Remove
-/// buttons and the ticks end on one right edge, and the parts scroll. At the panel's foot are Leave at the left for a
-/// member who doesn't own the room, and Done, and Add once a bot is ticked, at the right, with a request's error in
-/// Caption and Text/Error above them. Done closes the panel, as the header's button does, and is a secondary pill,
-/// since the panel stays open beside the room and its only prominent act is Add. Neither Escape nor Return presses
-/// them, since the message field beside the panel takes both.
+/// closes; the panel has no close button of its own. It lists what People… listed, drawn from Add person and the Join
+/// sheet: "People" with a row per member and their @handle, "Agents" with a row per agent, its Claude or Codex mark,
+/// and Remove on those the viewer may take out, and "Add an agent" with a tick row per bot of the viewer's that isn't
+/// in the room. The @handles, the Remove buttons and the ticks end on one right edge, and the parts scroll. At the
+/// panel's foot are Leave at the left for a member who doesn't own the room, and Add at the right once a bot is
+/// ticked, with a request's error in Caption and Text/Error above them; a panel with none of these has no foot.
+/// Neither Escape nor Return presses them, since the message field beside the panel takes both.
 ///
 /// Each room's panel holds its own picks and requests (`RoomPeoplePanelBody`), so nothing ticked or started in one room
 /// carries to the next. Add, Remove and Leave each carry the account and room they were for (`RoomPeopleRequest`):
@@ -95,12 +94,11 @@ struct RoomPeoplePanel: View {
     var harnesses: [String: LiveSession.Harness] = [:]
     /// Loads a room's people again, by that room's ID, and gives them back, or nil when none have loaded.
     let reload: (String) async -> SocialParticipants?
-    let close: () -> Void
 
     var body: some View {
         RoomPeoplePanelBody(social: social, roomID: roomID,
                             participants: participants?.roomId == roomID ? participants : nil,
-                            ownAgentNames: ownAgentNames, harnesses: harnesses, reload: reload, close: close)
+                            ownAgentNames: ownAgentNames, harnesses: harnesses, reload: reload)
             .id(roomID)
             .frame(width: Self.width)
             .frame(maxHeight: .infinity)
@@ -122,7 +120,6 @@ private struct RoomPeoplePanelBody: View {
     let ownAgentNames: [String: String]
     let harnesses: [String: LiveSession.Harness]
     let reload: (String) async -> SocialParticipants?
-    let close: () -> Void
     @State private var picked: Set<String> = []
     /// The request the person started here, which `social.busy`, shared with every request, can't tell apart.
     @State private var running: RoomPeopleRequest?
@@ -216,46 +213,50 @@ private struct RoomPeoplePanelBody: View {
         }
     }
 
-    /// The request's error, then Leave, Done and Add as 36 pills.
-    private func foot(_ list: RoomPeopleList) -> some View {
+    /// The request's error, then Leave at the left and Add at the right as 36 pills. With no error, no Leave and no
+    /// ticked bot there is no foot, and the parts take the panel's height.
+    @ViewBuilder private func foot(_ list: RoomPeopleList) -> some View {
         let ticked = !picked.isEmpty
         let adding = running?.kind == .add
-        return VStack(alignment: .leading, spacing: 8) {
-            if let failure, failure.request.isFor(roomID: roomID, accountID: social.account?.id) {
-                Text(failure.message)
-                    .gallopText(.caption, color: SemanticColor.textError)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 10) {
-                if list.canLeave {
-                    // copy:
-                    Button("Leave") { leave(list.room) }
-                        .buttonStyle(CowchatPillButtonStyle())
-                        .disabled(social.busy)
-                        .macAccessibleAction(label: "Leave", isEnabled: !social.busy) { leave(list.room) }
+        let error = failure.flatMap { $0.request.isFor(roomID: roomID, accountID: social.account?.id) ? $0.message : nil }
+        if error != nil || list.canLeave || ticked {
+            VStack(alignment: .leading, spacing: 8) {
+                if let error {
+                    Text(error)
+                        .gallopText(.caption, color: SemanticColor.textError)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 0)
-                // copy:
-                Button("Done", action: close)
-                    .buttonStyle(CowchatPillButtonStyle())
-                    .macAccessibleAction(label: "Done", action: close)
-                if ticked {
-                    Button { add(to: list.room) } label: {
-                        HStack(spacing: 6) {
-                            if adding {
-                                GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16)
-                            }
+                if list.canLeave || ticked {
+                    HStack(spacing: 10) {
+                        if list.canLeave {
                             // copy:
-                            Text("Add")
+                            Button("Leave") { leave(list.room) }
+                                .buttonStyle(CowchatPillButtonStyle())
+                                .disabled(social.busy)
+                                .macAccessibleAction(label: "Leave", isEnabled: !social.busy) { leave(list.room) }
+                        }
+                        Spacer(minLength: 0)
+                        if ticked {
+                            Button { add(to: list.room) } label: {
+                                HStack(spacing: 6) {
+                                    if adding {
+                                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault)
+                                            .frame(width: 16, height: 16)
+                                    }
+                                    // copy:
+                                    Text("Add")
+                                }
+                            }
+                            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: adding))
+                            .disabled(social.busy)
+                            .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }
                         }
                     }
-                    .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: adding))
-                    .disabled(social.busy)
-                    .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
         }
-        .padding(12)
     }
 
     private func remove(_ agent: SocialAgent, from room: SocialParticipants) {
