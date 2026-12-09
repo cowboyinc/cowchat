@@ -407,7 +407,7 @@ struct InboxDetailPane: View {
             quietLine(inbox.items.isEmpty ? "" : "No item selected")
         case let .invitation(item):
             if let invitation = inbox.invitation(for: item) {
-                InboxInvitationPane(item: item, invitation: invitation, sessions: sessions)
+                InboxInvitationPane(item: item, invitation: invitation, sessions: sessions, social: workspace.social)
                     .id(item.id)
             } else {
                 quietLine("")
@@ -465,6 +465,8 @@ struct InboxInvitationPane: View {
     let item: InboxItem
     let invitation: SocialRoomInvitation
     @ObservedObject var sessions: LiveSessions
+    /// The account's requests, which Join and Decline wait for, since only one runs at a time.
+    @ObservedObject var social: SocialStore
     @State private var session: String?
     @State private var showsAllSessions = false
     /// The request the person started here, which `busy`, shared with every request, can't tell apart.
@@ -501,11 +503,11 @@ struct InboxInvitationPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    /// The error, then Decline and Join.
+    /// This invitation's own Join or Decline error, then Decline and Join.
     private var foot: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let error = workspace.social.errorMessage {
-                Text(error)
+            if let failure = workspace.invitationFailure, failure.itemID == item.id {
+                Text(failure.message)
                     .gallopText(.caption, color: SemanticColor.textError)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -565,7 +567,7 @@ struct InboxInvitationPane: View {
     /// its label. While either runs, or another account request does, both are disabled.
     private var buttons: some View {
         let accepting = running == .accept
-        let unavailable = workspace.social.busy || running != nil
+        let unavailable = social.busy || running != nil
         return HStack(spacing: 10) {
             // copy:
             Button("Decline") { start(.decline) { _ = await workspace.decline(item) } }
@@ -596,7 +598,7 @@ struct InboxInvitationPane: View {
 
     /// Runs Join's or Decline's request, and remembers which until it ends.
     private func start(_ request: Request, _ perform: @escaping () async -> Void) {
-        guard running == nil, !workspace.social.busy else { return }
+        guard running == nil, !social.busy else { return }
         running = request
         Task {
             await perform()

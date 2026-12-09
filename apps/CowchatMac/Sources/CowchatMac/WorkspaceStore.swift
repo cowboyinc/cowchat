@@ -204,6 +204,7 @@ final class WorkspaceStore: ObservableObject {
         watchingAccount = []
         liveSessions.clear()
         participants.clear()
+        invitationFailure = nil
         inbox.use(account: session?.account, scope: session.map(Self.accountScope))
         team.use(accountID: session?.account.id)
         // The teams load as the account signs in. Waiting for the Team page would load the default team first and then
@@ -771,17 +772,43 @@ final class WorkspaceStore: ObservableObject {
         await open(item)
     }
 
+    /// A Join or Decline that failed, with what the server said, which the invitation pane shows for its item alone.
+    /// Every account request shares `social.errorMessage`, People's Remove among them, so the pane doesn't read that.
+    struct InvitationFailure: Equatable {
+        let itemID: String
+        let message: String
+    }
+
+    @Published private(set) var invitationFailure: InvitationFailure?
+
+    /// Runs Join's or Decline's request as an account request, and keeps its error for the item's pane. True once the
+    /// request succeeded.
+    private func answer(_ item: InboxItem, _ request: (SocialAPI) async throws -> Void) async -> Bool {
+        invitationFailure = nil
+        var succeeded = false
+        var failure: String?
+        await social.perform { api in
+            do {
+                try await request(api)
+                succeeded = true
+            } catch {
+                failure = error.localizedDescription
+                throw error
+            }
+        }
+        if let failure { invitationFailure = InvitationFailure(itemID: item.id, message: failure) }
+        return succeeded
+    }
+
     /// Join, beside the list: accepts the invitation with the chosen session, or none, then opens the room. The item
     /// is read once it is answered.
     @discardableResult
     func accept(_ item: InboxItem, with session: LiveSession?) async -> Bool {
         guard let invitationID = item.invitationID else { return false }
-        var accepted = false
-        await social.perform { api in
+        let accepted = await answer(item) { api in
             struct Reply: Decodable { let roomId: String }
             let _: Reply = try await api.social(["room-invitations", invitationID, "accept"], method: "POST",
                                                  body: ["agent_ids": session.map { [$0.id] } ?? []])
-            accepted = true
         }
         guard accepted else { return false }
         inbox.markRead(item)
@@ -794,11 +821,9 @@ final class WorkspaceStore: ObservableObject {
     @discardableResult
     func decline(_ item: InboxItem) async -> Bool {
         guard let invitationID = item.invitationID else { return false }
-        var declined = false
-        await social.perform { api in
+        let declined = await answer(item) { api in
             let _: SocialAcknowledgement = try await api.social(["room-invitations", invitationID, "decline"],
                                                                 method: "POST")
-            declined = true
         }
         guard declined else { return false }
         inbox.remove(item)

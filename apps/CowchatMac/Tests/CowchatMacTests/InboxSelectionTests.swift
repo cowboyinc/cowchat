@@ -317,6 +317,57 @@ final class InboxSelectionTests: XCTestCase {
         try window.snapshot("inbox-invitation-three-sessions")
     }
 
+    /// The invitation pane shows only its own Join's or Decline's error. People's Remove, started in a room before the
+    /// invitation is selected and failing while it shows, sets the account's shared error, which the pane leaves out.
+    /// The invitation's own failed Join shows its error there (Codex, round 2). The error line sits above Decline and
+    /// Join, so a line that shows moves them down.
+    func testTheInvitationShowsOnlyItsOwnError() async throws {
+        let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]))
+        let workspace = setup.workspace
+        let social = workspace.social
+        await refresh(setup)
+        server.routes["DELETE /social/v1/rooms/r1/agents/s-fix"] = { _ in
+            (500, #"{"error":"The agent could not be removed."}"#)
+        }
+        server.routes["POST /social/v1/room-invitations/inv1/accept"] = { _ in
+            (410, #"{"error":"The invitation has expired."}"#)
+        }
+        let r1 = SocialParticipants(roomId: "r1", name: "r1", ownerId: "me", historyPolicy: "full", encrypted: false,
+                                    slackConnected: false, members: [me],
+                                    agents: [SocialAgent(id: "s-fix", ownerId: "me", name: "fix-reconnect",
+                                                         discoverable: false)])
+        let people = SheetHost(RoomPeoplePanel(social: social, roomID: "r1", participants: r1, reload: { _ in r1 }),
+                               size: CGSize(width: RoomPeoplePanel.width, height: 500))
+        server.hold("DELETE /social/v1/rooms/r1/agents/s-fix")
+        try people.press("Remove fix-reconnect")
+        try await until("Remove is out") { social.busy }
+
+        await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
+        let page = SheetHost(InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions, social: social,
+                                       isSidebarVisible: .constant(true))
+                                .background(SemanticColor.surface500)
+                                .environmentObject(workspace)
+                                .environmentObject(workspace.local)
+                                .environmentObject(workspace.liveSessions),
+                             size: CGSize(width: 800, height: 640))
+        for _ in 0..<100 where !page.labels.contains("Join") { page.settle(for: 0.05) }
+        let withNoError = try page.action("Join").frame
+        server.release("DELETE /social/v1/rooms/r1/agents/s-fix")
+        try await until("Remove fails") { !social.busy && social.errorMessage != nil }
+        page.settle(for: 0.2)
+        let afterRemove = try page.action("Join")
+        XCTAssertEqual(afterRemove.frame.minY, withNoError.minY, accuracy: 1, "Remove's error stays out of the invitation")
+        XCTAssertTrue(afterRemove.isEnabled, "Join is ready once Remove has ended")
+
+        try page.press("Join")
+        try await until("Join fails") { workspace.invitationFailure != nil && !social.busy }
+        page.settle(for: 0.2)
+        XCTAssertEqual(workspace.invitationFailure?.itemID, "invitation.inv1")
+        XCTAssertLessThan(try page.action("Join").frame.minY, withNoError.minY - 16,
+                          "Join's own error shows above Decline and Join")
+        try page.snapshot("inbox-invitation-join-error")
+    }
+
     /// The sidebar's rows that say they are selected, by the first part of their accessible names.
     private func highlighted<Sidebar: View>(in host: SheetHost<Sidebar>) -> [String] {
         func actions(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
