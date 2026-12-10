@@ -164,6 +164,52 @@ final class GallopControlsTests: XCTestCase {
         XCTAssertEqual(declining.actions.map(\.isEnabled), [true, true, true], "Once Decline's request ends")
     }
 
+    /// The Join sheet's sessions (Patrick, 8 Dec): no "No session" row, none picked at first, a press picks a session
+    /// and a second press unpicks it, and Join goes with whichever is picked, or none. The Inbox's sheet is this one.
+    @MainActor
+    func testTheJoinSheetPicksASessionAndUnpicksItOnASecondPress() throws {
+        let owner = SocialAccount(id: "owner", handle: "renzo", displayName: "Renzo Bianchi")
+        let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+        let invitation = SocialRoomInvitation(id: "invitation", roomId: "room", roomName: "Release planning", from: owner,
+                                              to: me, proposedAgents: [], members: [owner], agents: [],
+                                              historyPolicy: "full", encrypted: false, slackConnected: false,
+                                              status: "pending")
+        let sessions = [
+            LiveSession(id: "fix", harness: .claudeCode, folder: "cowchat", branch: "chad/fix-reconnect",
+                        startedAt: Date()),
+            LiveSession(id: "search", harness: .codex, folder: "dashboard", branch: "chad/sidebar-search",
+                        startedAt: Date().addingTimeInterval(-60)),
+        ]
+        var picked: String?
+        var joined: [String?] = []
+        let host = SheetHost(JoinSessionPicker(invitation: invitation, sessions: sessions,
+                                               picked: { picked = $0 }, joined: { joined.append($0) }),
+                             size: CGSize(width: 480, height: 260))
+        try host.snapshot("join-sessions")
+        XCTAssertEqual(host.labels, ["fix-reconnect, cowchat", "sidebar-search, dashboard", "Decline", "Cancel", "Join"],
+                       "No \"No session\" row")
+        XCTAssertNil(picked, "None is picked at first")
+
+        try host.press("fix-reconnect, cowchat")
+        host.settle()
+        XCTAssertEqual(picked, "fix")
+        try host.snapshot("join-sessions-picked")
+        try host.press("sidebar-search, dashboard")
+        host.settle()
+        XCTAssertEqual(picked, "search", "Another press moves the pick")
+        try host.press("sidebar-search, dashboard")
+        host.settle()
+        XCTAssertNil(picked, "A second press unpicks it")
+
+        try host.press("Join")
+        host.settle()
+        try host.press("fix-reconnect, cowchat")
+        host.settle()
+        try host.press("Join")
+        host.settle()
+        XCTAssertEqual(joined, [nil, "fix"], "Join with none picked, then with the one picked")
+    }
+
     // MARK: The sheets moved to the starting sheets' frame
 
     @MainActor
@@ -657,5 +703,22 @@ private struct PillPhases: View {
         case .secondary: return "Cancel"
         case .destructive: return "Forget key"
         }
+    }
+}
+
+/// The Join sheet with its session pick held in state, as the Inbox's sheet holds it. `picked` hears each change of the
+/// pick, and `joined` the pick Join was pressed with.
+private struct JoinSessionPicker: View {
+    let invitation: SocialRoomInvitation
+    let sessions: [LiveSession]
+    let picked: (String?) -> Void
+    let joined: (String?) -> Void
+    @State private var session: String?
+
+    var body: some View {
+        SocialInvitationReview(invitation: invitation, sessions: sessions, sessionName: { $0.baseName },
+                               selectedSession: $session, busy: false, error: nil, onCancel: {}, onDecline: {},
+                               onAccept: { joined(session) })
+            .onChange(of: session) { picked($0) }
     }
 }

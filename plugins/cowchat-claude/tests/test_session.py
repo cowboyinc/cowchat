@@ -179,6 +179,52 @@ class SessionHookTest(unittest.TestCase):
             self.assertFalse(record["ended"])
             self.assertEqual(record["session_file"], str(home.session_file))
 
+    def test_the_record_keeps_where_the_session_runs_and_the_cli_never_gets_it(self):
+        handle = "term_21cfe9c0-2b37-4baf-b248-b4748fc9c720"
+        cases = (
+            ({"ORCA_TERMINAL_HANDLE": handle, "__CFBundleIdentifier": "com.stablyai.orca"},
+             {"orca_handle": handle, "app": "com.stablyai.orca"}),
+            ({"ORCA_TERMINAL_HANDLE": handle}, {"orca_handle": handle}),
+            ({"__CFBundleIdentifier": "com.apple.Terminal"}, {"app": "com.apple.Terminal"}),
+            ({"ORCA_TERMINAL_HANDLE": "", "__CFBundleIdentifier": ""}, {}),
+            ({}, {}),
+        )
+        for variables, expected in cases:
+            with self.subTest(variables=variables), tempfile.TemporaryDirectory() as temporary:
+                home = Home(temporary)
+                for name in ("ORCA_TERMINAL_HANDLE", "__CFBundleIdentifier"):
+                    home.env.pop(name, None)
+                home.env.update(variables)
+                started = home.event("start")
+                path, record = home.mapping()
+                self.assertEqual(record["terminal"], expected)
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+                for value in filter(None, variables.values()):
+                    self.assertNotIn(value, started.stdout)
+                    for call in home.invocations():
+                        self.assertNotIn(value, " ".join(call["args"]))
+
+    def test_a_record_from_before_the_terminal_gains_it_at_the_next_start(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Home(temporary)
+            home.env["ORCA_TERMINAL_HANDLE"] = "term_abc-123"
+            home.env.pop("__CFBundleIdentifier", None)
+            home.event("start")
+            path, record = home.mapping()
+            # The record as the hook before this change wrote it.
+            del record["terminal"]
+            path.write_text(json.dumps(record))
+            home.event("working")
+            home.event("end")
+            home.await_calls(4)
+            _, ended = home.mapping()
+            self.assertNotIn("terminal", ended)
+            self.assertTrue(ended["ended"])
+            home.event("start")
+            _, resumed = home.mapping()
+            self.assertEqual(resumed["terminal"], {"orca_handle": "term_abc-123"})
+            self.assertEqual(resumed["id"], record["id"])
+
     def test_resume_after_end_starts_a_new_id_only_when_the_restart_is_refused(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Home(temporary)

@@ -237,10 +237,15 @@ private struct AccountConnectionRow: View {
     }
 }
 
-/// The harness a session runs in, as a 16-point rounded square: Claude Code's
+/// The harness a session runs in, as a rounded square: Claude Code's
 /// asterisk on its clay, or Codex's code glyph on Bison/900. Gallop has no
 /// token for Claude's clay, so it is written here. In dark mode Codex's mark
 /// turns to Bison/50 so it keeps 3:1 on every dark surface.
+///
+/// At 24, as avatars and the sheets draw it, the glyph is bold at 0.56 of the
+/// square. Below 20, as the sidebar's place slot draws it at 16, the glyph is
+/// heavy and larger, the asterisk at 0.68 and the wider code glyph at 0.6, so
+/// its strokes stay thick enough to read.
 struct HarnessMark: View {
     let harness: LiveSession.Harness
     var size: CGFloat = 16
@@ -251,11 +256,16 @@ struct HarnessMark: View {
             .fill(background)
             .overlay {
                 Image(systemName: harness == .claudeCode ? "asterisk" : "chevron.left.forwardslash.chevron.right")
-                    .font(.system(size: size * 0.56, weight: .bold))
+                    .font(.system(size: size * glyphScale, weight: size < 20 ? .heavy : .bold))
                     .foregroundStyle(glyph)
             }
             .frame(width: size, height: size)
             .accessibilityHidden(true)
+    }
+
+    private var glyphScale: CGFloat {
+        guard size < 20 else { return 0.56 }
+        return harness == .claudeCode ? 0.68 : 0.6
     }
 
     private var background: Color {
@@ -482,11 +492,11 @@ private struct SidebarList: View {
         case let .joinable(item):
             let connection = connection(of: item.server)
             SidebarCell(name: item.name,
-                        placeIcon: SidebarPlaceIcon.icon(place: .online, server: item.server, connection: connection),
+                        placeIcon: SidebarPlaceIcon.icon(kind: .people, server: item.server, connection: connection),
                         connection: connection, time: item.at?.cowchatShortTime(relativeTo: now) ?? "",
                         isSelected: false) {
                 switch item.source {
-                case let .invitation(itemID): workspace.openInvitation(itemID: itemID)
+                case let .invitation(itemID): Task { await workspace.openInvitation(itemID: itemID) }
                 case let .room(room): Task { await workspace.openJoinable(room) }
                 }
             }
@@ -496,7 +506,7 @@ private struct SidebarList: View {
     private func cell(_ room: SidebarRoom, now: Date) -> some View {
         let store = store(for: room.server)
         let connection = connection(of: room.server)
-        let placeIcon = SidebarPlaceIcon.icon(place: room.place, server: room.server, connection: connection)
+        let placeIcon = SidebarPlaceIcon.icon(kind: room.kind, server: room.server, connection: connection)
         let mark: SidebarMark? = room.session.flatMap { session in
             switch session.state {
             case .working: return .working
@@ -507,7 +517,7 @@ private struct SidebarList: View {
         return SidebarCell(
             name: room.room.name, placeIcon: placeIcon, connection: connection, mark: mark,
             time: room.time(relativeTo: now), isUnread: room.isUnread,
-            isSelected: workspace.isSelected(room.room, on: room.server),
+            isSelected: workspace.highlightsInSidebar(room.room, on: room.server),
             open: { Task { await workspace.select(room: room.room, on: room.server) } },
             addPerson: room.session.map { session in { workspace.presentAddPerson(to: session) } }
         ) {

@@ -183,31 +183,99 @@ final class RoomSendersTests: XCTestCase {
                        "No loaded message of theirs, so the name they connected with")
     }
 
-    /// The header of the viewer's session's own room, with the session's state as the account's room list gives it.
-    /// The session's hooks report it to the server without connecting it to the room, as at the end of first run (the
-    /// final review's capture 13), so the room has no member but the Mac.
-    private func sessionRoomHeader(roomListSays state: String, members: [AgentPresence] = []) -> String {
-        let sessions = LiveSessions()
-        sessions.update(from: [SocialRoom(roomId: "inbox-badges", name: "inbox-badges", ownerId: "chad", kind: "session",
-                                          session: .init(agentId: "s-inbox", harness: "claude-code", folder: "cowchat",
-                                                         branch: "chad/inbox-badges",
-                                                         startedAt: "2026-12-08T01:00:00Z", endedAt: nil,
-                                                         state: state))],
-                        viewerID: "chad")
-        let senders = RoomSenders(viewerID: "chad", participants: nil, sessions: sessions.sessions,
-                                  sessionNames: sessions.roomNames, serverStamps: true)
-        return ChatPresencePresentation.summary(members: members, currentAgentID: "mac-chad", fallbackMemberCount: nil,
-                                                session: sessions.session(inRoom: "inbox-badges"),
-                                                title: "inbox-badges", name: senders.name(of:)).text
+    // MARK: A session room's header
+
+    /// Chad's account on a fake account server whose rooms list is `rooms`, as JSON, signed in with the account's own
+    /// connection, which `connection` stands in for. The workspace reads its live sessions from that list, as the app
+    /// does.
+    private func signedIn(rooms: String, connection: QuietConnection? = nil,
+                          server: AccountServer) async throws -> WorkspaceStore {
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"chad","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "agents": "agents",
+                     "room-invitations": "invitations"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[\#(rooms)]}"#) }
+        let workspace = try AccountWorkspace.make(server: server, accountConnection: connection ?? QuietConnection(),
+                                                  credentials: .signedIn(chad, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
+        await workspace.social.refresh()
+        return workspace
     }
 
-    /// The room is named for its session, so the line says just Active rather than the title again.
-    func testASessionsRoomSaysActiveWhileTheRoomListSaysItWorksOrWaits() {
-        XCTAssertEqual(sessionRoomHeader(roomListSays: "working"), "Active")
-        XCTAssertEqual(sessionRoomHeader(roomListSays: "prompt"), "Active", "Stopped at a prompt")
-        XCTAssertEqual(sessionRoomHeader(roomListSays: "working", members: [working("s-inbox", "@chad/inbox-badges")]),
-                       "Active", "Once when it is connected too")
-        XCTAssertEqual(sessionRoomHeader(roomListSays: "idle"), "No agents connected", "An idle session isn't active")
+    /// The account rooms list's entry for a room made for a session.
+    private func sessionRoom(_ id: String, owner: String = "chad", agent: String, state: String,
+                             endedAt: String? = nil) -> String {
+        let ended = endedAt.map { "\"\($0)\"" } ?? "null"
+        return #"{"room_id":"\#(id)","name":"\#(id)","owner_id":"\#(owner)","kind":"session","session":{"agent_id":"\#(agent)","harness":"claude-code","folder":"cowchat","branch":"chad/\#(id)","started_at":"2026-12-08T01:00:00Z","ended_at":\#(ended),"state":"\#(state)"}}"#
+    }
+
+    /// The room's header line as the room view builds it: from the workspace's live sessions, on the account.
+    private func header(of roomID: String, in workspace: WorkspaceStore, members: [AgentPresence] = [],
+                        connection: ConnectionStatus = .connected) -> ChatPresenceSummary {
+        ChatPresencePresentation.summary(members: members, currentAgentID: "mac-chad", fallbackMemberCount: nil,
+                                         connectionStatus: connection,
+                                         sessionState: workspace.liveSessions.state(ofRoom: roomID), title: roomID,
+                                         name: senders.name(of:))
+    }
+
+    /// In the person's own session room the line says what the session is doing, as the rooms list gives it, whoever
+    /// else is in the room or active there (Patrick, 8 Dec). It is in the warning colour while the session works or
+    /// waits on its person.
+    func testASessionsOwnRoomSaysWhatItsSessionIsDoing() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let workspace = try await signedIn(rooms: [
+            sessionRoom("inbox-badges", agent: "s-inbox", state: "working"),
+            sessionRoom("parity-sign-in", agent: "s-parity", state: "prompt"),
+            sessionRoom("fix-reconnect", agent: "s-fix", state: "idle"),
+        ].joined(separator: ","), server: server)
+        XCTAssertEqual(header(of: "inbox-badges", in: workspace), ChatPresenceSummary(text: "Working", isActive: true))
+        XCTAssertEqual(header(of: "parity-sign-in", in: workspace),
+                       ChatPresenceSummary(text: "Waiting on you", isActive: true))
+        XCTAssertEqual(header(of: "fix-reconnect", in: workspace), ChatPresenceSummary(text: "Idle", isActive: false))
+        XCTAssertEqual(header(of: "fix-reconnect", in: workspace, members: [working("s-search", "y"),
+                                                                            AgentPresence(agentID: "s-fix", name: "x")]),
+                       ChatPresenceSummary(text: "Idle", isActive: false),
+                       "Not \"Ryan's sidebar-search active\" or \"1 agent connected\"")
+        XCTAssertEqual(header(of: "inbox-badges", in: workspace, connection: .disconnected).text, "Offline",
+                       "The connection's state comes first, as in any room")
+    }
+
+    /// A session that ends while its room is open: the account's connection hears its `session_state`, and the line
+    /// says Ended, though the session is no longer live (`LiveSessions.session(inRoom:)` skips it).
+    func testASessionsRoomSaysEndedOnceItsEndEventArrives() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let connection = QuietConnection()
+        let workspace = try await signedIn(rooms: sessionRoom("inbox-badges", agent: "s-inbox", state: "working"),
+                                           connection: connection, server: server)
+        XCTAssertEqual(header(of: "inbox-badges", in: workspace).text, "Working")
+        let account = try XCTUnwrap(workspace.accountGlobal)
+        for _ in 0..<200 where !account.connectionStatus.isConnected { try await Task.sleep(nanoseconds: 2_000_000) }
+        connection.onEvent?("session_state", ["agent_id": "s-inbox", "room_id": "inbox-badges", "state": "ended"])
+        for _ in 0..<200 where workspace.liveSessions.session(inRoom: "inbox-badges") != nil {
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertNil(workspace.liveSessions.session(inRoom: "inbox-badges"), "The session is no longer live")
+        XCTAssertEqual(header(of: "inbox-badges", in: workspace), ChatPresenceSummary(text: "Ended", isActive: false))
+    }
+
+    /// Reopening the room of a session that ended while the app was closed: the rooms list says it ended.
+    func testAnEndedSessionsRoomSaysEndedWhenItIsOpenedAgain() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let workspace = try await signedIn(rooms: [
+            sessionRoom("inbox-badges", agent: "s-inbox", state: "idle", endedAt: "2026-12-08T02:00:00Z"),
+            sessionRoom("sidebar-search", owner: "ryan", agent: "s-search", state: "working"),
+        ].joined(separator: ","), server: server)
+        XCTAssertEqual(header(of: "inbox-badges", in: workspace), ChatPresenceSummary(text: "Ended", isActive: false))
+        XCTAssertNil(workspace.liveSessions.state(ofRoom: "sidebar-search"), "A teammate's session room isn't Chad's")
+        XCTAssertEqual(header(of: "sidebar-search", in: workspace).text, "No agents connected",
+                       "and keeps the line any other room has")
     }
 
     /// Only a room's own session, alone, reads Active. A shared room, or anyone else active beside it, keeps the names.

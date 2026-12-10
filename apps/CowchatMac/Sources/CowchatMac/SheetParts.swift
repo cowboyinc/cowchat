@@ -105,8 +105,8 @@ struct SheetButtons: View {
     }
 }
 
-/// Done, which ends a sheet that shows or changes things rather than starting one: People…, Invites, Settings and the
-/// bot key sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
+/// Done, which ends a sheet that shows or changes things rather than starting one: Invites, Settings and the bot key
+/// sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
 /// sheet's only act, and secondary beside an act that is, as in Settings, whose pages hold Save, Connect and Allow.
 struct SheetDoneButton: View {
     var prominent = true
@@ -171,8 +171,8 @@ struct SheetCopyButton: View {
 /// chosen row, then 16. The hover is the page rows'. Rows are separated by `PageRowSeam`.
 ///
 /// Given `remove` in place of `choose`, the row is not a button and its 16 slot holds Remove (navigation round 2,
-/// section 6.2), as New room's picked people have it. Given neither, the row is only read, as People…'s people are.
-/// `endingAtEdge()` drops the 12 and the 16 slot, as People… draws its rows.
+/// section 6.2), as New room's picked people have it. Given neither, the row is only read, as the People panel's people
+/// are. `endingAtEdge()` drops the 12 and the 16 slot, as the People panel draws its rows.
 struct SheetChoiceRow<Mark: View>: View {
     /// Where the names start: the 16 in, the 24 mark and the 12 after it.
     static var nameLeading: CGFloat { 16 + 24 + 12 }
@@ -188,6 +188,8 @@ struct SheetChoiceRow<Mark: View>: View {
     private var hasMarkSlot = true
     /// Whether the row ends at its 16 inset, with no 12 and 16 slot (`endingAtEdge()`).
     private var endsAtEdge = false
+    /// Whether the name keeps its whole width before the fact does (`namingFirst()`).
+    private var namesFirst = false
     @ViewBuilder let mark: () -> Mark
 
     init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true,
@@ -220,11 +222,20 @@ struct SheetChoiceRow<Mark: View>: View {
     }
 
     /// The row without the 12 and the 16 slot at its end. Its fact ends at the row's 16 inset, and so does Remove, as a
-    /// 36 pill the size of the sheet's other buttons. People… draws its rows so, and its @handles, its agents' Remove
-    /// and the right edge of Add an agent's ticks line up.
+    /// 36 pill the size of the sheet's other buttons. The People panel draws its rows so, and its @handles, its agents'
+    /// Remove and the right edge of Add an agent's ticks line up.
     func endingAtEdge() -> Self {
         var row = self
         row.endsAtEdge = true
+        return row
+    }
+
+    /// The row with its name kept whole while there is room for it: when the row is short of width the fact is cut
+    /// with "…" first, and the name only once the fact has given up all it can. The Inbox's session picker, beside the
+    /// list in a narrow window, draws its rows so, since the session's name tells sessions in one repo apart.
+    func namingFirst() -> Self {
+        var row = self
+        row.namesFirst = true
         return row
     }
 
@@ -269,17 +280,31 @@ struct SheetChoiceRow<Mark: View>: View {
                     .frame(width: 24, height: 24)
                 Spacer().frame(width: 12)
             }
-            Text(name)
-                .gallopText(.bodyM, color: SemanticColor.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let fact {
+            if namesFirst, let fact {
+                Text(name)
+                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+                Spacer(minLength: 12)
                 Text(fact)
                     .gallopText(.bodyS, color: SemanticColor.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(width: 100, alignment: .trailing)
+                    .frame(maxWidth: 100, alignment: .trailing)
+            } else {
+                Text(name)
+                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let fact {
+                    Text(fact)
+                        .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: 100, alignment: .trailing)
+                }
             }
             if endsAtEdge {
                 end()
@@ -295,11 +320,6 @@ struct SheetChoiceRow<Mark: View>: View {
 }
 
 extension SheetChoiceRow where Mark == EmptyView {
-    /// A row with nothing in its mark slot, as the Join sheet's "No session".
-    init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true, choose: @escaping () -> Void) {
-        self.init(name: name, fact: fact, isChosen: isChosen, isEnabled: isEnabled, choose: choose) { EmptyView() }
-    }
-
     /// A row with no mark slot, its name 16 in, that holds Remove when `remove` is given and is only read otherwise.
     init(unmarked name: String, fact: String? = nil, remove: (() -> Void)?) {
         if let remove {

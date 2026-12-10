@@ -188,17 +188,16 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertFalse(again.isLoaded)
     }
 
-    func testMarkAllReadLeavesOpenInvitationsUnread() throws {
+    /// Reading every message, as selecting each does, leaves an open invitation unread: it counts until it is answered.
+    func testReadingEveryMessageLeavesOpenInvitationsUnread() throws {
         let inbox = InboxStore(defaults: defaults())
         inbox.use(account: chad, scope: "scope")
         try receive(chadsWire, into: inbox)
-        XCTAssertTrue(inbox.hasUnreadMessages)
-        inbox.markAllRead()
+        for item in inbox.items where !item.isOpenInvitation { inbox.markRead(item) }
         XCTAssertEqual(inbox.items.filter(inbox.isUnread).map(\.id), ["invitation.invitation-1"])
-        XCTAssertFalse(inbox.hasUnreadMessages)
         XCTAssertEqual(inbox.unreadCount, 1, "The sidebar counts the open invitation")
         inbox.markUnread(inbox.items[2])
-        XCTAssertTrue(inbox.hasUnreadMessages)
+        XCTAssertEqual(inbox.unreadCount, 2)
     }
 
     /// Joining makes the invitation read on the next poll; declining takes it out at once.
@@ -220,7 +219,8 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertNil(inbox.items.first { $0.id == open.id })
     }
 
-    /// The Dock's badge is the unread count, open invitations included, with nothing at zero or while signed out.
+    /// The Dock's badge is the unread count of what is not done, open invitations included, with nothing at zero or
+    /// while signed out.
     func testTheDockBadge() throws {
         let inbox = InboxStore(defaults: defaults())
         XCTAssertNil(InboxDockBadge.label(for: inbox), "Signed out")
@@ -228,8 +228,13 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertNil(InboxDockBadge.label(for: inbox), "Nothing yet")
         try receive(chadsWire, into: inbox)
         XCTAssertEqual(InboxDockBadge.label(for: inbox), "\(inbox.unreadCount)")
-        inbox.markAllRead()
+        for item in inbox.items where !item.isOpenInvitation { inbox.markRead(item) }
         XCTAssertEqual(InboxDockBadge.label(for: inbox), "1", "The open invitation")
+        let message = try XCTUnwrap(inbox.items.first { !$0.isInvitation })
+        inbox.markUnread(message)
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "2")
+        inbox.markDone([message])
+        XCTAssertEqual(InboxDockBadge.label(for: inbox), "1", "A done item doesn't count, read or not")
     }
 
     /// A message's notification carries the item's ID, which a click opens, and no section, which would open a page.

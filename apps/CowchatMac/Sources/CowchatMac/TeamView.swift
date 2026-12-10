@@ -1,10 +1,13 @@
 import SwiftUI
 import CowchatKit
 
-/// The Team page: the header with the count under the title and the team field and the search at its end, then 32 under
-/// it the column labels and one group per person who shares their work, 32 apart, each with a head, up to five rows and
-/// a row for the rest, in one column capped at 760.
+/// The Team page: the header with the count under the title and the team field and the search at its end, then one
+/// group per person who shares their work, 32 apart, each with a head, up to five rows with the Inbox's seams between
+/// them and a row for the rest, in one column of 600.
 struct TeamPage: View {
+    /// The column's width: narrower than the message column's 760, so a row's state sits near its branch's name.
+    static let columnWidth: CGFloat = 600
+
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var team: TeamStore
     /// The account's rooms, which say which rows open a room.
@@ -15,7 +18,8 @@ struct TeamPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            PageHeader(title: "Team", caption: caption, rowsWidth: rowsWidth) {
+            PageHeader(title: "Team", caption: caption,
+                       rowsWidth: rowsWidth ?? Self.columnWidth + PageLayout.listInset * 2) {
                 HStack(spacing: 8) {
                     // Switching keeps the typed search, so the caption's count is the new team's.
                     TeamMenuField(teams: workspace.teams)
@@ -59,14 +63,9 @@ struct TeamPage: View {
             LazyVStack(alignment: .leading, spacing: 32) {
                 ForEach(team.shownGroups) { group in
                     VStack(alignment: .leading, spacing: 0) {
-                        // The labels are the list's column heads, on their own line over the first shown head, 16 clear
-                        // of its avatar, which sits 4 into the head.
-                        if group.id == team.shownGroups.first?.id {
-                            TeamColumnLabels()
-                                .padding(.bottom, 12)
-                        }
                         TeamGroupHead(person: group.person)
-                        ForEach(team.rows(of: group)) { branch in
+                        ForEach(Array(team.rows(of: group).enumerated()), id: \.element.id) { index, branch in
+                            if index > 0 { PageRowSeam() }
                             TeamRow(branch: branch,
                                     opens: TeamList.opensRoom(branch, accountRoomIDs: roomIDs)) {
                                 Task { await workspace.open(branch) }
@@ -81,9 +80,9 @@ struct TeamPage: View {
                     }
                 }
             }
-            .frame(maxWidth: PageLayout.listWidth, alignment: .leading)
-            // The labels' line has no inset above its text, and the header with its count ends a little under it.
-            .padding(.top, PageLayout.listTop(firstTextInset: 0,
+            .frame(maxWidth: Self.columnWidth, alignment: .leading)
+            // The list starts with a head, as Friends' does, and the header with its count ends a little under it.
+            .padding(.top, PageLayout.listTop(firstTextInset: TeamGroupHead.textInset,
                                               belowLastText: PageLayout.belowLastText(hasCaption: true)))
             .padding(.bottom, 16)
             .padding(.horizontal, PageLayout.listInset)
@@ -130,50 +129,15 @@ struct TeamGroupHead: View {
     }
 }
 
-/// The Team page's column labels (navigation round 2, section 4.3), once, on their own 20 line over the first shown
-/// person's head: "Branch" over the branch names, then "Repo", "Pull request" and "State" in Body S, Text/Tertiary,
-/// laid out with the rows' own widths. Each of the three ends where its column ends, as its values do, so a pull
-/// request's checks mark and a state's spinner end under their label's end. A screen reader hears the columns in each
-/// row's label instead.
-struct TeamColumnLabels: View {
-    var body: some View {
-        HStack(spacing: 0) {
-            // copy:
-            Text("Branch")
-                .gallopText(.bodyS, color: SemanticColor.textTertiary)
-                .lineLimit(1)
-                .frame(minWidth: TeamRow.nameMinWidth, maxWidth: .infinity, alignment: .leading)
-            Spacer().frame(width: TeamRow.gap)
-            // copy:
-            label("Repo", width: TeamRow.repoWidth)
-            Spacer().frame(width: TeamRow.gap)
-            // copy:
-            label("Pull request", width: TeamRow.pullRequestWidth)
-            Spacer().frame(width: TeamRow.gap)
-            // copy:
-            label("State", width: TeamRow.stateWidth)
-            Spacer().frame(width: TeamRow.endWidth)
-        }
-        .padding(.leading, TeamRow.leading)
-        .frame(height: 20)
-        .frame(maxWidth: .infinity)
-        .accessibilityHidden(true)
-    }
-
-    private func label(_ text: String, width: CGFloat) -> some View {
-        Text(text)
-            .gallopText(.bodyS, color: SemanticColor.textTertiary)
-            .lineLimit(1)
-            .fixedSize()
-            .frame(width: width, alignment: .trailing)
-    }
-}
-
-/// One branch on the Team page (navigation note, section 9.1): 40 tall and one line, the name starting under the
-/// person's name at 51, then Repo (120), Pull request (88, the number and a 16 slot for its checks), State (80, the
-/// word and a 16 slot for its mark), all ending on the right, and the chevron on a row that opens a room. Only those
-/// rows are buttons. The name links to GitHub when the branch has somewhere to go there, and a press on the rest of
-/// the row still opens the room.
+/// One branch on the Team page, drawn as an Inbox row is: the branch's name in Body M, Text/Primary, starting under its
+/// person's name at 51, over its repo and pull request in Caption, Text/Tertiary, with the pull request's checks mark
+/// after them. A branch with neither centres its name. At the end, centred on the row's height, the state as a 7 dot
+/// and its word in Body S, then the chevron, 16 from the row's end as the Inbox's last column is. The text keeps the
+/// Inbox row's 16 above and below it, so the row is 70 tall.
+///
+/// Only a row that opens a room (`TeamList.opensRoom`) is a button, with the page row's hover and press and the
+/// chevron. Another row has neither, and keeps the chevron's place empty so every state starts on one edge. The name
+/// links to GitHub when the branch has somewhere to go there, and a press on the rest of the row still opens the room.
 struct TeamRow: View {
     let branch: TeamBranch
     let opens: Bool
@@ -181,14 +145,11 @@ struct TeamRow: View {
 
     /// The head's 16, its 24 avatar and the 11 after it.
     static let leading: CGFloat = 16 + 24 + 11
-    static let height: CGFloat = 40
-    static let nameMinWidth: CGFloat = 160
-    static let gap: CGFloat = 16
-    static let repoWidth: CGFloat = 120
-    static let pullRequestWidth: CGFloat = 88
-    static let stateWidth: CGFloat = 80
-    /// The 12 before the chevron, its 16 and the 12 after it.
-    static let endWidth: CGFloat = 12 + 16 + 12
+    /// The name's line of 20, 2, and the caption's line of 16, with 16 above and below.
+    static let height: CGFloat = 16 + 20 + 2 + 16 + 16
+    /// The dot's 7, 6, and the longest word, "Working", in Body S, so every row's dot sits on one edge. A longer word
+    /// widens its own row's state rather than running into the chevron.
+    static let stateWidth: CGFloat = 72
 
     var body: some View {
         if opens, let room = branch.room {
@@ -196,12 +157,12 @@ struct TeamRow: View {
                 .buttonStyle(PageRowButtonStyle())
                 // copy:
                 .help("Open \(room.name)")
-                .overlay(alignment: .leading) { nameLink }
+                .overlay { nameLink }
                 .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: gitHubAction,
                                      action: press)
         } else {
             label
-                .overlay(alignment: .leading) { nameLink }
+                .overlay { nameLink }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(TeamList.accessibilityLabel(for: branch))
                 .accessibilityActions {
@@ -219,25 +180,89 @@ struct TeamRow: View {
     }
 
     private var label: some View {
-        columns {
+        layout {
             Text(branch.name)
                 .gallopText(.bodyM, color: SemanticColor.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .opacity(branch.gitHubURL == nil ? 1 : 0)
-        } rest: {
-            Text(branch.repo)
-                .gallopText(.bodyS, color: SemanticColor.textTertiary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: Self.repoWidth, alignment: .trailing)
-            Spacer().frame(width: Self.gap)
-            pullRequest
-                .frame(width: Self.pullRequestWidth, alignment: .trailing)
-            Spacer().frame(width: Self.gap)
-            state
-                .frame(width: Self.stateWidth, alignment: .trailing)
-            Spacer().frame(width: 12)
+        } detail: {
+            detail
+        } end: {
+            end
+        }
+        .contentShape(Rectangle())
+    }
+
+    /// The name as a link over the row, outside its button, pressed only on the text itself. The rest of the row is
+    /// laid out again unseen, so the link sits on the name, and lets presses through to the row.
+    @ViewBuilder private var nameLink: some View {
+        if let url = branch.gitHubURL {
+            layout {
+                TextLink(title: branch.name, style: .bodyM, color: SemanticColor.textPrimary) { MessageLinks.open(url) }
+                    .help(TeamList.gitHubHelp(for: branch))
+            } detail: {
+                detail.hidden().allowsHitTesting(false)
+            } end: {
+                end.hidden().allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// The row's line: the name over the detail at 51, then 16, and the end, 16 from the row's end.
+    private func layout<Name: View, Detail: View, End: View>(@ViewBuilder name: () -> Name,
+                                                             @ViewBuilder detail: () -> Detail,
+                                                             @ViewBuilder end: () -> End) -> some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                name()
+                    .frame(height: 20)
+                detail()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            end()
+        }
+        .padding(.leading, Self.leading)
+        .padding(.trailing, 16)
+        .frame(height: Self.height)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The repo and the pull request, then 4 and the pull request's checks mark when its checks are done.
+    @ViewBuilder private var detail: some View {
+        if let line = TeamList.detail(of: branch) {
+            let text = HStack(spacing: 4) {
+                Text(line)
+                    .gallopText(.caption, color: SemanticColor.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let pullRequest = branch.pullRequest {
+                    PullRequestChecksMark(checks: pullRequest.checks, showsRunning: false)
+                }
+            }
+            .frame(height: 16)
+            if let pullRequest = branch.pullRequest {
+                text.help(TeamList.help(for: pullRequest))
+            } else {
+                text
+            }
+        }
+    }
+
+    /// The state, then 16 and the chevron's 16 place, empty on a row that opens nothing.
+    private var end: some View {
+        HStack(spacing: 16) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Self.dotColor(branch.state))
+                    .frame(width: 7, height: 7)
+                Text(TeamList.stateWord(branch.state))
+                    .gallopText(.bodyS, color: branch.state == .idle ? SemanticColor.textTertiary
+                                : SemanticColor.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .frame(minWidth: Self.stateWidth, alignment: .leading)
             ZStack {
                 if opens {
                     GallopIconView(icon: .chevronRightSmall, fallbackSystemName: "chevron.right", size: 16)
@@ -245,76 +270,15 @@ struct TeamRow: View {
                 }
             }
             .frame(width: 16, height: 16)
-            Spacer().frame(width: 12)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-
-    /// The name as a link over the row, outside its button, pressed only on the text itself. The space for the other
-    /// columns is empty and lets presses through to the row.
-    @ViewBuilder private var nameLink: some View {
-        if let url = branch.gitHubURL {
-            columns {
-                TextLink(title: branch.name, style: .bodyM, color: SemanticColor.textPrimary) { MessageLinks.open(url) }
-                    .help(TeamList.gitHubHelp(for: branch))
-            } rest: {
-                Spacer().frame(width: Self.repoWidth + Self.gap + Self.pullRequestWidth + Self.gap + Self.stateWidth
-                               + Self.endWidth)
-            }
         }
     }
 
-    /// The row's line: the name in its flexible column at 51, then the 16 gap and the fixed columns after it.
-    private func columns<Name: View, Rest: View>(@ViewBuilder name: () -> Name,
-                                                 @ViewBuilder rest: () -> Rest) -> some View {
-        HStack(spacing: 0) {
-            name()
-                .frame(minWidth: Self.nameMinWidth, maxWidth: .infinity, alignment: .leading)
-            Spacer().frame(width: Self.gap)
-            rest()
-        }
-        .padding(.leading, Self.leading)
-        .frame(height: Self.height)
-    }
-
-    /// The number, 6, then the checks mark's 16 slot, kept empty with no checks so the numbers end in one column.
-    @ViewBuilder private var pullRequest: some View {
-        if let pullRequest = branch.pullRequest {
-            HStack(spacing: 6) {
-                Text(verbatim: "#\(pullRequest.number)")
-                    .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-                PullRequestChecksMark(checks: pullRequest.checks, showsRunning: false)
-                    .frame(width: 16, height: 16)
-            }
-            .help(TeamList.help(for: pullRequest))
-        } else {
-            Color.clear.frame(height: 16)
-        }
-    }
-
-    /// The state's word, 6, then its mark's 16 slot (navigation note, section 9.2).
-    private var state: some View {
-        HStack(spacing: 6) {
-            Text(TeamList.stateWord(branch.state))
-                .gallopText(.bodyS, color: branch.state == .idle ? SemanticColor.textTertiary
-                            : SemanticColor.textSecondary)
-                .lineLimit(1)
-                .fixedSize()
-            ZStack {
-                switch branch.state {
-                case .working:
-                    SessionWorkingMark()
-                case .prompt:
-                    GallopIconView(icon: .warning, fallbackSystemName: "exclamationmark.triangle.fill", size: 16)
-                        .foregroundStyle(SemanticColor.notificationErrorTextDefault)
-                case .idle:
-                    Color.clear
-                }
-            }
-            .frame(width: 16, height: 16)
+    /// The state's dot: green while working, the sidebar's waiting colour at a prompt, and Icon/Tertiary when idle.
+    private static func dotColor(_ state: LiveSession.State) -> Color {
+        switch state {
+        case .working: return SemanticColor.notificationSuccessIconPrimary
+        case .prompt: return SemanticColor.notificationErrorTextDefault
+        case .idle: return SemanticColor.iconTertiary
         }
     }
 }

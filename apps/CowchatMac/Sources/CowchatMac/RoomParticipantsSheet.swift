@@ -1,7 +1,7 @@
 import SwiftUI
 import CowchatKit
 
-/// Who may use People… in a room's menu: rooms on the account's server, which signs in with a `csoc_` key, where the
+/// Which rooms offer the People panel: rooms on the account's server, which signs in with a `csoc_` key, where the
 /// API-key server's rooms offer Invites… instead.
 enum RoomPeople {
     static func isOffered(isLocal: Bool, apiKey: String) -> Bool {
@@ -9,9 +9,9 @@ enum RoomPeople {
     }
 }
 
-/// What People… shows for one account room (Mac redesign plan, D2): its people, its agents named and marked as the room
-/// names and marks them (`SenderName`, `RoomSenders`), which of those agents the viewer may remove, and which of the
-/// viewer's bots can be added.
+/// What the People panel shows for one account room (Mac redesign plan, D2): its people, its agents named and marked
+/// as the room names and marks them (`SenderName`, `RoomSenders`), which of those agents the viewer may remove, and
+/// which of the viewer's bots can be added.
 struct RoomPeopleList {
     let room: SocialParticipants
     let viewerID: String?
@@ -53,48 +53,109 @@ struct RoomPeopleList {
 
     /// Leave is for a member who doesn't own the room.
     var canLeave: Bool { viewerID != nil && room.ownerId != viewerID }
+}
 
-    /// How many rows each part holds: People, then Agents and Add an agent when they have any.
-    var groups: [Int] { [people.count] + [agents.count, addable.count].filter { $0 > 0 } }
+/// One of the People panel's requests, with the account and room it was for. The panel stays open as the person
+/// moves from room to room (Patrick, 8 Dec), so a request's answer is taken only by the panel showing its room for its
+/// account.
+struct RoomPeopleRequest: Equatable {
+    enum Kind { case add, remove, leave }
 
-    /// The parts' height: each a Caption label, 4, and its 44 rows with 8 seams between them, 20 apart. The sheet's
-    /// parts scroll within it when the window is too short for them.
-    var height: CGFloat {
-        let parts = groups.map { rows in PageLayout.captionLine + 4 + CGFloat(rows) * 44 + CGFloat(max(rows - 1, 0)) * 8 }
-        return parts.reduce(0, +) + CGFloat(max(parts.count - 1, 0)) * 20
+    let kind: Kind
+    let accountID: String?
+    let roomID: String
+
+    func isFor(roomID: String, accountID: String?) -> Bool {
+        self.roomID == roomID && self.accountID == accountID
     }
 }
 
-/// People… in an account room's menu, drawn from Add person and the Join sheet: the room's name, then "People" with a
-/// row per member and their @handle, "Agents" with a row per agent, its Claude or Codex mark, and Remove on those the
-/// viewer may take out, and "Add an agent" with a tick row per bot of the viewer's that isn't in the room. The
-/// @handles, the Remove buttons and the ticks end on one right edge. Leave sits at the left for a member who doesn't
-/// own the room, and Done, and Add once a bot is ticked, at the right.
-struct RoomParticipantsSheet: View {
+/// The People panel at an account room's right (Patrick, 8 Dec), which the room header's people button opens and
+/// closes; the panel has no close button of its own. It lists what People… listed, drawn from Add person and the Join
+/// sheet: "People" with a row per member and their @handle, "Agents" with a row per agent, its Claude or Codex mark,
+/// and Remove on those the viewer may take out, and "Add an agent" with a tick row per bot of the viewer's that isn't
+/// in the room. The @handles, the Remove buttons and the ticks end on one right edge, and the parts scroll. At the
+/// panel's foot are Leave at the left for a member who doesn't own the room, and Add at the right once a bot is
+/// ticked, with a request's error in Caption and Text/Error above them; a panel with none of these has no foot.
+/// Neither Escape nor Return presses them, since the message field beside the panel takes both.
+///
+/// Each room's panel holds its own picks and requests (`RoomPeoplePanelBody`), so nothing ticked or started in one room
+/// carries to the next. Add, Remove and Leave each carry the account and room they were for (`RoomPeopleRequest`):
+/// their answer reloads that room's people, by its ID, and an error shows only in that room's panel.
+struct RoomPeoplePanel: View {
+    static let width: CGFloat = 300
+
     @ObservedObject var social: SocialStore
-    @Binding var participants: SocialParticipants?
+    let roomID: String
+    /// The room's people as they last loaded, or nil until they have.
+    let participants: SocialParticipants?
     var ownAgentNames: [String: String] = [:]
     /// The harness of each session the room knows one for (`RoomPeopleList.harnesses(senders:messages:)`).
     var harnesses: [String: LiveSession.Harness] = [:]
-    @State private var picked: Set<String> = []
-    /// The request the person started here, which `social.busy`, shared with every request, can't tell apart.
-    @State private var running: Request?
-
-    private enum Request { case add, remove, leave }
+    /// Loads a room's people again, by that room's ID, and gives them back, or nil when none have loaded.
+    let reload: (String) async -> SocialParticipants?
 
     var body: some View {
-        if let room = participants {
-            let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
-                                      ownAgentNames: ownAgentNames, harnesses: harnesses)
-            SheetFrame(title: room.name, error: social.errorMessage) {
+        RoomPeoplePanelBody(social: social, roomID: roomID,
+                            participants: participants?.roomId == roomID ? participants : nil,
+                            ownAgentNames: ownAgentNames, harnesses: harnesses, reload: reload)
+            .id(roomID)
+            .frame(width: Self.width)
+            .frame(maxHeight: .infinity)
+            .background(SemanticColor.surface500)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(SemanticColor.borderDefault)
+                    .frame(width: 1)
+                    .accessibilityHidden(true)
+            }
+    }
+}
+
+/// One room's People panel, which a new room replaces with its own.
+private struct RoomPeoplePanelBody: View {
+    @ObservedObject var social: SocialStore
+    let roomID: String
+    let participants: SocialParticipants?
+    let ownAgentNames: [String: String]
+    let harnesses: [String: LiveSession.Harness]
+    let reload: (String) async -> SocialParticipants?
+    @State private var picked: Set<String> = []
+    /// The request the person started here, which `social.busy`, shared with every request, can't tell apart.
+    @State private var running: RoomPeopleRequest?
+    /// The last request's error, with the request it came from.
+    @State private var failure: (request: RoomPeopleRequest, message: String)?
+    @State private var couldNotLoad = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let room = participants {
+                let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
+                                          ownAgentNames: ownAgentNames, harnesses: harnesses)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) { parts(list) }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 14)
                 }
                 .scrollIndicators(.automatic)
-                .frame(minHeight: 44, idealHeight: list.height, maxHeight: list.height, alignment: .top)
-            } buttons: {
-                buttons(list)
+                foot(list)
+            } else {
+                Group {
+                    if couldNotLoad {
+                        // copy:
+                        Text("Couldn't load people.")
+                            .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    } else {
+                        GallopSpinner()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .task {
+            couldNotLoad = await reload(roomID) == nil
         }
     }
 
@@ -152,32 +213,49 @@ struct RoomParticipantsSheet: View {
         }
     }
 
-    private func buttons(_ list: RoomPeopleList) -> some View {
+    /// The request's error, then Leave at the left and Add at the right as 36 pills. With no error, no Leave and no
+    /// ticked bot there is no foot, and the parts take the panel's height.
+    @ViewBuilder private func foot(_ list: RoomPeopleList) -> some View {
         let ticked = !picked.isEmpty
-        let adding = running == .add
-        return HStack(spacing: 10) {
-            if list.canLeave {
-                // copy:
-                Button("Leave") { leave(list.room) }
-                    .buttonStyle(CowchatPillButtonStyle())
-                    .disabled(social.busy)
-                    .macAccessibleAction(label: "Leave", isEnabled: !social.busy) { leave(list.room) }
-            }
-            Spacer(minLength: 0)
-            SheetDoneButton(prominent: !ticked) { participants = nil }
-            if ticked {
-                Button { add(to: list.room) } label: {
-                    HStack(spacing: 6) {
-                        if adding { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
-                        // copy:
-                        Text("Add")
+        let adding = running?.kind == .add
+        let error = failure.flatMap { $0.request.isFor(roomID: roomID, accountID: social.account?.id) ? $0.message : nil }
+        if error != nil || list.canLeave || ticked {
+            VStack(alignment: .leading, spacing: 8) {
+                if let error {
+                    Text(error)
+                        .gallopText(.caption, color: SemanticColor.textError)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if list.canLeave || ticked {
+                    HStack(spacing: 10) {
+                        if list.canLeave {
+                            // copy:
+                            Button("Leave") { leave(list.room) }
+                                .buttonStyle(CowchatPillButtonStyle())
+                                .disabled(social.busy)
+                                .macAccessibleAction(label: "Leave", isEnabled: !social.busy) { leave(list.room) }
+                        }
+                        Spacer(minLength: 0)
+                        if ticked {
+                            Button { add(to: list.room) } label: {
+                                HStack(spacing: 6) {
+                                    if adding {
+                                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault)
+                                            .frame(width: 16, height: 16)
+                                    }
+                                    // copy:
+                                    Text("Add")
+                                }
+                            }
+                            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: adding))
+                            .disabled(social.busy)
+                            .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }
+                        }
                     }
                 }
-                .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: adding))
-                .keyboardShortcut(.defaultAction)
-                .disabled(social.busy)
-                .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
         }
     }
 
@@ -185,35 +263,50 @@ struct RoomParticipantsSheet: View {
         start(.remove) { api in
             let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents", agent.id],
                                                                 method: "DELETE")
-            participants = try await api.social(["rooms", room.roomId, "participants"])
         }
     }
 
     private func add(to room: SocialParticipants) {
         let ids = picked.sorted()
-        start(.add) { api in
+        start(.add, then: { picked = [] }) { api in
             let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents"], method: "POST",
                                                                 body: ["agent_ids": ids])
-            picked = []
-            participants = try await api.social(["rooms", room.roomId, "participants"])
         }
     }
 
+    /// Leaving takes the room out of the account's rooms list, which `SocialStore.perform` lists again.
     private func leave(_ room: SocialParticipants) {
         start(.leave) { api in
             let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "membership"],
                                                                 method: "DELETE")
-            participants = nil
         }
     }
 
-    /// Runs one of the sheet's requests, and remembers which until it ends.
-    private func start(_ request: Request, _ operation: @escaping (SocialAPI) async throws -> Void) {
+    /// Runs one of the panel's requests and remembers it until it ends. Its answer is for its own account and room:
+    /// once the account has changed it is dropped, an error shows only in its room's panel, and Add and Remove reload
+    /// its room's people by the room's ID, so the panel of a room the person has moved to never takes them.
+    private func start(_ kind: RoomPeopleRequest.Kind, then succeeded: @escaping () -> Void = {},
+                       _ operation: @escaping (SocialAPI) async throws -> Void) {
         guard running == nil else { return }
+        let request = RoomPeopleRequest(kind: kind, accountID: social.account?.id, roomID: roomID)
         running = request
+        failure = nil
         Task {
-            await social.perform(operation)
+            var message: String?
+            await social.perform { api in
+                do { try await operation(api) } catch {
+                    message = error.localizedDescription
+                    throw error
+                }
+            }
             running = nil
+            guard social.account?.id == request.accountID else { return }
+            if let message {
+                failure = (request, message)
+                return
+            }
+            succeeded()
+            if kind != .leave { _ = await reload(request.roomID) }
         }
     }
 }

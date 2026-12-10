@@ -3,7 +3,8 @@ import CowchatKit
 
 /// Accepting an invitation, as the Inbox's Join sheet and from Friends, drawn from the Rename room sheet: 480 wide on
 /// Surface/600 with 26 padding and its parts 20 apart. The room's name in Heading 4 with who invited 3 under it, then
-/// the person's live sessions to join with, or none, then Decline at the left and Cancel and Join at the right.
+/// the person's live sessions, one of which they may pick to join with, then Decline at the left and Cancel and Join at
+/// the right.
 /// Escape is Cancel and Return is Join.
 struct SocialInvitationReview: View {
     let invitation: SocialRoomInvitation
@@ -64,7 +65,8 @@ struct SocialInvitationReview: View {
         }
     }
 
-    /// "No session" first, then the sessions `LiveSessions.pick` chooses, newest first, and the more row for the rest.
+    /// The sessions `LiveSessions.pick` chooses, newest first, and the more row for the rest. None is picked at first,
+    /// pressing a session picks it, and pressing it again unpicks it. Join with none picked joins without a session.
     private var sessionChoice: some View {
         let picked = LiveSessions.pick(from: sessions)
         let hidden = sessions.count - picked.count
@@ -73,15 +75,11 @@ struct SocialInvitationReview: View {
             Text("Add a session")
                 .gallopText(.caption, color: SemanticColor.textTertiary)
             VStack(spacing: 0) {
-                // copy:
-                SheetChoiceRow(name: "No session", isChosen: selectedSession == nil) {
-                    selectedSession = nil
-                }
-                ForEach(showsAllSessions ? sessions : picked) { session in
-                    PageRowSeam()
+                ForEach(Array((showsAllSessions ? sessions : picked).enumerated()), id: \.element.id) { index, session in
+                    if index > 0 { PageRowSeam() }
                     SheetChoiceRow(name: sessionName(session), fact: session.place,
                                    isChosen: selectedSession == session.id) {
-                        selectedSession = session.id
+                        selectedSession = selectedSession == session.id ? nil : session.id
                     } mark: {
                         HarnessMark(harness: session.harness, size: 24)
                     }

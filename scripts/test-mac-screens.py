@@ -154,6 +154,47 @@ class CodexStandInTests(unittest.TestCase):
             self.assertEqual(bridge_says("trust", "--check"), 0)
 
 
+class SeedTests(unittest.TestCase):
+    """The seed's session record, which gives a session room Open in Orca, and the Inbox item the run marks unread
+    again after its selected capture."""
+
+    def test_the_session_record_is_one_the_app_reads(self):
+        run = screens.RUN
+        with tempfile.TemporaryDirectory() as folder:
+            screens.RUN = Path(folder)
+            try:
+                claude = screens.write_terminal_record(
+                    {"id": "session:1", "room_id": "room-1", "harness": "claude"}, screens.ORCA_HANDLE)
+                codex = screens.write_terminal_record(
+                    {"id": "session:2", "room_id": "room-2", "harness": "codex"}, screens.ORCA_HANDLE)
+            finally:
+                screens.RUN = run
+            records = Path(folder) / "app" / ".cowchat"
+            self.assertEqual(claude.parent, records / "claude-sessions")
+            self.assertEqual(codex.parent, records / "codex-sessions")
+            for path in (claude, codex):
+                self.assertTrue(path.name.endswith(".json") and not path.name.startswith("."), path.name)
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            record = json.loads(claude.read_text())
+            self.assertEqual(record["id"], "session:1")
+            self.assertIs(record["ended"], False)
+            self.assertNotIn("session_file", record, "the app never opens it, so the record names none")
+            # Orca's form, which the app checks (SessionTerminal.swift, isOrcaHandle).
+            self.assertRegex(record["terminal"]["orca_handle"], r"^term_[A-Za-z0-9-]+$")
+
+    def test_the_item_marked_unread_is_the_one_the_screen_selects(self):
+        items = [
+            {"id": "invitation.1", "kind": "invitation", "room_name": "mac-launch", "at": "2026-12-08T10:09:00Z"},
+            {"id": "message.a", "kind": "mention", "room_name": "mac-launch", "at": "2026-12-08T09:20:00Z"},
+            {"id": "message.b", "kind": "mention", "room_name": "mac-launch", "at": "2026-12-08T10:00:00Z"},
+            {"id": "message.c", "kind": "marked", "room_name": "inbox-badges", "at": "2026-12-08T10:05:00Z"},
+        ]
+        self.assertEqual(screens.newest_message_item(items, "mac-launch"), "message.b")
+        self.assertIsNone(screens.newest_message_item(items, "pricing-page"), "an invitation is never marked")
+
+
 class CompareTests(unittest.TestCase):
     def test_a_screen_gets_its_approved_base_and_branch_images_side_by_side(self):
         try:

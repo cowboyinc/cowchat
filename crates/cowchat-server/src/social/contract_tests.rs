@@ -1098,6 +1098,376 @@ async fn inbox_pages_by_cursor_and_drops_rooms_the_person_no_longer_reaches() {
     }
 }
 
+/// Marks items read, unread or done, as the Mac does.
+async fn mark(base: &str, key: &str, path: &str, body: Value) -> Vec<String> {
+    call(base, key, "POST", &format!("inbox/{path}"), body).await["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Each message item's ID with whether it is read, in the list's order.
+fn read_states(page: &Value) -> Vec<(String, bool)> {
+    messages(page)
+        .iter()
+        .map(|item| {
+            (
+                item["id"].as_str().unwrap().to_owned(),
+                item["read"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn only_the_person_marks_their_inbox_read_or_done() {
+    let (state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7801", None).await;
+    let bob = login(&base, "github", "7802", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (_, session) = start(&base, &mint, "main").await;
+    let bot = call(
+        &base,
+        key(&alice),
+        "POST",
+        "agents",
+        json!({"name":"Helper"}),
+    )
+    .await;
+    let bot_key = bot["api_key"].as_str().unwrap().to_owned();
+    let shared = call(&base, key(&bob), "POST", "rooms", json!({"name":"shared"})).await;
+    let shared_id = shared["room_id"].as_str().unwrap().to_owned();
+    add_person(&base, &bob, &shared_id, &alice, json!([])).await;
+    let invite = "cguest_invite_for_inbox_marks";
+    let guest_key = "csoc_guest_for_inbox_marks";
+    state
+        .store
+        .create_social_guest_invite(&shared_id, key(&bob), invite)
+        .unwrap();
+    state
+        .store
+        .redeem_social_guest_invite(invite, guest_key)
+        .unwrap();
+    let (mut bob_socket, _) = connect(&base, key(&bob), "bob-device").await;
+    frame(
+        &mut bob_socket,
+        FrameType::JoinRoom,
+        json!({"room_id":shared_id}),
+    )
+    .await;
+    let sent = frame(
+        &mut bob_socket,
+        FrameType::SendMessage,
+        json!({"room_id":shared_id,"content":"@alice look","mentions":[format!("account:{}", id(&alice))]}),
+    )
+    .await;
+    assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    let item = messages(&inbox(&base, key(&alice), "").await)[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // A session token, a bot's key, a mint-only key and a guest key are each
+    // refused, for read and for done, and change nothing.
+    for (credential, refused) in [
+        (token(&session), StatusCode::FORBIDDEN),
+        (bot_key.as_str(), StatusCode::FORBIDDEN),
+        (mint.as_str(), StatusCode::FORBIDDEN),
+        (guest_key, StatusCode::UNAUTHORIZED),
+    ] {
+        for (path, body) in [
+            ("inbox/read", json!({"ids":[item],"read":true})),
+            ("inbox/done", json!({"ids":[item]})),
+            ("inbox/done", json!({"ids":[item],"done":false})),
+        ] {
+            assert_eq!(
+                status(&base, credential, "POST", path, body).await,
+                refused,
+                "{path} with {credential}"
+            );
+        }
+    }
+    assert_eq!(
+        read_states(&inbox(&base, key(&alice), "").await),
+        [(item.clone(), false)]
+    );
+
+    // More than 100 IDs, an ID that isn't text, no `read`, and a `done` that
+    // isn't true or false are refused.
+    let many: Vec<String> = (0..101).map(|n| format!("message.{n}")).collect();
+    for (path, body) in [
+        ("inbox/read", json!({"ids":many,"read":true})),
+        ("inbox/done", json!({"ids":many})),
+        ("inbox/done", json!({"ids":many,"done":false})),
+        ("inbox/done", json!({"ids":[1]})),
+        ("inbox/read", json!({"ids":[item]})),
+        ("inbox/done", json!({"ids":[item],"done":"no"})),
+        ("inbox/done", json!({"ids":[item],"done":null})),
+    ] {
+        assert_eq!(
+            status(&base, key(&alice), "POST", path, body).await,
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+    let hundred: Vec<String> = (0..99)
+        .map(|n| format!("message.{n}"))
+        .chain([item.clone()])
+        .collect();
+    assert_eq!(
+        mark(
+            &base,
+            key(&alice),
+            "read",
+            json!({"ids":hundred,"read":true})
+        )
+        .await,
+        [item],
+        "100 IDs are taken, and IDs of no row are ignored"
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn marking_an_item_changes_only_the_persons_own_row() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7811", None).await;
+    let bob = login(&base, "github", "7812", None).await;
+    befriend(&base, &alice, &bob).await;
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap().to_owned();
+    add_person(&base, &alice, &shared_id, &bob, json!([])).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/agents"),
+        json!({"agent_ids":[session_id]}),
+    )
+    .await;
+    let (mut alice_socket, _) = connect(&base, key(&alice), "alice-device").await;
+    frame(
+        &mut alice_socket,
+        FrameType::JoinRoom,
+        json!({"room_id":shared_id}),
+    )
+    .await;
+    // Alice's session mentions them both, so one item ID names a row of each,
+    // and Alice mentions Bob.
+    say(
+        &base,
+        token(&session),
+        &session_id,
+        json!({"room_id":shared_id,"content":"both of you","message_id":"both","mentions":[format!("account:{}", id(&alice)),format!("account:{}", id(&bob))]}),
+    )
+    .await;
+    let to_bob = frame(
+        &mut alice_socket,
+        FrameType::SendMessage,
+        json!({"room_id":shared_id,"content":"@bob yours","message_id":"to-bob","mentions":[format!("account:{}", id(&bob))]}),
+    )
+    .await;
+    assert_eq!(to_bob.frame_type, FrameType::Ok, "{to_bob:?}");
+    assert_eq!(
+        read_states(&inbox(&base, key(&alice), "").await),
+        [("message.both".to_owned(), false)]
+    );
+    let bobs = || async { read_states(&inbox(&base, key(&bob), "").await) };
+    let untouched = [
+        ("message.to-bob".to_owned(), false),
+        ("message.both".to_owned(), false),
+    ];
+    assert_eq!(bobs().await, untouched);
+
+    // Alice sends both IDs, and an invitation's: only her row of "both"
+    // changes, and Bob's rows stay as they were.
+    let ids = json!(["message.both", "message.to-bob", "invitation.x"]);
+    assert_eq!(
+        mark(&base, key(&alice), "read", json!({"ids":ids,"read":true})).await,
+        ["message.both"]
+    );
+    assert_eq!(bobs().await, untouched);
+    assert_eq!(
+        read_states(&inbox(&base, key(&alice), "").await),
+        [("message.both".to_owned(), true)]
+    );
+    assert_eq!(
+        mark(&base, key(&alice), "done", json!({"ids":ids})).await,
+        ["message.both"]
+    );
+    assert_eq!(bobs().await, untouched);
+    assert!(messages(&inbox(&base, key(&alice), "").await).is_empty());
+
+    // Bob marks his row of "both" done too. Alice brings hers back with
+    // `done: false`, as Undo does: it returns read, as she left it, and Bob's
+    // stays done. A repeated request changes nothing new.
+    assert_eq!(
+        mark(&base, key(&bob), "done", json!({"ids":["message.both"]})).await,
+        ["message.both"]
+    );
+    let undo = json!({"ids":ids,"done":false});
+    assert_eq!(
+        mark(&base, key(&alice), "done", undo.clone()).await,
+        ["message.both"]
+    );
+    assert_eq!(
+        read_states(&inbox(&base, key(&alice), "").await),
+        [("message.both".to_owned(), true)]
+    );
+    assert_eq!(bobs().await, [("message.to-bob".to_owned(), false)]);
+    assert!(mark(&base, key(&alice), "done", undo).await.is_empty());
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn done_rows_leave_the_list_while_the_cursor_still_pages() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7821", None).await;
+    let bob = login(&base, "github", "7822", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    let made = call(&base, key(&alice), "POST", "rooms", json!({"name":"busy"})).await;
+    let room_id = made["room_id"].as_str().unwrap().to_owned();
+    add_person(&base, &alice, &room_id, &bob, json!([])).await;
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{room_id}/agents"),
+        json!({"agent_ids":[session_id]}),
+    )
+    .await;
+    for index in 0..55 {
+        say(
+            &base,
+            token(&session),
+            &session_id,
+            json!({"room_id":room_id,"content":format!("busy {index}"),"message_id":format!("m{index}"),"mentions":[format!("account:{}", id(&bob))]}),
+        )
+        .await;
+    }
+    let page = inbox(&base, key(&bob), "").await;
+    assert_eq!(messages(&page).len(), 50);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    assert!(messages(&page)
+        .iter()
+        .all(|item| item["read"] == json!(false)));
+
+    // Done on both pages, after the first was read: the second page, by the
+    // same cursor, leaves out its own done rows and nothing else.
+    let done = json!(["message.m54", "message.m30", "message.m3", "message.m0"]);
+    assert_eq!(
+        mark(&base, key(&bob), "done", json!({"ids":done}))
+            .await
+            .len(),
+        4
+    );
+    let second = inbox(&base, key(&bob), &cursor).await;
+    let contents: Vec<&str> = messages(&second)
+        .iter()
+        .map(|item| item["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(contents, ["busy 4", "busy 2", "busy 1"]);
+    assert!(second["next_cursor"].is_null());
+
+    // From the top, the done rows are gone and the rest still pages.
+    let first = inbox(&base, key(&bob), "").await;
+    assert_eq!(messages(&first)[0]["content"], "busy 53");
+    assert_eq!(messages(&first).len(), 50);
+    let rest = inbox(&base, key(&bob), first["next_cursor"].as_str().unwrap()).await;
+    assert_eq!(messages(&first).len() + messages(&rest).len(), 51);
+    assert!(rest["next_cursor"].is_null());
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_mark_changes_nothing_new() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7831", None).await;
+    let bob = login(&base, "github", "7832", None).await;
+    befriend(&base, &alice, &bob).await;
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap().to_owned();
+    add_person(&base, &alice, &shared_id, &bob, json!([])).await;
+    let (mut bob_socket, _) = connect(&base, key(&bob), "bob-device").await;
+    frame(
+        &mut bob_socket,
+        FrameType::JoinRoom,
+        json!({"room_id":shared_id}),
+    )
+    .await;
+    let send = |message: &'static str| json!({"room_id":shared_id,"content":message,"message_id":message,"mentions":[format!("account:{}", id(&alice))]});
+    for message in ["one", "two"] {
+        let sent = frame(&mut bob_socket, FrameType::SendMessage, send(message)).await;
+        assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    }
+    let one = json!({"ids":["message.one"],"read":true});
+    assert_eq!(
+        mark(&base, key(&alice), "read", one.clone()).await,
+        ["message.one"]
+    );
+    assert!(mark(&base, key(&alice), "read", one).await.is_empty());
+    let unread = json!({"ids":["message.one"],"read":false});
+    assert_eq!(
+        mark(&base, key(&alice), "read", unread.clone()).await,
+        ["message.one"]
+    );
+    assert!(mark(&base, key(&alice), "read", unread).await.is_empty());
+
+    // Clear all sends the IDs it showed. A mention that came after, and a
+    // retry of the same request, leave the newer item in the list.
+    let shown = json!({"ids":["message.two","message.one"]});
+    assert_eq!(
+        mark(&base, key(&alice), "done", shown.clone()).await,
+        ["message.two", "message.one"]
+    );
+    let sent = frame(&mut bob_socket, FrameType::SendMessage, send("three")).await;
+    assert_eq!(sent.frame_type, FrameType::Ok, "{sent:?}");
+    assert!(mark(&base, key(&alice), "done", shown).await.is_empty());
+    assert_eq!(
+        read_states(&inbox(&base, key(&alice), "").await),
+        [("message.three".to_owned(), false)]
+    );
+    // A done row can't be read again, so it isn't reported as changed.
+    assert!(mark(
+        &base,
+        key(&alice),
+        "read",
+        json!({"ids":["message.one"],"read":true})
+    )
+    .await
+    .is_empty());
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn a_person_removes_their_own_session_from_a_room_they_do_not_own() {
     let (_state, base, tasks) = fixture().await;
@@ -1369,14 +1739,55 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
         json!({"room_id":room(&live),"content":"marked","metadata":{"display_external":true}}),
     )
     .await;
+    let first = call(&base, key(&alice), "GET", "inbox", json!({})).await;
+    let mention = first["items"][2]["id"].as_str().unwrap().to_owned();
+    let marked = first["items"][1]["id"].as_str().unwrap().to_owned();
+    let read = recorded(
+        &base,
+        key(&alice),
+        "POST",
+        "inbox/read",
+        json!({"ids":[mention],"read":true}),
+        "inbox-read.json",
+    )
+    .await;
+    assert_eq!(read["ids"], json!([mention]));
     let inbox = recorded(&base, key(&alice), "GET", "inbox", json!({}), "inbox.json").await;
-    let kinds: Vec<&str> = inbox["items"]
+    let kinds: Vec<(&str, &Value)> = inbox["items"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|item| item["kind"].as_str().unwrap())
+        .map(|item| (item["kind"].as_str().unwrap(), &item["read"]))
         .collect();
-    assert_eq!(kinds, ["invitation", "marked", "mention"], "{inbox}");
+    assert_eq!(
+        kinds,
+        [
+            ("invitation", &Value::Null),
+            ("marked", &json!(false)),
+            ("mention", &json!(true))
+        ],
+        "{inbox}"
+    );
+    let done = recorded(
+        &base,
+        key(&alice),
+        "POST",
+        "inbox/done",
+        json!({"ids":[marked]}),
+        "inbox-done.json",
+    )
+    .await;
+    assert_eq!(done["ids"], json!([marked]));
+    let undone = recorded(
+        &base,
+        key(&alice),
+        "POST",
+        "inbox/done",
+        json!({"ids":[marked],"done":false}),
+        "inbox-undone.json",
+    )
+    .await;
+    assert_eq!(undone["ids"], json!([marked]));
 
     let team = recorded(&base, key(&alice), "GET", "team", json!({}), "team.json").await;
     assert_eq!(team["people"][0]["sessions"][0]["id"], live_id, "{team}");

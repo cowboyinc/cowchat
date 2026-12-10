@@ -122,6 +122,73 @@ class HookTests(unittest.TestCase):
             self.assertEqual(calls[2][0][calls[2][0].index("--id") + 1], record["id"])
             self.assertFalse(json.loads(mappings[0].read_text())["ended"])
 
+    def start_with(self, home, payload, variables, calls):
+        """Runs SessionStart with only `variables` of the two the record keeps set, and returns the record."""
+        def fake_run(args, session_file=None):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, json.dumps({
+                "room_id": "room-1", "room_name": "test-room",
+                "session_file": str(home / ".cowchat/sessions/private.json"),
+            }), "")
+
+        environment = {name: value for name, value in os.environ.items()
+                       if name not in ("ORCA_TERMINAL_HANDLE", "__CFBundleIdentifier")}
+        with patch.dict(os.environ, {**environment, **variables}, clear=True), \
+                patch.object(hook.Path, "home", return_value=home), \
+                patch.object(hook, "run", side_effect=fake_run), patch.object(hook, "start_listener"), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            hook.hook_main("start", payload)
+        (mapping,) = (home / ".cowchat/codex-sessions").glob("*.json")
+        self.assertEqual(os.stat(mapping).st_mode & 0o777, 0o600)
+        for value in filter(None, variables.values()):
+            self.assertNotIn(value, output.getvalue())
+        return mapping, json.loads(mapping.read_text())
+
+    def test_the_record_keeps_where_the_session_runs_and_the_cli_never_gets_it(self):
+        handle = "term_21cfe9c0-2b37-4baf-b248-b4748fc9c720"
+        cases = (
+            ({"ORCA_TERMINAL_HANDLE": handle, "__CFBundleIdentifier": "com.stablyai.orca"},
+             {"orca_handle": handle, "app": "com.stablyai.orca"}),
+            ({"ORCA_TERMINAL_HANDLE": handle}, {"orca_handle": handle}),
+            ({"__CFBundleIdentifier": "com.apple.Terminal"}, {"app": "com.apple.Terminal"}),
+            ({"ORCA_TERMINAL_HANDLE": "", "__CFBundleIdentifier": ""}, {}),
+            ({}, {}),
+        )
+        for variables, expected in cases:
+            with self.subTest(variables=variables), tempfile.TemporaryDirectory() as root:
+                home = Path(root)
+                (home / ".cowchat").mkdir()
+                (home / ".cowchat/hosted-bot.json").write_text(json.dumps({"url": "wss://chat.example/ws"}))
+                calls = []
+                _, record = self.start_with(home, {"session_id": str(uuid.uuid4()), "cwd": root}, variables, calls)
+                self.assertEqual(record["terminal"], expected)
+                for value in filter(None, variables.values()):
+                    for args in calls:
+                        self.assertNotIn(value, " ".join(args))
+
+    def test_a_record_from_before_the_terminal_gains_it_at_the_next_start(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            (home / ".cowchat").mkdir()
+            (home / ".cowchat/hosted-bot.json").write_text(json.dumps({"url": "wss://chat.example/ws"}))
+            payload = {"session_id": str(uuid.uuid4()), "cwd": root}
+            mapping, record = self.start_with(home, payload, {"ORCA_TERMINAL_HANDLE": "term_abc-123"}, [])
+            # The record as the hook before this change wrote it.
+            del record["terminal"]
+            mapping.write_text(json.dumps(record))
+            Path(record["session_file"]).parent.mkdir()
+            Path(record["session_file"]).write_text("private")
+            os.chmod(record["session_file"], 0o600)
+            with patch.object(hook.Path, "home", return_value=home), patch.object(hook, "detach"):
+                hook.hook_main("working", payload)
+                hook.hook_main("end", payload)
+            ended = json.loads(mapping.read_text())
+            self.assertNotIn("terminal", ended)
+            self.assertTrue(ended["ended"])
+            _, resumed = self.start_with(home, payload, {"ORCA_TERMINAL_HANDLE": "term_abc-123"}, [])
+            self.assertEqual(resumed["terminal"], {"orca_handle": "term_abc-123"})
+            self.assertEqual(resumed["id"], record["id"])
+
     def test_resume_after_end_starts_a_new_id_only_when_the_restart_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)

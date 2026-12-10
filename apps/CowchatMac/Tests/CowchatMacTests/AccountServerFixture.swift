@@ -175,13 +175,14 @@ final class FixtureAgentHookInstaller: AgentHookInstaller {
 }
 
 /// A workspace on an `AccountServer`, with the hooks' key in `keyFile` and the agents' hooks from `installer`. The
-/// account store talks over `accountConnection` when one is given, and otherwise lists nothing. The workspace keeps
-/// its settings in `defaults` when given.
+/// account store talks over `accountConnection` when one is given, and otherwise lists nothing. The API key's
+/// community store is `global`, when given. The workspace keeps its settings in `defaults` when given.
 @MainActor
 enum AccountWorkspace {
     static func make(server: AccountServer, keyFile: HostedAgentCredentialFile = .temporary(),
                      installer: (any AgentHookInstaller)? = nil,
-                     accountConnection: (any CowchatConnectionProtocol)? = nil, defaults: UserDefaults? = nil,
+                     accountConnection: (any CowchatConnectionProtocol)? = nil, global: ChatStore? = nil,
+                     defaults: UserDefaults? = nil,
                      credentials: AccountCredentials, test: XCTestCase) throws -> WorkspaceStore {
         let suite = "AccountWorkspace.\(UUID().uuidString)"
         let defaults = try defaults ?? XCTUnwrap(UserDefaults(suiteName: suite))
@@ -191,7 +192,7 @@ enum AccountWorkspace {
         _ = try preferences.save(profile)
         return WorkspaceStore(
             local: ChatStore(connection: QuietConnection(), defaults: defaults, connectionProfile: .local),
-            preferences: preferences, defaults: defaults,
+            preferences: preferences, defaults: defaults, global: global,
             makeAccountStore: {
                 ChatStore(connection: accountConnection ?? QuietConnection(), defaults: defaults, connectionProfile: $0)
             },

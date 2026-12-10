@@ -3,7 +3,7 @@ import Foundation
 /// A page of `GET /social/v1/inbox?cursor=` (Chad's plan, task 5): across the account's rooms, open invitations,
 /// messages that mention the person, and messages agents marked for people in a room made for one session. In company
 /// and community rooms only mentions count. `next_cursor` names the next page, or is missing on the last. A server
-/// older than the Inbox answers 404.
+/// older than the Inbox answers 404. Items the person marked done are left out, by a server that keeps them.
 public struct InboxReply: Decodable {
     public let items: [InboxWireItem]
     public let nextCursor: String?
@@ -45,9 +45,12 @@ public struct InboxWireItem: Decodable {
     public let content: String?
     public let sender: Sender?
     public let invitation: SocialRoomInvitation?
+    /// Whether the person read a message item, on a server that keeps read and done for them
+    /// (`POST /social/v1/inbox/read` and `/done`). Nil on an invitation, and on every item from an older server.
+    public let read: Bool?
 
     public init(id: String, kind: String, roomId: String, roomName: String, at: String, content: String?,
-                sender: Sender?, invitation: SocialRoomInvitation?) {
+                sender: Sender?, invitation: SocialRoomInvitation?, read: Bool? = nil) {
         self.id = id
         self.kind = kind
         self.roomId = roomId
@@ -56,7 +59,24 @@ public struct InboxWireItem: Decodable {
         self.content = content
         self.sender = sender
         self.invitation = invitation
+        self.read = read
     }
+}
+
+/// The reply to `POST /social/v1/inbox/read` with `{ids, read}` and `POST /social/v1/inbox/done` with `{ids}`, or with
+/// `{ids, done: false}` to bring done items back as Undo does: the items whose state the request changed. An ID that
+/// names none of the person's rows, such as a community item's or an invitation's, is left out, and so is one already
+/// in the state asked for. A server older than these routes answers 404, and one older than `done: false` ignores it
+/// and answers with no IDs, since the items it names are done already.
+public struct InboxMarkReply: Decodable, Equatable {
+    public let ids: [String]
+
+    public init(ids: [String]) {
+        self.ids = ids
+    }
+
+    /// The most IDs one request takes.
+    public static let batch = 100
 }
 
 /// `GET /social/v1/team` (Chad's plan, task 12): each teammate who shares their work, with their live sessions, and

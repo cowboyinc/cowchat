@@ -28,7 +28,8 @@ struct ContentView: View {
             Group {
                 switch MainArea.content(page: workspace.page, selectedRoom: store.selectedRoom) {
                 case .page(.inbox):
-                    InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions, social: workspace.social)
+                    InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions, social: workspace.social,
+                              isSidebarVisible: $isSidebarVisible)
                 case .page(.team):
                     TeamPage(team: workspace.team, account: workspace.accountGlobal ?? workspace.local)
                 case .page(.friends):
@@ -141,7 +142,6 @@ struct ContentView: View {
             isSettingsPresented = false
             store.roomBeingRenamed = nil
             workspace.starting = nil
-            workspace.roomPeople = nil
             workspace.show(destination.page)
         }
         .onReceive(NotificationCenter.default.publisher(for: .cowchatShowFriends)) { _ in
@@ -157,12 +157,6 @@ struct ContentView: View {
             }
             // 12 clear above and below the sheet.
             .environment(\.sheetHeightLimit, contentHeight.map { $0 - 24 })
-        }
-        .sheet(isPresented: Binding(get: { workspace.roomPeople != nil },
-                                    set: { if !$0 { workspace.roomPeople = nil } })) {
-            RoomParticipantsSheet(social: workspace.social, participants: $workspace.roomPeople,
-                                  ownAgentNames: workspace.liveSessions.roomNames, harnesses: peopleHarnesses)
-                .environment(\.sheetHeightLimit, contentHeight.map { $0 - 24 })
         }
         .onReceive(NotificationCenter.default.publisher(for: .cowchatShowSettings)) { _ in
             // The app menu's command reaches the key window. A post while the app is in the background, which only
@@ -206,17 +200,6 @@ struct ContentView: View {
         case .friends: return "Friends"
         case nil: return store.selectedRoom?.name ?? "Cowchat"
         }
-    }
-
-    /// The harness of each session People… lists, as the open room draws its senders' marks.
-    private var peopleHarnesses: [String: LiveSession.Harness] {
-        guard let room = workspace.roomPeople else { return [:] }
-        let sessions = workspace.liveSessions
-        let senders = RoomSenders(viewerID: workspace.social.account?.id, participants: room,
-                                  sessions: sessions.sessions, sessionNames: sessions.roomNames,
-                                  serverStamps: workspace.social.senderStampsSupported)
-        let messages = store.selectedRoomID == room.roomId ? store.messages : []
-        return RoomPeopleList.harnesses(senders: senders, messages: messages)
     }
 }
 

@@ -42,6 +42,7 @@ struct ComposerTextField: NSViewRepresentable {
         let font = SeasonFontProvider().nativeFont(for: .bodyL)
 
         let textView = ComposerTextView()
+        textView.focusesOnAppear = context.environment.composerFocusesOnAppear
         textView.font = font
         textView.textColor = SemanticColor.AppKitColor.textPrimary
         textView.insertionPointColor = SemanticColor.AppKitColor.textPrimary
@@ -198,10 +199,12 @@ final class ComposerTextView: NSTextView {
     }
 
     private var hasRequestedFocus = false
+    /// Whether the field takes the keyboard as it appears (`EnvironmentValues.composerFocusesOnAppear`).
+    var focusesOnAppear = true
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil, !hasRequestedFocus else { return }
+        guard window != nil, focusesOnAppear, !hasRequestedFocus else { return }
         hasRequestedFocus = true
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window, self.isEditable else { return }
@@ -241,5 +244,18 @@ final class ComposerTextView: NSTextView {
         caret.origin.y = baseline - font.capHeight - 2
         caret.size.height = font.capHeight + 5
         return caret
+    }
+}
+
+private struct ComposerFocusesOnAppearKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    /// Whether a composer's field takes the keyboard as it appears, as it does in a room. Beside the Inbox's list it
+    /// waits for a click, so the list keeps its keys while a selection shows a room.
+    var composerFocusesOnAppear: Bool {
+        get { self[ComposerFocusesOnAppearKey.self] }
+        set { self[ComposerFocusesOnAppearKey.self] = newValue }
     }
 }
