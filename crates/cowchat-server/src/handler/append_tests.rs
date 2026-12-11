@@ -164,3 +164,113 @@ async fn append_handler_retry_has_original_response_without_broadcast_mentions_t
     assert_ne!(a.payload["message_id"], b.payload["message_id"]);
     assert_eq!(store.room_tip("lobby").unwrap(), 3);
 }
+
+/// Mention IDs of 40 bytes each, `count` of them.
+fn long_mentions(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("{index:040}")).collect()
+}
+
+/// Mentions are stored in a message's metadata, so they count toward its
+/// 16 KiB limit. Without that a row could outgrow a history frame.
+#[tokio::test]
+async fn mentions_count_toward_the_metadata_limit() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let broker = Arc::new(Broker::new(
+        Arc::new(DashMap::new()),
+        Arc::new(DashMap::new()),
+    ));
+    broker.join_room("sender", "lobby", || true).unwrap();
+    let limiter = Arc::new(RateLimiter::new(None));
+    let webhooks = Arc::new(crate::webhooks::WebhookManager::new(store.clone(), true));
+
+    // About 8.6 KiB of mentions fit.
+    let fits = handle_send_message(
+        Some("1"),
+        serde_json::json!({"room_id":"lobby","content":"hello","mentions":long_mentions(200)}),
+        "sender",
+        "Sender",
+        &broker,
+        &store,
+        "key",
+        &limiter,
+        false,
+        &webhooks,
+        true,
+    )
+    .await;
+    assert_eq!(fits.frame_type, FrameType::Ok, "{:?}", fits.payload);
+
+    // About 1.3 MiB of mentions would make a row too large for any frame.
+    let refused = handle_send_message(
+        Some("2"),
+        serde_json::json!({"room_id":"lobby","content":"hello","mentions":long_mentions(30_000)}),
+        "sender",
+        "Sender",
+        &broker,
+        &store,
+        "key",
+        &limiter,
+        false,
+        &webhooks,
+        true,
+    )
+    .await;
+    assert_eq!(refused.frame_type, FrameType::Error);
+    assert_eq!(
+        refused.payload["code"], "invalid_payload",
+        "{}",
+        refused.payload
+    );
+    assert_eq!(store.room_tip("lobby").unwrap(), 1);
+}
+
+/// A row stored before mentions counted toward the metadata limit can be too
+/// large for a frame. Bounded history still pages past it, leaving out the
+/// mentions that made it too large.
+#[tokio::test]
+async fn bounded_history_leaves_out_the_mentions_of_a_row_too_large_for_a_frame() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mentions = long_mentions(30_000);
+    for (message_id, mentions) in [("oversized", mentions.as_slice()), ("after", &[])] {
+        let mut metadata = serde_json::json!({"note": "kept"});
+        if !mentions.is_empty() {
+            metadata["mentions"] = serde_json::json!(mentions);
+        }
+        store
+            .append_message(&crate::store::MessageAppend {
+                message_id,
+                room_id: "lobby",
+                agent_id: "sender",
+                agent_name: "Sender",
+                content: "hello",
+                reply_to: None,
+                metadata: &metadata,
+                mentions,
+                sender_account_id: None,
+            })
+            .unwrap();
+    }
+
+    let reply = handle_get_history(
+        Some("history"),
+        serde_json::json!({"room_id":"lobby","limit":10,"bounded_pages":true}),
+        &store,
+        "key",
+        false,
+    )
+    .await;
+    assert_eq!(
+        reply.frame_type,
+        FrameType::HistoryResult,
+        "{}",
+        reply.payload
+    );
+    assert!(reply.to_line().unwrap().len() < crate::server::MAX_FRAME_BYTES);
+    let messages = reply.payload["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["message_id"], "oversized");
+    assert!(messages[0]["metadata"].get("mentions").is_none());
+    assert_eq!(messages[0]["metadata"]["note"], "kept");
+    assert_eq!(messages[1]["message_id"], "after");
+    assert_eq!(reply.payload["has_more"], false);
+}

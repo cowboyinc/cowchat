@@ -1195,10 +1195,17 @@ pub(crate) async fn handle_send_message(
         return err;
     }
 
-    if serde_json::to_vec(&p.metadata).is_ok_and(|bytes| bytes.len() > 16 * 1024) {
+    // The mentions are stored in the metadata below, so they count toward its
+    // limit. That keeps a stored row small enough for a history frame.
+    let metadata_bytes = serde_json::to_vec(&p.metadata).map_or(0, |bytes| bytes.len())
+        + serde_json::to_vec(&p.mentions).map_or(0, |bytes| bytes.len());
+    if metadata_bytes > 16 * 1024 {
         return Frame::error(
             req_id,
-            ErrorPayload::new(ErrorCode::InvalidPayload, "message metadata exceeds 16 KiB"),
+            ErrorPayload::new(
+                ErrorCode::InvalidPayload,
+                "message metadata, with its mentions, exceeds 16 KiB",
+            ),
         );
     }
     let mut verified_attachments = Vec::new();
@@ -1637,16 +1644,30 @@ async fn handle_get_history(
             }
             let mut bytes = 512usize;
             let mut count = 0;
-            for message in &messages {
-                let size = match serde_json::to_vec(message) {
-                    Ok(body) => body.len() + 1,
-                    Err(error) => {
-                        return Frame::error(
-                            req_id,
-                            ErrorPayload::new(ErrorCode::InternalError, error.to_string()),
-                        )
-                    }
+            let frame_size = |message: &ChatMessage| match serde_json::to_vec(message) {
+                Ok(body) => Ok(body.len() + 1),
+                Err(error) => Err(Frame::error(
+                    req_id,
+                    ErrorPayload::new(ErrorCode::InternalError, error.to_string()),
+                )),
+            };
+            for message in &mut messages {
+                let mut size = match frame_size(message) {
+                    Ok(size) => size,
+                    Err(error) => return error,
                 };
+                // A row stored before mentions counted toward the metadata
+                // limit can be too large for a frame. Its mentions are what
+                // made it so, and the page goes out without them.
+                if bounded_pages && size + 4096 > crate::server::MAX_FRAME_BYTES {
+                    if let Some(fields) = message.metadata.as_object_mut() {
+                        fields.remove("mentions");
+                    }
+                    size = match frame_size(message) {
+                        Ok(size) => size,
+                        Err(error) => return error,
+                    };
+                }
                 if bounded_pages && size + 4096 > crate::server::MAX_FRAME_BYTES {
                     return Frame::error(
                         req_id,
