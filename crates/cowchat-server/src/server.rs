@@ -769,6 +769,36 @@ async fn wait_for_transport_disconnect(disconnect: Option<&Arc<tokio::sync::Noti
     }
 }
 
+/// Undoes a registration that installed its connection but cannot finish. It
+/// removes the connection, if it is still this registration's, with its room
+/// memberships, gives back its agent slot and ends its session record. The
+/// caller holds the agent lifecycle lock.
+fn undo_registration(
+    broker: &Broker,
+    store: &Store,
+    rate_limiter: &RateLimiter,
+    agent_id: &str,
+    session_id: &str,
+    agent_api_key: &str,
+    rate_limit_key: &str,
+) {
+    let removed_own_connection = broker
+        .agents
+        .remove_if(agent_id, |_, connection| {
+            connection.session_id == session_id
+        })
+        .is_some();
+    if removed_own_connection {
+        for room_id in broker.rooms_for_agent(agent_id) {
+            broker.leave_room(agent_id, &room_id);
+        }
+    }
+    if !agent_api_key.is_empty() {
+        rate_limiter.remove_agent(rate_limit_key);
+    }
+    let _ = store.record_session_end(session_id);
+}
+
 /// Main per-connection loop. Handles registration then dispatches frames.
 #[allow(clippy::too_many_arguments)]
 pub async fn connection_loop<R, W>(
@@ -1414,19 +1444,31 @@ where
     conn.owner_identity = agent_owner_identity.clone();
     broker.agents.insert(agent_id.clone(), conn);
     if let Some(room) = social_session_room.as_ref() {
-        broker
-            .join_room(&agent_id, &room.room_id, || {
-                accessible_room(
-                    &room.room_id,
-                    &agent_api_key,
-                    member_address.as_deref(),
-                    no_auth,
-                    &store,
-                    &broker,
-                )
-                .is_some()
-            })
-            .map_err(|error| io::Error::other(format!("session room join failed: {error:?}")))?;
+        let joined = broker.join_room(&agent_id, &room.room_id, || {
+            accessible_room(
+                &room.room_id,
+                &agent_api_key,
+                member_address.as_deref(),
+                no_auth,
+                &store,
+                &broker,
+            )
+            .is_some()
+        });
+        if let Err(error) = joined {
+            // The session ended after it authenticated, so its credential no
+            // longer reaches its room. Nothing of this registration may stay.
+            undo_registration(
+                &broker,
+                &store,
+                &rate_limiter,
+                &agent_id,
+                &session_id,
+                &agent_api_key,
+                &rate_limit_key,
+            );
+            return Err(io::Error::other(format!("session room join failed: {error:?}")).into());
+        }
         if let Ok(event) = store.social_session_state_by_id(&agent_id) {
             crate::social::broadcast_session_state(&broker, &store, &event);
         }
@@ -1581,22 +1623,16 @@ where
     if !initial_written {
         log::warn!("Registration writer ended before acknowledging {agent_id}");
         let failed_registration_guard = broker.lock_agent_lifecycle();
-        let removed_own_connection = broker
-            .agents
-            .remove_if(&agent_id, |_, connection| {
-                connection.session_id == session_id
-            })
-            .is_some();
-        if removed_own_connection {
-            for room_id in broker.rooms_for_agent(&agent_id) {
-                broker.leave_room(&agent_id, &room_id);
-            }
-        }
+        undo_registration(
+            &broker,
+            &store,
+            &rate_limiter,
+            &agent_id,
+            &session_id,
+            &agent_api_key,
+            &rate_limit_key,
+        );
         drop(failed_registration_guard);
-        if !agent_api_key.is_empty() {
-            rate_limiter.remove_agent(&rate_limit_key);
-        }
-        let _ = store.record_session_end(&session_id);
         return Ok(());
     }
 
