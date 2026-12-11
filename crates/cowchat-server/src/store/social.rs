@@ -144,6 +144,12 @@ fn person_name(handle: &str, display: String) -> String {
         display
     }
 }
+/// The name in a bot's or session's sent name, `@<owner handle>/<name>`, or
+/// `None` for a name in any other form.
+fn sent_agent_name(sent: &str) -> Option<&str> {
+    let (handle, name) = sent.strip_prefix('@')?.split_once('/')?;
+    (!handle.is_empty() && !name.is_empty()).then_some(name)
+}
 fn valid_handle(handle: &str) -> bool {
     (3..=40).contains(&handle.len())
         && handle
@@ -1374,7 +1380,9 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     /// the last row ID of the previous page. A row shows only while the person
     /// is in its room and its message exists, and not once it is done. A
     /// message item says whether it is `read`; an invitation, which has no
-    /// row, waits for an answer instead.
+    /// row, waits for an answer instead. A message from the person's own
+    /// session or bot gives its current name; one from anyone else's gives
+    /// the name the message was sent with.
     pub fn social_inbox(&self, key: &str, cursor: Option<&str>) -> anyhow::Result<Value> {
         const PAGE: usize = 50;
         let conn = self.conn.lock().unwrap();
@@ -1485,12 +1493,16 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     .and_then(|account| account["display_name"].as_str())
                     .map(str::to_owned)
             } else {
+                // Only the person's own session or bot is named as it is now.
+                // Anyone else's keeps the name its message was sent with, so a
+                // later rename is not shown to other people.
                 conn.query_row(
-                    "SELECT room_name FROM social_sessions WHERE id=?1 UNION ALL SELECT name FROM social_agents WHERE id=?1",
-                    [&agent_id],
+                    "SELECT room_name FROM social_sessions WHERE id=?1 AND owner_id=?2 UNION ALL SELECT name FROM social_agents WHERE id=?1 AND owner_id=?2",
+                    params![agent_id, p.account_id],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
+                .or_else(|| sent_agent_name(&agent_name).map(str::to_owned))
             }
             .unwrap_or(agent_name);
             items.push(json!({

@@ -975,6 +975,68 @@ async fn inbox_lists_invitations_mentions_and_marked_session_messages() {
     }
 }
 
+/// Renaming a session's room renames its Inbox items only for the session's
+/// owner. Anyone else keeps the name the session sent with.
+#[tokio::test]
+async fn a_renamed_session_keeps_its_sent_name_in_other_peoples_inbox() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7651", None).await;
+    let bob = login(&base, "github", "7652", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "pmandia/review").await;
+    assert_eq!(session["room_name"], "review");
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap();
+    add_person(&base, &alice, shared_id, &bob, json!([])).await;
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/agents"),
+        json!({"agent_ids":[session_id]}),
+    )
+    .await;
+    let mentions = [
+        format!("account:{}", id(&alice)),
+        format!("account:{}", id(&bob)),
+    ];
+    say(
+        &base,
+        token(&session),
+        &session_id,
+        json!({"room_id":shared_id,"content":"take a look","mentions":mentions}),
+    )
+    .await;
+
+    let (mut human, _) = connect(&base, key(&alice), "alice-device").await;
+    let renamed = frame(
+        &mut human,
+        FrameType::RenameRoom,
+        json!({"room_id":room(&session),"name":"secret-plans"}),
+    )
+    .await;
+    assert_eq!(renamed.frame_type, FrameType::Ok, "{renamed:?}");
+
+    let theirs = inbox(&base, key(&bob), "").await;
+    let item = messages(&theirs)[0];
+    assert_eq!(item["sender"]["agent_id"], session_id);
+    assert_eq!(item["sender"]["name"], "review", "{item}");
+    assert!(!theirs.to_string().contains("secret-plans"), "{theirs}");
+    let own = inbox(&base, key(&alice), "").await;
+    assert_eq!(messages(&own)[0]["sender"]["name"], "secret-plans", "{own}");
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn inbox_pages_by_cursor_and_drops_rooms_the_person_no_longer_reaches() {
     let (state, base, tasks) = fixture().await;
