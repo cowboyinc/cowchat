@@ -1590,6 +1590,32 @@ async fn handle_thinking(
     Frame::ok(req_id, serde_json::to_value(&message).unwrap())
 }
 
+/// A history row too large for a reply of its own, in brief. It keeps its ID,
+/// room, time and sequence, its sender's ID and name and the sender fields the
+/// server stamps, each cut to 100 characters, and its `type`. Its text is a
+/// note that it is too large to show.
+fn too_large_to_show(message: &ChatMessage) -> ChatMessage {
+    let clip = |text: &str| text.chars().take(100).collect::<String>();
+    let mut metadata = serde_json::Map::new();
+    for key in ["type", "sender_kind", "sender_account_id", "sender_harness"] {
+        if let Some(value) = message.metadata.get(key).and_then(|v| v.as_str()) {
+            metadata.insert(key.to_owned(), clip(value).into());
+        }
+    }
+    ChatMessage {
+        message_id: message.message_id.clone(),
+        room_id: message.room_id.clone(),
+        agent_id: clip(&message.agent_id),
+        agent_name: clip(&message.agent_name),
+        content: "This message is too large to show.".to_owned(),
+        key_epoch: None,
+        reply_to_message: None,
+        metadata: metadata.into(),
+        timestamp: message.timestamp,
+        seq: message.seq,
+    }
+}
+
 async fn handle_get_history(
     req_id: Option<&str>,
     payload: serde_json::Value,
@@ -1675,6 +1701,17 @@ async fn handle_get_history(
                     if let Some(fields) = message.metadata.as_object_mut() {
                         fields.remove("mentions");
                     }
+                    body = match serde_json::to_vec(message) {
+                        Ok(body) => body.len(),
+                        Err(error) => return internal_error(error),
+                    };
+                }
+                // Another field can still be too large, such as the text or
+                // the name of an agent that registered before names were
+                // capped. The row then goes out in brief, so the page still
+                // pages past it.
+                if bounded_pages && !fits_alone(body) {
+                    *message = too_large_to_show(message);
                     body = match serde_json::to_vec(message) {
                         Ok(body) => body.len(),
                         Err(error) => return internal_error(error),

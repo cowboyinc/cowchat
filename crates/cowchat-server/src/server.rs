@@ -33,6 +33,9 @@ const HEARTBEAT_TIMEOUT_SECS: u64 = 90;
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 pub(crate) const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const REGISTER_TIMEOUT_SECS: u64 = 10;
+/// The longest name an agent registers with. The name is copied into every
+/// message it sends, so it gets the same 100 characters as other names.
+const MAX_AGENT_NAME_CHARS: usize = 100;
 /// How often the background task purges messages past their tier's retention.
 const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often the background task sweeps expired blob attachments.
@@ -919,6 +922,18 @@ where
             );
             write_half.write_all(err.to_line()?.as_bytes()).await?;
             return Ok(());
+        }
+
+        if payload.name.chars().count() > MAX_AGENT_NAME_CHARS {
+            let err = Frame::error(
+                frame.id.as_deref(),
+                ErrorPayload::new(
+                    ErrorCode::InvalidPayload,
+                    format!("Agent name cannot exceed {MAX_AGENT_NAME_CHARS} characters"),
+                ),
+            );
+            write_half.write_all(err.to_line()?.as_bytes()).await?;
+            continue;
         }
 
         let member_principal = if let Some(proof) = payload.session.as_ref() {
@@ -2364,7 +2379,7 @@ mod local_auth_tests {
 }
 
 #[cfg(test)]
-mod reconnect_claim_tests {
+mod registration_tests {
     use super::*;
 
     type Shared = (Arc<Broker>, Arc<Store>, Arc<ReconnectManager>);
@@ -2419,6 +2434,33 @@ mod reconnect_claim_tests {
             .expect("the connection answers or closes")
             .unwrap_or(0);
         ((read > 0).then(|| Frame::from_line(&line).unwrap()), client)
+    }
+
+    #[tokio::test]
+    async fn an_agent_name_is_at_most_100_characters() {
+        let shared = (
+            Arc::new(Broker::new(
+                Arc::new(DashMap::new()),
+                Arc::new(DashMap::new()),
+            )),
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::new(ReconnectManager::new()),
+        );
+        let (reply, _longest) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"longest","name":"é".repeat(100)}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
+        let (reply, _longer) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"longer","name":"é".repeat(101)}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Error);
+        assert_eq!(reply.payload["code"], "invalid_payload", "{reply:?}");
     }
 
     #[tokio::test]

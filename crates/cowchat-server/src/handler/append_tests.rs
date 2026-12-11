@@ -369,3 +369,64 @@ async fn bounded_history_keeps_mentions_that_fit_in_a_reply() {
         serde_json::json!(mentions)
     );
 }
+
+/// A row too large for a reply even without its mentions, here from a name
+/// registered before names were capped, goes out in brief. The page still
+/// holds its neighbours and pages past it.
+#[tokio::test]
+async fn bounded_history_sends_a_row_too_large_for_any_reply_in_brief() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let long_name = "n".repeat(crate::server::MAX_FRAME_BYTES);
+    for (message_id, agent_name) in [
+        ("before", "Sender"),
+        ("too-large", long_name.as_str()),
+        ("after", "Sender"),
+    ] {
+        store
+            .append_message(&crate::store::MessageAppend {
+                message_id,
+                room_id: "lobby",
+                agent_id: "sender",
+                agent_name,
+                content: "hello",
+                reply_to: None,
+                metadata: &serde_json::json!({"sender_kind":"agent","note":"dropped"}),
+                mentions: &[],
+                sender_account_id: None,
+            })
+            .unwrap();
+    }
+
+    let reply = handle_get_history(
+        Some("history"),
+        serde_json::json!({"room_id":"lobby","limit":10,"bounded_pages":true}),
+        &store,
+        "key",
+        false,
+    )
+    .await;
+    assert_eq!(
+        reply.frame_type,
+        FrameType::HistoryResult,
+        "{}",
+        reply.payload["message"]
+    );
+    assert!(reply.to_line().unwrap().len() <= crate::server::MAX_FRAME_BYTES);
+    let messages = reply.payload["messages"].as_array().unwrap();
+    let ids: Vec<_> = messages
+        .iter()
+        .map(|m| m["message_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["before", "too-large", "after"]);
+    let brief = &messages[1];
+    assert_eq!(brief["seq"], 2);
+    assert_eq!(brief["agent_id"], "sender");
+    assert_eq!(brief["agent_name"], "n".repeat(100));
+    assert_eq!(brief["content"], "This message is too large to show.");
+    assert_eq!(
+        brief["metadata"],
+        serde_json::json!({"sender_kind":"agent"})
+    );
+    assert_eq!(messages[2]["content"], "hello");
+    assert_eq!(reply.payload["has_more"], false);
+}
