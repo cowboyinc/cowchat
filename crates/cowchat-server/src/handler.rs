@@ -1644,31 +1644,43 @@ async fn handle_get_history(
             }
             let mut bytes = 512usize;
             let mut count = 0;
-            let frame_size = |message: &ChatMessage| match serde_json::to_vec(message) {
-                Ok(body) => Ok(body.len() + 1),
-                Err(error) => Err(Frame::error(
+            let internal_error = |error: serde_json::Error| {
+                Frame::error(
                     req_id,
                     ErrorPayload::new(ErrorCode::InternalError, error.to_string()),
-                )),
+                )
             };
+            // The reply with no messages, at its longest. A message fits in a
+            // reply of its own when the two together fit in a frame.
+            let empty_reply = Frame {
+                id: Some(uuid::Uuid::new_v4().to_string()),
+                reply_to: req_id.map(String::from),
+                frame_type: FrameType::HistoryResult,
+                payload: serde_json::json!({"room_id":p.room_id,"messages":[],"has_more":false}),
+            };
+            let empty_reply = match empty_reply.to_line() {
+                Ok(line) => line.len(),
+                Err(error) => return internal_error(error),
+            };
+            let fits_alone = |body: usize| empty_reply + body <= crate::server::MAX_FRAME_BYTES;
             for message in &mut messages {
-                let mut size = match frame_size(message) {
-                    Ok(size) => size,
-                    Err(error) => return error,
+                let mut body = match serde_json::to_vec(message) {
+                    Ok(body) => body.len(),
+                    Err(error) => return internal_error(error),
                 };
                 // A row stored before mentions counted toward the metadata
-                // limit can be too large for a frame. Its mentions are what
-                // made it so, and the page goes out without them.
-                if bounded_pages && size + 4096 > crate::server::MAX_FRAME_BYTES {
+                // limit can be too large for a reply of its own. Its mentions
+                // are what made it so, and it goes out without them.
+                if bounded_pages && !fits_alone(body) {
                     if let Some(fields) = message.metadata.as_object_mut() {
                         fields.remove("mentions");
                     }
-                    size = match frame_size(message) {
-                        Ok(size) => size,
-                        Err(error) => return error,
+                    body = match serde_json::to_vec(message) {
+                        Ok(body) => body.len(),
+                        Err(error) => return internal_error(error),
                     };
                 }
-                if bounded_pages && size + 4096 > crate::server::MAX_FRAME_BYTES {
+                if bounded_pages && !fits_alone(body) {
                     return Frame::error(
                         req_id,
                         ErrorPayload::new(
@@ -1677,6 +1689,7 @@ async fn handle_get_history(
                         ),
                     );
                 }
+                let size = body + 1;
                 if bounded_pages && count > 0 && bytes + size > 768 * 1024 {
                     break;
                 }

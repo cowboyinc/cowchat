@@ -326,3 +326,46 @@ async fn a_retry_of_a_message_committed_before_the_limit_gets_its_receipt() {
     assert_eq!(retry.payload["seq"], committed.seq);
     assert_eq!(store.room_tip("lobby").unwrap(), 1);
 }
+
+/// A row whose mentions make it large still keeps them when the reply with
+/// it alone fits in a frame.
+#[tokio::test]
+async fn bounded_history_keeps_mentions_that_fit_in_a_reply() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mentions = long_mentions(24_300);
+    store
+        .append_message(&crate::store::MessageAppend {
+            message_id: "large",
+            room_id: "lobby",
+            agent_id: "sender",
+            agent_name: "Sender",
+            content: "hello",
+            reply_to: None,
+            metadata: &serde_json::json!({"mentions": mentions}),
+            mentions: &mentions,
+            sender_account_id: None,
+        })
+        .unwrap();
+    let stored = store
+        .get_history_filtered("lobby", 10, None, None, None)
+        .unwrap();
+    let body = serde_json::to_vec(&stored[0]).unwrap().len();
+    // Within the 4 KiB the reply used to keep back, and well clear of a frame.
+    assert!(body + 4096 > crate::server::MAX_FRAME_BYTES, "{body}");
+    assert!(body + 1024 < crate::server::MAX_FRAME_BYTES, "{body}");
+
+    let reply = handle_get_history(
+        Some("history"),
+        serde_json::json!({"room_id":"lobby","limit":10,"bounded_pages":true}),
+        &store,
+        "key",
+        false,
+    )
+    .await;
+    assert_eq!(reply.frame_type, FrameType::HistoryResult);
+    assert!(reply.to_line().unwrap().len() <= crate::server::MAX_FRAME_BYTES);
+    assert_eq!(
+        reply.payload["messages"][0]["metadata"]["mentions"],
+        serde_json::json!(mentions)
+    );
+}
