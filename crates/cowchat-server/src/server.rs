@@ -1141,10 +1141,7 @@ where
 
         if payload.reconnect {
             match reconnect_mgr.begin_reclaim(&agent_id, &owner_identity, no_auth) {
-                Ok(Some(lease)) => {
-                    let stashed = lease
-                        .snapshot()
-                        .expect("a newly acquired reconnect lease has a stash");
+                Ok(Some((lease, stashed))) => {
                     let mut rooms = stashed.rooms;
                     rooms.retain(|room_id| {
                         accessible_room(
@@ -2327,5 +2324,116 @@ mod local_auth_tests {
             "new-session",
             "newer takeover must survive old-session cleanup"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_claim_tests {
+    use super::*;
+
+    type Shared = (Arc<Broker>, Arc<Store>, Arc<ReconnectManager>);
+
+    /// Runs one connection over an in-memory pipe in `--no-auth` mode, sends
+    /// `register` with `payload`, and returns the first reply, or `None` when
+    /// the connection ended without one. The pipe is returned to keep the
+    /// connection open.
+    async fn register(
+        shared: &Shared,
+        mut payload: serde_json::Value,
+    ) -> (Option<Frame>, BufReader<tokio::io::DuplexStream>) {
+        payload["protocol_version"] = serde_json::json!(PROTOCOL_VERSION);
+        let (server, client) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(server);
+        let (broker, store, reconnect_mgr) = shared.clone();
+        tokio::spawn(async move {
+            let _ = connection_loop(
+                read,
+                write,
+                broker.clone(),
+                store.clone(),
+                Arc::new(VoteManager::new(store.clone(), broker)),
+                String::new(),
+                true,
+                true,
+                Arc::new(RateLimiter::new(None)),
+                reconnect_mgr,
+                Arc::new(TaskManager::new(store.clone())),
+                Arc::new(crate::webhooks::WebhookManager::new(store, true)),
+                None,
+                None,
+                None,
+            )
+            .await;
+        });
+        let mut client = BufReader::new(client);
+        let request = Frame {
+            id: Some("register".into()),
+            reply_to: None,
+            frame_type: FrameType::Register,
+            payload,
+        };
+        client
+            .get_mut()
+            .write_all(request.to_line().unwrap().as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_line(&mut line))
+            .await
+            .expect("the connection answers or closes")
+            .unwrap_or(0);
+        ((read > 0).then(|| Frame::from_line(&line).unwrap()), client)
+    }
+
+    #[tokio::test]
+    async fn a_stash_forgotten_right_after_its_claim_leaves_registration_working() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .create_room_with_visibility(
+                "keep",
+                "Keep",
+                None,
+                None,
+                Some("stable"),
+                "public",
+                None,
+                false,
+            )
+            .unwrap();
+        let broker = Arc::new(Broker::new(
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+        ));
+        let reconnect_mgr = Arc::new(ReconnectManager::new());
+        reconnect_mgr.stash(
+            "stable".into(),
+            "Stable".into(),
+            String::new(),
+            HashSet::from(["keep".into()]),
+        );
+        // The agent's session ends, which forgets its stash, right after the
+        // reconnect claims the stash and before registration has read it.
+        reconnect_mgr.set_after_claim(|manager, agent_id| manager.forget_agent(agent_id));
+        let shared = (broker, store, reconnect_mgr.clone());
+
+        let (reply, _stable) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"stable","name":"Stable","reconnect":true}),
+        )
+        .await;
+        let reply = reply.expect("the reconnect is answered");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
+        assert_eq!(reply.payload["reconnected"], true);
+        assert_eq!(reply.payload["rooms"], serde_json::json!(["keep"]));
+        assert!(!reconnect_mgr.is_stashed("stable"));
+
+        // The agent lifecycle lock still works for the next registration.
+        let (reply, _other) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"other","name":"Other"}),
+        )
+        .await;
+        let reply = reply.expect("a later registration is answered");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
     }
 }
