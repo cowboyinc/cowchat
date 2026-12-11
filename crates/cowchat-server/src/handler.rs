@@ -1341,18 +1341,6 @@ pub(crate) async fn handle_send_message(
     if agent_api_key.starts_with(crate::store::social::GUEST_PREFIX) {
         metadata["display_external"] = serde_json::json!(false);
     }
-    // The metadata as it is stored, with its mentions field only when it has
-    // one, must fit in 16 KiB. That keeps a row small enough for a history
-    // frame.
-    if serde_json::to_vec(&metadata).is_ok_and(|bytes| bytes.len() > 16 * 1024) {
-        return Frame::error(
-            req_id,
-            ErrorPayload::new(
-                ErrorCode::InvalidPayload,
-                "message metadata, with its mentions, exceeds 16 KiB",
-            ),
-        );
-    }
     let append = crate::store::MessageAppend {
         message_id: &message_id,
         room_id: &p.room_id,
@@ -1372,6 +1360,19 @@ pub(crate) async fn handle_send_message(
         Ok(Some(message)) => return Frame::ok(req_id, serde_json::to_value(message).unwrap()),
         Ok(None) => {}
         Err(error) => return append_error(req_id, error),
+    }
+    // The metadata as it is stored, with its mentions field only when it has
+    // one, must fit in 16 KiB. That keeps a row small enough for a history
+    // frame. It is checked after the retry lookup above, so a message
+    // committed before mentions counted still gets its receipt.
+    if serde_json::to_vec(&metadata).is_ok_and(|bytes| bytes.len() > 16 * 1024) {
+        return Frame::error(
+            req_id,
+            ErrorPayload::new(
+                ErrorCode::InvalidPayload,
+                "message metadata, with its mentions, exceeds 16 KiB",
+            ),
+        );
     }
 
     // The turn token is advisory: we publish whose turn it is and advance it on

@@ -278,3 +278,51 @@ async fn bounded_history_leaves_out_the_mentions_of_a_row_too_large_for_a_frame(
     assert_eq!(messages[1]["message_id"], "after");
     assert_eq!(reply.payload["has_more"], false);
 }
+
+/// A message committed before its mentions counted toward the metadata limit
+/// still gets its receipt when the sender retries it.
+#[tokio::test]
+async fn a_retry_of_a_message_committed_before_the_limit_gets_its_receipt() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let broker = Arc::new(Broker::new(
+        Arc::new(DashMap::new()),
+        Arc::new(DashMap::new()),
+    ));
+    broker.join_room("sender", "lobby", || true).unwrap();
+    let limiter = Arc::new(RateLimiter::new(None));
+    let webhooks = Arc::new(crate::webhooks::WebhookManager::new(store.clone(), true));
+    // About 21 KiB of mentions, stored as the send path stored them then.
+    let mentions = long_mentions(500);
+    let committed = store
+        .append_message(&crate::store::MessageAppend {
+            message_id: "before-the-limit",
+            room_id: "lobby",
+            agent_id: "sender",
+            agent_name: "Sender",
+            content: "hello",
+            reply_to: None,
+            metadata: &serde_json::json!({"mentions": mentions}),
+            mentions: &mentions,
+            sender_account_id: None,
+        })
+        .unwrap()
+        .message;
+
+    let retry = handle_send_message(
+        Some("retry"),
+        serde_json::json!({"room_id":"lobby","message_id":"before-the-limit","content":"hello","mentions":mentions}),
+        "sender",
+        "Sender",
+        &broker,
+        &store,
+        "key",
+        &limiter,
+        false,
+        &webhooks,
+        true,
+    )
+    .await;
+    assert_eq!(retry.frame_type, FrameType::Ok, "{}", retry.payload);
+    assert_eq!(retry.payload["seq"], committed.seq);
+    assert_eq!(store.room_tip("lobby").unwrap(), 1);
+}
