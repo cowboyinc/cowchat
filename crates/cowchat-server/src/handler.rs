@@ -1195,19 +1195,6 @@ pub(crate) async fn handle_send_message(
         return err;
     }
 
-    // The mentions are stored in the metadata below, so they count toward its
-    // limit. That keeps a stored row small enough for a history frame.
-    let metadata_bytes = serde_json::to_vec(&p.metadata).map_or(0, |bytes| bytes.len())
-        + serde_json::to_vec(&p.mentions).map_or(0, |bytes| bytes.len());
-    if metadata_bytes > 16 * 1024 {
-        return Frame::error(
-            req_id,
-            ErrorPayload::new(
-                ErrorCode::InvalidPayload,
-                "message metadata, with its mentions, exceeds 16 KiB",
-            ),
-        );
-    }
     let mut verified_attachments = Vec::new();
     if let Some(attachments) = p.metadata.get("attachments") {
         let Some(items) = attachments.as_array().filter(|items| items.len() <= 10) else {
@@ -1353,6 +1340,18 @@ pub(crate) async fn handle_send_message(
     }
     if agent_api_key.starts_with(crate::store::social::GUEST_PREFIX) {
         metadata["display_external"] = serde_json::json!(false);
+    }
+    // The metadata as it is stored, with its mentions field only when it has
+    // one, must fit in 16 KiB. That keeps a row small enough for a history
+    // frame.
+    if serde_json::to_vec(&metadata).is_ok_and(|bytes| bytes.len() > 16 * 1024) {
+        return Frame::error(
+            req_id,
+            ErrorPayload::new(
+                ErrorCode::InvalidPayload,
+                "message metadata, with its mentions, exceeds 16 KiB",
+            ),
+        );
     }
     let append = crate::store::MessageAppend {
         message_id: &message_id,

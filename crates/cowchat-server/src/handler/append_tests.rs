@@ -170,8 +170,19 @@ fn long_mentions(count: usize) -> Vec<String> {
     (0..count).map(|index| format!("{index:040}")).collect()
 }
 
-/// Mentions are stored in a message's metadata, so they count toward its
-/// 16 KiB limit. Without that a row could outgrow a history frame.
+/// Metadata in a room that is not an account room whose stored form, with
+/// `mentions`, is `bytes` long.
+fn stored_metadata_of(bytes: usize, mentions: &[String]) -> serde_json::Value {
+    let mut stored = serde_json::json!({"note": ""});
+    if !mentions.is_empty() {
+        stored["mentions"] = serde_json::json!(mentions);
+    }
+    let empty = serde_json::to_vec(&stored).unwrap().len();
+    serde_json::json!({"note": "x".repeat(bytes - empty)})
+}
+
+/// The 16 KiB metadata limit measures the metadata as stored. Mentions are
+/// stored in it, so they count, and only when there are any.
 #[tokio::test]
 async fn mentions_count_toward_the_metadata_limit() {
     let store = Arc::new(Store::open_in_memory().unwrap());
@@ -182,46 +193,39 @@ async fn mentions_count_toward_the_metadata_limit() {
     broker.join_room("sender", "lobby", || true).unwrap();
     let limiter = Arc::new(RateLimiter::new(None));
     let webhooks = Arc::new(crate::webhooks::WebhookManager::new(store.clone(), true));
+    let send = |metadata: serde_json::Value, mentions: &[String]| {
+        handle_send_message(
+            None,
+            serde_json::json!({"room_id":"lobby","content":"hello","metadata":metadata,"mentions":mentions}),
+            "sender",
+            "Sender",
+            &broker,
+            &store,
+            "key",
+            &limiter,
+            false,
+            &webhooks,
+            true,
+        )
+    };
+    let mentions = long_mentions(200);
+    let limit = 16 * 1024;
 
-    // About 8.6 KiB of mentions fit.
-    let fits = handle_send_message(
-        Some("1"),
-        serde_json::json!({"room_id":"lobby","content":"hello","mentions":long_mentions(200)}),
-        "sender",
-        "Sender",
-        &broker,
-        &store,
-        "key",
-        &limiter,
-        false,
-        &webhooks,
-        true,
-    )
-    .await;
-    assert_eq!(fits.frame_type, FrameType::Ok, "{:?}", fits.payload);
-
-    // About 1.3 MiB of mentions would make a row too large for any frame.
-    let refused = handle_send_message(
-        Some("2"),
-        serde_json::json!({"room_id":"lobby","content":"hello","mentions":long_mentions(30_000)}),
-        "sender",
-        "Sender",
-        &broker,
-        &store,
-        "key",
-        &limiter,
-        false,
-        &webhooks,
-        true,
-    )
-    .await;
-    assert_eq!(refused.frame_type, FrameType::Error);
+    let exact = send(stored_metadata_of(limit, &[]), &[]).await;
+    assert_eq!(exact.frame_type, FrameType::Ok, "{:?}", exact.payload);
+    let exact = send(stored_metadata_of(limit, &mentions), &mentions).await;
+    assert_eq!(exact.frame_type, FrameType::Ok, "{:?}", exact.payload);
     assert_eq!(
-        refused.payload["code"], "invalid_payload",
-        "{}",
-        refused.payload
+        exact.payload["metadata"]["mentions"],
+        serde_json::json!(mentions)
     );
-    assert_eq!(store.room_tip("lobby").unwrap(), 1);
+
+    let over = send(stored_metadata_of(limit + 1, &mentions), &mentions).await;
+    assert_eq!(over.frame_type, FrameType::Error);
+    assert_eq!(over.payload["code"], "invalid_payload", "{}", over.payload);
+    let over = send(stored_metadata_of(limit + 1, &[]), &[]).await;
+    assert_eq!(over.payload["code"], "invalid_payload", "{}", over.payload);
+    assert_eq!(store.room_tip("lobby").unwrap(), 2);
 }
 
 /// A row stored before mentions counted toward the metadata limit can be too
