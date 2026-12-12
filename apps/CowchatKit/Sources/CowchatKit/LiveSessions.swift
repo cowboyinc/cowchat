@@ -9,6 +9,15 @@ public struct LiveSession: Identifiable, Equatable {
         case claudeCode = "claude-code"
         case codex
 
+        /// The harness a room's `session` or a hook names. A 0.9.16 server and hook send `claude` for Claude Code.
+        public init?(rawValue: String) {
+            switch rawValue {
+            case "claude-code", "claude": self = .claudeCode
+            case "codex": self = .codex
+            default: return nil
+            }
+        }
+
         // copy:
         public var appName: String {
             switch self {
@@ -100,8 +109,8 @@ public struct SessionStateEvent: Equatable {
 }
 
 /// The person's live sessions, each with its room, read from the account rooms' `session` field and kept current by
-/// `session_state`, and what the cells, the composer and the sheets make of them: the names, the pick of five, and the
-/// @ mentions.
+/// `session_state`, and what the cells, the composer and the sheets make of them: the names and the pick of five.
+/// `MentionResolver` turns @ words into mentions.
 @MainActor
 public final class LiveSessions: ObservableObject {
     /// How many sessions a list shows before its more row.
@@ -118,12 +127,23 @@ public final class LiveSessions: ObservableObject {
     private var viewerID: String?
     /// What `session_state` last said of each session.
     private var states: [String: SessionStateEvent.Value] = [:]
+    /// For each session a `session_state` said had ended: when the run that ended started, as the rooms list gave
+    /// it, or when the app heard of the end if the list hadn't shown the session yet.
+    private var endedRuns: [String: Date] = [:]
     private var waitingSince: [String: Date] = [:]
 
     /// Takes the account's rooms as the server listed them. A session is live while it has not ended (`hasEnded`).
+    /// A list showing a session live with a later start than the run a `session_state` said had ended is newer than
+    /// that event: the session resumed while the app wasn't listening, so the list wins.
     public func update(from rooms: [SocialRoom], viewerID: String?) {
         self.viewerID = viewerID
         listed = rooms.filter { $0.session != nil && $0.ownerId == viewerID && viewerID != nil }
+        for session in listed.compactMap(\.session) where states[session.agentId] == .ended {
+            guard session.endedAt == nil, session.state != "ended", let started = session.startedAt.cowchatDate,
+                  let ended = endedRuns[session.agentId], started > ended else { continue }
+            states[session.agentId] = nil
+            endedRuns[session.agentId] = nil
+        }
         rebuild()
     }
 
@@ -133,6 +153,7 @@ public final class LiveSessions: ObservableObject {
     public func apply(_ event: SessionStateEvent, at now: Date = Date()) -> Bool {
         let previous = states[event.agentID]
         states[event.agentID] = event.state
+        endedRuns[event.agentID] = event.state == .ended ? listedStart(of: event.agentID) ?? now : nil
         // The app can tell when a session stops at a prompt only when it knew what the session did before.
         if event.state == .prompt, let previous, previous != .prompt { waitingSince[event.agentID] = now }
         rebuild()
@@ -144,6 +165,7 @@ public final class LiveSessions: ObservableObject {
         listed = []
         viewerID = nil
         states = [:]
+        endedRuns = [:]
         waitingSince = [:]
         sessions = []
         roomNames = [:]
@@ -160,12 +182,39 @@ public final class LiveSessions: ObservableObject {
         sessions.first { $0.roomID == roomID }
     }
 
-    /// Whether a room's session has ended. A `session_state` heard since launch is newer than the rooms list, which
-    /// refreshes every 30 seconds, so it wins: a session that ended says so at once, and a resumed one is live again
-    /// before its room's `ended_at` clears.
+    /// What the session one of the person's rooms was made for is doing, ended included, or nil for any other room.
+    /// Unlike `session(inRoom:)`, an ended session still answers, so its room's header can say it ended.
+    public func state(ofRoom roomID: String) -> SessionStateEvent.Value? {
+        guard let session = listed.first(where: { $0.roomId == roomID })?.session else { return nil }
+        if hasEnded(session) { return .ended }
+        switch liveState(of: session) {
+        case .working: return .working
+        case .prompt: return .prompt
+        case .idle: return .idle
+        }
+    }
+
+    /// Whether a room's session has ended. A `session_state` heard since launch is usually newer than the rooms list,
+    /// which refreshes every 30 seconds, so it wins: a session that ended says so at once, and a resumed one is live
+    /// again before its room's `ended_at` clears. `update` drops an ended state that a newer list contradicts.
     public func hasEnded(_ session: SocialRoom.Session) -> Bool {
         if let state = states[session.agentId] { return state == .ended }
-        return session.endedAt != nil
+        return session.endedAt != nil || session.state == "ended"
+    }
+
+    /// What a session that hasn't ended is doing: a `session_state` heard since the rooms were listed wins, and until
+    /// one arrives, the state the list sent.
+    private func liveState(of session: SocialRoom.Session) -> LiveSession.State {
+        switch states[session.agentId] {
+        case .working: return .working
+        case .prompt: return .prompt
+        case .idle, .ended: return .idle
+        case nil: return LiveSession.State(presence: session.state)
+        }
+    }
+
+    private func listedStart(of agentID: String) -> Date? {
+        listed.lazy.compactMap(\.session).first { $0.agentId == agentID }?.startedAt.cowchatDate
     }
 
     private func rebuild() {
@@ -174,14 +223,8 @@ public final class LiveSessions: ObservableObject {
         for room in listed {
             guard let session = room.session, !hasEnded(session),
                   let harness = LiveSession.Harness(rawValue: session.harness) else { continue }
-            let state: LiveSession.State
-            switch states[session.agentId] {
-            case .working: state = .working
-            case .prompt: state = .prompt
-            default: state = .idle
-            }
             live.append(LiveSession(id: session.agentId, harness: harness, folder: session.folder,
-                                    branch: session.branch, state: state,
+                                    branch: session.branch, state: liveState(of: session),
                                     startedAt: session.startedAt.cowchatDate ?? .distantPast, roomID: room.roomId,
                                     waitingSince: waitingSince[session.agentId]))
             names[session.agentId] = room.name
@@ -217,49 +260,5 @@ public final class LiveSessions: ObservableObject {
     /// else its place.
     public func line(for session: LiveSession) -> String {
         session.state == .prompt ? "Waiting in \(session.harness.appName)" : session.place
-    }
-
-    // MARK: Mentions
-
-    /// The agent IDs of the live sessions a text mentions by name, in the order it names them.
-    public func mentions(in text: String) -> [String] {
-        var found: [String] = []
-        for token in Self.mentionTokens(in: text) {
-            guard let session = sessions.first(where: { name(of: $0).lowercased() == token.lowercased() }),
-                  !found.contains(session.id) else { continue }
-            found.append(session.id)
-        }
-        return found
-    }
-
-    /// The words after each @ that starts a mention, up to the first character a name cannot hold.
-    public nonisolated static func mentionTokens(in text: String) -> [String] {
-        mentionRanges(in: text).map { String(text[text.index(after: $0.lowerBound)..<$0.upperBound]) }
-    }
-
-    /// Each @ that starts a mention with the name after it, up to the first character a name cannot hold and without
-    /// a full stop at its end.
-    public nonisolated static func mentionRanges(in text: String) -> [Range<String.Index>] {
-        var ranges: [Range<String.Index>] = []
-        var index = text.startIndex
-        while let at = text[index...].firstIndex(of: "@") {
-            let start = text.index(after: at)
-            let end = text[start...].firstIndex { !isNameCharacter($0) } ?? text.endIndex
-            var nameEnd = end
-            while nameEnd > start, text[text.index(before: nameEnd)] == "." { nameEnd = text.index(before: nameEnd) }
-            if nameEnd > start, startsMention(text, at: at) { ranges.append(at..<nameEnd) }
-            index = end
-        }
-        return ranges
-    }
-
-    /// Whether the @ at this index starts a mention: it begins the text or follows a space, as in "@Chad" but not in
-    /// "foo@unread-counts".
-    private nonisolated static func startsMention(_ text: String, at: String.Index) -> Bool {
-        at == text.startIndex || text[text.index(before: at)].isWhitespace
-    }
-
-    private nonisolated static func isNameCharacter(_ character: Character) -> Bool {
-        character.isLetter || character.isNumber || "-_.".contains(character)
     }
 }

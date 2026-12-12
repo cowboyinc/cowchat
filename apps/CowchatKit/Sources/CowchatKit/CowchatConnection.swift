@@ -17,7 +17,12 @@ extension URLSessionWebSocketTask: CowchatWebSocketTaskProtocol {}
 #if os(macOS)
 public enum CowchatLocalAPIKey {
     public static var defaultURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        #if DEBUG
+        let home = DebugLoopback.current?.home ?? FileManager.default.homeDirectoryForCurrentUser
+        #else
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        #endif
+        return home
             .appendingPathComponent(".cowchat", isDirectory: true)
             .appendingPathComponent("auth.key", isDirectory: false)
     }

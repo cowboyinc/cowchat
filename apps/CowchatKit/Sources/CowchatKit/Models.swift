@@ -209,6 +209,12 @@ public struct MessageMetadata: Codable, Equatable {
     /// Who sent the message, as the server records it from the connection. Nil on messages from before the server
     /// recorded it and on a kind this app does not know.
     public let senderKind: MessageSenderKind?
+    /// The account that sent the message, as the server stamps it: the person, or the owner of the bot or session that
+    /// sent it. Nil from a server before the stamp, and on a guest's or an API key's message.
+    public let senderAccountID: String?
+    /// The harness of the session that sent the message, such as `claude-code` or `codex`, as the server stamps it on a
+    /// session's messages only.
+    public let senderHarness: String?
     /// The pull request the message carries as finished work.
     public let pullRequest: MessagePullRequest?
     /// Files the message carries under its text, such as screenshots. Each is a blob, as a file message's is.
@@ -226,6 +232,8 @@ public struct MessageMetadata: Codable, Equatable {
         case displayExternal = "display_external"
         case blobID = "blob_id"
         case senderKind = "sender_kind"
+        case senderAccountID = "sender_account_id"
+        case senderHarness = "sender_harness"
         case pullRequest = "pull_request"
     }
 
@@ -237,6 +245,8 @@ public struct MessageMetadata: Codable, Equatable {
         sha256: String? = nil,
         size: Int? = nil,
         senderKind: MessageSenderKind? = nil,
+        senderAccountID: String? = nil,
+        senderHarness: String? = nil,
         pullRequest: MessagePullRequest? = nil,
         attachments: [MessageAttachment] = [],
         mentions: [String] = [],
@@ -250,6 +260,8 @@ public struct MessageMetadata: Codable, Equatable {
         self.sha256 = sha256
         self.size = size
         self.senderKind = senderKind
+        self.senderAccountID = senderAccountID
+        self.senderHarness = senderHarness
         self.pullRequest = pullRequest
         self.attachments = attachments
         self.mentions = mentions
@@ -267,6 +279,8 @@ public struct MessageMetadata: Codable, Equatable {
         size = try values.decodeIfPresent(Int.self, forKey: .size)
         // Newer than most clients, so a malformed one is dropped on its own and the fields above stay.
         senderKind = try? values.decodeIfPresent(MessageSenderKind.self, forKey: .senderKind)
+        senderAccountID = try? values.decodeIfPresent(String.self, forKey: .senderAccountID)
+        senderHarness = try? values.decodeIfPresent(String.self, forKey: .senderHarness)
         pullRequest = try? values.decodeIfPresent(MessagePullRequest.self, forKey: .pullRequest)
         attachments = (try? values.decodeIfPresent([MessageAttachment.Lenient].self, forKey: .attachments))?
             .compactMap(\.attachment) ?? []

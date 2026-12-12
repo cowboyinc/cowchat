@@ -2,13 +2,20 @@ import SwiftUI
 import CowchatKit
 
 /// Where Cowchat's hook into one of the person's coding agents stands. An agent this Mac doesn't have is installed
-/// first. Codex asks the person once, the next time it starts, whether to trust the hooks Cowchat added, so it waits
-/// on that answer before it is connected.
+/// first. Codex is connected only while it trusts Cowchat's hooks, which Connect approves in Codex itself.
 enum AgentHookState: Equatable {
-    case notInstalled, notConnected, connecting, waitingForTrust, connected
+    case notInstalled, notConnected, connecting, connected
 }
 
 extension LiveSession.Harness {
+    /// The command that starts the agent in a terminal, which is also its executable's name.
+    var command: String {
+        switch self {
+        case .claudeCode: return "claude"
+        case .codex: return "codex"
+        }
+    }
+
     /// Where a person gets the agent when this Mac doesn't have it. Chad confirms these with task 13.
     var installPage: URL {
         switch self {
@@ -19,15 +26,14 @@ extension LiveSession.Harness {
 }
 
 /// Installs Cowchat's hooks into the person's coding agents and says where each stands: the Claude Code plugin, and
-/// Codex's session hooks, which the person trusts once in Codex. First run and Settings go through it and nothing
-/// else. The real app fills it from task 13 of `docs/plans/cowchat-server-for-chad.md` ("Installing the Claude Code
-/// plugin and walking through trusting the Codex hook on first run"), with the plugin and hooks of tasks 6 and 7.
+/// Codex's session hooks, which Connect also approves in Codex. First run and Settings go through it and nothing else.
+/// The real app fills it from task 13 of `docs/plans/cowchat-server-for-chad.md`, with the plugin and hooks of tasks 6
+/// and 7.
 @MainActor
 protocol AgentHookInstaller: AnyObject {
     /// Where the agent's hook stands now.
     func state(of harness: LiveSession.Harness) async -> AgentHookState
-    /// Installs the agent's hook and returns where it stands afterwards: Claude Code connected, Codex waiting for the
-    /// person to trust its hooks.
+    /// Installs the agent's hook and returns where it stands afterwards.
     func connect(_ harness: LiveSession.Harness) async throws -> AgentHookState
 }
 
@@ -51,6 +57,8 @@ final class AgentConnections: ObservableObject {
     @Published private(set) var errorMessage: String?
     /// Set when the app is made; the prototype puts its own in.
     var installer: any AgentHookInstaller
+    /// Called after Connect installs an agent's hooks, to give them the account's key. It throws what went wrong.
+    var onConnected: (() async throws -> Void)?
 
     init(installer: (any AgentHookInstaller)? = nil) {
         self.installer = installer ?? SystemAgentHookInstaller()
@@ -58,9 +66,8 @@ final class AgentConnections: ObservableObject {
 
     func state(of harness: LiveSession.Harness) -> AgentHookState { states[harness] ?? .notConnected }
 
-    /// Whether an agent is connected, or waits only for the person to trust its hooks, so first run can go on.
-    var hasConnected: Bool { Self.harnesses.contains { [.waitingForTrust, .connected].contains(state(of: $0)) } }
-    var isWaitingForTrust: Bool { Self.harnesses.contains { state(of: $0) == .waitingForTrust } }
+    /// Whether an agent is connected, so first run can go on to wait for its first session.
+    var hasConnected: Bool { Self.harnesses.contains { state(of: $0) == .connected } }
 
     /// Reads every agent's state from the installer again.
     func refresh() async {
@@ -80,14 +87,18 @@ final class AgentConnections: ObservableObject {
         } catch {
             states[harness] = .notConnected
             errorMessage = error.localizedDescription
+            return
+        }
+        do { try await onConnected?() } catch {
+            // copy:
+            errorMessage = "\(harness.appName) is connected, but its sessions have no Cowchat key yet. \(error.localizedDescription)"
         }
     }
 }
 
 /// Claude Code and Codex, each on a 60 row with its 24 mark and name, and at the row's end either where it stands or
-/// the button that moves it on: Install, Connect, a spinner while it connects, what is left to do in Codex, or a tick
-/// and Connected. A hairline sits between rows. First run puts the list in its card and Settings in its own. While
-/// Codex waits for the person to trust its hooks, the list asks the installer again every few seconds.
+/// the button that moves it on: Install, Connect, a spinner while it connects, or a tick and Connected. A hairline sits
+/// between rows. First run puts the list in its card and Settings in its own.
 struct AgentHookList: View {
     @ObservedObject var connections: AgentConnections
 
@@ -101,12 +112,6 @@ struct AgentHookList: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .task(id: connections.isWaitingForTrust) {
-            while connections.isWaitingForTrust, !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                await connections.refresh()
-            }
-        }
     }
 }
 
@@ -130,40 +135,46 @@ struct AgentHookError: View {
     }
 }
 
-/// A done mark at 16 in Notification/Success/Icon/Primary. Gallop's set here has no tick, so the system's is drawn.
+/// A done mark: Gallop's 16 tick in Notification/Success/Icon/Primary.
 struct SuccessTick: View {
     var body: some View {
-        Image(systemName: "checkmark")
-            .font(.system(size: 12, weight: .bold))
-            .frame(width: 16, height: 16)
+        GallopIconView(icon: .checkmark, fallbackSystemName: "checkmark", size: 16)
             .foregroundStyle(SemanticColor.notificationSuccessIconPrimary)
             .accessibilityHidden(true)
     }
 }
 
 /// One agent's row: 12 above and below a 36 line holding the mark, 12, the name in Body M, and the row's end, which
-/// holds words or a button, not both. The one exception is Codex waiting for trust, which offers to open Codex.
+/// holds words or a button, not both. Until Codex is connected, a meta line under its name says what Connect does
+/// there, since it does more than install hooks.
 private struct AgentHookRow: View {
     let harness: LiveSession.Harness
     let state: AgentHookState
     let connect: () -> Void
-    @State private var confirmCodexService = false
 
     var body: some View {
         HStack(spacing: 12) {
             HarnessMark(harness: harness, size: 24)
-            Text(harness.appName).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(harness.appName).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1)
+                if let meta {
+                    Text(meta).gallopText(.bodyS, color: SemanticColor.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Spacer(minLength: 12)
             end
         }
-        .frame(height: 36)
+        .frame(minHeight: 36)
         .padding(.vertical, 12)
-        .confirmationDialog("Start Codex service?", isPresented: $confirmCodexService) {
-            Button("Install hooks and start service") { connect() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Cowchat will install Codex hooks, download about 400 MB to disk, and start a background service. Codex will ask you to trust the hooks when it next starts.")
-        }
+    }
+
+    /// What Connect does in Codex, while it hasn't, in one line: it approves Cowchat's hooks there and starts Codex's
+    /// background service, whose copy of Codex takes about 400 MB of disk (411 MB with Codex 0.174).
+    private var meta: String? {
+        guard harness == .codex, state == .notConnected || state == .connecting else { return nil }
+        // copy:
+        return "Approves Cowchat's hooks and starts a 400 MB service"
     }
 
     @ViewBuilder private var end: some View {
@@ -176,33 +187,15 @@ private struct AgentHookRow: View {
                 .macAccessibleAction(label: "Install \(harness.appName)") { NSWorkspace.shared.open(harness.installPage) }
         case .notConnected:
             // copy:
-            Button("Connect") {
-                if harness == .codex { confirmCodexService = true } else { connect() }
-            }
+            Button("Connect", action: connect)
                 .buttonStyle(CowchatPillButtonStyle(prominent: true))
                 .fixedSize()
-                .macAccessibleAction(label: "Connect \(harness.appName)") {
-                    if harness == .codex { confirmCodexService = true } else { connect() }
-                }
-                .help(harness == .codex ? "Installs Cowchat hooks and starts a Codex background service with about a 400 MB download." : "Installs the Cowchat Claude Code plugin.")
+                .macAccessibleAction(label: "Connect \(harness.appName)", action: connect)
         case .connecting:
             HStack(spacing: 6) {
-                ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Text("Connecting").gallopText(.bodyS, color: SemanticColor.textTertiary)
-            }
-        case .waitingForTrust:
-            HStack(spacing: 8) {
-                // copy: the person trusts the hooks in the agent's app the next time it starts.
-                Text(app == nil ? "Start \(harness.appName) to trust" : "Trust in \(harness.appName)")
-                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
-                    .lineLimit(1)
-                if let app {
-                    // copy:
-                    Button("Open \(harness.appName)") { AgentAppResolver.open(app) }
-                        .buttonStyle(CowchatPillButtonStyle())
-                        .fixedSize()
-                }
             }
         case .connected:
             HStack(spacing: 6) {
@@ -211,12 +204,5 @@ private struct AgentHookRow: View {
                 Text("Connected").gallopText(.bodyS, color: SemanticColor.textSecondary)
             }
         }
-    }
-
-    /// The agent's app, when this Mac has it.
-    private var app: AgentAppResolver.ResolvedApp? {
-        guard let app = AgentAppResolver.resolvedApp(forAgentNamed: harness.rawValue),
-              AgentAppResolver.applicationURL(for: app) != nil else { return nil }
-        return app
     }
 }

@@ -28,6 +28,10 @@ enum FriendsList {
         requests.filter { $0.status == "pending" && $0.from.id == viewer && $0.to.id != viewer }
     }
 
+    /// Whether the groups carry their heads: only when there are two or more, since one group's head repeats the
+    /// page's title (Mac redesign plan, D8).
+    static func showsGroupHeads(_ groups: [Group]) -> Bool { groups.count >= 2 }
+
     /// The groups the page draws, in order, leaving out an empty one.
     static func groups(requests: [SocialFriendRequest], friends: [SocialFriend], viewer: String?) -> [Group] {
         [
@@ -224,18 +228,19 @@ struct FriendsPage: View {
     }
 
     private func list(_ groups: [FriendsList.Group]) -> some View {
-        ScrollView {
+        let heads = FriendsList.showsGroupHeads(groups)
+        return ScrollView {
             VStack(alignment: .leading, spacing: 32) {
                 ForEach(groups, id: \.title) { group in
                     VStack(alignment: .leading, spacing: 0) {
-                        TeamGroupHead(title: group.title)
+                        if heads { TeamGroupHead(title: group.title) }
                         rows(of: group)
                     }
                 }
             }
             .frame(maxWidth: PageLayout.listWidth, alignment: .leading)
             // The header with its count ends a little under it.
-            .padding(.top, PageLayout.listTop(firstTextInset: TeamGroupHead.textInset,
+            .padding(.top, PageLayout.listTop(firstTextInset: heads ? TeamGroupHead.textInset : FriendRow<EmptyView>.textInset,
                                               belowLastText: PageLayout.belowLastText(hasCaption: true)))
             .padding(.bottom, 16)
             .padding(.horizontal, PageLayout.listInset)
@@ -296,6 +301,8 @@ struct FriendRow<End: View>: View {
     @ViewBuilder let end: () -> End
 
     static var height: CGFloat { 52 }
+    /// How far under the row's top its name's line of 20 starts, centred in the row.
+    static var textInset: CGFloat { (height - 20) / 2 }
     static var nameMinWidth: CGFloat { 160 }
     static var handleWidth: CGFloat { 160 }
 
@@ -400,8 +407,8 @@ private struct FriendMenuRow: View {
 }
 
 /// A person's round mark: their initials on Surface/Glass/On/Default with a 0.5 Border/Default edge. At 40 it holds two
-/// initials in Body M Strong; smaller, such as a Team page's 24, it holds `letters` initials at 0.42 of its size, bold
-/// and rounded, as the message rows' 24 avatar sizes its letter.
+/// initials in Body M Strong; smaller, such as a Team page's 24, it holds `letters` initials in the avatar initial's
+/// style built at its size, as the message rows' 24 avatar sets its letter.
 struct SocialPersonAvatar: View {
     let name: String
     var size: CGFloat = 40
@@ -414,9 +421,7 @@ struct SocialPersonAvatar: View {
             if size >= 40 {
                 initials.gallopText(.bodyMStrong, color: SemanticColor.surfaceGlassOnTextDefault)
             } else {
-                initials
-                    .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
-                    .foregroundStyle(SemanticColor.surfaceGlassOnTextDefault)
+                initials.gallopText(.avatarInitial(size: size), color: SemanticColor.surfaceGlassOnTextDefault)
             }
         }
         .frame(width: size, height: size)

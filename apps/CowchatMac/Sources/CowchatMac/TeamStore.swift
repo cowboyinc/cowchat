@@ -1,40 +1,7 @@
 import Foundation
 import CowchatKit
 
-/// `GET /social/v1/team` (Chad's plan, task 12): each teammate who shares their work, with their live sessions, and
-/// whether the person's own work is shared. A session carries its folder, branch and state, the session room it works
-/// in when the person is in that room, and the newest pull request it posted where the person can read it.
-struct TeamReply: Decodable {
-    let sharing: Bool
-    let people: [TeamPerson]
-}
-
-struct TeamPerson: Decodable, Equatable {
-    let account: SocialAccount
-    let sessions: [TeamSession]
-}
-
-struct TeamSession: Decodable, Equatable {
-    struct RoomRef: Decodable, Equatable {
-        let roomId: String
-        let name: String
-    }
-
-    /// The session's agent ID.
-    let id: String
-    let folder: String
-    let branch: String
-    /// Its presence status, as `LiveSession.State(presence:)` reads it.
-    let state: String?
-    let startedAt: String
-    let room: RoomRef?
-    let pullRequest: MessagePullRequest?
-    /// When the message carrying the pull request was sent.
-    let pullRequestAt: String?
-    /// The repository its folder's GitHub remote names, "owner/name" as `MessagePullRequest.repository` names one,
-    /// when the hook sent it (navigation note, section 9.3, a question for Chad).
-    var repository: String?
-
+extension TeamSession {
     /// The session as `LiveSession` holds one, for its name and state.
     var live: LiveSession {
         LiveSession(id: id, harness: .claudeCode, folder: folder, branch: branch, state: LiveSession.State(presence: state),
@@ -61,7 +28,7 @@ struct TeamBranch: Identifiable, Equatable {
     /// The newest session's repository, "owner/name", when the server sent one.
     var repository: String?
 
-    /// The repo column: the folder, or nothing when the name already is the folder.
+    /// The repo a row shows under its name: the folder, or nothing when the name already is the folder.
     var repo: String { name == folder ? "" : folder }
 
     /// Where the name links on GitHub (navigation note, section 9.3): the pull request's page, else the branch's page
@@ -183,7 +150,7 @@ enum TeamList {
     }
 
     // copy:
-    /// The State column's word. "Waiting" names no harness, since a branch can hold sessions of both.
+    /// The word beside a row's state dot. "Waiting" names no harness, since a branch can hold sessions of both.
     static func stateWord(_ state: LiveSession.State) -> String {
         switch state {
         case .working: return "Working"
@@ -193,7 +160,16 @@ enum TeamList {
     }
 
     // copy:
-    /// A row's accessible label, naming its columns: "fee-ledger, repo dashboard, pull request 1806, checks passed,
+    /// The line under a row's name: its repo and its pull request, "dashboard · #1806", either alone, or nothing when
+    /// it has neither.
+    static func detail(of branch: TeamBranch) -> String? {
+        let parts = [branch.repo.isEmpty ? nil : branch.repo, branch.pullRequest.map { "#\($0.number)" }]
+            .compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    // copy:
+    /// A row's accessible label, naming what it shows: "fee-ledger, repo dashboard, pull request 1806, checks passed,
     /// working".
     static func accessibilityLabel(for branch: TeamBranch) -> String {
         [branch.name, branch.repo.isEmpty ? nil : "repo \(branch.repo)",
@@ -210,7 +186,7 @@ enum TeamList {
     }
 
     // copy:
-    /// The pull request column's help: "dashboard #1806, Fee ledger from saved hire prices, checks passed".
+    /// The help on a row's pull request: "dashboard #1806, Fee ledger from saved hire prices, checks passed".
     static func help(for pullRequest: MessagePullRequest) -> String {
         ([pullRequest.name, pullRequest.title] + [pullRequest.checksLabel.map { $0.lowercased() }].compactMap { $0 })
             .joined(separator: ", ")

@@ -50,6 +50,14 @@ final class CowchatAppDelegate: NSObject, NSApplicationDelegate {
                 self?.restoreWindowsToVisibleScreens()
             }
         }
+        #if DEBUG
+        if let appearance = DebugScreens.appearance(in: ProcessInfo.processInfo.arguments,
+                                                    loopbackIsOn: DebugScreens.loopbackIsOn) {
+            NSApplication.shared.appearance = NSAppearance(named: appearance)
+        }
+        // A capture run keeps the app behind the person's windows.
+        if DebugScreens.keepsInBackground { return }
+        #endif
         DispatchQueue.main.async {
             NSApplication.shared.activate(ignoringOtherApps: true)
             NSApplication.shared.windows.first?.makeKeyAndOrderFront(nil)
@@ -119,7 +127,15 @@ struct CowchatMacApp: App {
     @NSApplicationDelegateAdaptor(CowchatAppDelegate.self) private var appDelegate
     @StateObject private var workspace = WorkspaceStore()
     @StateObject private var softwareUpdater = SoftwareUpdater()
-    @AppStorage(CowchatOnboarding.completedVersionKey) private var completedOnboardingVersion = 0
+    @AppStorage(CowchatOnboarding.completedVersionKey, store: AppDefaults.store)
+    private var completedOnboardingVersion = 0
+
+    init() {
+        #if DEBUG
+        // Before any window exists, so AppKit never saves a frame while the app runs against servers on this Mac.
+        DebugScreens.stopSavingWindowFrames()
+        #endif
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -134,6 +150,7 @@ struct CowchatMacApp: App {
                     }
                 }
             }
+            .defaultAppStorage(AppDefaults.store)
             .environmentObject(workspace)
             .environmentObject(softwareUpdater)
             .environmentObject(workspace.activeStore)
@@ -155,6 +172,9 @@ struct CowchatMacApp: App {
                 softwareUpdater.start()
                 appDelegate.inboxDockBadge.start(inbox: workspace.inbox)
             }
+            #if DEBUG
+            .modifier(DebugScreenOpener(workspace: workspace))
+            #endif
         }
         .defaultSize(width: 1080, height: 740)
         .windowToolbarStyle(.unified(showsTitle: false))
@@ -171,11 +191,6 @@ struct CowchatMacApp: App {
             CommandGroup(after: .newItem) {
                 NewMenuItems(workspace: workspace)
                     .disabled(completedOnboardingVersion < CowchatOnboarding.currentVersion)
-            }
-            CommandGroup(after: .help) {
-                Button("What’s New in Cowchat") {
-                    NotificationCenter.default.post(name: .cowchatShowWhatsNew, object: nil)
-                }
             }
             CommandGroup(after: .sidebar) {
                 Button("Toggle Sidebar") {
@@ -195,8 +210,6 @@ enum SettingsCommand {
 }
 
 extension Notification.Name {
-    static let cowchatShowWhatsNew = Notification.Name("CowchatMac.showWhatsNew")
-
     /// ⌘, — the window presents its Settings sheet. The app has no Settings scene.
     static let cowchatShowSettings = Notification.Name("CowchatMac.showSettings")
 

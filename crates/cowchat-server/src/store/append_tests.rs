@@ -11,6 +11,7 @@ fn append<'a>(id: &'a str, metadata: &'a serde_json::Value) -> MessageAppend<'a>
         reply_to: None,
         metadata,
         mentions: &[],
+        sender_account_id: None,
     }
 }
 fn subscribe(store: &Store) {
@@ -212,7 +213,9 @@ fn append_receipt_survives_history_but_has_bounded_horizon_without_content() {
             "append_digest",
             "agent_name",
             "created_at",
-            "seq"
+            "seq",
+            "sender_account_id",
+            "sender_harness"
         ]
     );
     drop(columns);
@@ -424,4 +427,37 @@ fn a_database_from_before_tag_filters_gains_the_column() {
     let store = Store::open(&path).unwrap();
     let subscription = store.get_subscription("sub").unwrap().unwrap().0;
     assert!(subscription.tags.is_empty());
+}
+
+#[test]
+fn a_retry_returns_the_sender_stamps_its_message_was_accepted_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stamps.db");
+    let accepted =
+        json!({"sender_kind":"agent","sender_account_id":"chad","sender_harness":"claude"});
+    let original = Store::open(&path)
+        .unwrap()
+        .append_message(&append("stamped", &accepted))
+        .unwrap()
+        .message;
+
+    // The retry comes after a restart, stamped with another harness.
+    let store = Store::open(&path).unwrap();
+    let now = json!({"sender_kind":"agent","sender_account_id":"chad","sender_harness":"codex"});
+    let preflight = store.replay_append(&append("stamped", &now)).unwrap();
+    let replay = store.append_message(&append("stamped", &now)).unwrap();
+    assert!(!replay.inserted);
+    for message in [preflight.unwrap(), replay.message] {
+        assert_eq!(message.metadata, accepted);
+        assert_eq!(message.seq, original.seq);
+    }
+
+    // A message accepted without stamps comes back without them.
+    let unstamped = json!({"sender_kind":"agent"});
+    store
+        .append_message(&append("unstamped", &unstamped))
+        .unwrap();
+    let replay = store.append_message(&append("unstamped", &now)).unwrap();
+    assert!(!replay.inserted);
+    assert_eq!(replay.message.metadata, unstamped);
 }

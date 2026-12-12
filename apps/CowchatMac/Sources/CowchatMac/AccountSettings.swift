@@ -67,7 +67,7 @@ struct AccountSettings: View {
     @ViewBuilder private func linkEnd(_ provider: String) -> some View {
         if social.linkingProvider == provider {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Button("Cancel") { social.cancelLink() }
                     .buttonStyle(CowchatPillButtonStyle())
@@ -143,8 +143,9 @@ private struct SignInRow<End: View>: View {
     }
 }
 
-/// Settings › Agents' second list: the account's bots, each with Connect, which shows a new credential once, and
-/// Revoke in its ⋯, then a New bot row. The list sits under Claude Code and Codex, in a card of its own.
+/// Settings › Agents' second list: the account's bots, less the one setup made for the hooks (`listedBots`), each with
+/// Connect, which shows a new credential once, and Revoke in its ⋯, then a New bot row. The list sits under Claude
+/// Code and Codex, in a card of its own.
 struct BotSettings: View {
     @ObservedObject var social: SocialStore
     @State private var isCreating = false
@@ -154,7 +155,7 @@ struct BotSettings: View {
             // copy:
             SettingsListHead(title: "Bots")
             VStack(spacing: 0) {
-                ForEach(social.agents) { bot in
+                ForEach(social.listedBots) { bot in
                     BotRow(bot: bot, busy: social.busy, connect: {
                         Task { await social.connectAgent(bot.id) }
                     }, revoke: {
@@ -172,7 +173,7 @@ struct BotSettings: View {
         )) {
             // Creating a bot shows its credential in the same sheet.
             if let issued = social.issuedAgent {
-                BotCredentialSheet(issued: issued, endpoint: social.endpoint) {
+                BotCredentialSheet(issued: issued, endpoint: social.endpoint, unsaved: social.unsavedBotKey) {
                     isCreating = false
                     social.dismissAgentCredential()
                 }
@@ -277,7 +278,8 @@ private struct BotSheetFrame<Content: View, Buttons: View>: View {
     }
 }
 
-/// New bot: its name in a 40 field, then Cancel and Create at the right. Escape is Cancel and Return is Create.
+/// New bot: its name in a 40 field, empty when it opens, then Cancel and Create at the right. Escape is Cancel and
+/// Return is Create.
 struct NewBotSheet: View {
     @ObservedObject var social: SocialStore
     let cancel: () -> Void
@@ -292,8 +294,6 @@ struct NewBotSheet: View {
                 if let error = social.errorMessage {
                     Text(error)
                         .gallopText(.caption, color: SemanticColor.textError)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                 }
             }
         } buttons: {
@@ -304,17 +304,16 @@ struct NewBotSheet: View {
                 .macAccessibleAction(label: "Cancel", action: cancel)
             Button(action: create) {
                 HStack(spacing: 6) {
-                    if social.busy { ProgressView().controlSize(.small).frame(width: 16, height: 16) }
+                    if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                     // copy:
                     Text("Create")
                 }
             }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true))
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
             .keyboardShortcut(.defaultAction)
             .disabled(!canCreate)
             .macAccessibleAction(label: "Create bot", isEnabled: canCreate, action: create)
         }
-        .onAppear { name = SocialStarterNames.bot(social.account?.displayName ?? "Cowboy") }
     }
 
     private var canCreate: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !social.busy }
@@ -326,55 +325,47 @@ struct NewBotSheet: View {
 }
 
 /// A bot's new credential, shown once: the key in a read-only 40 capsule, Copy command (the flags every Cowchat agent
-/// command takes, the bot's ID among them, which stays off the screen), Copy key and Done.
+/// command takes, the bot's ID among them, which stays off the screen), Copy key and Done at the bottom right. When
+/// New bot couldn't save the key for the hooks, a Caption under the key says so and names the bot they still use.
 struct BotCredentialSheet: View {
     let issued: SocialCreatedAgent
     let endpoint: URL
+    var unsaved: SocialStore.UnsavedBotKey?
     let done: () -> Void
     @State private var copied: String?
 
     var body: some View {
         // copy:
         BotSheetFrame(title: "Connect \(issued.agent.name)", line: "Copy its key now. It won't be shown again.") {
-            Text(verbatim: issued.apiKey)
-                .font(.system(size: 13, design: .monospaced))
-                .foregroundStyle(SemanticColor.textPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .padding(.horizontal, 13)
-                .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
-                .background(SemanticColor.textfieldDefault, in: Capsule())
-                .overlay { Capsule().strokeBorder(SemanticColor.borderDefault, lineWidth: 1) }
+            VStack(alignment: .leading, spacing: 8) {
+                SheetSecretField(value: issued.apiKey)
+                if let unsaved {
+                    Text(Self.unsavedLine(unsaved))
+                        .gallopText(.caption, color: SemanticColor.textError)
+                }
+            }
         } buttons: {
             // copy:
-            copyButton("Copy command", value: BotCredential.command(for: issued, endpoint: endpoint))
+            SheetCopyButton(title: "Copy command", value: BotCredential.command(for: issued, endpoint: endpoint),
+                            copied: $copied)
             Spacer(minLength: 0)
             // copy:
-            copyButton("Copy key", value: issued.apiKey)
-            // copy:
-            Button("Done", action: done)
-                .buttonStyle(CowchatPillButtonStyle(prominent: true))
-                .keyboardShortcut(.defaultAction)
-                .macAccessibleAction(label: "Done", action: done)
+            SheetCopyButton(title: "Copy key", value: issued.apiKey, copied: $copied)
+            SheetDoneButton(done: done)
         }
     }
+}
 
-    private func copyButton(_ title: String, value: String) -> some View {
-        let copy = {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value, forType: .string)
-            copied = title
+extension BotCredentialSheet {
+    /// The line under a key New bot couldn't save for the hooks. The sheet's own line already says to copy the key now.
+    /// It doesn't suggest Connect on the new bot later, which would first revoke the key the running agents use.
+    static func unsavedLine(_ unsaved: SocialStore.UnsavedBotKey) -> String {
+        guard let bot = unsaved.hooksBot else {
+            // copy:
+            return "Couldn't save this key for your agents."
         }
-        return Button(action: copy) {
-            // The wider label holds the width, so the button does not move when it reads Copied.
-            ZStack {
-                Text(title).hidden()
-                // copy:
-                Text(copied == title ? "Copied" : title)
-            }
-        }
-        .macAccessibleAction(label: title, action: copy)
+        // copy:
+        return "Couldn't save this key, so your agents still use \(bot)."
     }
 }
 

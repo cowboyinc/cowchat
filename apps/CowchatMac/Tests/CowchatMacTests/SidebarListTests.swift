@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
@@ -14,12 +15,14 @@ final class SidebarListTests: XCTestCase {
 
     private func room(_ id: String, on server: WorkspaceStore.Server = .accountGlobal, minutesAgo: Double,
                       parent: String? = nil, description: String? = nil, session: LiveSession? = nil,
-                      archived: Bool = false, unread: Bool = false, messages: Bool = false) -> SidebarRoom {
+                      harness: LiveSession.Harness? = nil, archived: Bool = false, unread: Bool = false,
+                      messages: Bool = false) -> SidebarRoom {
         SidebarRoom(server: server,
                     room: Room(roomID: id, name: id, description: description, parentID: parent,
                                createdAt: stamp(10_000), createdBy: nil, visibility: "public",
                                lastActivity: stamp(minutesAgo), memberCount: nil, encrypted: false),
-                    session: session, isArchived: archived, isUnread: unread, matchesMessages: messages)
+                    session: session, harness: harness, isArchived: archived, isUnread: unread,
+                    matchesMessages: messages)
     }
 
     private func session(_ id: String, folder: String = "cowchat", branch: String = "main",
@@ -61,40 +64,150 @@ final class SidebarListTests: XCTestCase {
     }
 
     func testTheListOrdersByTheTimesItIsGiven() {
-        // While the pointer is over the list, the times from when it came over order it, and a new room goes last.
-        let rooms = [room("a", minutesAgo: 1), room("b", minutesAgo: 2), room("new", minutesAgo: 0)]
-        let frozen = ["accountGlobal/a": now.addingTimeInterval(-600), "accountGlobal/b": now]
+        // While the pointer is over the list, the times from when it came over order it, and a room listed since
+        // takes its own time.
+        let rooms = [room("a", minutesAgo: 1), room("b", minutesAgo: 2), room("new", minutesAgo: 5)]
+        let frozen = ["accountGlobal/a": now.addingTimeInterval(-600), "accountGlobal/b": now.addingTimeInterval(-60)]
         let rows = RoomSidebarPresentation.rows(for: .all, rooms: rooms,
-                                                activity: { frozen[$0.id] ?? .distantPast })
-        XCTAssertEqual(names(rows), ["b", "a", "new"])
+                                                activity: RoomSidebarPresentation.orderingActivity(frozen: frozen))
+        XCTAssertEqual(names(rows), ["b", "new", "a"])
+    }
+
+    /// Rooms that have never been opened, with the times the room list gives them, as a launch lists them: newest
+    /// first by the time each cell shows, and the empty lobby last. The pointer may have come over the list before the
+    /// rooms were listed, so the order taken then holds none of them, or only This Mac's lobby (the final review's
+    /// captures 17 and 61, which were in name order).
+    @MainActor
+    func testRoomsNeverOpenedOrderByTheirListTimesUnderAnOrderTakenBeforeTheyWereListed() async throws {
+        let suite = "SidebarListTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        // A whole second, so the times read back from the list's text are exact and each cell's time is on its minute.
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func listed(_ name: String, createdMinutesAgo: Double, newestMinutesAgo: Double?) -> Room {
+            Room(roomID: "id-\(name)", name: name, description: nil, parentID: nil,
+                 createdAt: formatter.string(from: now.addingTimeInterval(-createdMinutesAgo * 60)), createdBy: nil,
+                 visibility: "public",
+                 lastActivity: newestMinutesAgo.map { formatter.string(from: now.addingTimeInterval(-$0 * 60)) },
+                 memberCount: nil, encrypted: false)
+        }
+        let connection = QuietConnection()
+        connection.rooms = [
+            listed("Cowboy", createdMinutesAgo: 180, newestMinutesAgo: nil),
+            listed("fix-reconnect", createdMinutesAgo: 180, newestMinutesAgo: 60),
+            listed("inbox-badges", createdMinutesAgo: 180, newestMinutesAgo: 17),
+            listed("lobby", createdMinutesAgo: 2, newestMinutesAgo: nil),
+            listed("mac-launch", createdMinutesAgo: 180, newestMinutesAgo: 14),
+            listed("standup", createdMinutesAgo: 180, newestMinutesAgo: nil),
+            listed("tokens-sync", createdMinutesAgo: 180, newestMinutesAgo: 48),
+        ]
+        let store = ChatStore(connection: connection, defaults: defaults, connectionProfile: .local)
+        let workspace = WorkspaceStore(
+            local: store,
+            preferences: ConnectionProfilePreferences(defaults: defaults, credentialStore: AccountCredentials()),
+            defaults: defaults, socialCredentials: AccountCredentials(), hostedCredentialFile: .temporary(),
+            agentConnections: AgentConnections(installer: UnavailableAgentHookInstaller()))
+        try await store.refreshRooms()
+        let rooms = workspace.sidebarRooms
+        XCTAssertEqual(rooms.count, 7)
+
+        let orders: [(String, [String: Date]?)] = [
+            ("the pointer away", nil),
+            ("the pointer over the list before any room was listed", [:]),
+            ("the pointer over the list once only the lobby was listed", ["local/id-lobby": .distantPast]),
+        ]
+        for (when, frozen) in orders {
+            let cells: [SidebarRoom] = RoomSidebarPresentation.rows(
+                for: .all, rooms: rooms, activity: RoomSidebarPresentation.orderingActivity(frozen: frozen)
+            ).compactMap { row in
+                guard case let .cell(room) = row else { return nil }
+                return room
+            }
+            XCTAssertEqual(cells.map(\.room.name),
+                           ["mac-launch", "inbox-badges", "tokens-sync", "fix-reconnect", "Cowboy", "standup", "lobby"],
+                           "With \(when)")
+            XCTAssertEqual(cells.map { $0.time(relativeTo: now) }, ["14m", "17m", "48m", "1h", "3h", "3h", ""],
+                           "With \(when), the times the cells show")
+        }
     }
 
     // MARK: Places
 
-    func testALiveSessionsRoomIsOnThisMacAndOnlineOnceItEnds() {
-        XCTAssertEqual(room("live", minutesAgo: 1, session: session("a")).place, .thisMac)
-        XCTAssertEqual(room("ended", minutesAgo: 1).place, .online, "An ended session's room, or a teammate's")
-        XCTAssertEqual(room("scratch", on: .local, minutesAgo: 1).place, .thisMac)
-        XCTAssertEqual(room("junction", on: .global, minutesAgo: 1).place, .online)
+    func testASessionsRoomIsItsHarnessesLiveOrEndedAndOtherRoomsArePeoples() {
+        XCTAssertEqual(room("live", minutesAgo: 1, session: session("a"), harness: .codex).kind, .session(.codex))
+        XCTAssertEqual(room("ended", minutesAgo: 1, harness: .claudeCode).kind, .session(.claudeCode),
+                       "An ended session's room keeps its harness")
+        XCTAssertEqual(room("standup", minutesAgo: 1).kind, .people, "A room made for no session")
+        XCTAssertEqual(room("scratch", on: .local, minutesAgo: 1).kind, .thisMac)
+        XCTAssertEqual(room("junction", on: .global, minutesAgo: 1).kind, .people)
     }
 
-    func testThePlaceIconSwapsWhileItsConnectionIsDown() {
+    /// The account's room list names the harness of every session's room, live or ended, so a session's room keeps its
+    /// harness's mark once the session ends, while only a live session gets the cell's state and Add person (Fable, 7).
+    @MainActor
+    func testASessionsRoomKeepsItsHarnessesMarkOnceTheSessionEnds() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "agents": "agents",
+                     "room-invitations": "invitations"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        func sessionRoom(_ id: String, owner: String = "me", harness: String, ended: Bool) -> String {
+            let endedAt = ended ? #""2026-12-08T10:00:00Z""# : "null"
+            return #"{"room_id":"\#(id)","name":"\#(id)","owner_id":"\#(owner)","kind":"session","session":{"agent_id":"s-\#(id)","harness":"\#(harness)","folder":"cowchat","branch":"chad/\#(id)","started_at":"2026-12-08T09:00:00Z","ended_at":\#(endedAt)}}"#
+        }
+        let listed = [sessionRoom("inbox-badges", harness: "claude-code", ended: false),
+                      sessionRoom("fix-reconnect", harness: "codex", ended: true),
+                      sessionRoom("parity-sign-in", harness: "claude", ended: true),
+                      sessionRoom("sidebar-search", owner: "ryan", harness: "codex", ended: false),
+                      #"{"room_id":"standup","name":"standup","owner_id":"me","kind":"chat","session":null}"#]
+        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[\#(listed.joined(separator: ","))]}"#) }
+        let connection = QuietConnection()
+        connection.rooms = ["inbox-badges", "fix-reconnect", "parity-sign-in", "sidebar-search", "standup"].map {
+            Room(roomID: $0, name: $0, description: nil, parentID: nil, createdAt: stamp(100), createdBy: nil,
+                 visibility: "private", lastActivity: stamp(10), memberCount: nil, encrypted: false)
+        }
+        let workspace = try AccountWorkspace.make(server: server, accountConnection: connection,
+                                                  credentials: .signedIn(me, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
+        await workspace.social.refresh()
+        let store = try XCTUnwrap(workspace.accountGlobal)
+        for _ in 0..<500 where store.rooms.count < 5 { try await Task.sleep(nanoseconds: 2_000_000) }
+
+        let cells = workspace.sidebarRooms.filter { $0.server == .accountGlobal }
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: cells.map { ($0.room.name, $0.kind) }),
+                       ["inbox-badges": .session(.claudeCode), "fix-reconnect": .session(.codex),
+                        "parity-sign-in": .session(.claudeCode), "sidebar-search": .session(.codex),
+                        "standup": .people])
+        XCTAssertEqual(cells.filter { $0.session != nil }.map(\.room.name), ["inbox-badges"],
+                       "Only the person's live session has a state and Add person")
+        try SheetHost(SidebarView(isSidebarVisible: .constant(true)).environmentObject(workspace)
+                          .background(SemanticColor.surface400),
+                      size: CGSize(width: 280, height: 420)).snapshot("sidebar-ended-sessions")
+    }
+
+    /// The help each place icon gives. Which icon each kind of room draws on each connection is in
+    /// `RoomSidebarPresentationTests`.
+    func testThePlaceIconSaysWhatKindOfRoomItIsOrWhatIsWrong() {
         typealias Icon = SidebarPlaceIcon
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .up), .online)
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .connecting), .onlineDown)
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .offline), .onlineDown)
-        XCTAssertEqual(Icon.icon(place: .online, isLocalServer: false, connection: .failed), .onlineFailed)
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: false, connection: .up), .thisMac,
-                       "A live session's room")
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: false, connection: .offline), .onlineDown,
-                       "A live session's room is on the account's connection")
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: true, connection: .offline), .thisMac)
-        XCTAssertEqual(Icon.icon(place: .thisMac, isLocalServer: true, connection: .failed), .thisMacFailed)
+        XCTAssertEqual(Icon.session(.claudeCode).help(connection: .up), "Claude Code session")
+        XCTAssertEqual(Icon.session(.codex).help(connection: .up), "Codex session")
+        XCTAssertEqual(Icon.people.help(connection: .up), "Room with people")
+        XCTAssertEqual(Icon.thisMac.help(connection: .up), "On this Mac")
         XCTAssertEqual(Icon.onlineDown.help(connection: .connecting), "Connecting…")
         XCTAssertEqual(Icon.onlineDown.help(connection: .offline), "Offline")
         XCTAssertEqual(Icon.thisMacFailed.help(connection: .failed), "Can't reach this Mac's server")
-        XCTAssertFalse(Icon.online.isDown)
-        XCTAssertTrue(Icon.onlineFailed.isDown)
+        XCTAssertTrue(SidebarConnection.connecting.offersReconnect(on: .global))
+        XCTAssertFalse(SidebarConnection.up.offersReconnect(on: .global))
+        XCTAssertFalse(SidebarConnection.offline.offersReconnect(on: .local), "This Mac's cells offer it once it fails")
+        XCTAssertTrue(SidebarConnection.failed.offersReconnect(on: .local))
     }
 
     func testTheConnectionReadsDownOnlyOnceItHasBeenDownAWhile() {

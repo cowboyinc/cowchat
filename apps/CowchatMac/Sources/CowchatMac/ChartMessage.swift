@@ -79,14 +79,23 @@ struct ChartMessageView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(chart.title).gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
             if chart.openui != nil {
+                // copy:
                 Button("Explore chart", systemImage: "chart.xyaxis.line") { exploring = true }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Explore chart") { exploring = true }
                     .sheet(isPresented: $exploring) { InteractiveChartSheet(chart: chart) }
             }
             if let image = chart.image {
+                // The code block's frame, so a chart drawn on white reads as a picture on a dark room.
                 Image(nsImage: image)
                     .resizable().aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 640, maxHeight: 480)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(12)
+                    .background(SemanticColor.surface400, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(SemanticColor.borderDefault, lineWidth: 1)
+                    }
                     .accessibilityLabel(chart.title)
                     .contextMenu {
                         Button("Save chart…") {

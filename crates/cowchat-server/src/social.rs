@@ -33,6 +33,29 @@ pub(crate) fn broadcast_session_state(
     }
 }
 
+/// Ends the sessions not seen for five minutes, closes their connections and
+/// tells their owners.
+pub(crate) fn sweep_sessions(
+    store: &crate::store::Store,
+    broker: &crate::broker::Broker,
+    reconnect_mgr: &crate::reconnect::ReconnectManager,
+) {
+    match store.social_expire_sessions() {
+        Ok(ids) => {
+            for id in ids {
+                reconnect_mgr.forget_agent(&id);
+                if let Some(connection) = broker.agents.get(&id) {
+                    connection.disconnect.notify_one();
+                }
+                if let Ok(event) = store.social_session_state_by_id(&id) {
+                    broadcast_session_state(broker, store, &event);
+                }
+            }
+        }
+        Err(error) => log::warn!("social session sweep failed: {error}"),
+    }
+}
+
 #[derive(Clone)]
 struct Provider {
     id: String,
@@ -46,10 +69,21 @@ struct Provider {
 pub(crate) struct Configuration {
     origin: String,
     providers: std::collections::HashMap<String, Provider>,
+    /// Debug builds only: the loopback stand-in for GitHub, when it runs.
+    #[cfg(debug_assertions)]
+    debug_stand_in: Option<debug_oauth::StandIn>,
 }
 impl Configuration {
     fn environment() -> Option<Self> {
-        let origin = std::env::var("COWCHAT_SOCIAL_PUBLIC_ORIGIN").ok()?;
+        Self::from_env(&|name| std::env::var(name).ok())
+    }
+
+    fn from_env(var: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        #[cfg(debug_assertions)]
+        if var(debug_oauth::ENVIRONMENT).is_some() {
+            return debug_oauth::configuration(var);
+        }
+        let origin = var("COWCHAT_SOCIAL_PUBLIC_ORIGIN")?;
         let url = url::Url::parse(&origin).ok()?;
         if url.scheme() != "https"
             || url.host_str().is_none()
@@ -78,9 +112,9 @@ impl Configuration {
                 Some("https://oauth2.googleapis.com/tokeninfo"),
             ),
         ] {
-            if let (Ok(id), Ok(secret)) = (
-                std::env::var(format!("COWCHAT_{}_CLIENT_ID", name.to_uppercase())),
-                std::env::var(format!("COWCHAT_{}_CLIENT_SECRET", name.to_uppercase())),
+            if let (Some(id), Some(secret)) = (
+                var(&format!("COWCHAT_{}_CLIENT_ID", name.to_uppercase())),
+                var(&format!("COWCHAT_{}_CLIENT_SECRET", name.to_uppercase())),
             ) {
                 if !id.is_empty() && !secret.is_empty() {
                     providers.insert(
@@ -100,8 +134,16 @@ impl Configuration {
         Some(Self {
             origin: origin.trim_end_matches('/').into(),
             providers,
+            #[cfg(debug_assertions)]
+            debug_stand_in: None,
         })
     }
+}
+/// Debug builds only: the address the HTTP listener is bound to, which the
+/// loopback stand-in for GitHub needs on loopback.
+#[cfg(debug_assertions)]
+pub(crate) fn record_debug_http_listener(address: std::net::SocketAddr) {
+    debug_oauth::record_http_listener(address);
 }
 fn configuration(state: &AppState) -> Option<Configuration> {
     if state.no_auth || state.api_key.is_empty() || state.broker.is_hosted() {
@@ -115,7 +157,7 @@ fn configuration(state: &AppState) -> Option<Configuration> {
     }
 }
 pub fn routes() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .route("/friends/{slug}", get(friend_landing))
         .route("/social/v1/capabilities", get(capabilities))
         .route(
@@ -130,6 +172,17 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/social/exchange", post(exchange))
         .route("/auth/social/{provider}/callback", get(callback))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        // A session's message may be as large as a WebSocket frame. The shared
+        // send handler's content limits then decide, as they do over WebSocket.
+        .route(
+            "/social/v1/sessions/{id}/messages",
+            post(session_messages).layer(axum::extract::DefaultBodyLimit::max(
+                crate::server::MAX_FRAME_BYTES,
+            )),
+        );
+    #[cfg(debug_assertions)]
+    let router = router.merge(debug_oauth::routes());
+    router
 }
 fn fail(error: anyhow::Error) -> Response {
     let msg = error.to_string();
@@ -164,8 +217,10 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
         .map(|c| c.providers.keys().cloned().collect::<Vec<_>>())
         .unwrap_or_default();
     providers.sort();
+    // `sender_stamps`: this server removes `sender_account_id` and
+    // `sender_harness` from what a client sends and stamps its own.
     Json(
-        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true}),
+        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true}),
     )
 }
 fn escape_html(value: &str) -> String {
@@ -242,6 +297,19 @@ async fn action(
         Vec::new()
     };
     let result = match (method.as_str(), parts.as_slice()) {
+        ("GET", ["inbox"]) => state
+            .store
+            .social_inbox(&key, query.get("cursor").map(String::as_str)),
+        ("POST", ["inbox", "read"]) => {
+            state
+                .store
+                .social_inbox_mark(&key, crate::store::social::InboxChange::Read, &data)
+        }
+        ("POST", ["inbox", "done"]) => {
+            state
+                .store
+                .social_inbox_mark(&key, crate::store::social::InboxChange::Done, &data)
+        }
         ("GET", ["team"]) => state
             .store
             .social_team(&key, query.get("team_id").map(String::as_str)),
@@ -269,45 +337,14 @@ async fn action(
             .map(|()| json!({"ok":true})),
         ("GET", ["sessions", id, "rooms"]) => state.store.social_session_rooms(&key, id),
         ("POST", ["sessions", id, "messages"]) => {
-            let room = data["room_id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid room_id"));
-            match (
-                state.store.social_session_name(&key, id),
-                state.store.social_display_name(&key, id),
-                room,
-            ) {
-                (Ok(_), Some(name), Ok(room))
-                    if state.store.social_room_access(room, &key) == Some(true) =>
-                {
-                    let frame = crate::handler::handle_send_message(
-                        None,
-                        data.clone(),
-                        id,
-                        &name,
-                        &state.broker,
-                        &state.store,
-                        &key,
-                        &state.rate_limiter,
-                        false,
-                        &state.webhook_mgr,
-                        false,
-                    )
-                    .await;
-                    if frame.frame_type == FrameType::Ok {
-                        Ok(frame.payload)
-                    } else {
-                        Err(anyhow::anyhow!("message rejected: {}", frame.payload))
-                    }
-                }
-                _ => Err(anyhow::anyhow!("not found")),
-            }
+            send_session_message(&state, &key, id, &data).await
         }
         ("POST", ["sessions", id, "presence"]) => match (
             state.store.social_session_name(&key, id),
             state.store.social_display_name(&key, id),
         ) {
             (Ok(_), Some(name)) => {
+                let _ = state.store.social_touch_session(&key, id);
                 let frame = crate::handler::handle_set_presence(
                     None,
                     data.clone(),
@@ -340,6 +377,7 @@ async fn action(
         },
         ("POST", ["sessions", id, "end"]) => {
             state.store.social_end_session(&key, id).map(|room_id| {
+                state.reconnect_mgr.forget_agent(id);
                 if let Ok(event) = state.store.social_session_state_by_id(id) {
                     broadcast_session_state(&state.broker, &state.store, &event);
                 }
@@ -358,6 +396,7 @@ async fn action(
                     .social_session_state_by_id(&session.agent_id)
                     .is_ok_and(|current| current.state == "ended")
                 {
+                    state.reconnect_mgr.forget_agent(&session.agent_id);
                     let event = crate::store::social::SessionState {
                         state: "ended".into(),
                         ..session
@@ -370,19 +409,30 @@ async fn action(
                     value["url"] = json!(format!("{}/friends/{}", config.origin, slug));
                 }
             }
+            // Each session the request admitted hears of its new room, with the
+            // room's tip at admission so its listener starts there.
             let approved_room = match (method.as_str(), parts.as_slice()) {
                 ("POST", ["rooms", room, "agents"]) => Some(*room),
-                ("POST", ["room-invitations", _, "accept"]) => value["room_id"].as_str(),
+                ("POST", ["room-invitations", _, "accept"]) | ("POST", ["rooms"]) => {
+                    value["room_id"].as_str()
+                }
                 _ => None,
             };
             if let Some(room) = approved_room {
+                let admitted: Vec<&str> = data["agent_ids"]
+                    .as_array()
+                    .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
                 if let Ok(sessions) = state.store.social_live_sessions_in_room(room) {
-                    for session in sessions {
+                    for (session, admitted_seq) in sessions {
+                        if !admitted.contains(&session.as_str()) {
+                            continue;
+                        }
                         state.broker.send_to_agent(
                             &session,
                             Frame::event(
                                 FrameType::RoomApproved,
-                                json!({"room_id":room,"agent_id":session}),
+                                json!({"room_id":room,"agent_id":session,"admitted_seq":admitted_seq}),
                             ),
                         );
                     }
@@ -396,7 +446,9 @@ async fn action(
             {
                 for entry in state.broker.agents.iter() {
                     if entry.api_key.starts_with(crate::store::social::PREFIX) {
-                        let invalid = state.store.social_principal(&entry.api_key).is_none()
+                        // A guest key has no principal; it is valid while its
+                        // invitation is.
+                        let invalid = !state.store.social_credential_valid(&entry.api_key)
                             || state.broker.room_members.iter().any(|members| {
                                 members.contains(entry.key())
                                     && state
@@ -414,6 +466,74 @@ async fn action(
             Json(value).into_response()
         }
         Err(e) => fail(e),
+    }
+}
+/// `POST /social/v1/sessions/:id/messages`, under its own body limit. The key
+/// is checked before the body is read, so a request without one never makes
+/// the server read or parse up to 1 MiB.
+async fn session_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    if configuration(&state).is_none() {
+        return disabled();
+    }
+    let Some(key) = crate::web::authenticated_key(&state, &headers) else {
+        return fail(anyhow::anyhow!("unauthorized"));
+    };
+    let data =
+        match <Option<Json<Value>> as axum::extract::FromRequest<_>>::from_request(request, &state)
+            .await
+        {
+            Ok(body) => body.map(|b| b.0).unwrap_or(json!({})),
+            Err(rejection) => return rejection.into_response(),
+        };
+    match send_session_message(&state, &key, &id, &data).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => fail(error),
+    }
+}
+async fn send_session_message(
+    state: &AppState,
+    key: &str,
+    id: &str,
+    data: &Value,
+) -> anyhow::Result<Value> {
+    let room = data["room_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("not found"))?;
+    let (Ok(_), Some(name)) = (
+        state.store.social_session_name(key, id),
+        state.store.social_display_name(key, id),
+    ) else {
+        anyhow::bail!("not found");
+    };
+    anyhow::ensure!(
+        state.store.social_room_access(room, key) == Some(true),
+        "not found"
+    );
+    // A session that talks over HTTP is alive.
+    let _ = state.store.social_touch_session(key, id);
+    let frame = crate::handler::handle_send_message(
+        None,
+        data.clone(),
+        id,
+        &name,
+        &state.broker,
+        &state.store,
+        key,
+        &state.rate_limiter,
+        false,
+        &state.webhook_mgr,
+        false,
+    )
+    .await;
+    if frame.frame_type == FrameType::Ok {
+        Ok(frame.payload)
+    } else {
+        Err(anyhow::anyhow!("message rejected: {}", frame.payload))
     }
 }
 #[derive(Deserialize)]
@@ -434,6 +554,15 @@ async fn start(
     let Some(provider) = config.providers.get(&body.provider) else {
         return fail(anyhow::anyhow!("invalid provider"));
     };
+    // While the loopback stand-in for GitHub runs, only this Mac may sign in.
+    #[cfg(debug_assertions)]
+    if config.debug_stand_in.is_some() && !debug_oauth::caller_allowed(peer, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Sign-in is limited to this Mac"})),
+        )
+            .into_response();
+    }
     let source = crate::web::signup_bucket(peer, &headers, &state.trusted_proxy_ips);
     if !state.rate_limiter.try_register_session(&source) {
         return (
@@ -559,11 +688,19 @@ async fn complete(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("provider rejected"))?;
     anyhow::ensure!(code.len() <= 4096, "invalid code");
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Cowchat")
-        .build()?;
+        .user_agent("Cowchat");
+    // The loopback stand-in for GitHub gets the run's secret as its client
+    // secret, so that exchange always goes straight to it, never to a proxy.
+    #[cfg(debug_assertions)]
+    let builder = if config.debug_stand_in.is_some() {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let client = builder.build()?;
     let token: Value = client
         .post(&p.token)
         .header("Accept", "application/json")
@@ -626,6 +763,12 @@ async fn complete(
 }
 
 #[cfg(test)]
+mod contract_tests;
+#[cfg(debug_assertions)]
+mod debug_oauth;
+#[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -652,7 +795,7 @@ mod tests {
         });
         (format!("http://{addr}"), task)
     }
-    fn state() -> AppState {
+    pub(super) fn state() -> AppState {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let broker = Arc::new(Broker::new(
             Arc::new(DashMap::new()),
@@ -675,7 +818,7 @@ mod tests {
             session_auth: None,
         }
     }
-    async fn fixture() -> (AppState, String, Vec<tokio::task::JoinHandle<()>>) {
+    pub(super) async fn fixture() -> (AppState, String, Vec<tokio::task::JoinHandle<()>>) {
         let mock=Router::new().route("/token",post(|axum::extract::Form(form):axum::extract::Form<HashMap<String,String>>|async move {Json(json!({"access_token":form["code"]}))})).route("/user",get(|headers:HeaderMap|async move {
             let token=headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
             Json(json!({"id":token.parse::<u64>().unwrap(),"login":format!("user-{token}"),"sub":token}))
@@ -685,6 +828,8 @@ mod tests {
         let mut config = Configuration {
             origin: "https://chat.example".into(),
             providers: HashMap::new(),
+            #[cfg(debug_assertions)]
+            debug_stand_in: None,
         };
         for name in ["github", "google"] {
             config.providers.insert(
@@ -793,7 +938,13 @@ mod tests {
             task.abort();
         }
     }
-    async fn call(base: &str, key: &str, method: &str, path: &str, body: Value) -> Value {
+    pub(super) async fn call(
+        base: &str,
+        key: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Value {
         let response = reqwest::Client::new()
             .request(method.parse().unwrap(), format!("{base}/social/v1/{path}"))
             .header("x-cowchat-key", key)
@@ -948,6 +1099,218 @@ mod tests {
         assert_eq!(friend_team["people"][0]["sessions"][0]["id"], id);
         assert!(friend_team["people"][0]["sessions"][0]["room"].is_null());
         assert!(friend_team["people"][0]["sessions"][0]["pull_request"].is_null());
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    /// A pull request message from session `id`, as `cowchat send --pull-request` sends it.
+    fn pull_request(room_id: &str, number: u64) -> Value {
+        json!({"room_id":room_id,"content":format!("opened #{number}"),"metadata":{"pull_request":{
+            "repository":"cowboyinc/cowchat","number":number,"title":format!("Change {number}"),
+            "address":format!("https://github.com/cowboyinc/cowchat/pull/{number}")}}})
+    }
+
+    /// Starts a session under a new mint-only bot of `owner_key`'s account,
+    /// and returns its ID, token and room.
+    async fn team_session(base: &str, owner_key: &str, bot: &str) -> (String, String, String) {
+        let bot = call(
+            base,
+            owner_key,
+            "POST",
+            "agents",
+            json!({"name":bot,"mint_only":true}),
+        )
+        .await;
+        let id = format!("session:{}", uuid::Uuid::new_v4());
+        let session = call(
+            base,
+            bot["api_key"].as_str().unwrap(),
+            "POST",
+            "sessions",
+            json!({"id":id,"name":"worker","harness":"claude","folder":"repo","branch":"main"}),
+        )
+        .await;
+        (
+            id,
+            session["session_token"].as_str().unwrap().to_owned(),
+            session["room_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// The pull request number Team shows for `account`'s session `id`.
+    fn team_pull_request(team: &Value, account: &Value, id: &str) -> Value {
+        team["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|person| person["account"]["id"] == account["id"])
+            .and_then(|person| {
+                person["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|session| session["id"] == id)
+            })
+            .map(|session| session["pull_request"]["number"].clone())
+            .unwrap_or_else(|| panic!("no session {id} in {team}"))
+    }
+
+    #[tokio::test]
+    async fn team_shows_the_newest_pull_request_not_the_highest_room_sequence() {
+        let (_state, base, tasks) = fixture().await;
+        let owner = login(&base, "github", "9401", None).await;
+        let owner_key = owner["device_key"].as_str().unwrap();
+        let team = call(
+            &base,
+            owner_key,
+            "POST",
+            "rooms",
+            json!({"name":"Cowboy","kind":"team"}),
+        )
+        .await;
+        let team_id = team["room_id"].as_str().unwrap();
+        call(
+            &base,
+            owner_key,
+            "PUT",
+            "team/sharing",
+            json!({"sharing":true}),
+        )
+        .await;
+        let (id, token, session_room) = team_session(&base, owner_key, "Worker").await;
+        let send = |body: Value| {
+            let path = format!("sessions/{id}/messages");
+            let token = token.clone();
+            let base = base.clone();
+            async move { call(&base, &token, "POST", &path, body).await }
+        };
+        // A busy session room: #91 lands at a higher sequence than any
+        // message in the shared room will.
+        for step in 0..5 {
+            send(json!({"room_id":session_room,"content":format!("step {step}")})).await;
+        }
+        let first = send(pull_request(&session_room, 91)).await;
+        let shared = call(
+            &base,
+            owner_key,
+            "POST",
+            "rooms",
+            json!({"name":"shared-work","agent_ids":[id]}),
+        )
+        .await;
+        let shared_id = shared["room_id"].as_str().unwrap();
+        let second = send(pull_request(shared_id, 92)).await;
+        assert!(second["seq"].as_i64().unwrap() < first["seq"].as_i64().unwrap());
+        let shown = call(
+            &base,
+            owner_key,
+            "GET",
+            &format!("team?team_id={team_id}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(team_pull_request(&shown, &owner["account"], &id), 92);
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn team_shows_a_teammates_pull_request_from_a_shared_room() {
+        let (_state, base, tasks) = fixture().await;
+        let chad = login(&base, "github", "9501", None).await;
+        let ryan = login(&base, "github", "9502", None).await;
+        let chad_key = chad["device_key"].as_str().unwrap();
+        let ryan_key = ryan["device_key"].as_str().unwrap();
+        let request = call(
+            &base,
+            chad_key,
+            "POST",
+            "friend-requests",
+            json!({"handle":ryan["account"]["handle"]}),
+        )
+        .await;
+        call(
+            &base,
+            ryan_key,
+            "POST",
+            &format!(
+                "friend-requests/{}/accept",
+                request["request"]["id"].as_str().unwrap()
+            ),
+            json!({}),
+        )
+        .await;
+        let team = call(
+            &base,
+            chad_key,
+            "POST",
+            "rooms",
+            json!({"name":"Cowboy","kind":"team","friend_id":ryan["account"]["id"]}),
+        )
+        .await;
+        let team_id = team["room_id"].as_str().unwrap();
+        call(
+            &base,
+            ryan_key,
+            "POST",
+            &format!(
+                "room-invitations/{}/accept",
+                team["invitation"]["id"].as_str().unwrap()
+            ),
+            json!({"agent_ids":[]}),
+        )
+        .await;
+        call(
+            &base,
+            ryan_key,
+            "PUT",
+            "team/sharing",
+            json!({"sharing":true}),
+        )
+        .await;
+
+        // Ryan's session posts its pull request in a room Ryan shares with
+        // Chad, not in its own room, which Chad isn't in.
+        let (id, token, _) = team_session(&base, ryan_key, "Worker").await;
+        let launch = call(
+            &base,
+            ryan_key,
+            "POST",
+            "rooms",
+            json!({"name":"mac-launch","friend_id":chad["account"]["id"],"agent_ids":[id]}),
+        )
+        .await;
+        let launch_id = launch["room_id"].as_str().unwrap();
+        call(
+            &base,
+            chad_key,
+            "POST",
+            &format!(
+                "room-invitations/{}/accept",
+                launch["invitation"]["id"].as_str().unwrap()
+            ),
+            json!({"agent_ids":[]}),
+        )
+        .await;
+        call(
+            &base,
+            &token,
+            "POST",
+            &format!("sessions/{id}/messages"),
+            pull_request(launch_id, 126),
+        )
+        .await;
+        let shown = call(
+            &base,
+            chad_key,
+            "GET",
+            &format!("team?team_id={team_id}"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(team_pull_request(&shown, &ryan["account"], &id), 126);
         for task in tasks {
             task.abort();
         }
@@ -1162,7 +1525,7 @@ mod tests {
             task.abort();
         }
     }
-    async fn login(base: &str, provider: &str, code: &str, link: Option<&str>) -> Value {
+    pub(super) async fn login(base: &str, provider: &str, code: &str, link: Option<&str>) -> Value {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
@@ -1236,10 +1599,10 @@ mod tests {
         assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
         result
     }
-    type Socket = tokio_tungstenite::WebSocketStream<
+    pub(super) type Socket = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
-    async fn frame(socket: &mut Socket, kind: FrameType, payload: Value) -> Frame {
+    pub(super) async fn frame(socket: &mut Socket, kind: FrameType, payload: Value) -> Frame {
         let id = uuid::Uuid::new_v4().to_string();
         let request = Frame {
             id: Some(id.clone()),
@@ -1282,7 +1645,7 @@ mod tests {
             }
         }
     }
-    async fn connect(base: &str, key: &str, id: &str) -> (Socket, Frame) {
+    pub(super) async fn connect(base: &str, key: &str, id: &str) -> (Socket, Frame) {
         let (mut socket, _) =
             tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
                 .await
@@ -1443,8 +1806,23 @@ mod tests {
         .await;
         assert!(!initial.to_string().contains("api_key"));
         assert_eq!(call(&base, ak, "POST", "setup", json!({})).await, initial);
-        let room = initial["setup"]["room_id"].as_str().unwrap();
+        assert_eq!(initial["setup"]["bot_created"], true);
+        assert!(initial["setup"]["room"].is_null());
+        assert_eq!(
+            call(&base, ak, "GET", "rooms", json!({})).await["rooms"],
+            json!([])
+        );
         let agent = initial["setup"]["agent_id"].as_str().unwrap();
+        // Setup makes no room, so Alice makes a private one for her bot.
+        let room = call(
+            &base,
+            ak,
+            "POST",
+            "rooms",
+            json!({"name":"alice-private","agent_ids":[agent]}),
+        )
+        .await;
+        let room = room["room_id"].as_str().unwrap();
         let endpoint = format!("agents/{agent}/credentials");
         let issued = call(&base, ak, "POST", &endpoint, json!({})).await;
         let bot_key = issued["api_key"].as_str().unwrap();
@@ -1488,7 +1866,7 @@ mod tests {
             );
         }
         let visible = frame(&mut stranger, FrameType::ListRooms, json!({})).await;
-        assert!(!visible.payload.to_string().contains("Chad_DePue_Home"));
+        assert!(!visible.payload.to_string().contains("alice-private"));
         let unrelated = call(&base, bk, "POST", "agents", json!({"name":"unrelated"})).await;
         let (mut stranger_bot, ok) = connect(
             &base,
@@ -1539,7 +1917,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert!(!listed.to_string().contains("Chad_DePue_Home"));
+        assert!(!listed.to_string().contains("alice-private"));
         assert_eq!(
             call(&base, bk, "GET", "rooms", json!({})).await["rooms"],
             json!([])
@@ -1716,7 +2094,7 @@ mod tests {
             }
         }
         let expected_name = format!(
-            "Alice coordinator · @{}",
+            "@{}/Alice coordinator",
             alice["account"]["handle"].as_str().unwrap()
         );
         assert_eq!(
@@ -2488,7 +2866,10 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|room| room["room_id"] == first_room && room["session"]["ended_at"].is_number()));
+            .any(|room| room["room_id"] == first_room
+                && room["session"]["ended_at"]
+                    .as_str()
+                    .is_some_and(|ended| chrono::DateTime::parse_from_rfc3339(ended).is_ok())));
 
         for task in tasks {
             task.abort();

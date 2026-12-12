@@ -1,6 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(
@@ -189,7 +190,25 @@ fn default_agent_name() -> String {
 }
 
 fn default_app_server_endpoint() -> String {
-    "unix://~/.codex/app-server-control/app-server-control.sock".to_string()
+    app_server_endpoint(std::env::var_os("CODEX_HOME").as_deref())
+}
+
+/// Where Codex keeps its files: `CODEX_HOME` when it is set, as Codex reads it, and otherwise `.codex` in `home`.
+pub fn codex_home(home: &Path, codex_home_env: Option<&OsStr>) -> PathBuf {
+    match codex_home_env.filter(|value| !value.is_empty()) {
+        Some(directory) => PathBuf::from(directory),
+        None => home.join(".codex"),
+    }
+}
+
+/// The managed app-server daemon's control socket, which Codex keeps in its home: under `CODEX_HOME` when it is set,
+/// and otherwise under `~/.codex`, which `BridgeConfig::load` and the listener expand.
+pub fn app_server_endpoint(codex_home_env: Option<&OsStr>) -> String {
+    let home = match codex_home_env.filter(|value| !value.is_empty()) {
+        Some(directory) => Path::new(directory).display().to_string(),
+        None => "~/.codex".to_string(),
+    };
+    format!("unix://{home}/app-server-control/app-server-control.sock")
 }
 
 fn default_request_timeout_seconds() -> u64 {
@@ -222,6 +241,25 @@ mod tests {
         config.validate().unwrap();
         assert_eq!(config.targets["reviewer"].min_wake_hint, WakeHint::Normal);
         assert!(config.codex.app_server_endpoint.starts_with("unix://"));
+    }
+
+    #[test]
+    fn codex_home_and_its_daemon_socket_follow_codex_home_when_it_is_set() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(codex_home(home, None), home.join(".codex"));
+        assert_eq!(codex_home(home, Some(OsStr::new(""))), home.join(".codex"));
+        assert_eq!(
+            codex_home(home, Some(OsStr::new("/Volumes/work/codex"))),
+            PathBuf::from("/Volumes/work/codex")
+        );
+        assert_eq!(
+            app_server_endpoint(None),
+            "unix://~/.codex/app-server-control/app-server-control.sock"
+        );
+        assert_eq!(
+            app_server_endpoint(Some(OsStr::new("/Volumes/work/codex"))),
+            "unix:///Volumes/work/codex/app-server-control/app-server-control.sock"
+        );
     }
 
     #[test]

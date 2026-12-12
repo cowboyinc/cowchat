@@ -195,7 +195,7 @@ final class SocialTests: XCTestCase {
         let unsupported = fixture.store()
         await unsupported.loadSetup()
         try render(CowchatSetupWizard(social: unsupported, onLocal: {}, onOpenStarter: { _ in false }), name: "mac-wizard-unsupported")
-        let signedOut = SocialStore(endpoint: fixture.endpoint, credentials: SocialMemoryCredentials(), session: fixture.session)
+        let signedOut = SocialStore(endpoint: fixture.endpoint, credentials: SocialMemoryCredentials(), session: fixture.session, hostedCredentialFile: .temporary())
         await signedOut.refresh()
         try render(CowchatSetupWizard(social: signedOut, onLocal: {}, onOpenStarter: { _ in false }), name: "mac-wizard-welcome")
     }
@@ -327,19 +327,19 @@ final class SocialTests: XCTestCase {
             default: throw CowchatConnectionError.invalidResponse
             }
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         var changes = 0
         store.onRoomsChanged = { changes += 1 }
         var draft = SocialRoomDraft(name: "  Solo room  ", agentIDs: ["mine"])
         let soloCreated = await store.createRoom(draft)
-        XCTAssertEqual(soloCreated, "room-1")
+        XCTAssertEqual(soloCreated?.roomID, "room-1")
         XCTAssertEqual(store.rooms.first?.id, "room-1")
         draft.name = "Shared room"
         draft.friendID = "friend"
         draft.proposedAgentIDs = ["theirs"]
         let sharedCreated = await store.createRoom(draft)
-        XCTAssertEqual(sharedCreated, "room-2")
+        XCTAssertEqual(sharedCreated?.roomID, "room-2")
         XCTAssertEqual(store.rooms.count, 2)
         let failed = await store.createRoom(draft)
         XCTAssertNil(failed)
@@ -385,7 +385,7 @@ final class SocialTests: XCTestCase {
             }
             return (200, body)
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         let polled = expectation(description: "App lifetime polling emits complete snapshots")
         var snapshots = 0
         store.onSnapshot = { snapshot in
@@ -419,7 +419,7 @@ final class SocialTests: XCTestCase {
             SocialFixtureProtocol.handler = nil
             SocialFixtureProtocol.contentType = "application/json"
         }
-        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: SocialMemoryCredentials(), session: session)
+        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: SocialMemoryCredentials(), session: session, hostedCredentialFile: .temporary())
         SocialFixtureProtocol.contentType = "text/html; charset=utf-8"
         for status in [200, 404] {
             SocialFixtureProtocol.handler = { request in
@@ -497,7 +497,7 @@ final class SocialTests: XCTestCase {
         let account = SocialAccount(id: UUID().uuidString.lowercased(), handle: "chad", displayName: "Chad")
         let saved = SocialSession(endpoint: URL(string: "wss://protected.example/ws")!, deviceKey: "csoc_device", account: account)
         credentials.value = try JSONEncoder().encode(saved).base64EncodedString()
-        let store = SocialStore(endpoint: URL(string: "wss://changed.example/ws")!, credentials: credentials)
+        let store = SocialStore(endpoint: URL(string: "wss://changed.example/ws")!, credentials: credentials, hostedCredentialFile: .temporary())
         XCTAssertEqual(store.endpoint.host, "changed.example")
         XCTAssertEqual(store.phase, .signedOut)
         XCTAssertNil(store.savedSession)
@@ -532,7 +532,7 @@ final class SocialTests: XCTestCase {
             }
             return (200, value)
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         XCTAssertNil(store.errorMessage)
         XCTAssertEqual(store.friends.first?.account.handle, "renzo")
@@ -567,7 +567,7 @@ final class SocialTests: XCTestCase {
             XCTAssertEqual(request.url?.path, "/social/v1/logout")
             return (200, "{\"ok\":true}")
         }
-        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         let work = Task { await store.perform { _ in try await Task.sleep(nanoseconds: 50_000_000) } }
         await Task.yield()
         XCTAssertTrue(store.busy)
@@ -591,7 +591,7 @@ final class SocialTests: XCTestCase {
             return (200, "{\"request_id\":\"request\",\"authorization_url\":\"https://attacker.example/login\",\"expires_in\":600}")
         }
         let credentials = SocialMemoryCredentials()
-        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         var opened = false
         store.signIn(provider: "github", open: { _ in opened = true; return true })
@@ -671,7 +671,7 @@ final class SocialTests: XCTestCase {
             }
         }
         let credentials = SocialMemoryCredentials()
-        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session)
+        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session, hostedCredentialFile: .temporary())
         await store.refresh()
         var activated: SocialSession?
         store.onSessionChanged = { activated = $0 }
@@ -840,7 +840,7 @@ final class SocialTests: XCTestCase {
         }
 
         @MainActor
-        func store() -> SocialStore { SocialStore(endpoint: endpoint, credentials: credentials, session: session) }
+        func store() -> SocialStore { SocialStore(endpoint: endpoint, credentials: credentials, session: session, hostedCredentialFile: .temporary()) }
 
         func savedCredential() throws -> SocialSession? {
             guard let value = credentials.value, let data = Data(base64Encoded: value) else { return nil }
@@ -886,10 +886,434 @@ final class SocialTests: XCTestCase {
         let invitation = SocialRoomInvitation(id: "invitation", roomId: "room", roomName: "Release planning", from: account, to: recipient, proposedAgents: [own], members: [account], agents: [coordinator], historyPolicy: "full", encrypted: false, slackConnected: false, status: "pending")
         let session = LiveSession(id: "reviewer", harness: .claudeCode, folder: "cowchat", branch: "chad/release-notes", state: .working, startedAt: Date())
         try render(SocialInvitationReview(invitation: invitation, sessions: [session], sessionName: { $0.baseName }, selectedSession: .constant(nil), busy: false, error: nil, onCancel: {}, onDecline: {}, onAccept: {}), name: "mac-friends-invitation")
-        try render(VStack(alignment: .leading, spacing: 16) {
-            Text("Release planning").gallopText(.h3)
-            SocialConsentDetails(members: [account, recipient], agents: [coordinator, own], slack: false)
-        }.padding(24).frame(width: 570).background(SemanticColor.surface500), name: "mac-friends-participants")
+        let room = SocialParticipants(roomId: "room", name: "Release planning", ownerId: account.id, historyPolicy: "full",
+                                      encrypted: false, slackConnected: false, members: [account, recipient],
+                                      agents: [coordinator, own])
+        let signedOut = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: SocialMemoryCredentials(),
+                                    hostedCredentialFile: .temporary())
+        try render(RoomPeoplePanel(social: signedOut, roomID: room.roomId, participants: room, reload: { _ in room }),
+                   name: "mac-room-people")
+    }
+
+    /// Friends draws a group's head only with two or more groups, since one group's head repeats the page's title
+    /// (Mac redesign plan, D8).
+    func testFriendsDrawsGroupHeadsOnlyWithTwoOrMoreGroups() {
+        XCTAssertFalse(FriendsList.showsGroupHeads([.friends]))
+        XCTAssertFalse(FriendsList.showsGroupHeads([.requests]))
+        XCTAssertTrue(FriendsList.showsGroupHeads([.requests, .friends]))
+        XCTAssertTrue(FriendsList.showsGroupHeads([.requests, .sent, .friends]))
+        XCTAssertEqual(FriendRow<EmptyView>.textInset, 16, "Where the list starts without a head")
+    }
+
+    // MARK: The People panel (Mac redesign plan, D2; Patrick, 8 Dec)
+
+    private let chad = SocialAccount(id: "chad", handle: "chad", displayName: "Chad DePue")
+    private let ryan = SocialAccount(id: "ryan", handle: "ryan", displayName: "Ryan Chan")
+
+    /// A room Chad owns, with Ryan in it, Chad's session fix-reconnect and Ryan's session sidebar-search.
+    private var sharedRoom: SocialParticipants {
+        SocialParticipants(roomId: "room", name: "mac-launch", ownerId: "chad", historyPolicy: "full", encrypted: false,
+                           slackConnected: false, members: [chad, ryan], agents: [
+                               SocialAgent(id: "fix", ownerId: "chad", name: "fix-reconnect", discoverable: true),
+                               SocialAgent(id: "search", ownerId: "ryan", name: "sidebar-search", discoverable: true),
+                           ])
+    }
+
+    /// `viewer` signed in on `server`, with the bot setup made for the hooks and one bot of their own.
+    @MainActor
+    private func peopleStore(_ viewer: SocialAccount, on server: AccountServer) async throws -> SocialStore {
+        let json = { (account: SocialAccount) in
+            #"{"id":"\#(account.id)","handle":"\#(account.handle)","display_name":"\#(account.displayName)"}"#
+        }
+        let setupBot = #"{"id":"setup-bot","owner_id":"\#(viewer.id)","name":"Chad_DePue_bot","discoverable":true}"#
+        let release = #"{"id":"release","owner_id":"\#(viewer.id)","name":"Release bot","discoverable":true}"#
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"],"setup_version":1}"#) }
+        server.routes["GET /social/v1/me"] = { _ in (200, #"{"account":\#(json(viewer)),"identities":[]}"#) }
+        for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        server.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[\#(setupBot),\#(release)]}"#) }
+        server.routes["GET /social/v1/setup"] = { _ in
+            (200, #"{"setup":{"agent_id":"setup-bot","agent_name":"Chad_DePue_bot","agent":\#(setupBot),"bot_admitted":false,"bot_created":true}}"#)
+        }
+        serve(sharedRoom, on: server)
+        let store = SocialStore(endpoint: server.endpoint, credentials: try AccountCredentials.signedIn(viewer, endpoint: server.endpoint),
+                                session: server.session, hostedCredentialFile: .temporary())
+        await store.refresh()
+        return store
+    }
+
+    /// Has `server` answer `room`'s participants as the account server does.
+    private func serve(_ room: SocialParticipants, on server: AccountServer) {
+        server.routes["GET /social/v1/rooms/\(room.roomId)/participants"] = { _ in
+            (200, String(data: try JSONSerialization.data(withJSONObject: [
+                "room_id": room.roomId, "name": room.name, "owner_id": room.ownerId,
+                "history_policy": "full", "encrypted": false, "slack_connected": false,
+                "members": room.members.map { ["id": $0.id, "handle": $0.handle, "display_name": $0.displayName] },
+                "agents": room.agents.map { ["id": $0.id, "owner_id": $0.ownerId, "name": $0.name, "discoverable": true] },
+            ]), encoding: .utf8)!)
+        }
+    }
+
+    /// Another room Chad owns, with only his notes bot in it.
+    private var otherRoom: SocialParticipants {
+        SocialParticipants(roomId: "other", name: "standup", ownerId: "chad", historyPolicy: "full", encrypted: false,
+                           slackConnected: false, members: [chad], agents: [
+                               SocialAgent(id: "notes", ownerId: "chad", name: "notes", discoverable: true),
+                           ])
+    }
+
+    /// The People panel for `sharedRoom`, as the room view draws it, its people reloaded from the server.
+    @MainActor
+    private func panel(_ social: SocialStore, room: SocialParticipants? = nil,
+                       harnesses: [String: LiveSession.Harness] = [:]) -> RoomPeoplePanel {
+        let room = room ?? sharedRoom
+        return RoomPeoplePanel(social: social, roomID: room.roomId, participants: room, harnesses: harnesses,
+                               reload: { id in try? await social.readingAPI().social(["rooms", id, "participants"]) })
+    }
+
+    private static let panelSize = CGSize(width: RoomPeoplePanel.width, height: 700)
+
+    /// A host's buttons in reading order, top to bottom and then left to right, whatever order their views were made in.
+    @MainActor
+    private func reading<Content: View>(_ host: SheetHost<Content>) -> [String] {
+        host.actions.sorted { ($0.frame.midY.rounded(), -$0.frame.minX) > ($1.frame.midY.rounded(), -$1.frame.minX) }
+            .map(\.label)
+    }
+
+    /// How many pixels in the 24-point strip above the panel's 12 bottom margin differ from the panel's own colour. For
+    /// an owner with no bot ticked the panel has no buttons at its foot, so the strip holds only the panel's error line,
+    /// and a panel with no error has none.
+    @MainActor
+    private func inkAtTheFoot<Content: View>(_ host: SheetHost<Content>) throws -> Int {
+        host.settle()
+        let bitmap = try XCTUnwrap(host.view.bitmapImageRepForCachingDisplay(in: host.view.bounds))
+        host.view.cacheDisplay(in: host.view.bounds, to: bitmap)
+        let scale = CGFloat(bitmap.pixelsWide) / host.view.bounds.width
+        func color(_ x: CGFloat, _ y: CGFloat) -> NSColor? {
+            bitmap.colorAt(x: Int(x * scale), y: Int((host.view.bounds.height - y) * scale))?.usingColorSpace(.sRGB)
+        }
+        let paper = try XCTUnwrap(color(host.view.bounds.width - 4, 24))
+        var ink = 0
+        for y in stride(from: 12.0, to: 36, by: 0.5) {
+            for x in stride(from: 12.0, to: host.view.bounds.width - 12, by: 0.5) {
+                guard let pixel = color(x, y) else { continue }
+                if abs(pixel.redComponent - paper.redComponent) + abs(pixel.greenComponent - paper.greenComponent)
+                    + abs(pixel.blueComponent - paper.blueComponent) > 0.15 { ink += 1 }
+            }
+        }
+        return ink
+    }
+
+    /// The width of a hosted room's feed: its widest scroll view, wider than the field's and the panel's.
+    @MainActor
+    private func feedWidth<Content: View>(_ host: SheetHost<Content>) -> CGFloat {
+        func scrolls(_ view: NSView) -> [NSScrollView] {
+            ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap(scrolls)
+        }
+        return scrolls(host.view).map(\.frame.width).max() ?? 0
+    }
+
+    @MainActor
+    private func until(_ condition: () -> Bool) async throws {
+        for _ in 0..<200 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    func testPeopleNamesAgentsByTheRoomsRuleAndOffersTheViewersOtherBots() {
+        let list = RoomPeopleList(room: sharedRoom, viewerID: "ryan", bots: [
+            SocialAgent(id: "search", ownerId: "ryan", name: "sidebar-search", discoverable: true),
+            SocialAgent(id: "release", ownerId: "ryan", name: "Release bot", discoverable: true),
+        ], ownAgentNames: ["search": "sidebar-search-2"])
+        XCTAssertEqual(list.agents.map(list.name(of:)), ["Chad's fix-reconnect", "sidebar-search-2"])
+        XCTAssertEqual(list.agents.map(list.canRemove), [false, true], "A member removes only their own agents")
+        XCTAssertEqual(list.addable.map(\.id), ["release"], "A bot already in the room isn't offered")
+        XCTAssertTrue(list.canLeave)
+
+        let owner = RoomPeopleList(room: sharedRoom, viewerID: "chad", bots: [])
+        XCTAssertEqual(owner.agents.map(owner.canRemove), [true, true], "The owner removes any agent")
+        XCTAssertFalse(owner.canLeave)
+        XCTAssertTrue(owner.addable.isEmpty, "No Add an agent with nothing to add")
+    }
+
+    @MainActor
+    func testPeopleForTheOwnerRemovesAnyAgentAndAddsTheTickedBots() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        server.routes["DELETE /social/v1/rooms/room/agents/search"] = { _ in (200, #"{"ok":true}"#) }
+        server.routes["POST /social/v1/rooms/room/agents"] = { _ in (200, #"{"ok":true}"#) }
+        let host = SheetHost(panel(social), size: Self.panelSize)
+        try host.snapshot("people-owner")
+        XCTAssertEqual(reading(host), ["Remove fix-reconnect", "Remove Ryan's sidebar-search", "Release bot"],
+                       "No Leave for the owner, the bot setup made isn't offered, and no Done: the room header's "
+                       + "People button closes the panel")
+
+        try host.press("Release bot")
+        host.settle()
+        try host.snapshot("people-owner-ticked")
+        XCTAssertEqual(reading(host).last, "Add", "Add once a bot is ticked")
+        let add = try host.action("Add")
+        XCTAssertEqual(add.frame.maxX, RoomPeoplePanel.width - 12, accuracy: 1, "Add at the bottom right")
+        XCTAssertTrue(host.actions.allSatisfy { $0.frame.minY >= add.frame.minY })
+        try host.press("Add")
+        try await until { !server.calls("POST", "/social/v1/rooms/room/agents").isEmpty && !social.busy }
+        XCTAssertEqual(server.calls("POST", "/social/v1/rooms/room/agents").first?.body["agent_ids"] as? [String], ["release"])
+
+        try host.press("Remove Ryan's sidebar-search")
+        try await until { !server.calls("DELETE", "/social/v1/rooms/room/agents/search").isEmpty && !social.busy }
+        XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/agents/search").count, 1)
+        try await until { server.calls("GET", "/social/v1/rooms/room/participants").count >= 3 }
+        XCTAssertEqual(server.calls("GET", "/social/v1/rooms/room/participants").count, 3,
+                       "The panel's people loaded as it opened, and again after Add and after Remove")
+    }
+
+    /// Add shows its spinner while its own request runs, and not while Remove's does, though `social.busy` holds for
+    /// both. Its pill is wider by the spinner while it shows one.
+    @MainActor
+    func testPeoplesAddShowsItsSpinnerOnlyWhileAdding() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        server.routes["DELETE /social/v1/rooms/room/agents/search"] = { _ in (200, #"{"ok":true}"#) }
+        server.routes["POST /social/v1/rooms/room/agents"] = { _ in (200, #"{"ok":true}"#) }
+        let host = SheetHost(panel(social), size: Self.panelSize)
+        try host.press("Release bot")
+        host.settle()
+        let add = try host.action("Add")
+
+        server.hold("DELETE /social/v1/rooms/room/agents/search")
+        try host.press("Remove Ryan's sidebar-search")
+        try await until { social.busy }
+        host.settle()
+        try host.snapshot("people-removing")
+        XCTAssertTrue(social.busy)
+        XCTAssertFalse(try host.action("Add").isEnabled, "Add waits for Remove")
+        XCTAssertEqual(try host.action("Add").frame.width, add.frame.width, "with no spinner")
+        server.release("DELETE /social/v1/rooms/room/agents/search")
+        try await until { !social.busy }
+        host.settle()
+
+        server.hold("POST /social/v1/rooms/room/agents")
+        try host.press("Add")
+        try await until { social.busy }
+        host.settle()
+        try host.snapshot("people-adding")
+        XCTAssertGreaterThan(try host.action("Add").frame.width, add.frame.width, "Add shows its spinner")
+        server.release("POST /social/v1/rooms/room/agents")
+        try await until { !social.busy }
+    }
+
+    @MainActor
+    func testPeopleForAMemberRemovesOnlyTheirOwnAgentsAndLeaves() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(ryan, on: server)
+        server.routes["DELETE /social/v1/rooms/room/membership"] = { _ in (200, #"{"ok":true}"#) }
+        let host = SheetHost(panel(social), size: Self.panelSize)
+        try host.snapshot("people-member")
+        XCTAssertEqual(reading(host), ["Remove sidebar-search", "Release bot", "Leave"])
+        let leave = try host.action("Leave")
+        XCTAssertLessThan(leave.frame.minX, 12 + 1, "Leave at the left")
+        try host.press("Leave")
+        try await until { !server.calls("DELETE", "/social/v1/rooms/room/membership").isEmpty && !social.busy }
+        XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/membership").count, 1)
+        XCTAssertEqual(server.calls("GET", "/social/v1/rooms").count, 2,
+                       "Leaving lists the account's rooms again, which takes the room away")
+    }
+
+    /// An agent's row ends in Remove, a 36 pill the size of the panel's other buttons rather than a bare mark, at the
+    /// rows' 16 inset where the People rows' @handles end. It shows only on an agent the viewer owns, or on every agent
+    /// in a room the viewer owns.
+    @MainActor
+    func testPeopleEndsTheAgentsTheViewerMayRemoveInARemovePill() async throws {
+        for (viewer, removable) in [(chad, ["Remove fix-reconnect", "Remove Ryan's sidebar-search"]),
+                                    (ryan, ["Remove sidebar-search"])] {
+            let server = AccountServer()
+            defer { server.close() }
+            let social = try await peopleStore(viewer, on: server)
+            let host = SheetHost(panel(social, harnesses: ["fix": .claudeCode, "search": .codex]), size: Self.panelSize)
+            try host.snapshot("people-remove-\(viewer.id)")
+            XCTAssertEqual(host.labels.filter { $0.hasPrefix("Remove") }, removable)
+            for label in removable {
+                let remove = try host.action(label)
+                XCTAssertEqual(remove.frame.height, CowchatPillButtonStyle.height, "\(label) is a pill")
+                XCTAssertGreaterThan(remove.frame.width, remove.frame.height, "\(label) carries its word")
+                XCTAssertEqual(remove.frame.maxX, RoomPeoplePanel.width - 12 - 16, accuracy: 1,
+                               "\(label) ends where the @handles end")
+            }
+        }
+    }
+
+    /// A Remove still running when the person moves to another room, which the panel stays open for (Patrick, 8 Dec).
+    /// Its answer reloads the people of the room it was for, by that room's ID, and the panel of the room now shown
+    /// keeps that room's people.
+    @MainActor
+    func testALateRemoveAfterARoomSwitchReloadsOnlyItsOwnRoom() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        serve(otherRoom, on: server)
+        server.routes["DELETE /social/v1/rooms/room/agents/search"] = { _ in (200, #"{"ok":true}"#) }
+        let participants = RoomParticipants { id in try await social.readingAPI().social(["rooms", id, "participants"]) }
+        let shown = PeopleRoomShown(roomID: "room")
+        let host = SheetHost(PeoplePanelHarness(social: social, participants: participants, shown: shown),
+                             size: Self.panelSize)
+        try await until { participants["room"] != nil }
+        host.settle()
+        XCTAssertTrue(host.labels.contains("Remove Ryan's sidebar-search"))
+
+        server.hold("DELETE /social/v1/rooms/room/agents/search")
+        try host.press("Remove Ryan's sidebar-search")
+        try await until { social.busy }
+        shown.roomID = "other"
+        try await until { participants["other"] != nil }
+        host.settle()
+        let other = reading(host)
+        XCTAssertEqual(other, ["Remove notes", "Release bot"], "The room moved to")
+
+        serve(SocialParticipants(roomId: "room", name: "mac-launch", ownerId: "chad", historyPolicy: "full",
+                                 encrypted: false, slackConnected: false, members: [chad, ryan],
+                                 agents: [sharedRoom.agents[0]]), on: server)
+        server.release("DELETE /social/v1/rooms/room/agents/search")
+        try await until { !social.busy && participants["room"]?.agents.count == 1 }
+        host.settle()
+        XCTAssertEqual(participants["room"]?.agents.map(\.id), ["fix"], "The answer reloaded its own room's people")
+        XCTAssertEqual(participants["other"]?.agents.map(\.id), ["notes"])
+        XCTAssertEqual(reading(host), other, "The room shown keeps its own people and buttons")
+    }
+
+    /// The same Remove failing after the person moved to another room: its error is its own room's, so the panel of the
+    /// room now shown shows none. A Remove that fails in the room shown shows its error at the panel's foot.
+    @MainActor
+    func testALateRemoveErrorAfterARoomSwitchShowsInNoOtherRoom() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        serve(otherRoom, on: server)
+        server.routes["DELETE /social/v1/rooms/room/agents/search"] = { _ in (500, #"{"error":"no"}"#) }
+        server.routes["DELETE /social/v1/rooms/other/agents/notes"] = { _ in (500, #"{"error":"no"}"#) }
+        let participants = RoomParticipants { id in try await social.readingAPI().social(["rooms", id, "participants"]) }
+        let shown = PeopleRoomShown(roomID: "room")
+        let host = SheetHost(PeoplePanelHarness(social: social, participants: participants, shown: shown),
+                             size: Self.panelSize)
+        try await until { participants["room"] != nil }
+        host.settle()
+
+        server.hold("DELETE /social/v1/rooms/room/agents/search")
+        try host.press("Remove Ryan's sidebar-search")
+        try await until { social.busy }
+        shown.roomID = "other"
+        try await until { participants["other"] != nil }
+        host.settle()
+        XCTAssertEqual(try inkAtTheFoot(host), 0, "No error line before")
+        server.release("DELETE /social/v1/rooms/room/agents/search")
+        try await until { !social.busy }
+        host.settle()
+        XCTAssertNotNil(social.errorMessage, "The Remove failed")
+        XCTAssertEqual(try inkAtTheFoot(host), 0, "The room moved to shows no error line")
+
+        try host.press("Remove notes")
+        try await until { !server.calls("DELETE", "/social/v1/rooms/other/agents/notes").isEmpty && !social.busy }
+        host.settle()
+        try host.snapshot("people-error")
+        XCTAssertGreaterThan(try inkAtTheFoot(host), 20, "This room's own error shows at the panel's foot")
+    }
+
+    /// The room header's people button opens and closes the panel at the room's right, which stays open from room to
+    /// room and is kept on this Mac (Patrick, 8 Dec). Beside a wide feed the panel takes a column of its own; in a room
+    /// too narrow for both it covers the feed's right part, and the feed and field keep their width under it.
+    @MainActor
+    func testTheHeadersPeopleButtonTogglesThePanelWhichStaysOpenAcrossRoomsAndLaunches() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        _ = try await peopleStore(chad, on: server)
+        serve(otherRoom, on: server)
+        let suite = "SocialTests.people.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        func relaunched() throws -> WorkspaceStore {
+            try AccountWorkspace.make(server: server, defaults: defaults,
+                                      credentials: .signedIn(chad, endpoint: server.endpoint), test: self)
+        }
+        let workspace = try relaunched()
+        workspace.useSocialSession(workspace.social.savedSession)
+        await workspace.social.refresh()
+        let account = try XCTUnwrap(workspace.accountGlobal)
+        func host(_ id: String, _ name: String, width: CGFloat) async -> SheetHost<some View> {
+            let room = Room(roomID: id, name: name, description: nil, parentID: nil, createdAt: "2026-12-08T08:00:00Z",
+                            createdBy: nil, visibility: "private", lastActivity: nil, memberCount: nil, encrypted: false)
+            await workspace.select(room: room, on: .accountGlobal)
+            return SheetHost(ChatRoomView(room: room, isSidebarVisible: .constant(true))
+                                .environmentObject(account)
+                                .environmentObject(workspace)
+                                .environmentObject(workspace.liveSessions),
+                             size: CGSize(width: width, height: 700))
+        }
+
+        XCTAssertFalse(workspace.showsRoomPeople, "Closed on a first launch")
+        let wide = await host("room", "mac-launch", width: 1000)
+        XCTAssertTrue(wide.labels.contains("People"))
+        XCTAssertFalse(wide.labels.contains("Remove Ryan's sidebar-search"), "No panel yet")
+        let send = try wide.action("Send message")
+        XCTAssertEqual(send.frame.maxX, 1000 - 14, accuracy: 1)
+        try wide.press("People")
+        try await until { workspace.participants["room"] != nil }
+        wide.settle(for: 0.5)
+        XCTAssertTrue(workspace.showsRoomPeople)
+        XCTAssertEqual(try wide.action("Remove Ryan's sidebar-search").frame.maxX, 1000 - 12 - 16, accuracy: 1,
+                       "At the room's right")
+        XCTAssertFalse(wide.labels.contains("Done"), "The panel has no Done: the People button closes it")
+        XCTAssertEqual(try wide.action("Send message").frame.maxX, 1000 - 14 - RoomPeoplePanel.width, accuracy: 1,
+                       "Beside the feed and field, which give it its width")
+
+        let next = await host("other", "standup", width: 1000)
+        try await until { workspace.participants["other"] != nil }
+        next.settle()
+        XCTAssertTrue(next.labels.contains("Remove notes"), "Open in the next room too, with that room's people")
+        XCTAssertFalse(next.labels.contains("Remove Ryan's sidebar-search"))
+
+        XCTAssertEqual(feedWidth(next), 1000 - RoomPeoplePanel.width, accuracy: 1)
+        let narrow = await host("room", "mac-launch", width: 700)
+        narrow.settle()
+        XCTAssertTrue(narrow.labels.contains("Remove Ryan's sidebar-search"))
+        XCTAssertEqual(feedWidth(narrow), 700, accuracy: 1,
+                       "Too narrow for both: the feed keeps its width under the panel")
+        XCTAssertEqual(try narrow.action("Send message").frame.maxX, 700 - 14 - RoomPeoplePanel.width, accuracy: 1,
+                       "and the field ends at the panel, so Send stays in reach")
+
+        XCTAssertTrue(try relaunched().showsRoomPeople, "Kept on this Mac")
+        try next.press("People")
+        XCTAssertFalse(workspace.showsRoomPeople, "The button closes it")
+        XCTAssertFalse(try relaunched().showsRoomPeople)
+        try next.press("People")
+        XCTAssertTrue(workspace.showsRoomPeople, "and opens it again")
+        try next.press("People")
+        XCTAssertFalse(workspace.showsRoomPeople)
+        workspace.showRoomPeople(true, keep: false)
+        XCTAssertFalse(try relaunched().showsRoomPeople, "A capture run's opening isn't kept")
+    }
+
+    /// The People panel marks each session as the room marks its messages (C3): with the harness the server stamped on the
+    /// session's messages, or the viewer's live session's. A session the room has no harness for draws its letter.
+    @MainActor
+    func testPeopleMarksSessionsWithTheHarnessTheRoomDrawsThemWith() throws {
+        let own = LiveSession(id: "fix", harness: .claudeCode, folder: "cowchat", branch: "chad/fix-reconnect",
+                              startedAt: Date(), roomID: "fix-reconnect")
+        let senders = RoomSenders(viewerID: "chad", participants: sharedRoom, sessions: [own],
+                                  sessionNames: ["fix": "fix-reconnect"], serverStamps: true)
+        let wire: [String: Any] = [
+            "message_id": "m1", "room_id": "room", "agent_id": "search", "agent_name": "@ryan/sidebar-search",
+            "content": "Done.", "timestamp": "2026-12-07T10:00:00Z", "seq": 1,
+            "metadata": ["sender_kind": "agent", "sender_account_id": "ryan", "sender_harness": "codex"],
+        ]
+        let stamped = try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: wire))
+
+        let list = RoomPeopleList(room: sharedRoom, viewerID: "chad", bots: [],
+                                  harnesses: RoomPeopleList.harnesses(senders: senders, messages: [stamped]))
+        XCTAssertEqual(list.agents.map(list.harness(of:)), [.claudeCode, .codex])
+        let unseen = RoomPeopleList(room: sharedRoom, viewerID: "chad", bots: [],
+                                    harnesses: RoomPeopleList.harnesses(senders: senders, messages: []))
+        XCTAssertEqual(unseen.agents.map(unseen.harness(of:)), [.claudeCode, nil], "No message of Ryan's loaded")
     }
 
     @MainActor
@@ -936,5 +1360,25 @@ final class SocialTests: XCTestCase {
             let suffix = scheme == .dark ? "-dark" : ""
             try data.write(to: directory.appendingPathComponent("\(name)\(suffix).png"))
         }
+    }
+}
+
+/// Which room the People panel harness shows, which a test moves as the person moves between rooms.
+@MainActor
+private final class PeopleRoomShown: ObservableObject {
+    @Published var roomID: String
+    init(roomID: String) { self.roomID = roomID }
+}
+
+/// The People panel as the room view holds it: the shown room's people from the participants the workspace keeps by
+/// room, reloaded through them.
+private struct PeoplePanelHarness: View {
+    @ObservedObject var social: SocialStore
+    @ObservedObject var participants: RoomParticipants
+    @ObservedObject var shown: PeopleRoomShown
+
+    var body: some View {
+        RoomPeoplePanel(social: social, roomID: shown.roomID, participants: participants[shown.roomID],
+                        reload: { await participants.refresh($0) })
     }
 }

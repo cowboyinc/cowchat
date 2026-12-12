@@ -151,20 +151,12 @@ final class PosseSliceTests: XCTestCase {
     }
 
     func testSidebarPlaceIconShowsPosseWhenConnectedAndSwapsWhenDown() {
-        XCTAssertEqual(
-            SidebarPlaceIcon.icon(place: .online, isLocalServer: false, connection: .up, isPosse: true),
-            .posse
-        )
-        XCTAssertEqual(
-            SidebarPlaceIcon.icon(place: .online, isLocalServer: false, connection: .offline, isPosse: true),
-            .onlineDown
-        )
-        XCTAssertEqual(
-            SidebarPlaceIcon.icon(place: .online, isLocalServer: false, connection: .failed, isPosse: true),
-            .onlineFailed
-        )
+        XCTAssertEqual(SidebarPlaceIcon.icon(kind: .posse, server: .global, connection: .up), .posse)
+        XCTAssertEqual(SidebarPlaceIcon.icon(kind: .posse, server: .global, connection: .offline), .onlineDown)
+        XCTAssertEqual(SidebarPlaceIcon.icon(kind: .posse, server: .global, connection: .failed), .onlineFailed)
+        XCTAssertEqual(SidebarPlaceIcon.icon(kind: .posse, server: .local, connection: .up), .posse)
+        XCTAssertEqual(SidebarPlaceIcon.icon(kind: .posse, server: .local, connection: .failed), .thisMacFailed)
         XCTAssertEqual(SidebarPlaceIcon.posse.help(connection: .up), "Posse")
-        XCTAssertFalse(SidebarPlaceIcon.posse.isDown)
     }
 
     func testLocalRoomNotificationsSuppressesOnlyWhenRoomAndAppAreActive() {
@@ -383,7 +375,7 @@ final class PosseSliceTests: XCTestCase {
             }
         )
 
-        try await workspace.joinWithCode("cinv_existing_key_token", roomKey: "ck_explicit_secret")
+        try await workspace.redeemInvite("cinv_existing_key_token", roomKey: "ck_explicit_secret")
 
         XCTAssertEqual(conn.redeemedTokens, ["cinv_existing_key_token"])
         XCTAssertEqual(workspace.activeServer, .global)

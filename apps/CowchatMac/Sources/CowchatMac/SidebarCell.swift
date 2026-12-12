@@ -37,7 +37,9 @@ enum SidebarCellEnd: Equatable {
 /// (`SidebarCellEnd`): a mark or the dot centred in a 16 square at its end, so on row x 246, or the time in Caption
 /// ending at 254. A date wider than 40 grows the slot leftwards and the name gives way.
 ///
-/// This Mac's mark is SF Symbol `laptopcomputer`, since the Mac's Gallop set has no device glyph (`Bundled/Icons/svg`).
+/// The place slot says what kind of room the cell holds (`SidebarPlaceIcon`): a session's room, live or ended, draws
+/// its harness's mark at 16, a room people share Gallop's 16 people glyph (Posse), and a room on this Mac's server SF
+/// Symbol `laptopcomputer`, since the Mac's Gallop set has no device glyph (`Bundled/Icons/svg`).
 ///
 /// A live session's cell under the pointer hides its end slot and shows the Add person button there (navigation note,
 /// section 7.4), as Cowboy's rail swaps its end slot for the row's ⋯. The button sits over the cell, outside its
@@ -76,6 +78,9 @@ struct SidebarCell<Menu: View>: View {
         }
         .onHover { isHovering = $0 }
     }
+
+    /// The harness mark's size in the 18 place slot, level with the 16 glyphs the other kinds draw.
+    static var harnessMarkSize: CGFloat { 16 }
 
     private var end: SidebarCellEnd {
         SidebarCellEnd.content(mark: mark, isUnread: isUnread, time: time, connectionDown: connection != .up)
@@ -130,6 +135,11 @@ struct SidebarCell<Menu: View>: View {
     @ViewBuilder
     private var placeSlot: some View {
         switch placeIcon {
+        case let .session(harness):
+            HarnessMark(harness: harness, size: Self.harnessMarkSize)
+        case .people, .posse:
+            GallopIconView(icon: .posse, fallbackSystemName: "person.2", size: 16)
+                .foregroundStyle(placeTint)
         case .thisMac:
             Image(systemName: "laptopcomputer")
                 .font(.system(size: 13, weight: .medium))
@@ -138,12 +148,6 @@ struct SidebarCell<Menu: View>: View {
             Image(systemName: "laptopcomputer.trianglebadge.exclamationmark")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(SemanticColor.notificationErrorTextDefault)
-        case .online:
-            GallopIconView(icon: .network, fallbackSystemName: "globe", size: 16)
-                .foregroundStyle(placeTint)
-        case .posse:
-            GallopIconView(icon: .posse, fallbackSystemName: "person.2", size: 16)
-                .foregroundStyle(placeTint)
         case .onlineDown:
             GallopIconView(icon: .networkDown, fallbackSystemName: "wifi.slash", size: 16)
                 .foregroundStyle(SemanticColor.iconTertiary)
@@ -159,14 +163,14 @@ struct SidebarCell<Menu: View>: View {
     }
 
     // copy:
-    /// The name, the place, the state and the time, as "parity-sign-in, on this Mac, waiting in Codex, 1h".
+    /// The name, the kind of room or what is wrong with its connection, the state and the time, as "parity-sign-in,
+    /// Codex session, waiting in Codex, 1h".
     private var accessibilityLabel: String {
         let place: String
         switch placeIcon {
-        case .thisMac: place = "on this Mac"
-        case .online: place = "online"
-        case .posse: place = "posse"
-        case .thisMacFailed, .onlineDown, .onlineFailed: place = placeIcon.help(connection: connection).lowercased()
+        case .session: place = placeIcon.help(connection: connection)
+        case .people, .posse, .thisMac, .thisMacFailed, .onlineDown, .onlineFailed:
+            place = placeIcon.help(connection: connection).lowercased()
         }
         let state: String?
         switch end {

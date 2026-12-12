@@ -1,0 +1,221 @@
+#if DEBUG
+import Foundation
+import XCTest
+@testable import CowchatMac
+@testable import CowchatKit
+
+private final class MemoryCredentials: CowchatCredentialStore {
+    func credential(for account: String) throws -> String? { nil }
+    func setCredential(_ credential: String?, for account: String) throws {}
+}
+
+/// The app's side of the debug-only allowance for servers on this Mac (`DebugLoopback`): sign-in takes the server's
+/// own loopback stand-in for GitHub only while it is on, and the hooks' key file takes a loopback `ws://` address only
+/// then. While it is off, both judge as a release build does.
+final class DebugLoopbackAppTests: XCTestCase {
+    private var saved: DebugLoopback.Settings?
+    private var home: URL!
+
+    override func setUpWithError() throws {
+        saved = DebugLoopback.current
+        DebugLoopback.current = nil
+        home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    }
+
+    override func tearDownWithError() throws {
+        DebugLoopback.current = saved
+        try? FileManager.default.removeItem(at: home)
+    }
+
+    private func turnOn() {
+        DebugLoopback.current = DebugLoopback.Settings(accountEndpoint: URL(string: "ws://127.0.0.1:19231/ws")!,
+                                                       localPort: 19232, home: home)
+    }
+
+    @MainActor
+    private func store(endpoint: String) -> SocialStore {
+        SocialStore(endpoint: URL(string: endpoint)!, credentials: MemoryCredentials(),
+                    hostedCredentialFile: HostedAgentCredentialFile(directory: home))
+    }
+
+    @MainActor
+    func testSignInTakesTheLoopbackStandInOnlyWhileOn() {
+        let standIn = URL(string: "http://127.0.0.1:19231/debug/oauth/authorize?client_id=cowchat-debug")!
+        let github = URL(string: "https://github.com/login/oauth/authorize?client_id=x")!
+
+        let release = store(endpoint: "wss://chat.example/ws")
+        XCTAssertTrue(release.isProviderPage(github, provider: "github"))
+        XCTAssertFalse(release.isProviderPage(standIn, provider: "github"))
+        XCTAssertFalse(release.isProviderPage(URL(string: "http://github.com/login/oauth/authorize")!, provider: "github"))
+        XCTAssertFalse(release.isProviderPage(github, provider: "google"))
+
+        turnOn()
+        let loopback = store(endpoint: "ws://127.0.0.1:19231/ws")
+        XCTAssertTrue(loopback.isProviderPage(standIn, provider: "github"))
+        XCTAssertTrue(loopback.isProviderPage(github, provider: "github"))
+        XCTAssertFalse(loopback.isProviderPage(standIn, provider: "google"))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!,
+                                               provider: "github"))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://10.0.0.5:19231/debug/oauth/authorize")!,
+                                               provider: "github"))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19231/elsewhere")!, provider: "github"))
+
+        // Signed out, Settings can point the store at another server. Its plain http page is never the stand-in's.
+        let remote = store(endpoint: "wss://chat.example:19231/ws")
+        XCTAssertFalse(remote.isProviderPage(URL(string: "http://chat.example:19231/debug/oauth/authorize")!,
+                                             provider: "github"))
+        XCTAssertTrue(remote.isProviderPage(github, provider: "github"))
+
+        // Nor is a second server on this Mac chosen in Settings: only the one given at launch gets the secret.
+        let other = store(endpoint: "ws://127.0.0.1:19999/ws")
+        XCTAssertFalse(other.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!,
+                                            provider: "github"))
+        XCTAssertTrue(other.isProviderPage(standIn, provider: "github"))
+    }
+
+    func testCaptureArgumentsNeedTheTestHome() {
+        let arguments = ["CowchatMac", "-debugScreen", "allMessages:mac-launch", "-debugNoActivate"]
+        XCTAssertNil(DebugScreens.screen(in: arguments, loopbackIsOn: false))
+        XCTAssertFalse(DebugScreens.isCapturing(arguments, loopbackIsOn: false))
+        XCTAssertNil(DebugScreens.screen)
+        XCTAssertFalse(DebugScreens.isCapturing)
+        XCTAssertFalse(DebugScreens.keepsInBackground)
+        XCTAssertNil(DebugScreens.settingsPageName)
+
+        XCTAssertEqual(DebugScreens.screen(in: arguments, loopbackIsOn: true), "allMessages:mac-launch")
+        XCTAssertTrue(DebugScreens.isCapturing(arguments, loopbackIsOn: true))
+        XCTAssertFalse(DebugScreens.isCapturing(["CowchatMac"], loopbackIsOn: true))
+
+        XCTAssertNil(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "light"], loopbackIsOn: false))
+        XCTAssertEqual(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "light"], loopbackIsOn: true),
+                       .aqua)
+        XCTAssertEqual(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "dark"], loopbackIsOn: true),
+                       .darkAqua)
+        XCTAssertNil(DebugScreens.appearance(in: ["CowchatMac", "-debugAppearance", "sepia"], loopbackIsOn: true))
+        XCTAssertNil(DebugScreens.appearance(in: ["CowchatMac"], loopbackIsOn: true))
+    }
+
+    func testTheDebugSignInFollowsNoRedirectOffLoopback() {
+        let redirects = DebugLoopback.LoopbackRedirects()
+        let task = URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:1/")!)
+        let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1:19231/debug/oauth/authorize")!,
+                                       statusCode: 303, httpVersion: nil, headerFields: nil)!
+        func follow(_ destination: String) -> URLRequest? {
+            var request = URLRequest(url: URL(string: destination)!)
+            request.setValue("s3cret", forHTTPHeaderField: DebugLoopback.oauthSecretHeader)
+            var followed: URLRequest?
+            redirects.urlSession(URLSession.shared, task: task, willPerformHTTPRedirection: response,
+                                 newRequest: request) { followed = $0 }
+            return followed
+        }
+        let callback = follow("http://127.0.0.1:19231/auth/social/github/callback?state=s&code=c")
+        XCTAssertNotNil(callback)
+        XCTAssertNil(callback?.value(forHTTPHeaderField: DebugLoopback.oauthSecretHeader))
+        XCTAssertNil(follow("http://attacker.example/steal"))
+        XCTAssertNil(follow("https://github.com/login/oauth/authorize"))
+    }
+
+    @MainActor
+    func testWhileOnNothingRealIsLaunched() async throws {
+        XCTAssertNotNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: []))
+        XCTAssertNil(SystemAgentHookInstaller.childEnvironment(["CLAUDE_CONFIG_DIR": "/Users/someone/.claude"]))
+
+        turnOn()
+        XCTAssertNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: ["/opt/homebrew/bin/cowchat-server"]))
+        let environment = SystemAgentHookInstaller.childEnvironment(
+            ["CLAUDE_CONFIG_DIR": "/Users/someone/.claude", "CODEX_HOME": "/Users/someone/.codex",
+             "HOME": home.path, "PATH": "/usr/bin"])
+        XCTAssertEqual(environment, ["HOME": home.path, "PATH": "/usr/bin"])
+
+        // A system folder that holds `claude` is not searched; only the test home's own helpers count.
+        let system = home.appendingPathComponent("system-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: system, withIntermediateDirectories: true)
+        let claude = system.appendingPathComponent("claude")
+        try "#!/bin/sh\nexit 0\n".write(to: claude, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claude.path)
+        let installer = SystemAgentHookInstaller(home: home, systemSearchDirectories: [system])
+        let notInstalled = await installer.state(of: .claudeCode)
+        XCTAssertEqual(notInstalled, .notInstalled)
+        let local = home.appendingPathComponent(".local/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: claude, to: local.appendingPathComponent("claude"))
+        let found = await installer.state(of: .claudeCode)
+        XCTAssertEqual(found, .notConnected)
+    }
+
+    func testTheAppsSettingsAreInTheTestHomeOnlyWhileOn() throws {
+        XCTAssertTrue(AppDefaults.store(for: nil) === UserDefaults.standard)
+        let settings = DebugLoopback.Settings(accountEndpoint: URL(string: "ws://127.0.0.1:19231/ws")!,
+                                              localPort: 19232, home: home)
+        let defaults = AppDefaults.store(for: settings)
+        XCTAssertFalse(defaults === UserDefaults.standard)
+        let key = "CowchatMac.debugLoopbackTest.\(UUID().uuidString)"
+        defaults.set("here", forKey: key)
+        XCTAssertTrue(defaults.synchronize())
+        let file = home.appendingPathComponent(".cowchat/debug-settings.plist")
+        let saved = try XCTUnwrap(NSDictionary(contentsOf: file))
+        XCTAssertEqual(saved[key] as? String, "here")
+        XCTAssertNil(UserDefaults.standard.object(forKey: key))
+        defaults.removePersistentDomain(forName: file.deletingPathExtension().path)
+    }
+
+    func testTheHooksKeyFileTakesALoopbackAddressOnlyWhileOn() throws {
+        let file = HostedAgentCredentialFile(directory: home)
+        let loopback = URL(string: "ws://127.0.0.1:19231/ws")!
+        XCTAssertThrowsError(try file.save(apiKey: "csoc_key", endpoint: loopback, accountID: "a", agentID: "b"))
+        // As before, only a lowercase wss address is taken.
+        XCTAssertThrowsError(try file.save(apiKey: "csoc_key", endpoint: URL(string: "WSS://chat.example/ws")!,
+                                           accountID: "a", agentID: "b"))
+
+        turnOn()
+        try file.save(apiKey: "csoc_key", endpoint: loopback, accountID: "a", agentID: "b")
+        XCTAssertEqual(try file.load()?.url, loopback.absoluteString)
+        XCTAssertThrowsError(try file.save(apiKey: "csoc_key", endpoint: URL(string: "ws://10.0.0.5:19231/ws")!,
+                                           accountID: "a", agentID: "b"))
+    }
+
+    func testTheHooksHomeIsTheTestHomeOnlyWhileOn() {
+        XCTAssertEqual(SystemAgentHookInstaller.defaultHome, FileManager.default.homeDirectoryForCurrentUser)
+        turnOn()
+        XCTAssertEqual(SystemAgentHookInstaller.defaultHome, home)
+    }
+
+    /// `-debugScreen inbox:<room>` picks the newest message from the room, whatever the list's order, and only when
+    /// the room has none, the open invitation to it. An answered invitation is never picked.
+    func testTheInboxScreenPicksTheRoomsNewestMessageOrItsOpenInvitation() {
+        let arguments = ["CowchatMac", "-debugScreen", "inbox:mac-launch"]
+        XCTAssertEqual(DebugScreens.screen(in: arguments, loopbackIsOn: true), "inbox:mac-launch")
+        XCTAssertNil(DebugScreens.screen(in: arguments, loopbackIsOn: false))
+
+        func item(_ id: String, _ room: String, minutesAgo: Double, invitation: Bool = false,
+                  open: Bool = false) -> InboxItem {
+            InboxItem(id: id, sender: .person("Ryan Chan"), roomID: "\(room)-id", roomName: room, server: .accountGlobal,
+                      at: Date(timeIntervalSince1970: 1_800_000_000 - minutesAgo * 60), message: "",
+                      invitationID: invitation ? id : nil, isOpen: open)
+        }
+        let items = [
+            item("invitation.open", "pricing-page", minutesAgo: 16, invitation: true, open: true),
+            item("invitation.answered", "standup", minutesAgo: 30, invitation: true),
+            item("invitation.launch", "mac-launch", minutesAgo: 1, invitation: true, open: true),
+            item("message.older", "mac-launch", minutesAgo: 41),
+            item("message.newest", "mac-launch", minutesAgo: 6),
+            item("message.other", "inbox-badges", minutesAgo: 2),
+        ]
+        XCTAssertEqual(DebugScreens.inboxItem(inRoom: "mac-launch", among: items)?.id, "message.newest",
+                       "A message before the room's open invitation, and the newest, not the first listed")
+        XCTAssertEqual(DebugScreens.inboxItem(inRoom: "pricing-page", among: items)?.id, "invitation.open")
+        XCTAssertNil(DebugScreens.inboxItem(inRoom: "standup", among: items), "An answered invitation isn't picked")
+        XCTAssertNil(DebugScreens.inboxItem(inRoom: "nowhere", among: items))
+    }
+
+    func testScreenArgumentsAreRead() {
+        let arguments = ["CowchatMac", "-debugScreen", "settings:agents", "-debugWindowSize", "900x740"]
+        XCTAssertEqual(DebugScreens.value(after: "-debugScreen", in: arguments), "settings:agents")
+        XCTAssertEqual(DebugScreens.windowSize(DebugScreens.value(after: "-debugWindowSize", in: arguments)),
+                       CGSize(width: 900, height: 740))
+        XCTAssertNil(DebugScreens.value(after: "-debugNoActivate", in: arguments))
+        XCTAssertNil(DebugScreens.windowSize("wide"))
+        XCTAssertNil(DebugScreens.windowSize("0x740"))
+    }
+}
+#endif
