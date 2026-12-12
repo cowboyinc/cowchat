@@ -585,44 +585,64 @@ final class ChatStore: ObservableObject {
         try await connection.revokeInvite(inviteID: id)
     }
 
+    /// What an invite redeem did: the room it let the person into, the room itself once it is in the room list, and
+    /// whether the room's saved key was kept over the pasted one.
+    struct InviteRedemption: Equatable {
+        let roomID: String
+        let room: Room?
+        var keptSavedRoomKey = false
+    }
+
     /// Redeems an invite for THIS store's key, optionally saves its room key
     /// immediately so encrypted messages decrypt on first load, and returns the
     /// granted room once it lands in the refreshed room list.
-    func redeemInvite(token: String, roomKey: String? = nil) async throws -> Room? {
+    func redeemInvite(token: String, roomKey: String? = nil) async throws -> InviteRedemption {
         let roomID = try await connection.redeemInvite(
             token: token.trimmingCharacters(in: .whitespacesAndNewlines)
         )
+        var kept = false
         if let roomKey = ParsedInvite.normalizeRoomKey(roomKey) {
-            try await saveRedeemedRoomSecret(roomKey, forRoomID: roomID)
+            kept = try await saveRedeemedRoomSecret(roomKey, forRoomID: roomID) == .keptSaved
         }
         try? await refreshRooms(selectFallbackForMissingSelection: false)
-        return rooms.first { $0.id == roomID }
+        return InviteRedemption(roomID: roomID, room: rooms.first { $0.id == roomID }, keptSavedRoomKey: kept)
     }
 
     // copy:
     /// What the person is told when a redeem keeps the room's saved key and drops the pasted one.
     static let keptSavedRoomKeyNotice = "Kept the key already saved for this room. The pasted key wasn't used."
 
-    /// Saves a pasted room key for a room just redeemed. The key is checked against a message from that room's own
-    /// history, since the open room may be another one. A key already saved for the room is kept unless the pasted key
-    /// decrypts that message, so a stale or mistyped key never locks history that could be read before; the person is
-    /// told when that happens. With no saved key, a pasted key that fails the check is refused.
-    func saveRedeemedRoomSecret(_ secret: String, forRoomID roomID: String) async throws {
+    enum RedeemedRoomKey: Equatable {
+        case saved
+        case keptSaved
+    }
+
+    /// Saves a pasted room key for a room an invite let the person into. The key is checked against the newest
+    /// encrypted message in that room's own history, since the open room may be another one and older messages may
+    /// use an earlier key. That one check decides: the feed check of `saveRoomSecret`, for a key typed into a room's
+    /// key sheet, is not applied again. A key already saved for the room is kept unless the pasted key decrypts that
+    /// message, so a stale or mistyped key never locks history that could be read before. With no saved key, a pasted
+    /// key that fails the check is refused. Every failure names the room, since the invite is spent by now.
+    func saveRedeemedRoomSecret(_ secret: String, forRoomID roomID: String) async throws -> RedeemedRoomKey {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let account = RoomCrypto.credentialAccount(profile: connectionProfile, roomID: roomID)
-        let saved = try roomCredentialStore.credential(for: account).flatMap { $0.isEmpty ? nil : $0 }
-        if saved == trimmed { return }
-        let history = try await connection.history(roomID: roomID, limit: 50)
-        // Nil when the room has no encrypted message to check the key against.
-        let opens = history.first(where: { $0.content.hasPrefix("cow1:") }).map {
-            (try? RoomCrypto.decrypt($0.content, secret: trimmed, roomID: roomID)) != nil
+        do {
+            let account = RoomCrypto.credentialAccount(profile: connectionProfile, roomID: roomID)
+            let saved = try roomCredentialStore.credential(for: account).flatMap { $0.isEmpty ? nil : $0 }
+            if saved == trimmed { return .saved }
+            let history = try await connection.history(roomID: roomID, limit: 50)
+            // Nil when the room has no encrypted message to check the key against.
+            let opens = history.filter { $0.content.hasPrefix("cow1:") }.max { $0.seq < $1.seq }.map {
+                (try? RoomCrypto.decrypt($0.content, secret: trimmed, roomID: roomID)) != nil
+            }
+            if opens == false, saved == nil { throw InviteRedeemError.roomKeyMismatch(roomID: roomID) }
+            if opens != true, saved != nil { return .keptSaved }
+            try storeRoomSecret(trimmed, forRoomID: roomID)
+            return .saved
+        } catch let error as InviteRedeemError {
+            throw error
+        } catch {
+            throw InviteRedeemError.roomKeyNotSaved(roomID: roomID)
         }
-        if opens == false, saved == nil { throw InviteRedeemError.roomKeyMismatch }
-        if opens != true, saved != nil {
-            errorMessage = Self.keptSavedRoomKeyNotice
-            return
-        }
-        try saveRoomSecret(trimmed, forRoomID: roomID)
     }
 
     /// Full paste-able prompt around an explicitly minted token.
@@ -1586,6 +1606,11 @@ final class ChatStore: ObservableObject {
         if let encrypted = messages.first(where: { $0.roomID == roomID && $0.content.hasPrefix("cow1:") }) {
             _ = try RoomCrypto.decrypt(encrypted.content, secret: trimmed, roomID: roomID)
         }
+        try storeRoomSecret(trimmed, forRoomID: roomID)
+    }
+
+    /// Writes a room key that has passed its check to Keychain and unlocks the room with it.
+    private func storeRoomSecret(_ trimmed: String, forRoomID roomID: String) throws {
         try roomCredentialStore.setCredential(
             trimmed,
             for: RoomCrypto.credentialAccount(profile: connectionProfile, roomID: roomID)

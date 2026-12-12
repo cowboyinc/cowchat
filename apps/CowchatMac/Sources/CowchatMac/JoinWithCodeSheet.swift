@@ -78,6 +78,9 @@ struct JoinWithCodeSheet: View {
     @State private var form = RedeemInviteFormState()
     @State private var busy = false
     @State private var errorMessage: String?
+    /// The room an invite already let the person into when its room key failed. Redeem then saves a key for that room
+    /// without sending the spent invite again, until the code changes.
+    @State private var redeemedRoomID: String?
 
     private var destination: WorkspaceStore.InviteDestination {
         workspace.resolvedInviteDestination(promptServerURL: form.resolvedPromptServerURL)
@@ -95,6 +98,7 @@ struct JoinWithCodeSheet: View {
             get: { form.code },
             set: {
                 errorMessage = nil
+                if $0 != form.code { redeemedRoomID = nil }
                 form.updateCode($0)
             }
         )
@@ -173,17 +177,26 @@ struct JoinWithCodeSheet: View {
         let submittedCode = form.code
         let submittedRoomKey = form.effectiveRoomKey
         let submittedServerURL = form.resolvedPromptServerURL
+        let redeemedRoomID = redeemedRoomID
         Task {
             do {
-                try await workspace.redeemInvite(
-                    submittedCode,
-                    roomKey: submittedRoomKey,
-                    serverURL: submittedServerURL
-                )
+                if let redeemedRoomID {
+                    try await workspace.saveRoomKey(submittedRoomKey, forRedeemedRoomID: redeemedRoomID)
+                } else {
+                    try await workspace.redeemInvite(
+                        submittedCode,
+                        roomKey: submittedRoomKey,
+                        serverURL: submittedServerURL
+                    )
+                }
                 busy = false
                 dismiss()
             } catch {
                 busy = false
+                switch error as? InviteRedeemError {
+                case let .roomKeyMismatch(roomID), let .roomKeyNotSaved(roomID): self.redeemedRoomID = roomID
+                default: break
+                }
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? "That invite didn't work."
             }
         }
