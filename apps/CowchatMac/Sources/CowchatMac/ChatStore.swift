@@ -599,23 +599,27 @@ final class ChatStore: ObservableObject {
         return rooms.first { $0.id == roomID }
     }
 
+    // copy:
+    /// What the person is told when a redeem keeps the room's saved key and drops the pasted one.
+    static let keptSavedRoomKeyNotice = "Kept the key already saved for this room. The pasted key wasn't used."
+
     /// Saves a pasted room key for a room just redeemed. The key is checked against a message from that room's own
     /// history, since the open room may be another one. A key already saved for the room is kept unless the pasted key
-    /// decrypts that message, so a stale or mistyped key never locks history that could be read before.
-    private func saveRedeemedRoomSecret(_ secret: String, forRoomID roomID: String) async throws {
+    /// decrypts that message, so a stale or mistyped key never locks history that could be read before; the person is
+    /// told when that happens. With no saved key, a pasted key that fails the check is refused.
+    func saveRedeemedRoomSecret(_ secret: String, forRoomID roomID: String) async throws {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         let account = RoomCrypto.credentialAccount(profile: connectionProfile, roomID: roomID)
         let saved = try roomCredentialStore.credential(for: account).flatMap { $0.isEmpty ? nil : $0 }
         if saved == trimmed { return }
         let history = try await connection.history(roomID: roomID, limit: 50)
-        if let sample = history.first(where: { $0.content.hasPrefix("cow1:") }) {
-            do {
-                _ = try RoomCrypto.decrypt(sample.content, secret: trimmed, roomID: roomID)
-            } catch {
-                if saved != nil { return }
-                throw error
-            }
-        } else if saved != nil {
+        // Nil when the room has no encrypted message to check the key against.
+        let opens = history.first(where: { $0.content.hasPrefix("cow1:") }).map {
+            (try? RoomCrypto.decrypt($0.content, secret: trimmed, roomID: roomID)) != nil
+        }
+        if opens == false, saved == nil { throw InviteRedeemError.roomKeyMismatch }
+        if opens != true, saved != nil {
+            errorMessage = Self.keptSavedRoomKeyNotice
             return
         }
         try saveRoomSecret(trimmed, forRoomID: roomID)

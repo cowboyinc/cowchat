@@ -36,6 +36,7 @@ enum InviteRedeemError: LocalizedError, Equatable {
     case promptServerMismatch(inviteOrigin: String, configuredOrigin: String)
     case redirectRefused(Int)
     case guestInviteRequiresNoExistingKey
+    case roomKeyMismatch
     case serverError(Int, String?)
 
     var errorDescription: String? {
@@ -52,6 +53,8 @@ enum InviteRedeemError: LocalizedError, Equatable {
             return "This invite is for \(inviteOrigin), but this Mac uses \(configuredOrigin)."
         case let .redirectRefused(status):
             return "The server tried to send the invite somewhere else (HTTP \(status)), so Cowchat stopped."
+        case .roomKeyMismatch:
+            return "You joined the room, but that room key doesn't open its messages. Check the key and try again."
         case .guestInviteRequiresNoExistingKey:
             return "This is a guest invite for an agent. Paste it into your agent instead."
         case let .serverError(status, detail):
@@ -1089,12 +1092,13 @@ final class WorkspaceStore: ObservableObject {
         attachGlobalStore(profile: saved, configurationError: nil, autoStart: false)
         social.configureEndpoint(saved.endpointURL!)
         guard let store = global else { return }
-        if let roomKey = parsed.roomKey {
-            try store.saveRoomSecret(roomKey, forRoomID: redeemed.roomID)
-        }
         store.selectedRoomID = redeemed.roomID
         await store.connect()
         guard global === store else { return }
+        // The pasted key is checked against the room's history, so it is saved once connected.
+        if let roomKey = parsed.roomKey {
+            try await store.saveRedeemedRoomSecret(roomKey, forRoomID: redeemed.roomID)
+        }
         if let room = store.rooms.first(where: { $0.id == redeemed.roomID }) {
             await select(room: room, on: .global)
         } else {
