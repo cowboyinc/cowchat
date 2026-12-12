@@ -36,6 +36,11 @@ enum InviteRedeemError: LocalizedError, Equatable {
     case promptServerMismatch(inviteOrigin: String, configuredOrigin: String)
     case redirectRefused(Int)
     case guestInviteRequiresNoExistingKey
+    /// The invite let the person into the room, but the pasted room key doesn't open its messages. The invite is
+    /// spent, so a retry saves a key for this room without sending the invite again.
+    case roomKeyMismatch(roomID: String)
+    /// The invite let the person into the room, but its key could not be checked or saved.
+    case roomKeyNotSaved(roomID: String)
     case serverError(Int, String?)
 
     var errorDescription: String? {
@@ -52,6 +57,10 @@ enum InviteRedeemError: LocalizedError, Equatable {
             return "This invite is for \(inviteOrigin), but this Mac uses \(configuredOrigin)."
         case let .redirectRefused(status):
             return "The server tried to send the invite somewhere else (HTTP \(status)), so Cowchat stopped."
+        case .roomKeyMismatch:
+            return "You joined the room, but that room key doesn't open its messages. Check the key and try again."
+        case .roomKeyNotSaved:
+            return "You joined the room, but its key couldn't be saved. Try again."
         case .guestInviteRequiresNoExistingKey:
             return "This is a guest invite for an agent. Paste it into your agent instead."
         case let .serverError(status, detail):
@@ -1089,21 +1098,42 @@ final class WorkspaceStore: ObservableObject {
         attachGlobalStore(profile: saved, configurationError: nil, autoStart: false)
         social.configureEndpoint(saved.endpointURL!)
         guard let store = global else { return }
-        if let roomKey = parsed.roomKey {
-            try store.saveRoomSecret(roomKey, forRoomID: redeemed.roomID)
-        }
         store.selectedRoomID = redeemed.roomID
         await store.connect()
         guard global === store else { return }
-        if let room = store.rooms.first(where: { $0.id == redeemed.roomID }) {
-            await select(room: room, on: .global)
-        } else {
-            try? await store.refreshRooms(selectFallbackForMissingSelection: false)
-            guard global === store else { return }
-            if let room = store.rooms.first(where: { $0.id == redeemed.roomID }) {
-                await select(room: room, on: .global)
+        // The pasted key is checked against the room's history, so it is saved once connected.
+        try await saveRoomKey(parsed.roomKey, forRedeemedRoomID: redeemed.roomID)
+    }
+
+    /// Saves the room key for a room an invite already let the person into, then opens the room. The invite is not
+    /// sent again, since redeeming spends a single-use one: the Redeem invite sheet calls this when the key failed after
+    /// the invite went through. A kept saved key is said once the room is open.
+    func saveRoomKey(_ roomKey: String?, forRedeemedRoomID roomID: String) async throws {
+        guard let store = global else { throw InviteRedeemError.roomKeyNotSaved(roomID: roomID) }
+        if !store.connectionStatus.isConnected {
+            await store.connect()
+            guard global === store, store.connectionStatus.isConnected else {
+                throw InviteRedeemError.roomKeyNotSaved(roomID: roomID)
             }
         }
+        var kept = false
+        if let roomKey = ParsedInvite.normalizeRoomKey(roomKey) {
+            kept = try await store.saveRedeemedRoomSecret(roomKey, forRoomID: roomID) == .keptSaved
+        }
+        guard global === store else { return }
+        if !store.rooms.contains(where: { $0.id == roomID }) {
+            try? await store.refreshRooms(selectFallbackForMissingSelection: false)
+            guard global === store else { return }
+        }
+        guard let room = store.rooms.first(where: { $0.id == roomID }) else { return }
+        await openRedeemed(room, on: store, keptSavedRoomKey: kept)
+    }
+
+    /// Opens a room an invite let the person into, and then tells them if its saved key was kept over the pasted one.
+    /// Opening a room clears the store's message, so the notice is set after.
+    private func openRedeemed(_ room: Room, on store: ChatStore, keptSavedRoomKey: Bool) async {
+        await select(room: room, on: .global)
+        if keptSavedRoomKey { store.errorMessage = ChatStore.keptSavedRoomKeyNotice }
     }
 
     private func validateInviteForExistingGlobalProfile(
@@ -1133,11 +1163,9 @@ final class WorkspaceStore: ObservableObject {
                 throw CowchatConnectionError.notConnected
             }
         }
-        guard let room = try await store.redeemInvite(
-            token: parsed.token,
-            roomKey: parsed.roomKey
-        ), global === store else { return }
-        await select(room: room, on: .global)
+        let redemption = try await store.redeemInvite(token: parsed.token, roomKey: parsed.roomKey)
+        guard let room = redemption.room, global === store else { return }
+        await openRedeemed(room, on: store, keptSavedRoomKey: redemption.keptSavedRoomKey)
     }
 
     /// The people of an account room other than the viewer.
