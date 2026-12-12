@@ -1050,4 +1050,68 @@ final class PosseSliceTests: XCTestCase {
         XCTAssertEqual(form.roomKey, "ck_room_a_secret")
         XCTAssertEqual(form.effectiveRoomKey, "ck_room_a_secret")
     }
+
+    // MARK: - R3 finding 1: a pasted key never replaces a working saved key unchecked
+
+    @MainActor
+    func testRedeemIntoKnownRoomWhileAnotherIsOpenKeepsWorkingSavedKey() async throws {
+        let suite = "PosseSliceTests.KeepSavedKey.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let preferences = ConnectionProfilePreferences(
+            defaults: defaults,
+            credentialStore: PosseInMemoryCredentialStore()
+        )
+        let profile = try preferences.save(
+            try ConnectionProfile.cowchatCloud(urlString: "wss://cloud.invalid/ws", apiKey: "existing-key")
+        )
+        func room(_ id: String, encrypted: Bool) -> Room {
+            Room(roomID: id, name: id, description: nil, parentID: nil, createdAt: "2026-12-07T12:00:00Z",
+                 createdBy: nil, visibility: "private", lastActivity: "2026-12-07T12:01:00Z", memberCount: 2,
+                 encrypted: encrypted, kind: "posse")
+        }
+        let open = room("room-open", encrypted: false)
+        let target = room("room-target", encrypted: true)
+        let workingSecret = "ck_working_secret"
+        let sample = ChatMessage(
+            messageID: "m-target-1", roomID: target.id, agentID: "posse-door", agentName: "posse",
+            content: try RoomCrypto.encrypt("scout: Desk open.", secret: workingSecret, roomID: target.id),
+            timestamp: "2026-12-07T12:01:00Z", seq: 1
+        )
+        let conn = PosseStubConnection(rooms: [open, target], historyByRoomID: [target.id: [sample]])
+        conn.redeemRoomID = target.id
+        let roomCredentials = PosseInMemoryCredentialStore()
+        let account = RoomCrypto.credentialAccount(profile: profile, roomID: target.id)
+        try roomCredentials.setCredential(workingSecret, for: account)
+        let store = ChatStore(
+            connection: conn,
+            defaults: defaults,
+            connectionProfile: profile,
+            connectionPreferences: preferences,
+            roomCredentialStore: roomCredentials
+        )
+        await store.connect()
+        await store.select(room: open)
+        XCTAssertEqual(store.selectedRoomID, open.id)
+
+        // A stale key: the saved one still decrypts the room, so it stays.
+        _ = try await store.redeemInvite(token: "cinv_again", roomKey: "ck_stale_secret")
+        XCTAssertEqual(try roomCredentials.credential(for: account), workingSecret)
+
+        // The right key for the room's history replaces it.
+        let rotated = "ck_rotated_secret"
+        conn.historyByRoomID[target.id] = [ChatMessage(
+            messageID: "m-target-2", roomID: target.id, agentID: "posse-door", agentName: "posse",
+            content: try RoomCrypto.encrypt("scout: New key.", secret: rotated, roomID: target.id),
+            timestamp: "2026-12-07T12:02:00Z", seq: 2
+        )]
+        _ = try await store.redeemInvite(token: "cinv_rotated", roomKey: rotated)
+        XCTAssertEqual(try roomCredentials.credential(for: account), rotated)
+
+        // With no history to check against, the saved key stays.
+        conn.historyByRoomID[target.id] = []
+        _ = try await store.redeemInvite(token: "cinv_empty", roomKey: "ck_unchecked")
+        XCTAssertEqual(try roomCredentials.credential(for: account), rotated)
+    }
 }
