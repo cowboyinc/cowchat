@@ -185,8 +185,7 @@ struct DebugScreenOpener: ViewModifier {
             }
         case "newRoom": workspace.presentNewRoom()
         case "joinWithCode":
-            for _ in 0..<80 where !workspace.canJoinWithCode { try? await Task.sleep(for: .milliseconds(250)) }
-            workspace.presentJoinWithCode()
+            workspace.presentRedeemInvite()
         case "settings": NotificationCenter.default.post(name: .cowchatShowSettings, object: nil)
         case "newMenu": DebugNewMenu.open()
         default: NSLog("Cowchat -debugScreen: unknown screen %@", screen)

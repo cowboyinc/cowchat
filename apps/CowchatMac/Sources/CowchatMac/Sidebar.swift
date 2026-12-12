@@ -491,8 +491,12 @@ private struct SidebarList: View {
                 .padding(.bottom, 2)
         case let .joinable(item):
             let connection = connection(of: item.server)
+            let kind: SidebarRoomKind = {
+                if case let .room(joinableRoom) = item.source, joinableRoom.isPosse { return .posse }
+                return .people
+            }()
             SidebarCell(name: item.name,
-                        placeIcon: SidebarPlaceIcon.icon(kind: .people, server: item.server, connection: connection),
+                        placeIcon: SidebarPlaceIcon.icon(kind: kind, server: item.server, connection: connection),
                         connection: connection, time: item.at?.cowchatShortTime(relativeTo: now) ?? "",
                         isSelected: false) {
                 switch item.source {

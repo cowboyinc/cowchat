@@ -152,6 +152,8 @@ enum SidebarRoomKind: Equatable {
     case session(LiveSession.Harness)
     case thisMac
     case people
+    /// A room with a posse door.
+    case posse
 }
 
 /// What the app knows of a server's connection for its cells, once it has been down for a while
@@ -229,6 +231,7 @@ enum SidebarPlaceIcon: Equatable {
     case session(LiveSession.Harness)
     case people
     case thisMac
+    case posse
     /// This Mac's server has failed.
     case thisMacFailed
     /// The API key's connection is connecting or disconnected.
@@ -242,7 +245,8 @@ enum SidebarPlaceIcon: Equatable {
                      connection: SidebarConnection) -> SidebarPlaceIcon {
         switch server {
         case .local:
-            return connection == .failed ? .thisMacFailed : .thisMac
+            if connection == .failed { return .thisMacFailed }
+            return kind == .posse ? .posse : .thisMac
         case .accountGlobal:
             return icon(kind)
         case .global:
@@ -259,6 +263,7 @@ enum SidebarPlaceIcon: Equatable {
         case let .session(harness): return .session(harness)
         case .thisMac: return .thisMac
         case .people: return .people
+        case .posse: return .posse
         }
     }
 
@@ -269,6 +274,7 @@ enum SidebarPlaceIcon: Equatable {
         case let .session(harness): return "\(harness.appName) session"
         case .people: return "Room with people"
         case .thisMac: return "On this Mac"
+        case .posse: return "Posse"
         case .thisMacFailed: return "Can't reach this Mac's server"
         case .onlineDown: return connection == .connecting ? "Connecting…" : "Offline"
         case .onlineFailed: return "Offline"
@@ -289,6 +295,10 @@ struct SidebarRoom: Identifiable, Equatable {
     var isUnread = false
     /// Whether a message in the room matches the search (`ChatStore.messageSearchRoomIDs`).
     var matchesMessages = false
+    /// Whether a posse door presence or forwarded actor message has been observed in this room.
+    var hasPosseDoor = false
+
+    var isPosse: Bool { room.isPosse || hasPosseDoor }
 
     var id: String { Self.id(room.id, on: server) }
 
@@ -296,6 +306,7 @@ struct SidebarRoom: Identifiable, Equatable {
     static func id(_ roomID: String, on server: WorkspaceStore.Server) -> String { "\(server.rawValue)/\(roomID)" }
 
     var kind: SidebarRoomKind {
+        if isPosse { return .posse }
         if server == .local { return .thisMac }
         return (session?.harness ?? harness).map { .session($0) } ?? .people
     }

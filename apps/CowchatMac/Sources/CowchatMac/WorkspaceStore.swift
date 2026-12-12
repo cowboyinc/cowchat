@@ -22,6 +22,59 @@ enum GlobalSignupError: LocalizedError, Equatable {
     }
 }
 
+struct RedeemedInvite: Equatable {
+    let apiKey: String
+    let roomID: String
+    let roomName: String?
+}
+
+enum InviteRedeemError: LocalizedError, Equatable {
+    case invalidInvite
+    case rateLimited
+    case malformedResponse
+    case serverMismatch
+    case promptServerMismatch(inviteOrigin: String, configuredOrigin: String)
+    case redirectRefused(Int)
+    case guestInviteRequiresNoExistingKey
+    case serverError(Int, String?)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidInvite:
+            return "That invite didn't work. Check the code or ask for a new one."
+        case .rateLimited:
+            return "Too many invite attempts from this network. Try again in a few minutes."
+        case .malformedResponse:
+            return "The server's invite reply was malformed."
+        case .serverMismatch:
+            return "Sign out of your Cowchat account before redeeming an invite on another server."
+        case let .promptServerMismatch(inviteOrigin, configuredOrigin):
+            return "This invite is for \(inviteOrigin), but this Mac uses \(configuredOrigin)."
+        case let .redirectRefused(status):
+            return "The server tried to send the invite somewhere else (HTTP \(status)), so Cowchat stopped."
+        case .guestInviteRequiresNoExistingKey:
+            return "This is a guest invite for an agent. Paste it into your agent instead."
+        case let .serverError(status, detail):
+            if let detail, !detail.isEmpty {
+                return "Could not redeem invite (\(detail))."
+            }
+            return "Could not redeem invite (HTTP \(status))."
+        }
+    }
+}
+
+final class InviteRedeemHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Keeps local, shared global, and account global connections independent.
 /// Room identifiers are scoped to the store that owns them.
 @MainActor
@@ -52,6 +105,7 @@ final class WorkspaceStore: ObservableObject {
 
     let local: ChatStore
     let notifications: SocialNotifications
+    let roomNotifications: LocalRoomNotifications
     /// The person's live sessions, each with its room, read from the account's rooms and `session_state`.
     let liveSessions = LiveSessions()
     let inbox: InboxStore
@@ -136,6 +190,8 @@ final class WorkspaceStore: ObservableObject {
     private let hostedCredentialFile: HostedAgentCredentialFile
     private let defaults: UserDefaults
     private let requestAPIKey: (URL) async throws -> String
+    private let redeemInviteHTTP: (URL, String) async throws -> RedeemedInvite
+    private let makeGlobalStore: (ConnectionProfile, Error?) -> ChatStore
     private let makeAccountStore: (ConnectionProfile) -> ChatStore
 
     lazy var social: SocialStore = {
@@ -411,18 +467,24 @@ final class WorkspaceStore: ObservableObject {
         defaults: UserDefaults = .standard,
         global: ChatStore? = nil,
         accountGlobal: ChatStore? = nil,
+        makeGlobalStore: ((ConnectionProfile, Error?) -> ChatStore)? = nil,
         makeAccountStore: ((ConnectionProfile) -> ChatStore)? = nil,
         socialCredentials: any CowchatCredentialStore = KeychainCowchatCredentialStore(),
         socialSession: URLSession = SocialAPI.secureSession,
         hostedCredentialFile: HostedAgentCredentialFile = HostedAgentCredentialFile(),
         agentConnections: AgentConnections? = nil,
-        requestAPIKey: @escaping (URL) async throws -> String = WorkspaceStore.requestAPIKeyOverHTTP
+        roomNotifications: LocalRoomNotifications? = nil,
+        requestAPIKey: @escaping (URL) async throws -> String = WorkspaceStore.requestAPIKeyOverHTTP,
+        redeemInviteHTTP: @escaping (URL, String) async throws -> RedeemedInvite = {
+            try await WorkspaceStore.redeemInviteOverHTTP($0, token: $1)
+        }
     ) {
         self.local = local
         self.socialSession = socialSession
         self.hostedCredentialFile = hostedCredentialFile
         self.agentConnections = agentConnections ?? AgentConnections()
         self.notifications = SocialNotifications(defaults: defaults)
+        self.roomNotifications = roomNotifications ?? LocalRoomNotifications()
         self.inbox = InboxStore(defaults: defaults)
         self.preferences = preferences
         self.socialCredentials = socialCredentials
@@ -435,10 +497,23 @@ final class WorkspaceStore: ObservableObject {
         }
         self.global = global
         self.accountGlobal = accountGlobal
+        self.makeGlobalStore = makeGlobalStore ?? { profile, configurationError in
+            ChatStore(
+                connection: CowchatConnection(profile: profile),
+                defaults: defaults,
+                connectionProfile: profile,
+                connectionPreferences: preferences,
+                connectionConfigurationError: configurationError
+            )
+        }
         self.makeAccountStore = makeAccountStore ?? { profile in
             ChatStore(connection: CowchatConnection(profile: profile), defaults: defaults, connectionProfile: profile)
         }
         self.requestAPIKey = requestAPIKey
+        self.redeemInviteHTTP = redeemInviteHTTP
+        if let global {
+            wireRoomNotifications(on: global, server: .global)
+        }
         showSelectedRooms()
         inbox.onSelectionChanged = { [weak self] in self?.showSelectedRooms() }
         // Read and done go to the account the Inbox shows, and to no other.
@@ -501,6 +576,10 @@ final class WorkspaceStore: ObservableObject {
     func start() {
         local.start()
         notifications.onOpenInboxItem = { [weak self] id in Task { await self?.openInboxItem(id: id) } }
+        notifications.onOpenRoom = { [weak self] roomID, serverRaw in
+            guard let server = Server(rawValue: serverRaw) else { return }
+            Task { await self?.openRoom(id: roomID, on: server) }
+        }
         notifications.setSession(social.savedSession)
         social.startMonitoring()
         global?.start()
@@ -521,6 +600,15 @@ final class WorkspaceStore: ObservableObject {
         await agentConnections.refresh()
         guard social.savedSession != nil, agentConnections.hasConnected else { return }
         _ = try? await social.ensureHostedBotKey()
+    }
+
+    func openRoom(id roomID: String, on server: Server) async {
+        guard let store = store(for: server) else { return }
+        if !store.rooms.contains(where: { $0.id == roomID }) {
+            try? await store.refreshRooms(selectFallbackForMissingSelection: false)
+        }
+        guard let room = store.rooms.first(where: { $0.id == roomID }) else { return }
+        await select(room: room, on: server)
     }
 
     func shutdownForAppTermination() async {
@@ -575,7 +663,8 @@ final class WorkspaceStore: ObservableObject {
                             session: server == .accountGlobal ? liveSessions.session(inRoom: room.id) : nil,
                             harness: harnesses[room.id],
                             isArchived: store.isArchived(room), isUnread: store.isUnread(room),
-                            matchesMessages: store.messageSearchRoomIDs.contains(room.id))
+                            matchesMessages: store.messageSearchRoomIDs.contains(room.id),
+                            hasPosseDoor: store.isPosse(room))
             }
         }
     }
@@ -839,14 +928,16 @@ final class WorkspaceStore: ObservableObject {
         starting = .newRoom(NewRoomRequest())
     }
 
-    /// "Join with invite code…", while the API-key connection is connected.
-    func presentJoinWithCode() {
-        guard canJoinWithCode else { return }
+    /// "Redeem invite…" (formerly "Join with invite code…"): works both when an
+    /// API-key connection is already connected AND when no `.global` API key exists yet.
+    func presentRedeemInvite() {
+        guard canRedeemInvite else { return }
         starting = .joinWithCode
     }
 
-    /// Whether Join with invite code can redeem a code: the API-key connection is connected, as Settings checked.
-    var canJoinWithCode: Bool { global?.connectionStatus.isConnected == true }
+    /// Redeeming an invite is always available: keyless HTTP mints a fresh API key when
+    /// no `.global` API key is configured yet.
+    var canRedeemInvite: Bool { true }
 
     /// Whether a room offers Copy connect prompt: every room but an account room someone else owns, since only an
     /// account room's owner can mint the guest invite the prompt carries.
@@ -861,11 +952,191 @@ final class WorkspaceStore: ObservableObject {
         starting = .addPerson(session)
     }
 
-    /// Join with invite code's Join: the code is redeemed for the API key, and the room it grants opens. When the room
-    /// is not listed yet, nothing opens and its cell arrives with the next list. It throws what the server said.
-    func joinWithCode(_ code: String) async throws {
-        guard let store = global else { throw CowchatConnectionError.notConnected }
-        guard let room = try await store.redeemInvite(token: code), global === store else { return }
+    struct InviteDestination: Equatable, Sendable {
+        let serverURL: URL
+        let displayOrigin: String
+        let mismatchMessage: String?
+    }
+
+    /// Resolves the destination server origin for display in the Redeem Invite sheet
+    /// without touching Keychain, and reports any cross-server conflict before submission.
+    func resolvedInviteDestination(promptServerURL: URL?) -> InviteDestination {
+        let normalizedPrompt = promptServerURL.flatMap(ParsedInvite.normalizeServerURL)
+        let configuredGlobalURL = global?.connectionProfile.endpointURL
+            ?? preferences.loadSavedCloudURL().flatMap(URL.init(string:))
+
+        if let configuredGlobalURL {
+            if let normalizedPrompt, !ParsedInvite.sameOrigin(normalizedPrompt, configuredGlobalURL) {
+                let inviteOrigin = ParsedInvite.displayOrigin(for: normalizedPrompt)
+                let configuredOrigin = ParsedInvite.displayOrigin(for: configuredGlobalURL)
+                return InviteDestination(
+                    serverURL: normalizedPrompt,
+                    displayOrigin: inviteOrigin,
+                    mismatchMessage: InviteRedeemError.promptServerMismatch(
+                        inviteOrigin: inviteOrigin,
+                        configuredOrigin: configuredOrigin
+                    ).errorDescription
+                )
+            }
+            return InviteDestination(
+                serverURL: configuredGlobalURL,
+                displayOrigin: ParsedInvite.displayOrigin(for: configuredGlobalURL),
+                mismatchMessage: nil
+            )
+        }
+
+        if let sessionEndpoint = social.savedSession?.endpoint {
+            if let normalizedPrompt, !ParsedInvite.sameOrigin(normalizedPrompt, sessionEndpoint) {
+                return InviteDestination(
+                    serverURL: normalizedPrompt,
+                    displayOrigin: ParsedInvite.displayOrigin(for: normalizedPrompt),
+                    mismatchMessage: InviteRedeemError.serverMismatch.errorDescription
+                )
+            }
+            return InviteDestination(
+                serverURL: sessionEndpoint,
+                displayOrigin: ParsedInvite.displayOrigin(for: sessionEndpoint),
+                mismatchMessage: nil
+            )
+        }
+
+        let targetURL = normalizedPrompt
+            ?? URL(string: ConnectionProfile.defaultGlobalURLString)!
+        return InviteDestination(
+            serverURL: targetURL,
+            displayOrigin: ParsedInvite.displayOrigin(for: targetURL),
+            mismatchMessage: nil
+        )
+    }
+
+    /// Redeems an invite token or multi-line posse prompt snippet (with optional room key).
+    /// - When `.global` already holds a connectable API key (or a saved Global profile exists
+    ///   in preferences/Keychain even if Global was temporarily disabled), validates server
+    ///   binding and redeems over the authenticated connection so the existing key is preserved.
+    /// - When no Global profile exists yet, validates any prompt server URL against the signed-in
+    ///   account session (if any), calls `POST <server>/api/invites/redeem` (without following
+    ///   redirects) to mint a room-scoped key, stores it in Keychain, saves any parsed/provided
+    ///   room key, connects, and opens the redeemed room.
+    func redeemInvite(
+        _ input: String,
+        roomKey explicitRoomKey: String? = nil,
+        serverURL explicitServerURL: URL? = nil
+    ) async throws {
+        guard let parsed = ParsedInvite.parse(
+            input,
+            explicitRoomKey: explicitRoomKey,
+            explicitServerURL: explicitServerURL
+        ) else {
+            throw InviteRedeemError.invalidInvite
+        }
+
+        if let store = global, store.connectionProfile.isConnectable {
+            try validateInviteForExistingGlobalProfile(
+                parsed,
+                configuredEndpoint: store.connectionProfile.endpointURL
+            )
+            try await redeemInviteAuthenticated(parsed, on: store)
+            return
+        }
+
+        // Before choosing keyless HTTP redemption, check persisted preferences / Keychain for
+        // an existing saved Global profile (for example when Global was disabled in memory or
+        // Keychain was locked at launch). Any credential read error must surface before
+        // consuming the invite so we never wipe or retire the user's saved Global key.
+        if let persistedProfile = try preferences.loadConfiguredCloudProfile() {
+            try validateInviteForExistingGlobalProfile(
+                parsed,
+                configuredEndpoint: persistedProfile.endpointURL
+            )
+            preferences.setGlobalEnabled(true)
+            global?.shutdownForRemoval()
+            attachGlobalStore(profile: persistedProfile, configurationError: nil, autoStart: false)
+            guard let store = global else { return }
+            try await redeemInviteAuthenticated(parsed, on: store)
+            return
+        }
+
+        let targetServerURL: URL
+        if let promptServerURL = parsed.serverURL {
+            if let session = social.savedSession,
+               !ParsedInvite.sameOrigin(promptServerURL, session.endpoint) {
+                throw InviteRedeemError.serverMismatch
+            }
+            targetServerURL = promptServerURL
+        } else {
+            let fallbackURLString = social.savedSession?.endpoint.absoluteString ?? savedOrDefaultGlobalURL()
+            guard let fallbackURL = URL(string: fallbackURLString) else {
+                throw ConnectionProfileError.invalidCloudURL
+            }
+            targetServerURL = fallbackURL
+        }
+
+        guard let redeemURL = Self.inviteRedeemURL(forCloudURLString: targetServerURL.absoluteString) else {
+            throw ConnectionProfileError.invalidCloudURL
+        }
+        let redeemed = try await redeemInviteHTTP(redeemURL, parsed.token)
+        let candidate = try ConnectionProfile.cowchatCloud(
+            urlString: targetServerURL.absoluteString,
+            apiKey: redeemed.apiKey
+        )
+        if let session = social.savedSession,
+           let candidateEndpoint = candidate.endpointURL,
+           !ParsedInvite.sameOrigin(candidateEndpoint, session.endpoint) {
+            throw InviteRedeemError.serverMismatch
+        }
+        let saved = try preferences.save(candidate)
+        global?.shutdownForRemoval()
+        attachGlobalStore(profile: saved, configurationError: nil, autoStart: false)
+        social.configureEndpoint(saved.endpointURL!)
+        guard let store = global else { return }
+        if let roomKey = parsed.roomKey {
+            try store.saveRoomSecret(roomKey, forRoomID: redeemed.roomID)
+        }
+        store.selectedRoomID = redeemed.roomID
+        await store.connect()
+        guard global === store else { return }
+        if let room = store.rooms.first(where: { $0.id == redeemed.roomID }) {
+            await select(room: room, on: .global)
+        } else {
+            try? await store.refreshRooms(selectFallbackForMissingSelection: false)
+            guard global === store else { return }
+            if let room = store.rooms.first(where: { $0.id == redeemed.roomID }) {
+                await select(room: room, on: .global)
+            }
+        }
+    }
+
+    private func validateInviteForExistingGlobalProfile(
+        _ parsed: ParsedInvite,
+        configuredEndpoint: URL?
+    ) throws {
+        if let promptServerURL = parsed.serverURL,
+           let configuredEndpoint,
+           !ParsedInvite.sameOrigin(promptServerURL, configuredEndpoint) {
+            throw InviteRedeemError.promptServerMismatch(
+                inviteOrigin: ParsedInvite.displayOrigin(for: promptServerURL),
+                configuredOrigin: ParsedInvite.displayOrigin(for: configuredEndpoint)
+            )
+        }
+        if parsed.isGuestInvite {
+            throw InviteRedeemError.guestInviteRequiresNoExistingKey
+        }
+    }
+
+    private func redeemInviteAuthenticated(
+        _ parsed: ParsedInvite,
+        on store: ChatStore
+    ) async throws {
+        if !store.connectionStatus.isConnected {
+            await store.connect()
+            guard global === store, store.connectionStatus.isConnected else {
+                throw CowchatConnectionError.notConnected
+            }
+        }
+        guard let room = try await store.redeemInvite(
+            token: parsed.token,
+            roomKey: parsed.roomKey
+        ), global === store else { return }
         await select(room: room, on: .global)
     }
 
@@ -1062,6 +1333,53 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    nonisolated static func makeInviteRedeemSession(
+        configuration: URLSessionConfiguration = .ephemeral
+    ) -> URLSession {
+        URLSession(
+            configuration: configuration,
+            delegate: InviteRedeemHTTPDelegate(),
+            delegateQueue: nil
+        )
+    }
+
+    nonisolated static let inviteRedeemSession: URLSession = makeInviteRedeemSession()
+
+    nonisolated static func redeemInviteOverHTTP(
+        _ redeemURL: URL,
+        token: String,
+        session: URLSession = WorkspaceStore.inviteRedeemSession
+    ) async throws -> RedeemedInvite {
+        var request = URLRequest(url: redeemURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["token": token])
+        request.timeoutInterval = 15
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        switch status {
+        case 200, 201:
+            guard let apiKey = body?["api_key"] as? String, !apiKey.isEmpty,
+                  let roomID = body?["room_id"] as? String, !roomID.isEmpty else {
+                throw InviteRedeemError.malformedResponse
+            }
+            return RedeemedInvite(
+                apiKey: apiKey,
+                roomID: roomID,
+                roomName: body?["room_name"] as? String
+            )
+        case 300..<400:
+            throw InviteRedeemError.redirectRefused(status)
+        case 404:
+            throw InviteRedeemError.invalidInvite
+        case 429:
+            throw InviteRedeemError.rateLimited
+        default:
+            throw InviteRedeemError.serverError(status, body?["error"] as? String)
+        }
+    }
+
     @discardableResult
     func saveGlobalConfiguration(url: String, apiKey: String) -> Bool {
         globalSetupError = nil
@@ -1097,17 +1415,37 @@ final class WorkspaceStore: ObservableObject {
         global = nil
     }
 
-    private func attachGlobalStore(profile: ConnectionProfile, configurationError: Error?) {
-        let store = ChatStore(
-            connection: CowchatConnection(profile: profile),
-            defaults: defaults,
-            connectionProfile: profile,
-            connectionPreferences: preferences,
-            connectionConfigurationError: configurationError
-        )
+    private func attachGlobalStore(
+        profile: ConnectionProfile,
+        configurationError: Error?,
+        autoStart: Bool = true
+    ) {
+        let store = makeGlobalStore(profile, configurationError)
+        wireRoomNotifications(on: store, server: .global)
         global = store
         store.searchText = searchText
-        store.start()
+        if autoStart { store.start() }
+    }
+
+    private func wireRoomNotifications(on store: ChatStore, server: Server) {
+        store.onIncomingMessage = { [weak self, weak store] message, decryptedText, room in
+            guard let self, let store else { return }
+            let viewerHandles = [
+                self.social.account?.handle,
+                self.social.account?.id,
+            ].compactMap { $0 }
+            self.roomNotifications.handleIncomingMessage(
+                message,
+                decryptedText: decryptedText,
+                in: room,
+                server: server,
+                viewerAgentID: store.agentID,
+                viewerHandles: viewerHandles,
+                preference: store.notificationPreference(for: room),
+                isRoomActive: self.isSelected(room, on: server),
+                notificationsEnabled: self.notifications.enabled
+            )
+        }
     }
 
     private static func makeGlobalStore(
