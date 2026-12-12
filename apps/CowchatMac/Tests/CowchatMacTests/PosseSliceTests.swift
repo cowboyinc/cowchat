@@ -47,7 +47,14 @@ private final class PosseStubConnection: CowchatConnectionProtocol {
     func leave(roomID: String) async throws {
         leftRoomIDs.append(roomID)
     }
+    /// Runs once, inside the next history request, before it answers.
+    var duringNextHistory: (() -> Void)?
+
     func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] {
+        if let during = duringNextHistory {
+            duringNextHistory = nil
+            during()
+        }
         let all = (historyByRoomID[roomID] ?? []).sorted { $0.seq < $1.seq }
         return Array(all.suffix(limit))
     }
@@ -1157,7 +1164,7 @@ final class PosseSliceTests: XCTestCase {
             _ = try await store.redeemInvite(token: "cinv_bad_key", roomKey: "ck_wrong_secret")
             XCTFail("A key that fails to decrypt the room must be refused")
         } catch let error as InviteRedeemError {
-            XCTAssertEqual(error, .roomKeyMismatch(roomID: target.id))
+            XCTAssertEqual(error, .roomKeyMismatch(RedeemedRoom(roomID: target.id, profile: profile)))
         }
         XCTAssertNil(try roomCredentials.credential(
             for: RoomCrypto.credentialAccount(profile: profile, roomID: target.id)
@@ -1216,7 +1223,7 @@ final class PosseSliceTests: XCTestCase {
             try await workspace.redeemInvite("cinv_single_use", roomKey: "ck_mistyped")
             XCTFail("A key that fails to decrypt the room must be refused")
         } catch let error as InviteRedeemError {
-            XCTAssertEqual(error, .roomKeyMismatch(roomID: target.id))
+            XCTAssertEqual(error, .roomKeyMismatch(RedeemedRoom(roomID: target.id, profile: try XCTUnwrap(workspace.global).connectionProfile)))
         }
         let store = try XCTUnwrap(workspace.global)
         let account = RoomCrypto.credentialAccount(profile: store.connectionProfile, roomID: target.id)
@@ -1231,7 +1238,7 @@ final class PosseSliceTests: XCTestCase {
         // The sheet's retry saves a key for the room the invite let the person into, with no invite.
         let callsBeforeRetry = httpCalls
         let tokensBeforeRetry = conn.redeemedTokens
-        try await workspace.saveRoomKey(secret, forRedeemedRoomID: target.id)
+        try await workspace.saveRoomKey(secret, for: RedeemedRoom(roomID: target.id, profile: store.connectionProfile))
         XCTAssertEqual(httpCalls, callsBeforeRetry)
         XCTAssertEqual(conn.redeemedTokens, tokensBeforeRetry)
         XCTAssertEqual(try roomCredentials.credential(for: account), secret)
@@ -1318,5 +1325,142 @@ final class PosseSliceTests: XCTestCase {
         XCTAssertEqual(try roomCredentials.credential(for: account), current)
         XCTAssertEqual(store.selectedRoomID, target.id)
         XCTAssertTrue(store.unlockedRoomIDs.contains(target.id))
+    }
+
+    // MARK: - #129 R2: the spent invite stays bound to its submission, connection and key generation
+
+    func testSpentInviteStaysBoundWhenTheSamePromptIsPastedAgainWithAnotherKey() throws {
+        let server = try XCTUnwrap(URL(string: "wss://server-a.example/ws"))
+        let room = RedeemedRoom(roomID: "room-a",
+                                profile: try ConnectionProfile.cowchatCloud(urlString: server.absoluteString, apiKey: "k"))
+        var form = RedeemInviteFormState()
+        form.updateCode("""
+        Server: wss://server-a.example/ws
+        cowchat invites redeem cinv_room_a
+        export COWCHAT_ROOM_KEY=ck_mistyped
+        """)
+        form.recordSpentInvite(room, token: form.token, serverURL: server, currentServerURL: server)
+        XCTAssertEqual(form.spentInviteRoom(serverURL: server), room)
+
+        // The corrected prompt for the same invite keeps the spent room, so Redeem doesn't send the invite again.
+        form.updateCode("""
+        Server: wss://server-a.example/ws
+        cowchat invites redeem cinv_room_a
+        export COWCHAT_ROOM_KEY=ck_corrected
+        """)
+        XCTAssertEqual(form.effectiveRoomKey, "ck_corrected")
+        XCTAssertEqual(form.spentInviteRoom(serverURL: server), room)
+        // A different server, or another invite, is a new redeem.
+        XCTAssertNil(form.spentInviteRoom(serverURL: try XCTUnwrap(URL(string: "wss://server-b.example/ws"))))
+        form.updateCode("cinv_room_b")
+        XCTAssertNil(form.spentInviteRoom(serverURL: server))
+    }
+
+    func testALateReplyForOneInviteNeverBindsAnotherInvitesKeyToItsRoom() throws {
+        let server = try XCTUnwrap(URL(string: "wss://server-a.example/ws"))
+        let roomA = RedeemedRoom(roomID: "room-a",
+                                 profile: try ConnectionProfile.cowchatCloud(urlString: server.absoluteString, apiKey: "k"))
+        var form = RedeemInviteFormState()
+        form.updateCode("cinv_room_a")
+        let submitted = form.token
+        // While invite A is in flight the person enters invite B, then A's key failure comes back.
+        form.updateCode("cinv_room_b")
+        form.recordSpentInvite(roomA, token: submitted, serverURL: server, currentServerURL: server)
+        XCTAssertNil(form.spentInviteRoom(serverURL: server))
+        // Back on A, nothing was recorded for it either: the reply was dropped, not parked.
+        form.updateCode("cinv_room_a")
+        XCTAssertNil(form.spentInviteRoom(serverURL: server))
+    }
+
+    @MainActor
+    func testKeyRetryIsRefusedOnceGlobalChangesAndMidCheckWritesNothing() async throws {
+        let suite = "PosseSliceTests.Rebind.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let preferences = ConnectionProfilePreferences(defaults: defaults, credentialStore: PosseInMemoryCredentialStore())
+        let profile = try preferences.save(
+            try ConnectionProfile.cowchatCloud(urlString: "wss://cloud.invalid/ws", apiKey: "first-key")
+        )
+        let target = posseRoom("room-rebind")
+        let secret = "ck_rebind_secret"
+        let conn = PosseStubConnection(
+            rooms: [target],
+            historyByRoomID: [target.id: [try sealed("scout: Desk open.", secret: secret, room: target, seq: 1)]]
+        )
+        let roomCredentials = PosseInMemoryCredentialStore()
+        let store = ChatStore(connection: conn, defaults: defaults, connectionProfile: profile,
+                              connectionPreferences: preferences, roomCredentialStore: roomCredentials)
+        await store.connect()
+        let workspace = WorkspaceStore(
+            local: ChatStore(connection: PosseStubConnection(), defaults: defaults, connectionProfile: .local),
+            preferences: preferences,
+            defaults: defaults,
+            global: store,
+            socialCredentials: PosseInMemoryCredentialStore()
+        )
+        let redeemed = RedeemedRoom(roomID: target.id, profile: profile)
+
+        // While the key check waits for history, Global switches to another key on the same server.
+        conn.duringNextHistory = {
+            XCTAssertTrue(store.saveAndUseCowchatCloud(url: "wss://cloud.invalid/ws", apiKey: "second-key"))
+        }
+        do {
+            _ = try await store.saveRedeemedRoomSecret(secret, for: redeemed)
+            XCTFail("A check that outlives its profile must write nothing")
+        } catch let error as InviteRedeemError {
+            XCTAssertEqual(error, .redeemedRoomMoved)
+        }
+        let switched = store.connectionProfile
+        XCTAssertNotEqual(switched, profile)
+        XCTAssertNil(try roomCredentials.credential(for: redeemed.keyScope))
+        XCTAssertNil(try roomCredentials.credential(
+            for: RoomCrypto.credentialAccount(profile: switched, roomID: target.id)
+        ))
+
+        // A retry from the sheet after the switch is refused before anything is written.
+        do {
+            try await workspace.saveRoomKey(secret, for: redeemed)
+            XCTFail("A retry bound to the old connection must be refused")
+        } catch let error as InviteRedeemError {
+            XCTAssertEqual(error, .redeemedRoomMoved)
+        }
+        XCTAssertNil(try roomCredentials.credential(
+            for: RoomCrypto.credentialAccount(profile: switched, roomID: target.id)
+        ))
+    }
+
+    @MainActor
+    func testAnOldKeyMessageAtTheTipNeitherRefusesTheCurrentKeyNorReplacesIt() async throws {
+        let suite = "PosseSliceTests.MixedTip.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let preferences = ConnectionProfilePreferences(defaults: defaults, credentialStore: PosseInMemoryCredentialStore())
+        let profile = try preferences.save(
+            try ConnectionProfile.cowchatCloud(urlString: "wss://cloud.invalid/ws", apiKey: "existing-key")
+        )
+        let target = posseRoom("room-mixed")
+        let earlier = "ck_earlier_secret"
+        let current = "ck_current_secret"
+        // Five messages under the current key, then an agent still on the earlier key posts last.
+        let history = try (1...5).map { try sealed("new \($0)", secret: current, room: target, seq: $0) }
+            + [try sealed("late old-key post", secret: earlier, room: target, seq: 6)]
+        let conn = PosseStubConnection(rooms: [target], historyByRoomID: [target.id: history])
+        let roomCredentials = PosseInMemoryCredentialStore()
+        let store = ChatStore(connection: conn, defaults: defaults, connectionProfile: profile,
+                              connectionPreferences: preferences, roomCredentialStore: roomCredentials)
+        await store.connect()
+        let redeemed = RedeemedRoom(roomID: target.id, profile: profile)
+
+        // No saved key: the current key opens some of the page, so it is saved, not refused.
+        let first = try await store.saveRedeemedRoomSecret(current, for: redeemed)
+        XCTAssertEqual(first, .saved)
+        XCTAssertEqual(try roomCredentials.credential(for: redeemed.keyScope), current)
+
+        // A stale prompt's earlier key opens the tip, but the saved key still opens messages, so it is kept.
+        let stale = try await store.saveRedeemedRoomSecret(earlier, for: redeemed)
+        XCTAssertEqual(stale, .keptSaved)
+        XCTAssertEqual(try roomCredentials.credential(for: redeemed.keyScope), current)
     }
 }
