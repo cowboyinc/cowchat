@@ -2310,9 +2310,9 @@ final class RoomTransitionTests: XCTestCase {
         connection.redeemedRoomID = granted.id
         connection.listedRooms = [granted]
 
-        let room = try await store.redeemInvite(token: "  cinv_tok  ")
+        let redemption = try await store.redeemInvite(token: "  cinv_tok  ")
 
-        XCTAssertEqual(room?.id, granted.id)
+        XCTAssertEqual(redemption.room?.id, granted.id)
         XCTAssertEqual(store.rooms.map(\.id), [granted.id])
         XCTAssertTrue(connection.operations.contains("invite-redeem:cinv_tok"))
         XCTAssertNil(store.selectedRoom, "redeem must not auto-select; the caller decides")

@@ -12,6 +12,33 @@ struct RedeemInviteFormState: Equatable, Sendable {
     private(set) var manualRoomKey: String?
     private(set) var promptServerURL: URL?
     private var lastPromptToken: String?
+    /// An invite whose redeem went through but whose room key failed, with the server it was sent to and the room it
+    /// let the person into. The invite is spent, so while the field holds the same invite for the same server, Redeem
+    /// saves a key for that room instead of sending it again.
+    private var spentInvite: SpentInvite?
+
+    private struct SpentInvite: Equatable, Sendable {
+        let token: String
+        let serverURL: URL
+        let room: RedeemedRoom
+    }
+
+    /// The invite the field holds now.
+    var token: String { code.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// The room a spent invite let the person into, while the field still holds that invite for that server.
+    func spentInviteRoom(serverURL: URL) -> RedeemedRoom? {
+        guard let spentInvite, spentInvite.token == token, spentInvite.serverURL == serverURL else { return nil }
+        return spentInvite.room
+    }
+
+    /// Records a submitted invite that went through but whose key failed. A reply that comes back after the field moved
+    /// to another invite or server is dropped, so one invite's key is never bound to another's room.
+    mutating func recordSpentInvite(_ room: RedeemedRoom, token submitted: String, serverURL submittedURL: URL,
+                                    currentServerURL: URL) {
+        guard submitted == token, submittedURL == currentServerURL else { return }
+        spentInvite = SpentInvite(token: submitted, serverURL: submittedURL, room: room)
+    }
 
     var effectiveRoomKey: String? {
         ParsedInvite.normalizeRoomKey(manualRoomKey) ?? promptDerivedRoomKey
@@ -173,17 +200,30 @@ struct JoinWithCodeSheet: View {
         let submittedCode = form.code
         let submittedRoomKey = form.effectiveRoomKey
         let submittedServerURL = form.resolvedPromptServerURL
+        let submittedToken = form.token
+        let submittedDestination = destination.serverURL
+        let spentRoom = form.spentInviteRoom(serverURL: submittedDestination)
         Task {
             do {
-                try await workspace.redeemInvite(
-                    submittedCode,
-                    roomKey: submittedRoomKey,
-                    serverURL: submittedServerURL
-                )
+                if let spentRoom {
+                    try await workspace.saveRoomKey(submittedRoomKey, for: spentRoom)
+                } else {
+                    try await workspace.redeemInvite(
+                        submittedCode,
+                        roomKey: submittedRoomKey,
+                        serverURL: submittedServerURL
+                    )
+                }
                 busy = false
                 dismiss()
             } catch {
                 busy = false
+                switch error as? InviteRedeemError {
+                case let .roomKeyMismatch(room), let .roomKeyNotSaved(room):
+                    form.recordSpentInvite(room, token: submittedToken, serverURL: submittedDestination,
+                                           currentServerURL: destination.serverURL)
+                default: break
+                }
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? "That invite didn't work."
             }
         }
