@@ -147,19 +147,12 @@ impl Social {
         shared["room_id"].as_str().unwrap().to_owned()
     }
 
-    /// Ends a session the way the server's sweep does when it hasn't heard
-    /// from it for five minutes, as after a long sleep.
-    fn expire(&self, session: &Session) {
-        let db = rusqlite::Connection::open(self.dir.path().join("server.db")).unwrap();
-        db.execute(
-            "UPDATE social_sessions SET last_seen=unixepoch()-301 WHERE id=?1",
-            [&session.id],
-        )
-        .unwrap();
-        assert_eq!(
-            self.store.social_expire_sessions().unwrap(),
-            vec![session.id.clone()]
-        );
+    /// Lets the server end a session it hasn't heard from for five minutes,
+    /// as after a long sleep.
+    async fn expire(&self, session: &Session) {
+        self.store
+            .expire_session(&session.id, &self.token(session))
+            .await;
     }
 
     /// The session's room and whether it has ended, from the server's table.
@@ -1379,7 +1372,7 @@ async fn an_expired_session_restarts_in_place_with_its_id_room_and_approvals() {
     let shared = social.shared_room("sleeper-work").await;
     social.approve(&shared, &session).await;
     let refused = social.token(&session);
-    social.expire(&session);
+    social.expire(&session).await;
     assert_eq!(social.server_row(&session), (session.room.clone(), true));
 
     let beat = social
@@ -1416,7 +1409,7 @@ async fn a_waiter_refused_by_the_server_restarts_the_session_and_keeps_waiting()
     let shared = social.shared_room("refused-work").await;
     social.approve(&shared, &session).await;
     let refused = social.token(&session);
-    social.expire(&session);
+    social.expire(&session).await;
     // The waiter's first connection is refused with the old token. It used to
     // retry that forever.
     let cursor = social.dir.path().join("refused.cursor");
@@ -1443,7 +1436,7 @@ async fn a_single_room_waiter_started_on_an_expired_token_restarts_the_session()
     let social = social().await;
     let session = social.start("single").await;
     let refused = social.token(&session);
-    social.expire(&session);
+    social.expire(&session).await;
     let waiter = social
         .bound(&session)
         .args(["wait", &session.room, "--loop", "--heartbeat-secs", "0"])
@@ -1721,7 +1714,7 @@ async fn a_restart_tries_the_previous_key_while_a_handover_is_pending() {
 
     // The listener's restart in place after the server ended it for silence.
     let refused = social.token(&restarted);
-    social.expire(&restarted);
+    social.expire(&restarted).await;
     let beat = social
         .bound(&restarted)
         .args(["session", "heartbeat", &restarted.id])
@@ -1742,7 +1735,8 @@ async fn a_single_room_waiter_heartbeat_restarts_an_expired_session() {
     let waiter = social
         .bound(&session)
         .args(["wait", &session.room, "--loop", "--heartbeat-secs", "1"])
-        .args(["--idle-timeout", "20", "--since-seq", "tip"])
+        // Long enough for the server's once-a-minute sweep to end the session.
+        .args(["--idle-timeout", "120", "--since-seq", "tip"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1752,7 +1746,7 @@ async fn a_single_room_waiter_heartbeat_restarts_an_expired_session() {
     human.join_room(&session.room).await.unwrap();
     until_listening(&human, &session.room, &session.id, true).await;
     let refused = social.token(&session);
-    social.expire(&session);
+    social.expire(&session).await;
     for _ in 0..100 {
         if social.token(&session) != refused {
             break;

@@ -312,7 +312,9 @@ impl Store {
     }
 
     fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(&self.db_path).unwrap()
+        let db = rusqlite::Connection::open(&self.db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db
     }
 
     /// A signed-in person's social action, through `/social/v1/<path>`.
@@ -424,29 +426,56 @@ impl Store {
         .unwrap()
     }
 
-    /// What the server's sweep does to sessions it hasn't heard from for five
-    /// minutes (`Store::social_expire_sessions` in Core). Returns the ended ids.
-    pub fn social_expire_sessions(&self) -> Result<Vec<String>, rusqlite::Error> {
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        let ids = {
-            let mut stale = tx.prepare(
-                "SELECT id FROM social_sessions WHERE ended_at IS NULL AND last_seen<unixepoch()-300",
-            )?;
-            let ids = stale
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            ids
-        };
-        tx.execute(
-            "UPDATE social_sessions SET ended_at=unixepoch(),token_digest=NULL \
-             WHERE ended_at IS NULL AND last_seen<unixepoch()-300",
-            [],
-        )?;
-        for id in &ids {
-            tx.execute("DELETE FROM presence WHERE agent_id=?1", [id])?;
+    /// Ends a session the way the running server does after a long sleep.
+    /// Only `last_seen` is backdated; the server's own sweep, which runs once
+    /// a minute, ends the session. A heartbeat in the meantime makes it fresh
+    /// again, so the backdate repeats until the sweep has ended it (or a
+    /// restart has replaced its token). The server must then refuse `token`,
+    /// the session's old one, over HTTP.
+    pub async fn expire_session(&self, id: &str, token: &str) {
+        let digest: Option<String> = self
+            .db()
+            .query_row(
+                "SELECT token_digest FROM social_sessions WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(150);
+        loop {
+            let db = self.db();
+            db.execute(
+                "UPDATE social_sessions SET last_seen=unixepoch()-301 \
+                 WHERE id=?1 AND ended_at IS NULL AND token_digest IS ?2",
+                rusqlite::params![id, digest],
+            )
+            .unwrap();
+            let swept: bool = db
+                .query_row(
+                    "SELECT ended_at IS NOT NULL OR token_digest IS NOT ?2 \
+                     FROM social_sessions WHERE id=?1",
+                    rusqlite::params![id, digest],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if swept {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server never swept session {id}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tx.commit()?;
-        Ok(ids)
+        let heartbeat = self.social_action(
+            token,
+            "POST",
+            &format!("sessions/{id}/heartbeat"),
+            &serde_json::json!({}),
+        );
+        assert!(
+            heartbeat.is_err(),
+            "the server still takes the expired session's token: {heartbeat:?}"
+        );
     }
 }

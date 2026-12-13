@@ -642,12 +642,15 @@ async fn saved_mint_key_starts_session_and_cli_uses_only_its_token() {
         .find_map(|line| line.strip_prefix("export COWCHAT_AGENT_ID="))
         .unwrap()
         .to_string();
-    conn.execute(
-        "UPDATE social_sessions SET last_seen=unixepoch()-301 WHERE id=?1",
-        [&first_id],
-    )
-    .unwrap();
-    store.social_expire_sessions().unwrap();
+    let first_file = env_text
+        .lines()
+        .find_map(|line| line.strip_prefix("export COWCHAT_SESSION_FILE="))
+        .unwrap();
+    let first_record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(first_file).unwrap()).unwrap();
+    store
+        .expire_session(&first_id, first_record["session_token"].as_str().unwrap())
+        .await;
     let mut resumed_hook = run_hook();
     resumed_hook
         .stdin
