@@ -17,7 +17,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// How a test's server is started, as the flags of `cowchat-server serve`.
-/// `127.0.0.1:0` picks a free port.
+/// `127.0.0.1:0` lets the server pick a free port; the address it bound is
+/// read from its log.
 pub struct ServerConfig {
     pub socket_path: PathBuf,
     pub tcp_addr: Option<String>,
@@ -67,22 +68,18 @@ pub fn server_bin() -> PathBuf {
     .clone()
 }
 
-fn free_port(addr: Option<&String>) -> Option<String> {
-    addr.map(|addr| {
-        if addr != "127.0.0.1:0" {
-            return addr.clone();
-        }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().to_string()
-    })
+/// The address a listener bound, from the line the server logs for it at
+/// info ("Listening on TCP: …", "HTTP/WebSocket listening on …").
+fn logged_addr(log: &str, prefix: &str) -> Option<String> {
+    log.lines()
+        .find_map(|line| line.split_once(prefix))
+        .map(|(_, addr)| addr.trim().to_owned())
 }
 
 impl CowchatServer {
     /// Starts the server and waits until its key file is written and every
     /// listener it was given accepts connections.
     pub async fn start(config: ServerConfig) -> CowchatServer {
-        let tcp_addr = free_port(config.tcp_addr.as_ref());
-        let http_addr = free_port(config.http_addr.as_ref());
         let mut command = Command::new(server_bin());
         command
             .arg("serve")
@@ -92,12 +89,13 @@ impl CowchatServer {
             .arg(&config.db_path)
             .arg("--key-file")
             .arg(&config.auth_key_path)
-            .env_remove("COWCHAT_MAX_ROOMS");
-        match &tcp_addr {
+            .env_remove("COWCHAT_MAX_ROOMS")
+            .env("RUST_LOG", "info");
+        match &config.tcp_addr {
             Some(addr) => command.args(["--tcp", addr]),
             None => command.arg("--no-tcp"),
         };
-        if let Some(addr) = &http_addr {
+        if let Some(addr) = &config.http_addr {
             command.args(["--http", addr]);
         }
         if config.no_auth {
@@ -122,14 +120,15 @@ impl CowchatServer {
             command.args(["--max-rooms", &max.to_string()]);
         }
         let log = config.db_path.with_extension("server.log");
+        let output = std::fs::File::create(&log).unwrap();
         command
             .stdin(Stdio::null())
-            .stdout(std::fs::File::create(&log).unwrap())
-            .stderr(std::fs::File::create(&log).unwrap());
+            .stdout(output.try_clone().unwrap())
+            .stderr(output);
         let mut server = CowchatServer {
             child: command.spawn().unwrap(),
-            tcp_addr,
-            http_addr,
+            tcp_addr: None,
+            http_addr: None,
             api_key: String::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -139,6 +138,13 @@ impl CowchatServer {
                     "cowchat-server exited ({status}): {}",
                     std::fs::read_to_string(&log).unwrap_or_default()
                 );
+            }
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if config.tcp_addr.is_some() && server.tcp_addr.is_none() {
+                server.tcp_addr = logged_addr(&text, "Listening on TCP: ");
+            }
+            if config.http_addr.is_some() && server.http_addr.is_none() {
+                server.http_addr = logged_addr(&text, "HTTP/WebSocket listening on ");
             }
             if server.ready(&config) {
                 break;
@@ -158,14 +164,16 @@ impl CowchatServer {
     }
 
     fn ready(&self, config: &ServerConfig) -> bool {
-        let listening = |addr: &Option<String>| {
-            addr.as_ref()
-                .is_none_or(|addr| std::net::TcpStream::connect(addr).is_ok())
+        let listening = |wanted: &Option<String>, bound: &Option<String>| {
+            wanted.is_none()
+                || bound
+                    .as_ref()
+                    .is_some_and(|addr| std::net::TcpStream::connect(addr).is_ok())
         };
         std::fs::metadata(&config.auth_key_path).is_ok_and(|m| m.len() > 0)
             && Path::new(&config.socket_path).exists()
-            && listening(&self.tcp_addr)
-            && listening(&self.http_addr)
+            && listening(&config.tcp_addr, &self.tcp_addr)
+            && listening(&config.http_addr, &self.http_addr)
     }
 
     pub fn tcp_addr(&self) -> Option<&str> {

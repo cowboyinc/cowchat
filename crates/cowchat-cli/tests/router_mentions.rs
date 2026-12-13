@@ -45,11 +45,11 @@ fn as_session(url: &str, home: &Path, session: &Session, args: &[&str]) -> Comma
     command
 }
 
-fn server_config(dir: &Path, addr: &std::net::SocketAddr, db_path: PathBuf) -> ServerConfig {
+fn server_config(dir: &Path, db_path: PathBuf) -> ServerConfig {
     ServerConfig {
         socket_path: dir.join("server.sock"),
         tcp_addr: None,
-        http_addr: Some(addr.to_string()),
+        http_addr: Some("127.0.0.1:0".into()),
         db_path,
         auth_key_path: dir.join("server-auth.key"),
         no_auth: false,
@@ -66,13 +66,11 @@ fn server_config(dir: &Path, addr: &std::net::SocketAddr, db_path: PathBuf) -> S
 async fn a_routed_session_wakes_on_the_routers_follow_up() {
     std::env::set_var("COWCHAT_SOCIAL_PUBLIC_ORIGIN", "https://chat.example");
     let dir = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
     let db_path = dir.path().join("server.db");
-    let server = CowchatServer::start(server_config(dir.path(), &addr, db_path.clone())).await;
-    let store = support::Store::new(&db_path, &addr.to_string());
-    let owner = support::sign_in(&addr.to_string(), &db_path, "router-owner", "Owner");
+    let server = CowchatServer::start(server_config(dir.path(), db_path.clone())).await;
+    let addr = server.http_addr().unwrap().to_owned();
+    let store = support::Store::new(&db_path, &addr);
+    let owner = support::sign_in(&addr, &db_path, "router-owner", "Owner");
     let device_key = owner["device_key"].as_str().unwrap();
     let bot = store
         .social_action(

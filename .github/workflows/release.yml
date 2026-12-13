@@ -254,6 +254,23 @@ jobs:
             echo "refusing suspicious tag: $TAG" >&2
             exit 1
           }
+          # The formula installs Core's cowchat-server from the pinned Core CLI
+          # release. Check the pin against that release's SHA256SUMS before
+          # anything is published, so a stale pin can't leave a live release
+          # with no tap update.
+          . ./cowchat-server.env
+          CORE_BASE="https://github.com/cowboyinc/cowboy-cli/releases/download/${CORE_CLI_TAG}"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            --output /tmp/core-SHA256SUMS "${CORE_BASE}/SHA256SUMS"
+          for pinned in "darwin-arm64:${COWCHAT_SERVER_DARWIN_ARM64_SHA256}" \
+            "linux-arm64:${COWCHAT_SERVER_LINUX_ARM64_SHA256}" \
+            "linux-x64:${COWCHAT_SERVER_LINUX_X64_SHA256}"; do
+            grep -Fxq "${pinned#*:}  cowchat-server-${pinned%%:*}.tar.gz" /tmp/core-SHA256SUMS || {
+              echo "cowchat-server.env does not match ${CORE_CLI_TAG}'s SHA256SUMS for ${pinned%%:*}" >&2
+              exit 1
+            }
+          done
+
           BASE="https://github.com/${REPO}/releases/download/${TAG}"
           NOTES='Signed and notarized Apple Silicon Cowchat.app DMG, plus prebuilt cowchat and cowchat-codex binaries (macOS arm64, Linux arm64/x86_64). The server is Core'"'"'s cowchat-server, from the cowboyinc/cowboy-cli release the app and the formula pin. Homebrew: `brew install --cask cowboyinc/tap/cowchat` for the app, `brew install cowboyinc/tap/cowchat` for the CLIs and the server — pending tap merge; this note is updated on promotion.'
           if [ -f "docs/releases/${TAG#v}.md" ]; then
@@ -277,21 +294,6 @@ jobs:
             exit 0
           fi
           echo "update_tap=true" >> "$GITHUB_OUTPUT"
-
-          # The formula installs Core's cowchat-server from the pinned Core CLI
-          # release; check the pin against that release's SHA256SUMS first.
-          . ./cowchat-server.env
-          CORE_BASE="https://github.com/cowboyinc/cowboy-cli/releases/download/${CORE_CLI_TAG}"
-          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
-            --output /tmp/core-SHA256SUMS "${CORE_BASE}/SHA256SUMS"
-          for pinned in "darwin-arm64:${COWCHAT_SERVER_DARWIN_ARM64_SHA256}" \
-            "linux-arm64:${COWCHAT_SERVER_LINUX_ARM64_SHA256}" \
-            "linux-x64:${COWCHAT_SERVER_LINUX_X64_SHA256}"; do
-            grep -Fxq "${pinned#*:}  cowchat-server-${pinned%%:*}.tar.gz" /tmp/core-SHA256SUMS || {
-              echo "cowchat-server.env does not match ${CORE_CLI_TAG}'s SHA256SUMS for ${pinned%%:*}" >&2
-              exit 1
-            }
-          done
 
           sed \
             -e "s|@TAG@|${TAG}|g" \
