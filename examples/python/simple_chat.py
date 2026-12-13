@@ -5,7 +5,7 @@ Connects to a running Cowchat server, joins the lobby,
 sends a greeting, then prints every message it receives.
 
 Usage:
-    cargo run -p cowchat-server -- serve
+    cowchat-server serve
     python examples/python/simple_chat.py [agent-name]
 """
 

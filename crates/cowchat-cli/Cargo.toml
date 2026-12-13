@@ -33,7 +33,5 @@ zeroize = "1"
 libc = "0.2"
 
 [dev-dependencies]
-cowchat-server.workspace = true
 tempfile = "3"
-rusqlite = { version = "0.32", features = ["bundled"] }
 chrono.workspace = true

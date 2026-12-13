@@ -1684,15 +1684,9 @@ final class RoomTransitionTests: XCTestCase {
     }
 
     /// The Destroy alert names what goes with the room, which the server deletes with it.
-    func testTheDestroyAlertNamesWhatTheServerDeletes() throws {
+    func testTheDestroyAlertNamesWhatTheServerDeletes() {
         XCTAssertEqual(ChatRoomView.destroyMessage,
                        "Deletes this room for everyone, with its messages, files, tasks and votes. This can't be undone.")
-        let store = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../../crates/cowchat-server/src/store.rs")
-        let source = try String(contentsOf: store, encoding: .utf8)
-        for table in ["messages", "blobs", "room_tasks", "votes"] {
-            XCTAssertTrue(source.contains("\"DELETE FROM \(table) WHERE room_id = ?1\""), "The server deletes \(table)")
-        }
     }
 
     @MainActor

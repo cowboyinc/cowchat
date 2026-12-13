@@ -89,6 +89,9 @@ case $VERSION in
 		;;
 esac
 
+# The bundled server is Core's release named by the pin, not this workspace's version.
+. "$ROOT/../../cowchat-server.env"
+
 verify_server_helper() {
 	app_root=$1
 	verification_phase=$2
@@ -98,8 +101,8 @@ verify_server_helper() {
 			"$verification_phase" "$server_path" >&2
 		exit 1
 	fi
-	if ! lipo "$server_path" -verify_arch arm64 || ! lipo "$server_path" -verify_arch x86_64; then
-		printf 'Cowchat server helper is not universal (%s).\n' "$verification_phase" >&2
+	if ! lipo "$server_path" -verify_arch arm64; then
+		printf 'Cowchat server helper is not arm64 (%s).\n' "$verification_phase" >&2
 		exit 1
 	fi
 	if ! codesign --verify --strict "$server_path"; then
@@ -137,7 +140,7 @@ verify_server_helper() {
 		printf 'Cowchat server helper could not report its version (%s).\n' "$verification_phase" >&2
 		exit 1
 	fi
-	if [ "$server_version_output" != "$SERVER_NAME $VERSION" ]; then
+	if [ "$server_version_output" != "$SERVER_NAME $COWCHAT_SERVER_VERSION" ]; then
 		printf 'Unexpected Cowchat server helper version (%s): %s\n' \
 			"$verification_phase" "$server_version_output" >&2
 		exit 1
@@ -149,7 +152,7 @@ verify_bridge_helper() {
 	verification_phase=$2
 	bridge_path="$app_root/$BRIDGE_RELATIVE_PATH"
 	if [ ! -f "$bridge_path" ] || [ ! -x "$bridge_path" ] || \
-		! lipo "$bridge_path" -verify_arch arm64 || ! lipo "$bridge_path" -verify_arch x86_64 || \
+		! lipo "$bridge_path" -verify_arch arm64 || \
 		! codesign --verify --strict "$bridge_path"; then
 		printf 'Cowchat Codex helper failed verification (%s): %s\n' "$verification_phase" "$bridge_path" >&2
 		exit 1
@@ -183,7 +186,7 @@ verify_cli_helper() {
 	verification_phase=$2
 	cli_path="$app_root/$CLI_RELATIVE_PATH"
 	if [ ! -f "$cli_path" ] || [ ! -x "$cli_path" ] || \
-		! lipo "$cli_path" -verify_arch arm64 || ! lipo "$cli_path" -verify_arch x86_64 || \
+		! lipo "$cli_path" -verify_arch arm64 || \
 		! codesign --verify --strict "$cli_path"; then
 		printf 'Cowchat CLI helper failed verification (%s): %s\n' "$verification_phase" "$cli_path" >&2
 		exit 1
@@ -244,8 +247,8 @@ if ! codesign --verify --deep --strict "$SOURCE_APP"; then
 	printf 'Cowchat.app is not validly signed: %s\n' "$SOURCE_APP" >&2
 	exit 1
 fi
-if ! lipo "$SOURCE_APP/Contents/MacOS/Cowchat" -verify_arch arm64 || ! lipo "$SOURCE_APP/Contents/MacOS/Cowchat" -verify_arch x86_64; then
-	printf '%s\n' 'Cowchat.app is not universal (arm64 + x86_64).' >&2
+if ! lipo "$SOURCE_APP/Contents/MacOS/Cowchat" -verify_arch arm64; then
+	printf '%s\n' 'Cowchat.app is not arm64.' >&2
 	printf '%s\n' 'Rebuild it with the current ./build-app.sh before packaging.' >&2
 	exit 1
 fi
@@ -478,8 +481,8 @@ verify_payload() {
 		exit 1
 	fi
 	codesign --verify --deep --strict "$volume_root/Cowchat.app"
-	if ! lipo "$volume_root/Cowchat.app/Contents/MacOS/Cowchat" -verify_arch arm64 || ! lipo "$volume_root/Cowchat.app/Contents/MacOS/Cowchat" -verify_arch x86_64; then
-		printf 'Cowchat.app lost a supported architecture in the %s image.\n' "$verification_phase" >&2
+	if ! lipo "$volume_root/Cowchat.app/Contents/MacOS/Cowchat" -verify_arch arm64; then
+		printf 'Cowchat.app is not arm64 in the %s image.\n' "$verification_phase" >&2
 		exit 1
 	fi
 	verify_server_helper "$volume_root/Cowchat.app" "$verification_phase image"

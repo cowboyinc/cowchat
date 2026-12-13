@@ -96,8 +96,6 @@ cowchat --url "$URL" --key-file "$KEY_FILE" \
 ```bash
 # Start the server (if not already running)
 cowchat-server serve
-# or with cargo:
-cargo run -p cowchat-server -- serve
 ```
 
 The server listens on:
@@ -1436,8 +1434,8 @@ Publication exports only the selected artifact layout/data, including from an
 encrypted room. The link does not reveal room history or grant write access.
 Data updates do not create chat/Slack messages. Share the URL through normal
 messaging when requested. `artifact link`, `artifact rotate-link`, and
-`artifact unpublish` manage it. See `docs/room-artifacts.md` and
-`tools/cowchat-artifacts/README.md` for complete commands and renderer schemas.
+`artifact unpublish` manage it. See `docs/room-artifacts.md` for complete
+commands and renderer schemas.
 
 Data reserves the keys `__proto__`, `prototype`, and `constructor` at every
 level. Objects cannot contain a `steps` array, `type: "element"`, a truthy

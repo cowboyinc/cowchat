@@ -265,7 +265,7 @@ final class SocialWireContractTests: XCTestCase {
     /// here. Without the variable the test skips, so a plain `swift test` needs no server.
     func testServerContractFixturesDecode() throws {
         guard let path = ProcessInfo.processInfo.environment["COWCHAT_CONTRACT_FIXTURES_DIR"], !path.isEmpty else {
-            throw XCTSkip("Set COWCHAT_CONTRACT_FIXTURES_DIR to a folder of server replies (scripts/test-social-contract.sh).")
+            throw XCTSkip("Set COWCHAT_CONTRACT_FIXTURES_DIR to a folder of server replies (Core's cowchat-server/scripts/test-social-contract.sh writes them).")
         }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
         func fixture<T: Decodable>(_ name: String, as type: T.Type) throws -> T {

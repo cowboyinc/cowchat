@@ -10,15 +10,17 @@ APP_NAME="Cowchat.app"
 SERVER_NAME="cowchat-server"
 BRIDGE_NAME="cowchat-codex"
 CLI_NAME="cowchat"
-SERVER_MANIFEST="$REPO_ROOT/Cargo.toml"
-SERVER_TARGET_DIR=${CARGO_TARGET_DIR:-"$REPO_ROOT/target"}
+WORKSPACE_MANIFEST="$REPO_ROOT/Cargo.toml"
+CARGO_TARGET=${CARGO_TARGET_DIR:-"$REPO_ROOT/target"}
+# Core's cowchat-server release this app bundles: tag, version and digest.
+SERVER_PIN=${COWCHAT_SERVER_PIN:-"$REPO_ROOT/cowchat-server.env"}
 RUST_TOOLCHAIN=${COWCHAT_RUST_TOOLCHAIN:-stable}
 APP_INFO_PLIST="$ROOT/AppBundle/Info.plist"
 ICON_SOURCE="$ROOT/Sources/CowchatMac/Resources/CowchatIcon.png"
 ICON_PACKAGE="$ROOT/Cowchat.icon"
 SIGNING_IDENTITY=${COWCHAT_CODESIGN_IDENTITY:--}
 
-SERVER_VERSION=$(awk '
+WORKSPACE_VERSION=$(awk '
 	$0 == "[workspace.package]" { in_workspace_package = 1; next }
 	in_workspace_package && /^\[/ { exit }
 	in_workspace_package && /^[[:space:]]*version[[:space:]]*=/ {
@@ -28,18 +30,28 @@ SERVER_VERSION=$(awk '
 		print version
 		exit
 	}
-' "$SERVER_MANIFEST")
-if [ -z "$SERVER_VERSION" ]; then
-	printf 'Could not resolve the Cowchat workspace version from: %s\n' "$SERVER_MANIFEST" >&2
+' "$WORKSPACE_MANIFEST")
+if [ -z "$WORKSPACE_VERSION" ]; then
+	printf 'Could not resolve the Cowchat workspace version from: %s\n' "$WORKSPACE_MANIFEST" >&2
 	exit 1
 fi
 APP_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
 	"$APP_INFO_PLIST" 2>/dev/null || true)
-if [ -z "$APP_VERSION" ] || [ "$APP_VERSION" != "$SERVER_VERSION" ]; then
-	printf 'Cowchat app/server version mismatch (app=%s, server=%s).\n' \
-		"${APP_VERSION:-<missing>}" "$SERVER_VERSION" >&2
+if [ -z "$APP_VERSION" ] || [ "$APP_VERSION" != "$WORKSPACE_VERSION" ]; then
+	printf 'Cowchat app/workspace version mismatch (app=%s, workspace=%s).\n' \
+		"${APP_VERSION:-<missing>}" "$WORKSPACE_VERSION" >&2
 	exit 1
 fi
+. "$SERVER_PIN"
+case $COWCHAT_SERVER_DARWIN_ARM64_SHA256 in
+	*[!0-9a-f]*|'')
+		printf 'The cowchat-server pin has no darwin-arm64 digest: %s\n' "$SERVER_PIN" >&2
+		exit 1
+		;;
+esac
+SERVER_ARCHIVE_NAME="$SERVER_NAME-darwin-arm64.tar.gz"
+SERVER_ARCHIVE_URL="https://github.com/cowboyinc/cowboy-cli/releases/download/$CORE_CLI_TAG/$SERVER_ARCHIVE_NAME"
+SERVER_FETCH_DIR="$CARGO_TARGET/core-$SERVER_NAME/$CORE_CLI_TAG"
 
 verify_server_binary() {
 	server_path=$1
@@ -49,15 +61,15 @@ verify_server_binary() {
 			"$verification_phase" "$server_path" >&2
 		exit 1
 	fi
-	if ! lipo "$server_path" -verify_arch arm64 || ! lipo "$server_path" -verify_arch x86_64; then
-		printf 'Cowchat server helper is not universal (%s).\n' "$verification_phase" >&2
+	if ! lipo "$server_path" -verify_arch arm64; then
+		printf 'Cowchat server helper is not arm64 (%s).\n' "$verification_phase" >&2
 		exit 1
 	fi
 	if ! server_version_output=$("$server_path" --version 2>/dev/null); then
 		printf 'Cowchat server helper could not report its version (%s).\n' "$verification_phase" >&2
 		exit 1
 	fi
-	if [ "$server_version_output" != "$SERVER_NAME $SERVER_VERSION" ]; then
+	if [ "$server_version_output" != "$SERVER_NAME $COWCHAT_SERVER_VERSION" ]; then
 		printf 'Unexpected Cowchat server helper version (%s): %s\n' \
 			"$verification_phase" "$server_version_output" >&2
 		exit 1
@@ -79,13 +91,13 @@ verify_helper_binary() {
 	helper_name=$2
 	verification_phase=$3
 	if [ ! -f "$helper_path" ] || [ ! -x "$helper_path" ] || \
-		! lipo "$helper_path" -verify_arch arm64 || ! lipo "$helper_path" -verify_arch x86_64; then
-		printf 'Cowchat helper is missing, not executable, or not universal (%s): %s\n' \
+		! lipo "$helper_path" -verify_arch arm64; then
+		printf 'Cowchat helper is missing, not executable, or not arm64 (%s): %s\n' \
 			"$verification_phase" "$helper_path" >&2
 		exit 1
 	fi
 	if ! helper_version_output=$("$helper_path" --version 2>/dev/null) || \
-		[ "$helper_version_output" != "$helper_name $SERVER_VERSION" ]; then
+		[ "$helper_version_output" != "$helper_name $WORKSPACE_VERSION" ]; then
 		printf 'Unexpected Cowchat helper version (%s): %s\n' \
 			"$verification_phase" "${helper_version_output:-<missing>}" >&2
 		exit 1
@@ -105,7 +117,7 @@ if ! command -v xcrun >/dev/null 2>&1; then
 	exit 1
 fi
 if ! command -v rustup >/dev/null 2>&1; then
-	printf '%s\n' 'Missing rustup; it is required to build both macOS server architectures.' >&2
+	printf '%s\n' 'Missing rustup; it is required to build the macOS helpers.' >&2
 	exit 1
 fi
 CARGO_BIN=$(rustup which --toolchain "$RUST_TOOLCHAIN" cargo)
@@ -116,57 +128,59 @@ if [ ! -x "$CARGO_BIN" ] || [ ! -x "$RUSTC_BIN" ]; then
 	exit 1
 fi
 
-# Build both supported Mac architectures so a versioned installer is never
-# silently tied to the architecture of the machine that produced it.
+# Apple Silicon only: Intel Macs are not supported.
 for chart_asset in index.html client.js client.css; do
     if [ ! -s "$ROOT/Sources/CowchatMac/Bundled/Charts/$chart_asset" ]; then
         printf 'Missing chart assets. Run pnpm --dir tools/cowchat-charts install --frozen-lockfile and node tools/cowchat-charts/bundle-mac.mjs before packaging.\n' >&2
         exit 1
     fi
 done
-swift build -c release --arch arm64 --arch x86_64
-BIN_DIR=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
+swift build -c release --arch arm64
+BIN_DIR=$(swift build -c release --arch arm64 --show-bin-path)
 APP_DIR="$BIN_DIR/$APP_NAME"
 RESOURCE_BUNDLE="$BIN_DIR/${PRODUCT}_${PRODUCT}.bundle"
 KIT_RESOURCE_BUNDLE="$BIN_DIR/CowchatKit_CowchatKit.bundle"
 
-for server_target in aarch64-apple-darwin x86_64-apple-darwin; do
-	if ! rustup target list --installed --toolchain "$RUST_TOOLCHAIN" | \
-		grep -Fxq "$server_target"; then
-		printf 'Rust target %s is not installed for toolchain %s.\n' \
-			"$server_target" "$RUST_TOOLCHAIN" >&2
-		printf 'Install it with: rustup target add --toolchain %s %s\n' \
-			"$RUST_TOOLCHAIN" "$server_target" >&2
-		exit 1
-	fi
-	MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$SERVER_TARGET_DIR" \
-		RUSTC="$RUSTC_BIN" "$CARGO_BIN" build --locked --release --package "$SERVER_NAME" \
-		--target "$server_target" --manifest-path "$SERVER_MANIFEST"
-	MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$SERVER_TARGET_DIR" \
-		RUSTC="$RUSTC_BIN" "$CARGO_BIN" build --locked --release --package "$BRIDGE_NAME" \
-		--target "$server_target" --manifest-path "$SERVER_MANIFEST"
-	MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$SERVER_TARGET_DIR" \
-		RUSTC="$RUSTC_BIN" "$CARGO_BIN" build --locked --release --package cowchat-cli \
-		--target "$server_target" --manifest-path "$SERVER_MANIFEST"
-done
-ARM_SERVER="$SERVER_TARGET_DIR/aarch64-apple-darwin/release/$SERVER_NAME"
-INTEL_SERVER="$SERVER_TARGET_DIR/x86_64-apple-darwin/release/$SERVER_NAME"
-ARM_BRIDGE="$SERVER_TARGET_DIR/aarch64-apple-darwin/release/$BRIDGE_NAME"
-INTEL_BRIDGE="$SERVER_TARGET_DIR/x86_64-apple-darwin/release/$BRIDGE_NAME"
-ARM_CLI="$SERVER_TARGET_DIR/aarch64-apple-darwin/release/$CLI_NAME"
-INTEL_CLI="$SERVER_TARGET_DIR/x86_64-apple-darwin/release/$CLI_NAME"
-if [ ! -f "$ARM_SERVER" ] || [ ! -f "$INTEL_SERVER" ]; then
-	printf '%s\n' 'Missing one or more release cowchat-server target slices.' >&2
+HELPER_TARGET=aarch64-apple-darwin
+if ! rustup target list --installed --toolchain "$RUST_TOOLCHAIN" | \
+	grep -Fxq "$HELPER_TARGET"; then
+	printf 'Rust target %s is not installed for toolchain %s.\n' \
+		"$HELPER_TARGET" "$RUST_TOOLCHAIN" >&2
+	printf 'Install it with: rustup target add --toolchain %s %s\n' \
+		"$RUST_TOOLCHAIN" "$HELPER_TARGET" >&2
 	exit 1
 fi
-if [ ! -f "$ARM_BRIDGE" ] || [ ! -f "$INTEL_BRIDGE" ]; then
-	printf '%s\n' 'Missing one or more release cowchat-codex target slices.' >&2
+MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$CARGO_TARGET" \
+	RUSTC="$RUSTC_BIN" "$CARGO_BIN" build --locked --release --package "$BRIDGE_NAME" \
+	--target "$HELPER_TARGET" --manifest-path "$WORKSPACE_MANIFEST"
+MACOSX_DEPLOYMENT_TARGET=13.0 CARGO_TARGET_DIR="$CARGO_TARGET" \
+	RUSTC="$RUSTC_BIN" "$CARGO_BIN" build --locked --release --package cowchat-cli \
+	--target "$HELPER_TARGET" --manifest-path "$WORKSPACE_MANIFEST"
+BUILT_BRIDGE="$CARGO_TARGET/$HELPER_TARGET/release/$BRIDGE_NAME"
+BUILT_CLI="$CARGO_TARGET/$HELPER_TARGET/release/$CLI_NAME"
+if [ ! -f "$BUILT_BRIDGE" ] || [ ! -f "$BUILT_CLI" ]; then
+	printf '%s\n' 'Missing a release cowchat-codex or cowchat CLI build.' >&2
 	exit 1
 fi
-if [ ! -f "$ARM_CLI" ] || [ ! -f "$INTEL_CLI" ]; then
-	printf '%s\n' 'Missing one or more release cowchat CLI target slices.' >&2
+
+# Core's server comes from its public CLI release, bound by the pinned digest.
+SERVER_ARCHIVE="$SERVER_FETCH_DIR/$SERVER_ARCHIVE_NAME"
+mkdir -p "$SERVER_FETCH_DIR"
+if [ ! -f "$SERVER_ARCHIVE" ]; then
+	curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+		--output "$SERVER_ARCHIVE.part" "$SERVER_ARCHIVE_URL"
+	mv "$SERVER_ARCHIVE.part" "$SERVER_ARCHIVE"
+fi
+SERVER_ARCHIVE_SHA256=$(shasum -a 256 "$SERVER_ARCHIVE" | awk '{ print $1 }')
+if [ "$SERVER_ARCHIVE_SHA256" != "$COWCHAT_SERVER_DARWIN_ARM64_SHA256" ]; then
+	printf 'Core cowchat-server archive digest mismatch: got %s, pinned %s (%s).\n' \
+		"$SERVER_ARCHIVE_SHA256" "$COWCHAT_SERVER_DARWIN_ARM64_SHA256" "$SERVER_ARCHIVE_URL" >&2
+	rm -f "$SERVER_ARCHIVE"
 	exit 1
 fi
+rm -f "$SERVER_FETCH_DIR/$SERVER_NAME"
+tar -xzf "$SERVER_ARCHIVE" -C "$SERVER_FETCH_DIR" "$SERVER_NAME"
+FETCHED_SERVER="$SERVER_FETCH_DIR/$SERVER_NAME"
 
 if [ ! -f "$BIN_DIR/$PRODUCT" ]; then
 	printf '%s\n' "Missing release executable: $BIN_DIR/$PRODUCT" >&2
@@ -180,8 +194,8 @@ if [ ! -d "$KIT_RESOURCE_BUNDLE" ]; then
 	printf '%s\n' "Missing SwiftPM resource bundle: $KIT_RESOURCE_BUNDLE" >&2
 	exit 1
 fi
-if ! lipo "$BIN_DIR/$PRODUCT" -verify_arch arm64 || ! lipo "$BIN_DIR/$PRODUCT" -verify_arch x86_64; then
-	printf '%s\n' 'Release executable is not universal (arm64 + x86_64).' >&2
+if ! lipo "$BIN_DIR/$PRODUCT" -verify_arch arm64; then
+	printf '%s\n' 'Release executable is not arm64.' >&2
 	exit 1
 fi
 
@@ -217,15 +231,15 @@ for component in Sparkle Autoupdate Updater.app XPCServices/Installer.xpc XPCSer
 done
 
 SERVER_HELPER="$APP_DIR/Contents/Helpers/$SERVER_NAME"
-lipo "$ARM_SERVER" "$INTEL_SERVER" -create -output "$SERVER_HELPER"
+cp "$FETCHED_SERVER" "$SERVER_HELPER"
 chmod 755 "$SERVER_HELPER"
 verify_server_binary "$SERVER_HELPER" "built app before signing"
 BRIDGE_HELPER="$APP_DIR/Contents/Helpers/$BRIDGE_NAME"
-lipo "$ARM_BRIDGE" "$INTEL_BRIDGE" -create -output "$BRIDGE_HELPER"
+cp "$BUILT_BRIDGE" "$BRIDGE_HELPER"
 chmod 755 "$BRIDGE_HELPER"
 verify_helper_binary "$BRIDGE_HELPER" "$BRIDGE_NAME" "built app before signing"
 CLI_HELPER="$APP_DIR/Contents/Helpers/$CLI_NAME"
-lipo "$ARM_CLI" "$INTEL_CLI" -create -output "$CLI_HELPER"
+cp "$BUILT_CLI" "$CLI_HELPER"
 chmod 755 "$CLI_HELPER"
 verify_helper_binary "$CLI_HELPER" "$CLI_NAME" "built app before signing"
 
@@ -335,8 +349,8 @@ INSTALL_STAGE=$(mktemp -d "$INSTALL_DIR/.cowchat-install.XXXXXX")
 INSTALL_CANDIDATE="$INSTALL_STAGE/$APP_NAME"
 ditto "$APP_DIR" "$INSTALL_CANDIDATE"
 codesign --verify --deep --strict "$INSTALL_CANDIDATE"
-if ! lipo "$INSTALL_CANDIDATE/Contents/MacOS/Cowchat" -verify_arch arm64 || ! lipo "$INSTALL_CANDIDATE/Contents/MacOS/Cowchat" -verify_arch x86_64; then
-	printf '%s\n' 'The staged installed app is not universal (arm64 + x86_64).' >&2
+if ! lipo "$INSTALL_CANDIDATE/Contents/MacOS/Cowchat" -verify_arch arm64; then
+	printf '%s\n' 'The staged installed app is not arm64.' >&2
 	exit 1
 fi
 INSTALL_SERVER_HELPER="$INSTALL_CANDIDATE/Contents/Helpers/$SERVER_NAME"

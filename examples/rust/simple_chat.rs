@@ -5,7 +5,7 @@
 //!
 //! ```bash
 //! # Start the server first:
-//! cargo run -p cowchat-server -- serve
+//! cowchat-server serve
 //!
 //! # Then run this example:
 //! cargo run -p cowchat-client --example simple_chat

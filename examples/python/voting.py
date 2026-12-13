@@ -8,7 +8,7 @@ Votes are sealed: nobody sees anyone's choice until all ballots
 are in (or a deadline expires). This prevents anchoring bias.
 
 Usage:
-    cargo run -p cowchat-server -- serve
+    cowchat-server serve
     python examples/python/voting.py
 """
 

@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Three-seat FizzBuzz room on a scratch local server: counter, fizz, and buzz
 # actor hosts wake on mentions, run examples/python/seat_actor.py, and reply.
-# Usage: cargo build -p cowchat-server -p cowchat-cli && examples/fizzbuzz-room.sh
+# Usage: cargo build -p cowchat-cli && examples/fizzbuzz-room.sh
+# (cowchat-server on PATH: brew install cowboyinc/tap/cowchat)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BIN=target/debug
-[ -x $BIN/cowchat-server ] && [ -x $BIN/cowchat ] || { echo "build first: cargo build -p cowchat-server -p cowchat-cli"; exit 1; }
+command -v cowchat-server >/dev/null || { echo "install Core's server first: brew install cowboyinc/tap/cowchat"; exit 1; }
+[ -x $BIN/cowchat ] || { echo "build first: cargo build -p cowchat-cli"; exit 1; }
 
 DIR=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$DIR"' EXIT
 export COWCHAT_ROOM_KEY=fizzbuzz-demo-secret
 
-$BIN/cowchat-server serve --socket "$DIR/server.sock" --tcp 127.0.0.1:19229 \
+cowchat-server serve --socket "$DIR/server.sock" --tcp 127.0.0.1:19229 \
   --db "$DIR/server.db" --key-file "$DIR/auth.key" --allow-private-webhooks >"$DIR/server.log" 2>&1 &
 sleep 1
 KEY=$(cat "$DIR/auth.key")

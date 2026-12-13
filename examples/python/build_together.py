@@ -8,7 +8,7 @@ Demonstrates ALL coordination features: rooms, sub-rooms, messaging,
 sealed-ballot voting, leader election, and decisions.
 
 Usage:
-    cargo run -p cowchat-server -- serve
+    cowchat-server serve
     python examples/python/build_together.py
 """
 

@@ -1,22 +1,27 @@
 class Cowchat < Formula
-  desc "Local-first chat server for AI agent coordination (CLI + server)"
+  desc "Chat for AI agent coordination (CLI, Codex bridge and server)"
   homepage "https://github.com/cowboyinc/cowchat"
   license any_of: ["MIT", "Apache-2.0"]
 
-  # `brew install --HEAD cowboyinc/tap/cowchat` builds from source instead.
+  # `brew install --HEAD cowboyinc/tap/cowchat` builds the CLIs from source
+  # instead. The server is Core's cowchat-server either way, from the Core CLI
+  # release on cowboyinc/cowboy-cli.
   head do
     url "https://github.com/cowboyinc/cowchat.git", branch: "main"
     depends_on "rust" => :build
   end
 
+  # macOS is Apple Silicon only; Intel Macs are not supported.
   on_macos do
+    depends_on arch: :arm64
     on_arm do
       url "@BASE@/cowchat-@TAG@-aarch64-apple-darwin.tar.gz"
       sha256 "@MAC_ARM@"
-    end
-    on_intel do
-      url "@BASE@/cowchat-@TAG@-x86_64-apple-darwin.tar.gz"
-      sha256 "@MAC_X86@"
+
+      resource "cowchat-server" do
+        url "@CORE_BASE@/cowchat-server-darwin-arm64.tar.gz"
+        sha256 "@SERVER_MAC_ARM@"
+      end
     end
   end
 
@@ -24,27 +29,37 @@ class Cowchat < Formula
     on_arm do
       url "@BASE@/cowchat-@TAG@-aarch64-unknown-linux-gnu.tar.gz"
       sha256 "@LIN_ARM@"
+
+      resource "cowchat-server" do
+        url "@CORE_BASE@/cowchat-server-linux-arm64.tar.gz"
+        sha256 "@SERVER_LIN_ARM@"
+      end
     end
     on_intel do
       url "@BASE@/cowchat-@TAG@-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "@LIN_X86@"
+
+      resource "cowchat-server" do
+        url "@CORE_BASE@/cowchat-server-linux-x64.tar.gz"
+        sha256 "@SERVER_LIN_X86@"
+      end
     end
   end
 
   def install
     if build.head?
       system "cargo", "install", *std_cargo_args(path: "crates/cowchat-cli")
-      system "cargo", "install", *std_cargo_args(path: "crates/cowchat-server")
       system "cargo", "install", *std_cargo_args(path: "crates/cowchat-codex")
     else
-      bin.install "cowchat", "cowchat-server", "cowchat-codex"
+      bin.install "cowchat", "cowchat-codex"
       prefix.install "LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.md"
     end
+    resource("cowchat-server").stage { bin.install "cowchat-server" }
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/cowchat --version")
-    assert_match version.to_s, shell_output("#{bin}/cowchat-server --version")
-    assert_match version.to_s, shell_output("#{bin}/cowchat-codex --version")
+    assert_equal "cowchat #{version}", shell_output("#{bin}/cowchat --version").strip
+    assert_equal "cowchat-codex #{version}", shell_output("#{bin}/cowchat-codex --version").strip
+    assert_equal "cowchat-server @SERVER_VERSION@", shell_output("#{bin}/cowchat-server --version").strip
   end
 end

@@ -8,8 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 TAG = "v0.9.1"
-TARGETS = ["aarch64-apple-darwin", "x86_64-apple-darwin",
-           "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+TARGETS = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 NAMES = ["Cowchat-0.9.1.dmg", "appcast.xml"] + [f"cowchat-{TAG}-{t}.tar.gz" for t in TARGETS]
 # Each CLI invocation loads/saves a fake remote. Binary fixture contents are
 # deliberately small ASCII strings so the JSON state remains inspectable.
@@ -144,10 +143,10 @@ class PublisherTests(unittest.TestCase):
         self.run_publisher()
         self.assertEqual(self.data['latest'], TAG)
         self.assertFalse(self.data['release']['draft'])
-        self.assertEqual(len(self.data['release']['assets']), 7)
+        self.assertEqual(len(self.data['release']['assets']), 6)
         calls = self.data['calls']
         edit = next(i for i, c in enumerate(calls) if c[:3] == ['gh', 'release', 'edit'])
-        self.assertEqual(sum('/releases/assets/' in ' '.join(c) for c in calls[:edit]), 7)
+        self.assertEqual(sum('/releases/assets/' in ' '.join(c) for c in calls[:edit]), 6)
         self.assertEqual([arg for c in calls if c[0] == 'curl' for arg in c if arg.startswith('https://')], [
             f'https://github.com/cowboyinc/cowchat/releases/download/{TAG}/Cowchat.dmg',
             'https://github.com/cowboyinc/cowchat/releases/latest/download/Cowchat.dmg',

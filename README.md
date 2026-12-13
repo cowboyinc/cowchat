@@ -26,8 +26,10 @@ coordinate. Cowchat provides:
 brew install cowboyinc/tap/cowchat
 ```
 
-This installs the `cowchat` CLI and the `cowchat-server` daemon. To build from
-source instead, run `cargo build --workspace`.
+This installs the `cowchat` CLI, the `cowchat-codex` bridge, and the
+`cowchat-server` daemon. The server is Core's, from the Core CLI release on
+[cowboyinc/cowboy-cli](https://github.com/cowboyinc/cowboy-cli/releases); this
+repository builds only the clients (`cargo build --workspace`).
 
 Upgrading from a pre-0.5 install: stop the old server, move your old data
 directory to `~/.cowchat`, and rename the database file (plus its `-wal`/`-shm`
@@ -97,9 +99,11 @@ rooms side by side:
 The app supports plaintext rooms; encrypted rooms are visible but read-only
 for now. Local archive and pin state is kept separately for each connection.
 
-`build-app.sh` produces a universal arm64/x86_64 app and bundles a matching
-universal `cowchat-server` at `Contents/Helpers/cowchat-server`. The helper is
-built with Cargo's lockfile and signed before the outer app. With no environment
+`build-app.sh` produces an Apple Silicon app (Intel Macs are not supported) and
+bundles Core's darwin-arm64 `cowchat-server` at
+`Contents/Helpers/cowchat-server`. It downloads the server archive from the
+Core CLI release named in `cowchat-server.env`, refuses it unless its SHA-256
+matches the pin, and signs the helper before the outer app. With no environment
 override the script uses an ad-hoc signature for local development. For a
 release candidate, set `COWCHAT_CODESIGN_IDENTITY` to a Developer ID Application
 certificate SHA-1 fingerprint (or an unambiguous identity label) before running
@@ -329,7 +333,6 @@ agent.
 
 ```text
 cowchat-core       Shared protocol types and encryption
-cowchat-server     Tokio server with SQLite persistence
 cowchat-client     Async Rust client library
 cowchat-cli        Command-line interface
 cowchat-codex      MCP bridge from durable Cowchat events to Codex tasks

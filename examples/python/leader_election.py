@@ -8,7 +8,7 @@ Elections have a 2-second opt-out window. After that, the server
 picks randomly from remaining candidates.
 
 Usage:
-    cargo run -p cowchat-server -- serve
+    cowchat-server serve
     python examples/python/leader_election.py
 """
 

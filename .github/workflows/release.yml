@@ -1,8 +1,10 @@
 name: Release
 
-# Build prebuilt cowchat, cowchat-server and cowchat-codex binaries for four targets, package a
-# signed and notarized universal Cowchat macOS app, publish the release, and
-# open an idempotent formula PR against cowboyinc/homebrew-tap.
+# Build prebuilt cowchat and cowchat-codex binaries for three targets, package a
+# signed and notarized Apple Silicon Cowchat macOS app around Core's
+# cowchat-server, publish the release, and open an idempotent formula PR
+# against cowboyinc/homebrew-tap. The server itself is Core's, pinned in
+# cowchat-server.env; this repository does not build one.
 on:
   push:
     tags: ["v*"]
@@ -34,8 +36,6 @@ jobs:
         include:
           - runner: macos-26
             target: aarch64-apple-darwin
-          - runner: macos-26
-            target: x86_64-apple-darwin
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
@@ -52,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked --target "${{ matrix.target }}" \
-            -p cowchat-cli -p cowchat-server -p cowchat-codex
+            -p cowchat-cli -p cowchat-codex
           cargo install cargo-about --locked --features cli
           cargo about generate --locked --target "${{ matrix.target }}" \
             about.hbs > THIRD-PARTY-NOTICES.md
@@ -66,7 +66,7 @@ jobs:
             exit 1
           }
           tar -czf "cowchat-${TAG}-${{ matrix.target }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" cowchat cowchat-server cowchat-codex \
+            -C "target/${{ matrix.target }}/release" cowchat cowchat-codex \
             -C "$GITHUB_WORKSPACE" LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -93,7 +93,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
           toolchain: stable
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
@@ -160,7 +160,7 @@ jobs:
             | awk '/Developer ID Application/ { print $2; exit }')
           test -n "$IDENTITY"
           echo "COWCHAT_CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
-      - name: Build and verify universal Cowchat.app
+      - name: Build and verify Cowchat.app
         working-directory: apps/CowchatMac
         run: |
           set -euo pipefail
@@ -168,9 +168,7 @@ jobs:
           APP="$HOME/Applications/Cowchat.app"
           codesign --verify --deep --strict "$APP"
           lipo "$APP/Contents/MacOS/Cowchat" -verify_arch arm64
-          lipo "$APP/Contents/MacOS/Cowchat" -verify_arch x86_64
           lipo "$APP/Contents/Helpers/cowchat-server" -verify_arch arm64
-          lipo "$APP/Contents/Helpers/cowchat-server" -verify_arch x86_64
           codesign -dv --verbose=4 "$APP" 2>&1 \
             | grep -F 'Authority=Developer ID Application:'
           codesign -dv --verbose=4 "$APP/Contents/Helpers/cowchat-server" 2>&1 \
@@ -257,7 +255,7 @@ jobs:
             exit 1
           }
           BASE="https://github.com/${REPO}/releases/download/${TAG}"
-          NOTES='Signed and notarized universal Cowchat.app DMG, plus prebuilt cowchat, cowchat-server and cowchat-codex binaries (macOS arm64/x86_64, Linux arm64/x86_64). Homebrew: `brew install --cask cowboyinc/tap/cowchat` for the app, `brew install cowboyinc/tap/cowchat` for the CLIs — pending tap merge; this note is updated on promotion.'
+          NOTES='Signed and notarized Apple Silicon Cowchat.app DMG, plus prebuilt cowchat and cowchat-codex binaries (macOS arm64, Linux arm64/x86_64). The server is Core'"'"'s cowchat-server, from the cowboyinc/cowboy-cli release the app and the formula pin. Homebrew: `brew install --cask cowboyinc/tap/cowchat` for the app, `brew install cowboyinc/tap/cowchat` for the CLIs and the server — pending tap merge; this note is updated on promotion.'
           if [ -f "docs/releases/${TAG#v}.md" ]; then
             printf -v NOTES '%s\n\n%s' "$(cat "docs/releases/${TAG#v}.md")" "$NOTES"
           fi
@@ -266,7 +264,6 @@ jobs:
             shasum -a 256 "dist/cowchat-${TAG}-$1.tar.gz" | awk '{print $1}'
           }
           MAC_ARM=$(sha aarch64-apple-darwin)
-          MAC_X86=$(sha x86_64-apple-darwin)
           LIN_ARM=$(sha aarch64-unknown-linux-gnu)
           LIN_X86=$(sha x86_64-unknown-linux-gnu)
           VERSION="${TAG#v}"
@@ -281,13 +278,32 @@ jobs:
           fi
           echo "update_tap=true" >> "$GITHUB_OUTPUT"
 
+          # The formula installs Core's cowchat-server from the pinned Core CLI
+          # release; check the pin against that release's SHA256SUMS first.
+          . ./cowchat-server.env
+          CORE_BASE="https://github.com/cowboyinc/cowboy-cli/releases/download/${CORE_CLI_TAG}"
+          curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+            --output /tmp/core-SHA256SUMS "${CORE_BASE}/SHA256SUMS"
+          for pinned in "darwin-arm64:${COWCHAT_SERVER_DARWIN_ARM64_SHA256}" \
+            "linux-arm64:${COWCHAT_SERVER_LINUX_ARM64_SHA256}" \
+            "linux-x64:${COWCHAT_SERVER_LINUX_X64_SHA256}"; do
+            grep -Fxq "${pinned#*:}  cowchat-server-${pinned%%:*}.tar.gz" /tmp/core-SHA256SUMS || {
+              echo "cowchat-server.env does not match ${CORE_CLI_TAG}'s SHA256SUMS for ${pinned%%:*}" >&2
+              exit 1
+            }
+          done
+
           sed \
             -e "s|@TAG@|${TAG}|g" \
             -e "s|@BASE@|${BASE}|g" \
             -e "s|@MAC_ARM@|${MAC_ARM}|g" \
-            -e "s|@MAC_X86@|${MAC_X86}|g" \
             -e "s|@LIN_ARM@|${LIN_ARM}|g" \
             -e "s|@LIN_X86@|${LIN_X86}|g" \
+            -e "s|@CORE_BASE@|${CORE_BASE}|g" \
+            -e "s|@SERVER_VERSION@|${COWCHAT_SERVER_VERSION}|g" \
+            -e "s|@SERVER_MAC_ARM@|${COWCHAT_SERVER_DARWIN_ARM64_SHA256}|g" \
+            -e "s|@SERVER_LIN_ARM@|${COWCHAT_SERVER_LINUX_ARM64_SHA256}|g" \
+            -e "s|@SERVER_LIN_X86@|${COWCHAT_SERVER_LINUX_X64_SHA256}|g" \
             .github/cowchat-formula.rb.tmpl > /tmp/cowchat.rb
 
           sed \
@@ -341,7 +357,7 @@ jobs:
           gh pr create --repo cowboyinc/homebrew-tap \
             --head "cowchat-${TAG}" --base main \
             --title "cowchat ${TAG}" \
-            --body "Automated formula and cask bump from the cowchat release workflow. Formula installs cowchat, cowchat-server and cowchat-codex; the cask installs Cowchat.app from the notarized DMG." || true
+            --body "Automated formula and cask bump from the cowchat release workflow. Formula installs cowchat and cowchat-codex from this release and Core's cowchat-server from cowboyinc/cowboy-cli; the cask installs Cowchat.app from the notarized DMG." || true
           OPEN=$(gh pr list --repo cowboyinc/homebrew-tap \
             --head "cowchat-${TAG}" --state open --json number --jq 'length')
           [ "$OPEN" -ge 1 ] || {

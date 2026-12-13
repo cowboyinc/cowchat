@@ -84,19 +84,21 @@ grep -q 'Applications.*symlink to /Applications' "$ROOT/build-dmg.sh"
 grep -q 'with timeout of 30 seconds' "$ROOT/build-dmg.sh"
 grep -q 'Finder automation is unavailable' "$ROOT/build-dmg.sh"
 grep -q 'lipo .* -verify_arch arm64' "$ROOT/build-app.sh"
-grep -q 'lipo .* -verify_arch x86_64' "$ROOT/build-app.sh"
 grep -q 'lipo .* -verify_arch arm64' "$ROOT/build-dmg.sh"
-grep -q 'lipo .* -verify_arch x86_64' "$ROOT/build-dmg.sh"
+if grep -Eq 'verify_arch x86_64|x86_64-apple-darwin|--arch x86_64' "$ROOT/build-app.sh" "$ROOT/build-dmg.sh"; then
+	printf '%s\n' 'Cowchat.app is Apple Silicon only; the build scripts must not name x86_64.' >&2
+	exit 1
+fi
 grep -Fq "Contents/Helpers/\$SERVER_NAME" "$ROOT/build-app.sh"
 grep -Fq "Contents/Helpers/\$SERVER_NAME" "$ROOT/build-dmg.sh"
 grep -Fq "Contents/Helpers/\$BRIDGE_NAME" "$ROOT/build-app.sh"
 grep -Fq "Contents/Helpers/\$BRIDGE_NAME" "$ROOT/build-dmg.sh"
 grep -Fq "Contents/Helpers/\$CLI_NAME" "$ROOT/build-app.sh"
 grep -Fq "Contents/Helpers/\$CLI_NAME" "$ROOT/build-dmg.sh"
-grep -Fq "\"\$CARGO_BIN\" build --locked --release --package \"\$SERVER_NAME\"" "$ROOT/build-app.sh"
+grep -Fq "SERVER_ARCHIVE_SHA256=\$(shasum -a 256 \"\$SERVER_ARCHIVE\"" "$ROOT/build-app.sh"
 grep -Fq 'MACOSX_DEPLOYMENT_TARGET=13.0' "$ROOT/build-app.sh"
-grep -Fq 'aarch64-apple-darwin x86_64-apple-darwin' "$ROOT/build-app.sh"
-grep -Fq 'Cowchat app/server version mismatch' "$ROOT/build-app.sh"
+grep -Fq 'HELPER_TARGET=aarch64-apple-darwin' "$ROOT/build-app.sh"
+grep -Fq 'Cowchat app/workspace version mismatch' "$ROOT/build-app.sh"
 grep -Fq "verify_server_binary \"\$INSTALL_SERVER_HELPER\" \"staged installed app\"" "$ROOT/build-app.sh"
 grep -Fq "verify_server_signature \"\$INSTALL_SERVER_HELPER\" \"staged installed app\"" "$ROOT/build-app.sh"
 grep -Fq "verify_server_helper \"\$volume_root/Cowchat.app\" \"\$verification_phase image\"" "$ROOT/build-dmg.sh"
@@ -132,11 +134,11 @@ if [ "$install_copy_line" -ge "$install_verify_line" ] || \
 	exit 1
 fi
 
-server_lipo_line=$(grep -nF "lipo \"\$ARM_SERVER\" \"\$INTEL_SERVER\" -create -output \"\$SERVER_HELPER\"" "$ROOT/build-app.sh" | cut -d: -f1)
+server_copy_line=$(grep -nF "cp \"\$FETCHED_SERVER\" \"\$SERVER_HELPER\"" "$ROOT/build-app.sh" | cut -d: -f1)
 server_sign_line=$(grep -nF "codesign --force --sign - \"\$SERVER_HELPER\"" "$ROOT/build-app.sh" | cut -d: -f1)
 app_sign_line=$(grep -nF "codesign --force --sign - \"\$APP_DIR\"" "$ROOT/build-app.sh" | cut -d: -f1)
-if [ "$server_lipo_line" -ge "$server_sign_line" ] || [ "$server_sign_line" -ge "$app_sign_line" ]; then
-	printf '%s\n' 'The universal server helper must be assembled and signed before the outer app.' >&2
+if [ "$server_copy_line" -ge "$server_sign_line" ] || [ "$server_sign_line" -ge "$app_sign_line" ]; then
+	printf '%s\n' 'The server helper must be copied in and signed before the outer app.' >&2
 	exit 1
 fi
 
@@ -201,23 +203,30 @@ APP_HOME="$APP_TEST/home"
 APP_CARGO_TARGET="$APP_TEST/cargo-target"
 APP_BUILD_EVENTS="$APP_TEST/build-events.log"
 TEST_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/AppBundle/Info.plist")
+. "$ROOT/../../cowchat-server.env"
+SERVER_TEST_VERSION=$COWCHAT_SERVER_VERSION
+APP_SERVER_FETCH="$APP_CARGO_TARGET/core-cowchat-server/$CORE_CLI_TAG"
 mkdir -p "$APP_SHIMS" "$APP_BIN/CowchatMac_CowchatMac.bundle" "$APP_BIN/CowchatKit_CowchatKit.bundle" \
 	"$APP_HOME/Applications/Cowchat.app/Contents" \
 	"$APP_CARGO_TARGET/aarch64-apple-darwin/release" \
-	"$APP_CARGO_TARGET/x86_64-apple-darwin/release"
+	"$APP_TEST/server-archive" "$APP_SERVER_FETCH"
 printf '%s\n' 'previous-install' > "$APP_HOME/Applications/Cowchat.app/Contents/sentinel"
-printf '%s\n' 'fake-universal-binary' > "$APP_BIN/CowchatMac"
-for test_target in aarch64-apple-darwin x86_64-apple-darwin; do
-	test_server="$APP_CARGO_TARGET/$test_target/release/cowchat-server"
-	printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat-server $TEST_VERSION'" > "$test_server"
-	chmod +x "$test_server"
-	test_bridge="$APP_CARGO_TARGET/$test_target/release/cowchat-codex"
-	printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat-codex $TEST_VERSION'" > "$test_bridge"
-	chmod +x "$test_bridge"
-	test_cli="$APP_CARGO_TARGET/$test_target/release/cowchat"
-	printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat $TEST_VERSION'" > "$test_cli"
-	chmod +x "$test_cli"
-done
+printf '%s\n' 'fake-arm64-binary' > "$APP_BIN/CowchatMac"
+test_bridge="$APP_CARGO_TARGET/aarch64-apple-darwin/release/cowchat-codex"
+printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat-codex $TEST_VERSION'" > "$test_bridge"
+chmod +x "$test_bridge"
+test_cli="$APP_CARGO_TARGET/aarch64-apple-darwin/release/cowchat"
+printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat $TEST_VERSION'" > "$test_cli"
+chmod +x "$test_cli"
+# A stand-in for Core's release archive, already fetched, and a pin naming its digest.
+printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat-server $SERVER_TEST_VERSION'" \
+	> "$APP_TEST/server-archive/cowchat-server"
+chmod +x "$APP_TEST/server-archive/cowchat-server"
+tar -czf "$APP_SERVER_FETCH/cowchat-server-darwin-arm64.tar.gz" -C "$APP_TEST/server-archive" cowchat-server
+APP_SERVER_PIN="$APP_TEST/cowchat-server.env"
+printf '%s\n' "CORE_CLI_TAG=$CORE_CLI_TAG" "COWCHAT_SERVER_VERSION=$SERVER_TEST_VERSION" \
+	"COWCHAT_SERVER_DARWIN_ARM64_SHA256=$(shasum -a 256 "$APP_SERVER_FETCH/cowchat-server-darwin-arm64.tar.gz" | awk '{ print $1 }')" \
+	> "$APP_SERVER_PIN"
 
 APP_ARTIFACTS="$APP_TEST/artifacts"
 APP_SPARKLE="$APP_ARTIFACTS/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/Versions/B"
@@ -263,7 +272,7 @@ cat > "$APP_SHIMS/rustup" <<'SHIM'
 #!/bin/sh
 case ${1:-} in
 	target)
-		printf '%s\n' 'aarch64-apple-darwin' 'x86_64-apple-darwin'
+		printf '%s\n' 'aarch64-apple-darwin'
 		;;
 	which)
 		for argument do tool_name=$argument; done
@@ -327,25 +336,28 @@ if /usr/bin/env \
 	COWCHAT_SWIFT_ARTIFACTS_DIR="$APP_ARTIFACTS" \
 	COWCHAT_TEST_BIN_DIR="$APP_BIN" \
 	COWCHAT_TEST_BUILD_EVENTS="$APP_BUILD_EVENTS" \
+	COWCHAT_SERVER_PIN="$APP_SERVER_PIN" \
 	COWCHAT_TEST_FAIL_DITTO=1 \
 	"$ROOT/build-app.sh" > "$APP_TEST/build.log" 2>&1; then
 	printf '%s\n' 'The injected app copy failure unexpectedly succeeded.' >&2
 	exit 1
 fi
-if ! grep -Fq 'cargo:13.0:build --locked --release --package cowchat-server --target aarch64-apple-darwin' "$APP_BUILD_EVENTS" || \
-	! grep -Fq 'cargo:13.0:build --locked --release --package cowchat-server --target x86_64-apple-darwin' "$APP_BUILD_EVENTS"; then
-	printf '%s\n' 'The app build did not request both locked server helper slices for macOS 13.' >&2
+if ! grep -Fq 'cargo:13.0:build --locked --release --package cowchat-cli --target aarch64-apple-darwin' "$APP_BUILD_EVENTS" || \
+	! grep -Fq 'cargo:13.0:build --locked --release --package cowchat-codex --target aarch64-apple-darwin' "$APP_BUILD_EVENTS"; then
+	printf '%s\n' 'The app build did not request the locked arm64 helpers for macOS 13.' >&2
+	exit 1
+fi
+if grep -F 'cargo:' "$APP_BUILD_EVENTS" | grep -Fq 'cowchat-server'; then
+	printf '%s\n' 'The app build must take cowchat-server from Core, not build it.' >&2
 	exit 1
 fi
 cmp "$APP_ARTIFACTS/LICENSE" "$APP_BIN/Cowchat.app/Contents/Resources/Sparkle-LICENSE.txt"
 
-dynamic_lipo_line=$(grep -n 'lipo:.* -create -output .*Contents/Helpers/cowchat-server' "$APP_BUILD_EVENTS" | head -n 1 | cut -d: -f1)
 dynamic_server_sign_line=$(grep -n 'codesign:--force --sign - .*Contents/Helpers/cowchat-server' "$APP_BUILD_EVENTS" | head -n 1 | cut -d: -f1)
 dynamic_app_sign_line=$(grep -n 'codesign:--force --sign - .*Cowchat.app$' "$APP_BUILD_EVENTS" | head -n 1 | cut -d: -f1)
-if [ -z "$dynamic_lipo_line" ] || [ -z "$dynamic_server_sign_line" ] || [ -z "$dynamic_app_sign_line" ] || \
-	[ "$dynamic_lipo_line" -ge "$dynamic_server_sign_line" ] || \
+if [ -z "$dynamic_server_sign_line" ] || [ -z "$dynamic_app_sign_line" ] || \
 	[ "$dynamic_server_sign_line" -ge "$dynamic_app_sign_line" ]; then
-	printf '%s\n' 'The app build did not assemble and sign the server helper inside-out.' >&2
+	printf '%s\n' 'The app build did not sign the server helper before the outer app.' >&2
 	exit 1
 fi
 if [ "$(cat "$APP_HOME/Applications/Cowchat.app/Contents/sentinel")" != "previous-install" ]; then
@@ -357,6 +369,10 @@ if find "$APP_HOME/Applications" -maxdepth 1 -name '.cowchat-install.*' | grep -
 	exit 1
 fi
 
+# A fetched server archive that does not match the pinned digest is refused
+# and discarded, and the installed app is left alone.
+cp "$APP_SERVER_FETCH/cowchat-server-darwin-arm64.tar.gz" "$APP_TEST/good-server.tar.gz"
+printf '%s\n' 'tampered' >> "$APP_SERVER_FETCH/cowchat-server-darwin-arm64.tar.gz"
 if /usr/bin/env \
 	HOME="$APP_HOME" \
 	PATH="$APP_SHIMS:/usr/bin:/bin:/usr/sbin:/sbin" \
@@ -364,6 +380,30 @@ if /usr/bin/env \
 	COWCHAT_SWIFT_ARTIFACTS_DIR="$APP_ARTIFACTS" \
 	COWCHAT_TEST_BIN_DIR="$APP_BIN" \
 	COWCHAT_TEST_BUILD_EVENTS="$APP_BUILD_EVENTS" \
+	COWCHAT_SERVER_PIN="$APP_SERVER_PIN" \
+	"$ROOT/build-app.sh" > "$APP_TEST/digest-mismatch.log" 2>&1; then
+	printf '%s\n' 'A server archive with the wrong digest unexpectedly built.' >&2
+	exit 1
+fi
+if ! grep -Fq 'Core cowchat-server archive digest mismatch' "$APP_TEST/digest-mismatch.log" || \
+	[ -e "$APP_SERVER_FETCH/cowchat-server-darwin-arm64.tar.gz" ]; then
+	printf '%s\n' 'A server archive digest mismatch was not reported and discarded.' >&2
+	exit 1
+fi
+if [ "$(cat "$APP_HOME/Applications/Cowchat.app/Contents/sentinel")" != "previous-install" ]; then
+	printf '%s\n' 'A refused server archive touched the prior installation.' >&2
+	exit 1
+fi
+cp "$APP_TEST/good-server.tar.gz" "$APP_SERVER_FETCH/cowchat-server-darwin-arm64.tar.gz"
+
+if /usr/bin/env \
+	HOME="$APP_HOME" \
+	PATH="$APP_SHIMS:/usr/bin:/bin:/usr/sbin:/sbin" \
+	CARGO_TARGET_DIR="$APP_CARGO_TARGET" \
+	COWCHAT_SWIFT_ARTIFACTS_DIR="$APP_ARTIFACTS" \
+	COWCHAT_TEST_BIN_DIR="$APP_BIN" \
+	COWCHAT_TEST_BUILD_EVENTS="$APP_BUILD_EVENTS" \
+	COWCHAT_SERVER_PIN="$APP_SERVER_PIN" \
 	COWCHAT_TEST_SIGNAL_AFTER_BACKUP=1 \
 	"$ROOT/build-app.sh" > "$APP_TEST/signal-after-backup.log" 2>&1; then
 	printf '%s\n' 'The injected signal after backup unexpectedly succeeded.' >&2
@@ -389,8 +429,8 @@ DMG_OUTPUT="$DMG_TEST/output"
 mkdir -p "$DMG_SHIMS" "$DMG_APP/Contents/MacOS" \
 	"$DMG_APP/Contents/Helpers" "$DMG_TMP" "$DMG_OUTPUT"
 cp "$ROOT/AppBundle/Info.plist" "$DMG_APP/Contents/Info.plist"
-printf '%s\n' 'fake-universal-binary' > "$DMG_APP/Contents/MacOS/Cowchat"
-printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat-server $TEST_VERSION'" \
+printf '%s\n' 'fake-arm64-binary' > "$DMG_APP/Contents/MacOS/Cowchat"
+printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat-server $SERVER_TEST_VERSION'" \
 	> "$DMG_APP/Contents/Helpers/cowchat-server"
 chmod +x "$DMG_APP/Contents/Helpers/cowchat-server"
 printf '%s\n' '#!/bin/sh' "printf '%s\\n' 'cowchat-codex $TEST_VERSION'" \
@@ -566,7 +606,7 @@ run_rejected_source_helper_test wrong-bridge-version "$BAD_BRIDGE_APP" \
 run_rejected_source_helper_test wrong-cli-version "$BAD_CLI_APP" \
 	'Unexpected Cowchat CLI helper version (source app): cowchat 9.9.9' 0 0
 run_rejected_source_helper_test wrong-architecture "$DMG_APP" \
-	'Cowchat server helper is not universal (source app).' 1 0
+	'Cowchat server helper is not arm64 (source app).' 1 0
 run_rejected_source_helper_test invalid-signature "$DMG_APP" \
 	'Cowchat server helper signature is invalid (source app)' 0 1
 run_rejected_source_helper_test wrong-signing-team "$DMG_APP" \

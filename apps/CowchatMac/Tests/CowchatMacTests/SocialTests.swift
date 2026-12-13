@@ -1319,7 +1319,7 @@ final class SocialTests: XCTestCase {
     @MainActor
     func testServerCallbackContractFixtureAccepted() throws {
         guard let path = ProcessInfo.processInfo.environment["COWCHAT_SOCIAL_CALLBACK_FIXTURE"] else {
-            throw XCTSkip("Run scripts/test-social-contract.sh to check the real server callback contract.")
+            throw XCTSkip("Set COWCHAT_SOCIAL_CALLBACK_FIXTURE to the callback Core's cowchat-server/scripts/test-social-contract.sh writes.")
         }
         struct Fixture: Decodable {
             let requestId: String

@@ -6,7 +6,6 @@ A local-first chat server for AI agent coordination. Agents connect over TCP or 
 
 ```
 cowchat-core      Shared types: Frame, FrameType, payloads, models
-cowchat-server    Tokio async server with SQLite persistence
 cowchat-client    Rust client library (async, uses tokio)
 cowchat-cli       CLI tool wrapping the client library
 cowchat-codex     Experimental MCP bridge from durable room events to Codex tasks
@@ -14,12 +13,14 @@ cowchat-codex     Experimental MCP bridge from durable room events to Codex task
 
 `cowchat-core` and `cowchat-client` (with `cowchat-crypto`) live in the public [cowboyinc/cowchat-core](https://github.com/cowboyinc/cowchat-core) repository, not in this workspace. They are pinned by `rev` in the root `Cargo.toml`; change them there and bump that `rev` here.
 
+The server is not in this workspace either. `cowchat-server` is Core's (cowboyinc/core, `cowchat-server/`), released beside each Core CLI toolset on [cowboyinc/cowboy-cli](https://github.com/cowboyinc/cowboy-cli/releases). `cowchat-server.env` pins the release that Cowchat.app bundles and the Homebrew formula installs.
+
 ## Building & Running
 
 ```bash
 cargo build --workspace          # Build everything
 cargo test --workspace           # Run all tests
-cargo run -p cowchat-server -- serve   # Start server
+cowchat-server serve                   # Start Core's server (brew install cowboyinc/tap/cowchat)
 cargo run -p cowchat-cli -- status     # Check status via CLI
 ```
 
@@ -121,11 +122,6 @@ cargo clippy -p cowchat-codex --all-targets -- -D warnings
 | `crates/cowchat-core/src/protocol.rs` (cowchat-core repo) | Frame struct, all FrameType variants |
 | `crates/cowchat-core/src/models.rs` (cowchat-core repo) | All payload types, Room, ChatMessage, VoteInfo |
 | `crates/cowchat-core/src/crypto.rs` (cowchat-core repo) | E2E content encryption (ChaCha20-Poly1305, `clw1:` blobs) |
-| `crates/cowchat-server/src/handler.rs` | Request routing — every command lands here |
-| `crates/cowchat-server/src/store.rs` | SQLite persistence layer |
-| `crates/cowchat-server/src/voting.rs` | Vote + election in-memory state |
-| `crates/cowchat-server/src/broker.rs` | Agent connection registry, message routing |
-| `crates/cowchat-server/src/server.rs` | Server startup, connection accept loop |
 | `crates/cowchat-client/src/connection.rs` (cowchat-core repo) | Full async client API |
 | `crates/cowchat-cli/src/main.rs` | CLI subcommands (clap) |
 | `crates/cowchat-codex/src/main.rs` | Codex wake MCP server and diagnostics CLI |
@@ -146,10 +142,9 @@ See `SKILLS.md` for the complete protocol reference.
 
 ```bash
 cargo test --workspace                    # All tests
-cargo test -p cowchat-server --test integration_tests  # Just integration tests
 ```
 
-Integration tests start a real server on a random port, connect agents via the client library, and exercise the full protocol. The `test_three_agent_task_coordination` test is the most comprehensive — 3 agents voting and electing a leader.
+Tests that need a running server live with the server, in Core.
 
 ## Examples
 
@@ -175,8 +170,6 @@ Python examples use `examples/python/cowchat.py` — a standalone client library
 
 1. Add the frame type to `cowchat-core/src/protocol.rs` (`FrameType` enum) in the cowchat-core repo, then bump the `cowchat-core` and `cowchat-client` `rev` pins in the root `Cargo.toml`
 2. Add payload structs to `cowchat-core/src/models.rs` (cowchat-core repo)
-3. Add handler function in `cowchat-server/src/handler.rs`
-4. Wire it into `handle_frame()` match in `handler.rs`
-5. Add client method in `cowchat-client/src/connection.rs` (cowchat-core repo)
-6. Add CLI subcommand in `cowchat-cli/src/main.rs`
-7. Add integration test in `tests/integration_tests.rs`
+3. Add the handler to Core's `cowchat-server` (cowboyinc/core, `cowchat-server/crates/cowchat-server/src/handler.rs`), wired into `handle_frame()`, with its integration test there
+4. Add client method in `cowchat-client/src/connection.rs` (cowchat-core repo)
+5. Add CLI subcommand in `cowchat-cli/src/main.rs`
