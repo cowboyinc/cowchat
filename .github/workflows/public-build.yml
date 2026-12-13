@@ -54,6 +54,18 @@ jobs:
           cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/metadata.json"
           python3 scripts/check-core-pin.py "$RUNNER_TEMP/metadata.json"
       - run: cargo fmt --all -- --check
+      # The CLI tests run against Core's cowchat-server, the release
+      # cowchat-server.env pins.
+      - name: Fetch Core's cowchat-server
+        run: |
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) platform=linux-x64 ;;
+            Linux-ARM64) platform=linux-arm64 ;;
+            macOS-ARM64) platform=darwin-arm64 ;;
+            *) echo "no Core cowchat-server for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          bin=$(sh scripts/fetch-core-server.sh "$platform" "$RUNNER_TEMP/core-cowchat-server")
+          echo "COWCHAT_SERVER_BIN=$bin" >> "$GITHUB_ENV"
       - run: cargo test --locked --workspace --all-targets --all-features
       - run: cargo build --locked --release -p cowchat-cli -p cowchat-codex
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020

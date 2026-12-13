@@ -43,14 +43,6 @@ if [ -z "$APP_VERSION" ] || [ "$APP_VERSION" != "$WORKSPACE_VERSION" ]; then
 	exit 1
 fi
 . "$SERVER_PIN"
-case $COWCHAT_SERVER_DARWIN_ARM64_SHA256 in
-	*[!0-9a-f]*|'')
-		printf 'The cowchat-server pin has no darwin-arm64 digest: %s\n' "$SERVER_PIN" >&2
-		exit 1
-		;;
-esac
-SERVER_ARCHIVE_NAME="$SERVER_NAME-darwin-arm64.tar.gz"
-SERVER_ARCHIVE_URL="https://github.com/cowboyinc/cowboy-cli/releases/download/$CORE_CLI_TAG/$SERVER_ARCHIVE_NAME"
 SERVER_FETCH_DIR="$CARGO_TARGET/core-$SERVER_NAME/$CORE_CLI_TAG"
 
 verify_server_binary() {
@@ -164,23 +156,8 @@ if [ ! -f "$BUILT_BRIDGE" ] || [ ! -f "$BUILT_CLI" ]; then
 fi
 
 # Core's server comes from its public CLI release, bound by the pinned digest.
-SERVER_ARCHIVE="$SERVER_FETCH_DIR/$SERVER_ARCHIVE_NAME"
-mkdir -p "$SERVER_FETCH_DIR"
-if [ ! -f "$SERVER_ARCHIVE" ]; then
-	curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
-		--output "$SERVER_ARCHIVE.part" "$SERVER_ARCHIVE_URL"
-	mv "$SERVER_ARCHIVE.part" "$SERVER_ARCHIVE"
-fi
-SERVER_ARCHIVE_SHA256=$(shasum -a 256 "$SERVER_ARCHIVE" | awk '{ print $1 }')
-if [ "$SERVER_ARCHIVE_SHA256" != "$COWCHAT_SERVER_DARWIN_ARM64_SHA256" ]; then
-	printf 'Core cowchat-server archive digest mismatch: got %s, pinned %s (%s).\n' \
-		"$SERVER_ARCHIVE_SHA256" "$COWCHAT_SERVER_DARWIN_ARM64_SHA256" "$SERVER_ARCHIVE_URL" >&2
-	rm -f "$SERVER_ARCHIVE"
-	exit 1
-fi
-rm -f "$SERVER_FETCH_DIR/$SERVER_NAME"
-tar -xzf "$SERVER_ARCHIVE" -C "$SERVER_FETCH_DIR" "$SERVER_NAME"
-FETCHED_SERVER="$SERVER_FETCH_DIR/$SERVER_NAME"
+FETCHED_SERVER=$(COWCHAT_SERVER_PIN="$SERVER_PIN" sh "$REPO_ROOT/scripts/fetch-core-server.sh" \
+	darwin-arm64 "$SERVER_FETCH_DIR")
 
 if [ ! -f "$BIN_DIR/$PRODUCT" ]; then
 	printf '%s\n' "Missing release executable: $BIN_DIR/$PRODUCT" >&2

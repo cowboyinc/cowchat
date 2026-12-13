@@ -33,4 +33,4 @@ OAuth attempts expire after ten minutes. Pending attempts are capped at 20 per s
 
 ## Check the native callback contract
 
-On macOS, run `scripts/test-social-contract.sh` from the repository root. It runs the real HTTP OAuth tests, captures their server-generated callback URL, and passes that URL through the Mac's production callback parser. The test also rejects a callback for another request. All provider accounts and credentials in this check are disposable local fixtures.
+On macOS, run Core's `cowchat-server/scripts/test-social-contract.sh <this checkout>` from a Core checkout. It runs the real HTTP OAuth tests, captures their server-generated callback URL, and passes that URL through the Mac's production callback parser. The test also rejects a callback for another request. All provider accounts and credentials in this check are disposable local fixtures.

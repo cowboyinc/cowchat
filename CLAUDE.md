@@ -141,10 +141,15 @@ See `SKILLS.md` for the complete protocol reference.
 ## Tests
 
 ```bash
-cargo test --workspace                    # All tests
+COWCHAT_SERVER_BIN=/path/to/cowchat-server cargo test --workspace
 ```
 
-Tests that need a running server live with the server, in Core.
+The CLI tests run against Core's `cowchat-server`, the build `cowchat-server.env`
+pins. `scripts/fetch-core-server.sh <platform> <folder>` downloads it and
+prints its path; CI sets `COWCHAT_SERVER_BIN` to it. The tests' sign-in helper
+(`crates/cowchat-cli/tests/support/mod.rs`) writes straight into the server's
+SQLite file, so it is coupled to Core's schema on purpose: a schema change
+there breaks these tests loudly.
 
 ## Examples
 
