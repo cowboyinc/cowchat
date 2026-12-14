@@ -1802,7 +1802,11 @@ def phase_feed(state: dict, prefix: str = "") -> None:
         for target, appearance, size, slug in pending:
             if target in WAKE_CHOICES and not restoring:
                 restore_wake_choice(state, stack)
-                lift_inbox_badges(state)
+                # Once a run, so a resumed run doesn't post it again and every wake capture shows the same thread.
+                if not state.get("lifted"):
+                    lift_inbox_badges(state)
+                    state["lifted"] = True
+                    save_state(state)
                 restoring = True
             prefs = feed_home(target) / ".cowchat" / "debug-settings"
             run(["defaults", "write", prefs, "CowchatMac.completedOnboardingVersion", "-int", "1"])
@@ -1811,9 +1815,16 @@ def phase_feed(state: dict, prefix: str = "") -> None:
             launch(state, target, size=size, appearance=appearance, wait=12 if target in WAKE_CHOICES else 7)
             for stream in streams:
                 feed_request(stream, "ping", {})
-            capture(state, slug, f"{target.partition(':')[0]}, {appearance}, {size.replace('x', ' × ')}.",
-                    f"Launched with `-debugScreen {target}` on its loopback account.",
-                    min_width=int(size.partition("x")[0]))
+            # A capture narrower than the window at the pixels per point of the run's first capture is the window
+            # drawn scaled, as Mission Control draws it, and is taken again.
+            points = int(size.partition("x")[0])
+            name = capture(state, slug, f"{target.partition(':')[0]}, {appearance}, {size.replace('x', ' × ')}.",
+                           f"Launched with `-debugScreen {target}` on its loopback account.",
+                           min_width=int(points * state.get("scale", 1)))
+            taken = next((entry for entry in state["captures"] if entry["file"] == name), None)
+            if taken and "scale" not in state:
+                state["scale"] = int(taken["size"].partition("x")[0]) / points
+                save_state(state)
             quit_app(state)
 
 

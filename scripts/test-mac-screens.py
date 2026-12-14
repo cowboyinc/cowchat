@@ -503,6 +503,32 @@ class CaptureTests(unittest.TestCase):
             self.assertFalse(list(self.root.glob("*.png")))
 
 
+    def test_the_feed_takes_a_scaled_capture_again_and_lifts_inbox_badges_once(self):
+        state = {"captures": [], "account_port": 19231, "local_port": 19232, "feed": {"ready": True}}
+        widths = {"1080": [2160], "900": [1608, 1800]}
+        lifts = []
+
+        def window_tool(command, pid, path):
+            Path(path).touch()
+            size = "900" if "narrow" in path else "1080"
+            found = widths[size]
+            return {"width": found.pop(0) if len(found) > 1 else found[0], "height": 1480}
+
+        with patch.multiple(screens, run=lambda *args: None, quit_app=lambda state: None,
+                            launch=lambda state, target, size, appearance, wait: None, app_pid=lambda state: 1,
+                            feed_heartbeats=lambda state: None, connect_feed_sessions=lambda stack: [],
+                            restore_wake_choice=lambda state, stack: None,
+                            lift_inbox_badges=lambda state: lifts.append(1), started=lambda *args: 1,
+                            tool=window_tool, log=lambda text: None), \
+                patch.object(screens.time, "sleep", lambda seconds: None):
+            screens.PHASES["wake"](state)
+            self.assertEqual({entry["size"].partition("x")[0] for entry in state["captures"]}, {"2160", "1800"},
+                             "The scaled narrow capture was taken again at the run's own pixels per point")
+            self.assertEqual(state["scale"], 2)
+            (self.root / state["captures"][-1]["file"]).unlink()
+            screens.PHASES["wake"](state)
+        self.assertEqual(lifts, [1], "A resumed run doesn't post inbox-badges' message again")
+
     def test_a_capture_drawn_as_a_thumbnail_is_taken_again(self):
         state = {"captures": []}
         widths = [500, 1800]
