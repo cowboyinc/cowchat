@@ -253,13 +253,18 @@ private struct RoomPeoplePanelBody: View {
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack {
+                    // The panel's label and its one act on a single quiet line, as an error line and its Retry are: Add
+                    // sessions is a text link in Caption, Text/Primary, so no pill stacks under the header's controls.
+                    HStack(alignment: .firstTextBaseline) {
                         Text("People").gallopText(.caption, color: SemanticColor.textTertiary)
                         Spacer()
                         if !available.isEmpty {
-                            Button("Add sessions", action: openPicker)
-                                .buttonStyle(CowchatPillButtonStyle())
+                            // copy:
+                            TextLink(title: "Add sessions", style: .caption, color: SemanticColor.textPrimary,
+                                     action: openPicker)
+                                .fixedSize()
                                 .disabled(busy)
+                                .opacity(busy ? 0.45 : 1)
                                 .macAccessibleAction(label: "Add sessions", isEnabled: !busy, action: openPicker)
                         }
                     }
@@ -273,7 +278,9 @@ private struct RoomPeoplePanelBody: View {
                     botGroups(list)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 14)
+                // The label's line sits as low as it did beside the 36 pill, level with the feed's first sender.
+                .padding(.top, 24)
+                .padding(.bottom, 14)
             }
             foot(list)
         }
@@ -474,10 +481,13 @@ private struct RoomPeoplePanelBody: View {
 
 /// A session's row in People: its mark, and its name over what it gets from shared rooms, the app's two-line choice
 /// row, so the words have the row's width. A long name is cut in its middle, which keeps the end that tells two sessions
-/// apart. `moreSlot` keeps room at the end for the ⋯ of a row the person may remove.
+/// apart. `moreSlot` keeps room at the end for the ⋯ of a row the person may remove. The row is 48 tall, 2 more above
+/// and below than the 44 choice row, so the 2 between a name and its words is plainly less than the space between two
+/// sessions.
 struct RoomSessionWakeRow: View {
     /// The ⋯'s 24 and the 4 before it, which take the row's 16 at its end and 12 more.
     static let moreSlot: CGFloat = 28
+    static let height: CGFloat = 48
 
     let name: String
     let wake: String?
@@ -492,6 +502,7 @@ struct RoomSessionWakeRow: View {
         .keepingNameEnds()
         // The row ends 16 in. With the ⋯, it ends 28 in, and the ⋯ sits at its very end.
         .padding(.trailing, keepsMoreSlot ? Self.moreSlot - 16 : 0)
+        .frame(height: Self.height)
     }
 }
 

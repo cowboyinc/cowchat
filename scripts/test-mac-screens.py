@@ -311,6 +311,12 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual({body["branch"] for body in train}, {"chad/release-train"}, "One Team row")
         self.assertEqual([(body["harness"], body["wake"]["mode"]) for body in train],
                          [("claude", "all"), ("claude", "mentions"), ("codex", "mentions")])
+        # tokens-sync's record names an Orca terminal in the home the feed's captures run in, so its room's header
+        # shows Open in Orca beside the pop-up.
+        records = list((self.root / "feed" / "chad" / ".cowchat" / "claude-sessions").glob("*.json"))
+        self.assertEqual([json.loads(path.read_text())["id"] for path in records], [created["tokens-sync"]["id"]])
+        self.assertEqual(created["tokens-sync"]["harness"], "claude")
+        self.assertEqual(json.loads(records[0].read_text())["terminal"], {"orca_handle": screens.ORCA_HANDLE})
 
     def test_feed_keeps_admitted_sessions_connected_until_the_last_capture(self):
         account = self.root / "acct" / ".cowchat"
@@ -430,13 +436,13 @@ class CaptureTests(unittest.TestCase):
                             started=lambda *args: 1, tool=window_tool,
                             log=lambda text: None):
             screens.phase_feed(state)
-            self.assertEqual(len(launches), 69)
-            self.assertEqual(len(screens.FEED), 23)
+            self.assertEqual(len(launches), 72)
+            self.assertEqual(len(screens.FEED), 24)
             for name in ("mentions", "roundup", "all", "error", "header", "sidebar-error"):
                 self.assertIn(f"wake-{name}:inbox-badges", screens.FEED)
             for scene in ("wake-codex:fix-reconnect", "wake-paused:changelog", "wake-paused-pick:changelog",
                           "wake-team-error:team", "wake-team-partial:team", "wake-remove:mac-launch",
-                          "wake-longest:mac-launch"):
+                          "wake-longest:mac-launch", "wake-orca:tokens-sync"):
                 self.assertIn(scene, screens.FEED)
             for scene in screens.FEED:
                 self.assertEqual([t[1:] for t in launches if t[0] == scene],
@@ -453,8 +459,8 @@ class CaptureTests(unittest.TestCase):
             screens.phase_feed(state)
             screens.phase_feed(state)
             self.assertEqual(launches, [("wake-people:mac-launch", "1080x740", "dark")])
-            self.assertEqual(len(state["captures"]), 70)
-            self.assertEqual(len(compare.captures(self.root)), 70)
+            self.assertEqual(len(state["captures"]), 73)
+            self.assertEqual(len(compare.captures(self.root)), 73)
             manifest = (self.root / "manifest.md").read_text()
             self.assertEqual(manifest.count("## 100-wake-people-narrow.png"), 1)
             self.assertEqual(manifest.count("## 101-dark-wake-people.png"), 1)
@@ -475,8 +481,9 @@ class CaptureTests(unittest.TestCase):
                             started=lambda *args: 1,
                             tool=window_tool, log=lambda text: None):
             screens.PHASES["wake"](state)
-        self.assertEqual(len(launches), 45)
+        self.assertEqual(len(launches), 48)
         self.assertTrue(all(target.startswith("wake-") for target in launches))
+        self.assertEqual(launches[-3:], ["wake-orca:tokens-sync"] * 3, "Last, so the others keep their numbers")
         self.assertEqual(launches[:3], ["wake-people:mac-launch"] * 3)
 
     def test_a_black_capture_does_not_enter_the_manifest(self):

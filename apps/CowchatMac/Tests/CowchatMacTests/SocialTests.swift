@@ -1067,7 +1067,7 @@ final class SocialTests: XCTestCase {
         XCTAssertFalse(RoomPeopleList(room: room, viewerID: chad.id, bots: [], roomSessionID: peer.id).canRemove(peer))
     }
 
-    /// Every choice's words fit whole under a session's name in People's 44 row, at the panel's fixed width.
+    /// Every choice's words fit whole under a session's name in People's 48 row, at the panel's fixed width.
     @MainActor
     func testEachChoiceFitsUnderTheSessionsNameInOnePeopleRow() {
         // The panel's 12 at each side and the 8 a session is indented, then the row's 52 before the name and, on a row
@@ -1079,7 +1079,7 @@ final class SocialTests: XCTestCase {
             let row = RoomSessionWakeRow(name: "sidebar-search", wake: title, harness: .claudeCode, keepsMoreSlot: true)
             let size = NSHostingView(rootView: row).fittingSize
             XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24 - 8, title)
-            XCTAssertEqual(size.height, 44, accuracy: 1)
+            XCTAssertEqual(size.height, 48, accuracy: 1)
         }
     }
 
@@ -1121,7 +1121,7 @@ final class SocialTests: XCTestCase {
                              size: Self.panelSize)
         XCTAssertFalse(host.labels.contains("inbox-badges"), "Another owner's row is read-only")
         let session = try host.action("sidebar-search")
-        XCTAssertEqual(session.frame.height, 44, accuracy: 1)
+        XCTAssertEqual(session.frame.height, RoomSessionWakeRow.height, accuracy: 1)
         XCTAssertGreaterThan(session.frame.minX, 12)
         XCTAssertEqual(host.labels.filter { $0 == "Back" }, [])
     }
@@ -1171,6 +1171,11 @@ final class SocialTests: XCTestCase {
                              size: Self.panelSize)
         try await until { participants["room"] != nil }
         host.settle()
+        // Add sessions is a text link on People's label line, 24 under the panel's top, not a 36 pill under the
+        // header's controls.
+        let link = try host.action("Add sessions")
+        XCTAssertLessThanOrEqual(link.frame.height, 20)
+        XCTAssertEqual(Self.panelSize.height - link.frame.maxY, 24, accuracy: 2)
         try host.press("Add sessions")
         host.settle()
         XCTAssertFalse(host.labels.contains("own"))

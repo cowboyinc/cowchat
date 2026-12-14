@@ -370,9 +370,12 @@ struct SessionWakeFailureLine: View {
     }
 }
 
-/// The session room's header pop-up, for the person's own live Claude Code session: the field the Team page's team
-/// field is, 36 tall, showing what the session gets now, with the choices under the setting's name. A pick made here or
-/// in the room's ⋯ menu that the server refused shows its failure and Retry before it.
+/// The session room's header pop-up, for the person's own live Claude Code session, drawn as a pop-up in a Mac toolbar
+/// is: what the session gets now in Body S, Text/Secondary, then 4 and Gallop's `chevronDown` at 14 in Icon/Tertiary,
+/// with no fill or edge at rest, so the People button stays the header's one filled control. It is 36 tall, as People
+/// is, 12 in at its start and 10 at its end, and takes People's hover, Button/Ghost/Hover in a capsule. Its menu holds
+/// the choices under the setting's name. A pick made here or in the room's ⋯ menu that the server refused shows its
+/// failure and Retry 8 before it, 20 from the pop-up's words.
 struct SessionWakeHeaderControl: View {
     /// The widest the shown choice gets before it is cut, so the header keeps its title at 900 wide.
     static let titleMaxWidth: CGFloat = 220
@@ -382,24 +385,44 @@ struct SessionWakeHeaderControl: View {
     let failure: SessionWakes.Failure?
     let choose: (SessionWakeChoice) -> Void
     let retry: () -> Void
+    @State private var isHovering = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if let failure {
                 // Whole, so the room's title gives way first.
                 SessionWakeFailureLine(failure: failure, retry: retry)
                     .fixedSize()
             }
-            SheetMenuField(title: shown?.title ?? SessionWakeWords.setting, isPlaceholder: shown == nil,
-                           help: SessionWakeWords.setting, accessibilityLabel: SessionWakeWords.setting, height: 36,
-                           titleMaxWidth: Self.titleMaxWidth, hovers: true) {
-                EmptyView()
-            } items: {
+            Menu {
                 Text(SessionWakeWords.setting)
                 Divider()
                 SessionWakeChoiceItems(menu: menu, choose: choose)
+            } label: {
+                HStack(spacing: 4) {
+                    Text(title)
+                        .gallopText(.bodyS, color: shown == nil ? SemanticColor.textTertiary : SemanticColor.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: Self.titleMaxWidth, alignment: .leading)
+                    GallopIconView(icon: .chevronDown, fallbackSystemName: "chevron.down", size: 14)
+                        .foregroundStyle(SemanticColor.iconTertiary)
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 10)
+                .frame(height: 36)
+                .background(isHovering ? SemanticColor.buttonGhostHover : Color.clear, in: Capsule())
+                .contentShape(Capsule())
             }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .onHover { isHovering = $0 }
+            .help(SessionWakeWords.setting)
+            .accessibilityLabel("\(SessionWakeWords.setting), \(title)")
             .fixedSize()
         }
     }
+
+    private var title: String { shown?.title ?? SessionWakeWords.setting }
 }

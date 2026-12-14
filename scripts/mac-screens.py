@@ -680,14 +680,14 @@ def room_id(state: dict, room: str) -> str:
 ORCA_HANDLE = "term_mac-screens-tokens-sync"
 
 
-def write_terminal_record(session: dict, handle: str) -> Path:
+def write_terminal_record(session: dict, handle: str, app_home: Path | None = None) -> Path:
     """Writes the record a session's hook keeps on this Mac (plugins/cowchat-claude/hooks/session.py) into the app's
-    test home, with an Orca terminal handle, so the session room's header offers Open in Orca. The app reads each
-    record in the folder, private to the user and not a link, and matches it by `id`; it never opens `session_file`,
-    so the record names none. The hook names its files by a keyed hash, which the app doesn't read."""
+    test home, or `app_home`, with an Orca terminal handle, so the session room's header offers Open in Orca. The app
+    reads each record in the folder, private to the user and not a link, and matches it by `id`; it never opens
+    `session_file`, so the record names none. The hook names its files by a keyed hash, which the app doesn't read."""
     folder = "claude-sessions" if session["harness"] == "claude" else "codex-sessions"
-    path = home(SIGNED_IN) / ".cowchat" / folder / f"{uuid.uuid4().hex}.json"
-    private_write(path, json.dumps({"id": session["id"], "room_id": session["room_id"], "started_at": time.time(),
+    path = (app_home or home(SIGNED_IN)) / ".cowchat" / folder / f"{uuid.uuid4().hex}.json"
+    private_write(path, json.dumps({"id": session["id"], "room_id": session.get("room_id"), "started_at": time.time(),
                                     "ended": False, "terminal": {"orca_handle": handle}}))
     return path
 
@@ -1479,10 +1479,11 @@ FEED = {
                               "chevron, and sidebar-search-keyboard-shortcuts is cut in its middle.",
     "wake-remove:mac-launch": "Remove from room… asks first: “Remove sidebar-search-keyboard-shortcuts (@ryan) from "
                               "mac-launch?” with Cancel and Remove side by side, over People.",
-    "wake-header:inbox-badges": "inbox-badges' own room with People closed. Beside the People button, the pop-up says "
-                                "Mentions now, rest hourly.",
+    "wake-header:inbox-badges": "inbox-badges' own room with People closed. Before the People button, 12 from it, the "
+                                "pop-up says Mentions now, rest hourly in quiet text with a chevron and no capsule.",
     "wake-own:inbox-badges": "In the session's own room the pop-up says Mentions now, rest hourly, and People lists Chad "
-                             "and under him inbox-badges with the same words and no ⋯.",
+                             "and under him inbox-badges with the same words and no ⋯. People's label shares its line "
+                             "with Add sessions as a text link, with no pill under the header's controls.",
     "add-sessions:mac-launch": "The picker opens inside People with empty rings and Add disabled.",
     "add-many:mac-launch": "Thirty sessions scroll under search and the count. Three are ticked. Add stays visible.",
     "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count shows 7 selected above 1 not shown.",
@@ -1519,6 +1520,10 @@ WAKE_CHOICES = {
                                "in mac-launch's People, a row with room kept for its ⋯.",
 }
 FEED.update(WAKE_CHOICES)
+# Last, so the other wake captures keep their numbers.
+FEED["wake-orca:tokens-sync"] = ("tokens-sync's own room, whose record names an Orca terminal, with People open. The "
+                                 "header's right end reads Every message with its chevron, Open in Orca, then the "
+                                 "People button, 12 apart, and only the two buttons are filled.")
 EXPECTED.update({screen.partition(":")[0]: description for screen, description in FEED.items()})
 
 # Each login is a separate copy of Chad. Only the last invitation is accepted.
@@ -1635,7 +1640,11 @@ def seed_feed(state: dict) -> None:
         for key in (chad, ryan):
             social(state, key, "PUT", "team/sharing", {"sharing": True})
         state["rooms"]["Cowboy"] = team
-    choices("chad", 30)
+    chads = choices("chad", 30)
+    # tokens-sync runs in an Orca terminal, as its hook would record it, so its room's header holds the pop-up, Open in
+    # Orca and People, as the person's own session rooms do.
+    write_terminal_record({"id": chads[SESSION_NAMES.index("tokens-sync")], "harness": "claude"}, ORCA_HANDLE,
+                          app_home=RUN / "feed" / SIGNED_IN)
     # One branch with two Claude Code sessions with different choices and a Codex session, for Team's partial failure.
     for name, harness, mode in (("release-train", "claude", "all"), ("release-train-docs", "claude", "mentions"),
                                 ("release-train-tests", "codex", "mentions")):

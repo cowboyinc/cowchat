@@ -319,7 +319,8 @@ struct SheetChoiceRow<Mark: View>: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: 100, alignment: .trailing)
             } else {
-                VStack(alignment: .leading, spacing: 0) {
+                // A detail sits 2 under the name, as a Team or Inbox row's second line does.
+                VStack(alignment: .leading, spacing: 2) {
                     Text(name)
                         .gallopText(.bodyM, color: SemanticColor.textPrimary)
                         .lineLimit(1)

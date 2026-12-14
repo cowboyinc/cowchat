@@ -110,7 +110,7 @@ enum DebugScreens {
         case wakeMentions = "wake-mentions", wakeRoundup = "wake-roundup", wakeAll = "wake-all", wakeError = "wake-error"
         case codex = "wake-codex", paused = "wake-paused", teamError = "wake-team-error"
         case teamPartial = "wake-team-partial", pausedPick = "wake-paused-pick", sidebarError = "wake-sidebar-error"
-        case longest = "wake-longest"
+        case longest = "wake-longest", orca = "wake-orca"
 
         var pending: Bool { self == .joinNone || self == .joinMany || self == .joinError }
 
@@ -121,6 +121,7 @@ enum DebugScreens {
             case .header, .own, .wakeMentions, .wakeRoundup, .wakeAll, .wakeError, .sidebarError: return "inbox-badges"
             case .codex: return "fix-reconnect"
             case .paused, .pausedPick: return "changelog"
+            case .orca: return "tokens-sync"
             case .teamError, .teamPartial: return "team"
             default: return "mac-launch"
             }
