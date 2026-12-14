@@ -1156,13 +1156,16 @@ struct Claude<'a> {
     path: String,
 }
 
+const CLAUDE_TEST_MINUTE_MS: i64 = 1_000;
+
 impl<'a> Claude<'a> {
     fn new(social: &'a Social) -> Self {
         let executable = Path::new(env!("CARGO_BIN_EXE_cowchat"));
+        let id = uuid::Uuid::new_v4().to_string();
         Claude {
             social,
-            id: uuid::Uuid::new_v4().to_string(),
-            env_file: social.dir.path().join("claude-env"),
+            env_file: social.dir.path().join(format!("claude-env-{id}")),
+            id,
             path: format!(
                 "{}:{}",
                 executable.parent().unwrap().display(),
@@ -1183,27 +1186,51 @@ impl<'a> Claude<'a> {
             .into_bytes()
     }
 
-    /// Run session.py for an event, synchronously, and require a clean exit.
-    fn hook(&self, event: &str) -> std::process::Output {
-        use std::io::Write;
-        let mut child = std::process::Command::new("python3")
-            .arg(Self::script("session.py"))
-            .arg(event)
+    fn python(&self, script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("python3");
+        command
+            .arg(Self::script(script))
+            .env_clear()
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("HOME", &self.social.home)
+            .env("TMPDIR", self.social.dir.path())
             .env("PATH", &self.path)
-            .env("CLAUDE_ENV_FILE", &self.env_file)
-            .env_remove("CLAUDE_CODE_ENTRYPOINT")
-            .env_remove("CLAUDE_PID")
+            // Never run the user's shell profile to look up cowchat.
+            .env("SHELL", "/usr/bin/false")
+            .env("COWCHAT_TEST_MINUTE_MS", CLAUDE_TEST_MINUTE_MS.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// Run session.py for an event, synchronously, and require a clean exit.
+    fn hook(&self, event: &str) -> std::process::Output {
+        self.session_hook(event, None)
+    }
+
+    fn session_hook(&self, event: &str, wake: Option<&str>) -> std::process::Output {
+        use std::io::Write;
+        let mut command = self.python("session.py");
+        if let Some(mode) = wake {
+            command.env("COWCHAT_WAKE", mode);
+        }
+        let mut child = command
+            .arg(event)
+            .env("CLAUDE_ENV_FILE", &self.env_file)
             .spawn()
             .unwrap();
+        let hook_event = match event {
+            "start" => "SessionStart",
+            "idle" => "Stop",
+            "end" => "SessionEnd",
+            _ => unreachable!(),
+        };
         child
             .stdin
             .take()
             .unwrap()
-            .write_all(&self.payload(event))
+            .write_all(&self.payload(hook_event))
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{}", stderr(&output));
@@ -1211,30 +1238,44 @@ impl<'a> Claude<'a> {
         output
     }
 
-    /// Start listener.py the way the async Stop hook does.
-    async fn listener(&self) -> tokio::process::Child {
+    async fn listener(&self, event: &str) -> tokio::process::Child {
         use tokio::io::AsyncWriteExt;
-        let mut child = tokio::process::Command::new("python3")
-            .arg(Self::script("listener.py"))
-            .env("HOME", &self.social.home)
-            .env("PATH", &self.path)
-            // As an interactive Claude Code session runs it; `claude -p` turns
-            // the listener off.
-            .env_remove("CLAUDE_CODE_ENTRYPOINT")
-            .env_remove("CLAUDE_PID")
-            // A shell whose `cowchat` lookup fails, so the wake line names the
-            // CLI's path; the user's own shell would run their profile.
-            .env("SHELL", "/usr/bin/false")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        let mut child = tokio::process::Command::from(self.python("listener.py"))
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(&self.payload("Stop")).await.unwrap();
+        stdin.write_all(&self.payload(event)).await.unwrap();
         drop(stdin);
         child
+    }
+
+    fn exports(&self) -> std::collections::BTreeMap<String, String> {
+        std::fs::read_to_string(&self.env_file)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (key, value) = line
+                    .strip_prefix("export ")
+                    .unwrap()
+                    .split_once('=')
+                    .unwrap();
+                (key.to_owned(), value.trim_matches('\'').to_owned())
+            })
+            .collect()
+    }
+
+    #[cfg(debug_assertions)]
+    fn session(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cowchat"));
+        command
+            .env_clear()
+            .env("HOME", &self.social.home)
+            .envs(self.exports())
+            .env("COWCHAT_TEST_MINUTE_MS", CLAUDE_TEST_MINUTE_MS.to_string())
+            .arg("session")
+            .kill_on_drop(true);
+        command
     }
 
     fn agent_ids(&self) -> Vec<String> {
@@ -1298,7 +1339,7 @@ async fn claude_listener_wakes_with_only_the_batch_reference() {
             |row| row.get(0),
         )
         .unwrap();
-    let mut listener = claude.listener().await;
+    let mut listener = claude.listener("Stop").await;
     let human = social.human().await;
     joined(&human, &room, &id).await;
     assert!(listener.try_wait().unwrap().is_none());
@@ -1312,9 +1353,25 @@ async fn claude_listener_wakes_with_only_the_batch_reference() {
         .await
         .expect("the listener should wake")
         .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let wake_id = wake_reference(&output, "message", 1);
+    let env = claude.exports();
+    let output = woken(&social)
+        .env("COWCHAT_SESSION_FILE", &env["COWCHAT_SESSION_FILE"])
+        .env("COWCHAT_WAKE_FILE", &env["COWCHAT_WAKE_FILE"])
+        .arg("session")
+        .args(["read", "--wake", &wake_id])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(hostile));
+    claude.hook("end");
+}
+
+fn wake_reference(output: &std::process::Output, kind: &str, count: usize) -> String {
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(output));
     assert!(output.stdout.is_empty());
-    let reminder = stderr(&output);
+    let reminder = stderr(output);
     // The shell lookup fails, so the line names the CLI the listener found on
     // PATH, this build's, by its absolute path, as Python's `shlex.quote`
     // writes it.
@@ -1329,7 +1386,7 @@ async fn claude_listener_wakes_with_only_the_batch_reference() {
     };
     let wake_id = reminder
         .strip_prefix(&format!(
-            "Cowchat message (1). Read with `{cli} session read --wake "
+            "Cowchat {kind} ({count}). Read with `{cli} session read --wake "
         ))
         .and_then(|s| {
             s.strip_suffix(
@@ -1338,23 +1395,22 @@ async fn claude_listener_wakes_with_only_the_batch_reference() {
         })
         .unwrap_or_else(|| panic!("{reminder:?}"));
     uuid::Uuid::parse_str(wake_id).unwrap();
-    let env = std::fs::read_to_string(&claude.env_file).unwrap();
-    let value = |key| {
-        env.lines()
-            .find_map(|line| line.strip_prefix(&format!("export {key}=")))
-            .unwrap()
-    };
-    let output = woken(&social)
-        .env("COWCHAT_SESSION_FILE", value("COWCHAT_SESSION_FILE"))
-        .env("COWCHAT_WAKE_FILE", value("COWCHAT_WAKE_FILE"))
-        .args(["session", "read", "--wake", wake_id])
-        .output()
-        .await
-        .unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(String::from_utf8_lossy(&output.stdout).contains(hostile));
-    claude.hook("end");
+    wake_id.to_owned()
 }
+
+fn wake_state(file: &Path) -> serde_json::Value {
+    let db =
+        rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let state: String = db
+        .query_row("SELECT state FROM delivery", [], |row| row.get(0))
+        .unwrap();
+    serde_json::from_str(&state).unwrap()
+}
+
+#[cfg(debug_assertions)]
+#[path = "session_commands/comparison.rs"]
+mod comparison;
 
 /// A listener that takes over from another stops its waiter and starts a new
 /// one. A mention sent between the two still wakes the new one, even when the
@@ -2336,11 +2392,7 @@ mod session_wakes {
         }
 
         fn state(&self) -> Value {
-            let db = rusqlite::Connection::open(&self.file).unwrap();
-            let state: String = db
-                .query_row("SELECT state FROM delivery", [], |row| row.get(0))
-                .unwrap();
-            serde_json::from_str(&state).unwrap()
+            wake_state(&self.file)
         }
 
         async fn until(&self, predicate: impl Fn(&Value) -> bool) -> Value {
