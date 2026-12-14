@@ -37,6 +37,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1473,15 +1474,15 @@ def phase_dark(state: dict) -> None:
 FEED = {
     "wake-people:mac-launch": "Chad and Ryan each head a group. Mentions, Mentions + 1h and Every message "
                               "end at the right edge. The silent session has its Codex mark.",
-    "wake-peer:mac-launch": "Ryan's sidebar-search shows its read-only choice once. Chad can remove it.",
-    "wake-own:inbox-badges": "Wake in shared rooms and its value appear once. The room header names the session.",
-    "add-sessions:mac-launch": "The picker opens inside People with no ticks and Add disabled.",
+    "wake-peer:mac-launch": "The heading shows sidebar-search and @ryan. Chad can remove the session.",
+    "wake-own:inbox-badges": "Wake in shared rooms and its value share one row without a harness mark.",
+    "add-sessions:mac-launch": "The picker opens inside People with empty rings and Add disabled.",
     "add-many:mac-launch": "Thirty sessions scroll under search and the count. Three are ticked. Add stays visible.",
-    "add-filtered:mac-launch": "The billing matches show folder and branch. All matches and one hidden pick count.",
-    "add-error:mac-launch": "1 session ended. The remaining sessions are still selected and Add is available.",
-    "join-none:pricing-page": "Cal's invitation has Decline and Join with no session list.",
+    "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count says 7 selected, 1 not shown.",
+    "add-error:mac-launch": "The message “mail-drafts ended.” sits beside Add. The other picks remain selected.",
+    "join-none:pricing-page": "Decline and Join sit together below Cal's invitation with no session list.",
     "join-many:pricing-page": "Thirty sessions, three selected, beside the Inbox. Decline and Join stay visible.",
-    "join-error:pricing-page": "1 session ended. Valid picks remain and the invitation is still open.",
+    "join-error:pricing-page": "The message “mail-drafts ended.” sits above Decline and Join. Valid picks remain.",
     "join-complete:pricing-page": "The joined room has People open with the admitted sessions and their choices.",
 }
 EXPECTED.update({screen.partition(":")[0]: description for screen, description in FEED.items()})
@@ -1616,6 +1617,50 @@ def feed_heartbeats(state: dict) -> None:
         social(state, token, "POST", f"sessions/{session_id}/heartbeat", {"wake_version": 1} if supported else {})
 
 
+def feed_request(stream, command: str, payload: dict) -> None:
+    """Wait for the matching reply, skipping room events and server heartbeat frames."""
+    request_id = str(uuid.uuid4())
+    stream.write((json.dumps({"id": request_id, "type": command, "payload": payload}) + "\n").encode())
+    stream.flush()
+    for line in stream:
+        frame = json.loads(line)
+        if frame.get("reply_to") == request_id:
+            if frame["type"] != ("pong" if command == "ping" else "ok"):
+                raise SystemExit(f"feed session {command} failed: {frame['type']}")
+            return
+    raise SystemExit(f"feed session disconnected during {command}")
+
+
+def connect_feed_sessions(stack: ExitStack) -> list:
+    """HTTP heartbeats keep a session live. Room presence also needs a connection to the account server."""
+    account = RUN / "acct" / ".cowchat"
+    tokens = json.loads((RUN / "feed" / "heartbeats.json").read_text())
+    # Read the actual admissions so a resumed run uses the same IDs and metadata. Registration joins the
+    # session's own room automatically. Only the shared rooms need an explicit join.
+    with closing(sqlite3.connect(f"file:{account / 'cowchat.db'}?mode=ro", uri=True)) as db:
+        admitted = db.execute("""
+            SELECT s.id, s.name, s.harness, s.folder, s.branch, a.room_id
+            FROM social_sessions s JOIN social_admissions a ON a.agent_id = s.id
+            WHERE s.ended_at IS NULL AND a.room_id != s.room_id
+        """).fetchall()
+    streams = {}
+    for session_id, name, harness, folder, branch, room_id in admitted:
+        if session_id not in tokens:
+            continue
+        if session_id not in streams:
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            sock.settimeout(10)
+            sock.connect(str(account / "cowchat.sock"))
+            stream = stack.enter_context(sock.makefile("rwb"))
+            metadata = json.dumps({"harness": harness, "folder": folder, "branch": branch})
+            feed_request(stream, "register", {
+                "agent_id": session_id, "name": name, "key": tokens[session_id][0], "reconnect": True,
+                "protocol_version": 2, "capabilities": ["cowchat.session.v1:" + metadata]})
+            streams[session_id] = stream
+        feed_request(streams[session_id], "join_room", {"room_id": room_id})
+    return list(streams.values())
+
+
 def phase_feed(state: dict) -> None:
     """Each file is resumable independently, including a missing narrow image between two completed images."""
     pending = []
@@ -1635,14 +1680,18 @@ def phase_feed(state: dict) -> None:
     feed_heartbeats(state)
     if not started(state, "heartbeat"):
         start_heartbeats(state)
-    for target, appearance, size, slug in pending:
-        prefs = feed_home(target) / ".cowchat" / "debug-settings"
-        run(["defaults", "write", prefs, "CowchatMac.completedOnboardingVersion", "-int", "1"])
-        run(["defaults", "write", prefs, "CowchatMac.appearance", "-string", appearance])
-        launch(state, target, size=size, appearance=appearance, wait=7)
-        capture(state, slug, f"{target.partition(':')[0]}, {appearance}, {size.replace('x', ' × ')}.",
-                f"Launched with `-debugScreen {target}` on its loopback account.")
-        quit_app(state)
+    with ExitStack() as stack:
+        streams = connect_feed_sessions(stack)
+        for target, appearance, size, slug in pending:
+            prefs = feed_home(target) / ".cowchat" / "debug-settings"
+            run(["defaults", "write", prefs, "CowchatMac.completedOnboardingVersion", "-int", "1"])
+            run(["defaults", "write", prefs, "CowchatMac.appearance", "-string", appearance])
+            launch(state, target, size=size, appearance=appearance, wait=7)
+            for stream in streams:
+                feed_request(stream, "ping", {})
+            capture(state, slug, f"{target.partition(':')[0]}, {appearance}, {size.replace('x', ' × ')}.",
+                    f"Launched with `-debugScreen {target}` on its loopback account.")
+            quit_app(state)
 
 
 def phase_disconnected(state: dict) -> None:

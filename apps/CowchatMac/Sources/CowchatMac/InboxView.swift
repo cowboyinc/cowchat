@@ -493,6 +493,7 @@ struct InboxInvitationPane: View {
                     SessionPicker(sessions: sessions.sessions, names: sessions.roomNames,
                                   selection: $selection, busy: busy)
                 }
+                Spacer(minLength: 0)
             }
             foot
         }
@@ -550,7 +551,7 @@ struct InboxInvitationPane: View {
                     .buttonStyle(CowchatPillButtonStyle())
                     .disabled(busy)
                     .macAccessibleAction(label: "Decline", isEnabled: !busy, action: decline)
-                Spacer(minLength: 0)
+                if !sessions.sessions.isEmpty { Spacer(minLength: 0) }
                 SessionSubmitButton(title: "Join", enabled: selection.canSubmit(joining: true, busy: busy),
                                     running: running == .accept, submit: accept)
             }

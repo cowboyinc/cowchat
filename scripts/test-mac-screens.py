@@ -5,11 +5,15 @@ They need no servers and no app."""
 import importlib.util
 import json
 import os
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -250,6 +254,58 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(compare.tour_images(self.root), {"wake-people": tour})
             tour.unlink()
 
+    def test_feed_keeps_admitted_sessions_connected_until_the_last_capture(self):
+        account = self.root / "acct" / ".cowchat"
+        account.mkdir(parents=True)
+        tokens = {"session:live": ["live-token", False], "session:ended": ["old-token", True]}
+        screens.private_write(self.root / "feed" / "heartbeats.json", json.dumps(tokens))
+        with closing(sqlite3.connect(account / "cowchat.db")) as db:
+            db.executescript("""
+                CREATE TABLE social_sessions(id, name, harness, folder, branch, room_id, ended_at);
+                CREATE TABLE social_admissions(agent_id, room_id);
+                INSERT INTO social_sessions VALUES
+                    ('session:live', 'fix', 'codex', 'repo', 'chad/fix', 'own', NULL),
+                    ('session:ended', 'old', 'codex', 'repo', 'old', 'old', 1),
+                    ('other', 'other', 'claude', 'repo', 'other', 'other', NULL);
+                INSERT INTO social_admissions VALUES
+                    ('session:live', 'own'), ('session:live', 'shared'), ('session:live', 'second'),
+                    ('session:ended', 'shared'), ('other', 'shared');
+            """)
+
+        def serve(listener):
+            requests = []
+            connection, _ = listener.accept()
+            connection.settimeout(5)
+            with connection, connection.makefile("rwb") as stream:
+                for line in stream:
+                    frame = json.loads(line)
+                    requests.append(frame)
+                    stream.write(b'{"type":"agent_joined","payload":{}}\n')
+                    reply = {"reply_to": frame["id"], "type": "pong" if frame["type"] == "ping" else "ok"}
+                    stream.write((json.dumps(reply) + "\n").encode())
+                    stream.flush()
+            return requests
+
+        state = {"account_port": 19231, "feed": {"ready": True}, "captures": []}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ThreadPoolExecutor() as pool:
+            listener.settimeout(5)
+            listener.bind(str(account / "cowchat.sock"))
+            listener.listen()
+            requests = pool.submit(serve, listener)
+            with patch.multiple(screens, FEED={"wake-people:mac-launch": ""}, run=lambda *args: None,
+                                quit_app=lambda state: None, launch=lambda *args, **kwargs: None,
+                                capture=lambda *args: None, feed_heartbeats=lambda state: None, started=lambda *args: 1):
+                screens.phase_feed(state)
+            frames = requests.result(timeout=5)
+        self.assertEqual([frame["type"] for frame in frames], ["register", "join_room", "join_room", "ping", "ping", "ping"])
+        registration = frames[0]["payload"]
+        self.assertEqual(registration["agent_id"], "session:live")
+        self.assertEqual(registration["key"], "live-token")
+        prefix, metadata = registration["capabilities"][0].split(":", 1)
+        self.assertEqual(prefix, "cowchat.session.v1")
+        self.assertEqual(json.loads(metadata), {"harness": "codex", "folder": "repo", "branch": "chad/fix"})
+        self.assertEqual({frame["payload"]["room_id"] for frame in frames[1:3]}, {"shared", "second"})
+
     def test_feed_resumes_each_appearance_and_size_without_repeating_entries(self):
         state = {"captures": [{"file": "98-inbox.png", "shows": "inbox", "how": "test"}],
                  "account_port": 19231, "local_port": 19232, "feed": {"ready": True}}
@@ -265,7 +321,8 @@ class CaptureTests(unittest.TestCase):
             launches.append((target, size, appearance))
 
         with patch.multiple(screens, run=lambda *args: None, quit_app=lambda state: None, launch=launch,
-                            feed_heartbeats=lambda state: None, started=lambda *args: 1, tool=window_tool,
+                            feed_heartbeats=lambda state: None, connect_feed_sessions=lambda stack: [],
+                            started=lambda *args: 1, tool=window_tool,
                             log=lambda text: None):
             screens.phase_feed(state)
             self.assertEqual(len(launches), 33)

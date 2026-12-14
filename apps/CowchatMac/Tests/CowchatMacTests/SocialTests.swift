@@ -1041,6 +1041,7 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(list.sessions(of: chad).map(\.id), ["own"])
         XCTAssertEqual(list.roomBots.map(\.id), ["bot"])
         XCTAssertEqual(list.name(of: peer), "sidebar-search")
+        XCTAssertEqual(list.ownerHandle(of: peer), "ryan")
         XCTAssertEqual(list.harness(of: peer), .codex)
         XCTAssertEqual(list.wake(of: peer), "Mentions + 1h")
         XCTAssertEqual(list.wake(of: room.agents[1]), "Every message")
@@ -1061,6 +1062,16 @@ final class SocialTests: XCTestCase {
         XCTAssertFalse(legacy.canRemove(peer))
         XCTAssertTrue(list.canRemove(peer))
         XCTAssertTrue(RoomPeopleList(room: room, viewerID: ryan.id, bots: []).canRemove(peer))
+        XCTAssertFalse(RoomPeopleList(room: room, viewerID: chad.id, bots: [], roomSessionID: peer.id).canRemove(peer))
+    }
+
+    @MainActor
+    func testBoundSessionWakeLabelAndValueFitInOnePeopleRow() {
+        for wake in ["Mentions", "Mentions + 15m", "Mentions + 30m", "Mentions + 1h", "Every message", "Unavailable"] {
+            let size = NSHostingView(rootView: RoomSessionWakeRow(wake: wake)).fittingSize
+            XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24, wake)
+            XCTAssertEqual(size.height, 44, accuracy: 1)
+        }
     }
 
     @MainActor
@@ -1072,7 +1083,7 @@ final class SocialTests: XCTestCase {
         let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: room,
                                              roomSessionID: "own", reload: { _ in room }), size: Self.panelSize)
         XCTAssertFalse(host.labels.contains("inbox-badges"))
-        XCTAssertTrue(host.labels.contains("Wake in shared rooms"))
+        XCTAssertFalse(host.labels.contains("Wake in shared rooms"), "The bound session has no detail action")
         XCTAssertFalse(host.labels.contains("Remove sidebar-search"))
         try host.press("sidebar-search")
         host.settle()
@@ -1088,6 +1099,22 @@ final class SocialTests: XCTestCase {
         host.settle()
         XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").count, 1)
         XCTAssertTrue(host.labels.contains("Release bot"))
+    }
+
+    @MainActor
+    func testMemberCanOpenOnlyTheirOwnRemovableSession() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(ryan, on: server)
+        let room = wakeRoom()
+        let host = SheetHost(panel(social, room: room), size: Self.panelSize)
+        XCTAssertFalse(host.labels.contains("inbox-badges"), "Another owner's row is read-only")
+        let session = try host.action("sidebar-search")
+        XCTAssertEqual(session.frame.height, 44, accuracy: 1)
+        XCTAssertGreaterThan(session.frame.minX, 12)
+        try host.press("sidebar-search")
+        host.settle()
+        XCTAssertEqual(reading(host), ["Back", "Remove"])
     }
 
     @MainActor
@@ -1341,7 +1368,7 @@ final class SocialTests: XCTestCase {
     }
 
     /// An agent's row ends in Remove, a 36 pill the size of the panel's other buttons rather than a bare mark, at the
-    /// rows' 16 inset where the People rows' @handles end. It shows only on an agent the viewer owns, or on every agent
+    /// rows' 16 inset where the wake values end. It shows only on an agent the viewer owns, or on every agent
     /// in a room the viewer owns.
     @MainActor
     func testPeopleEndsTheAgentsTheViewerMayRemoveInARemovePill() async throws {
@@ -1358,7 +1385,7 @@ final class SocialTests: XCTestCase {
                 XCTAssertEqual(remove.frame.height, CowchatPillButtonStyle.height, "\(label) is a pill")
                 XCTAssertGreaterThan(remove.frame.width, remove.frame.height, "\(label) carries its word")
                 XCTAssertEqual(remove.frame.maxX, RoomPeoplePanel.width - 12 - 16, accuracy: 1,
-                               "\(label) ends where the @handles end")
+                               "\(label) ends where the wake values end")
             }
         }
     }
@@ -1439,8 +1466,7 @@ final class SocialTests: XCTestCase {
     }
 
     /// The room header's people button opens and closes the panel at the room's right, which stays open from room to
-    /// room and is kept on this Mac (Patrick, 8 Dec). Beside a wide feed the panel takes a column of its own; in a room
-    /// too narrow for both it covers the feed's right part, and the feed and field keep their width under it.
+    /// room and is kept on this Mac. The feed and field give the panel its width even in a narrow room.
     @MainActor
     func testTheHeadersPeopleButtonTogglesThePanelWhichStaysOpenAcrossRoomsAndLaunches() async throws {
         let server = AccountServer()
@@ -1493,8 +1519,7 @@ final class SocialTests: XCTestCase {
         let narrow = await host("room", "mac-launch", width: 700)
         narrow.settle()
         XCTAssertTrue(narrow.labels.contains("Remove Ryan's sidebar-search"))
-        XCTAssertEqual(feedWidth(narrow), 700, accuracy: 1,
-                       "Too narrow for both: the feed keeps its width under the panel")
+        XCTAssertEqual(feedWidth(narrow), 700 - RoomPeoplePanel.width, accuracy: 1)
         XCTAssertEqual(try narrow.action("Send message").frame.maxX, 700 - 14 - RoomPeoplePanel.width, accuracy: 1,
                        "and the field ends at the panel, so Send stays in reach")
 

@@ -158,6 +158,7 @@ struct PageRowSeam: View {
 /// the end in place of 11, so a 28 circle's centre falls on the end cap's own (navigation round 2, section 3.4).
 struct SearchCapsule<Accessory: View>: View {
     let placeholder: String
+    private var promptColor: Color?
     @Binding var text: String
     var isFocused: FocusState<Bool>.Binding
     /// The dismiss button's accessible label.
@@ -192,7 +193,7 @@ struct SearchCapsule<Accessory: View>: View {
                 GallopIconView(icon: .search, fallbackSystemName: "magnifyingglass", size: 13)
                     .foregroundStyle(SemanticColor.iconTertiary)
             }
-            TextField(placeholder, text: $text)
+            TextField(placeholder, text: $text, prompt: promptColor.map { Text(placeholder).foregroundColor($0) })
                 .textFieldStyle(.plain)
                 .gallopText(.bodyM, color: SemanticColor.textPrimary)
                 .focused(isFocused)
@@ -226,9 +227,10 @@ struct SearchCapsule<Accessory: View>: View {
 
 extension SearchCapsule where Accessory == EmptyView {
     init(placeholder: String, text: Binding<String>, isFocused: FocusState<Bool>.Binding, clearLabel: String,
-         width: CGFloat? = nil, leading: String? = nil, onSubmit: (() -> Void)? = nil) {
+         width: CGFloat? = nil, leading: String? = nil, promptColor: Color? = nil, onSubmit: (() -> Void)? = nil) {
         self.init(placeholder: placeholder, text: text, isFocused: isFocused, clearLabel: clearLabel, width: width,
                   leading: leading, onSubmit: onSubmit) { EmptyView() }
+        self.promptColor = promptColor
     }
 }
 

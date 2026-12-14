@@ -231,7 +231,7 @@ final class DebugLoopbackAppTests: XCTestCase {
                 case .joinError, .error:
                     XCTAssertTrue(scene.hasEndedPick(selection, among: live))
                     selection.reconcile(live: Set(live.map(\.id)))
-                    XCTAssertEqual(selection.endedMessage, "1 session ended.")
+                    XCTAssertEqual(selection.endedMessage, "mail-drafts ended.")
                     XCTAssertEqual(selection.ids.count, 3)
                 case .filtered:
                     XCTAssertEqual(selection.rows(live, names: [:]).count, 3)

@@ -122,18 +122,19 @@ enum DebugScreens {
             selection = SessionSelection()
             switch self {
             case .many, .joinMany, .error, .joinError:
-                for session in sessions.prefix(5).enumerated() where session.offset.isMultiple(of: 2) {
-                    selection.toggle(session.element.id)
+                for (index, session) in sessions.prefix(5).enumerated() where index.isMultiple(of: 2) {
+                    selection.toggle(session.id, name: names[session.id] ?? session.baseName)
                 }
                 if self == .error || self == .joinError,
-                   let ended = rooms.first(where: { $0.name == "mail-drafts" && $0.session?.endedAt != nil }) {
-                    if let id = ended.session?.agentId { selection.toggle(id) }
+                   let ended = rooms.first(where: { $0.name == "mail-drafts" && $0.session?.endedAt != nil }),
+                   let id = ended.session?.agentId {
+                    selection.toggle(id, name: ended.name)
                 }
             case .filtered:
                 selection.query = "billing"
                 let matches = selection.rows(sessions, names: names)
                 if let hidden = sessions.first(where: { session in !matches.contains { $0.id == session.id } }) {
-                    selection.toggle(hidden.id)
+                    selection.toggle(hidden.id, name: names[hidden.id] ?? hidden.baseName)
                 }
                 selection.selectAll(matches)
             default: break

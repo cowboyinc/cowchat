@@ -297,6 +297,9 @@ final class InboxSelectionTests: XCTestCase {
         server.routes["GET /social/v1/inbox"] = { _ in (200, #"{"items":[],"next_cursor":null}"#) }
         let host = invitationPane(workspace)
         XCTAssertEqual(Set(host.labels), ["Join", "Decline"])
+        let join = try host.action("Join").frame
+        XCTAssertEqual(join.minX, try host.action("Decline").frame.maxX + 10, accuracy: 1)
+        XCTAssertGreaterThan(join.minY, host.view.bounds.height - 140)
         try host.press("Join")
         try await until("opens the new room") { workspace.page == nil && setup.account.selectedRoomID == "room-inv1" }
         XCTAssertNil(workspace.inbox.selectedID)
@@ -336,6 +339,8 @@ final class InboxSelectionTests: XCTestCase {
         server.routes["POST " + path] = { _ in (404, #"{"error":"not found"}"#) }
         server.hold("POST " + path)
         let host = invitationPane(workspace)
+        let foot = try host.action("Join").frame.minY
+        XCTAssertEqual(foot, 20, accuracy: 1)
         try host.press("Select all")
         host.settle()
         try host.press("Join")
@@ -350,6 +355,8 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(server.calls("POST", path).map { $0.body["agent_ids"] as? [String] }, [["a", "expired", "z"]])
         XCTAssertFalse(host.labels.contains("expired"))
         XCTAssertTrue(try host.action("Join").isEnabled)
+        XCTAssertEqual(try host.action("Join").frame.minY, foot, accuracy: 1)
+        XCTAssertEqual(try host.action("Decline").frame.minY, foot, accuracy: 1)
         XCTAssertEqual(workspace.inbox.selectedID, "invitation.inv1")
         setup.accountConnection.listedRooms.append(room("room-inv1"))
         server.routes["POST " + path] = { _ in (200, #"{"room_id":"room-inv1"}"#) }
@@ -422,7 +429,7 @@ final class InboxSelectionTests: XCTestCase {
 
     /// An invitation's Join and Decline stay in the window however many sessions its picker lists. With 30 live
     /// sessions, in a window at its smallest, 900 by 600, the sessions scroll and the buttons stay
-    /// at the pane's foot. With three, the buttons sit under the sessions (Codex, round 2).
+    /// at the pane's foot. They stay there when the list shrinks.
     func testJoinAndDeclineStayInTheWindowWithManySessions() async throws {
         let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]))
         let workspace = setup.workspace
@@ -462,7 +469,8 @@ final class InboxSelectionTests: XCTestCase {
         let join = try window.action("Join").frame
         let lastSession = try XCTUnwrap(window.actions.first { $0.label == "session-1" }).frame
         XCTAssertLessThan(join.maxY, lastSession.minY, "With three sessions the buttons sit under them")
-        XCTAssertGreaterThan(join.minY, atTheFoot.minY + 100, "and not at the pane's foot")
+        XCTAssertEqual(join.minY, atTheFoot.minY, accuracy: 1)
+        XCTAssertEqual(try window.action("Decline").frame.minY, atTheFoot.minY, accuracy: 1)
         try window.snapshot("inbox-invitation-three-sessions")
     }
 
@@ -658,6 +666,28 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(roomHost.labels.contains("People"), "\(roomHost.labels)")
         XCTAssertLessThan(try roomHost.action("Send message").frame.maxX, 800 - RoomPeoplePanel.width,
                           "In the main window the panel is open")
+    }
+
+    func testPeopleKeepsTheTranscriptAndSendInsideTheNarrowWindow() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let workspace = setup.workspace
+        let text = "I tested reconnect after sleep. The room stayed open and the draft was still there."
+        setup.accountConnection.historiesByRoom["r2"] = [try message("long", in: "r2", content: text)]
+        await workspace.select(room: room("r2"), on: .accountGlobal)
+        workspace.showRoomPeople(true, keep: false)
+        let size = CGSize(width: 900, height: 740)
+        let host = SheetHost(ContentView().environmentObject(workspace).environmentObject(workspace.activeStore),
+                             size: size)
+        host.settle(for: 0.3)
+        XCTAssertEqual(setup.account.messages.first?.content, text)
+        func scrollFrames(_ view: NSView) -> [CGRect] {
+            if let scroll = view as? NSScrollView { return [scroll.convert(scroll.bounds, to: nil)] }
+            return view.subviews.flatMap(scrollFrames)
+        }
+        let feed = try XCTUnwrap(scrollFrames(host.view).first { $0.minX == 280 && $0.height > 300 })
+        let edge = size.width - 8 - RoomPeoplePanel.width
+        XCTAssertEqual(feed.maxX, edge, accuracy: 1)
+        XCTAssertEqual(try host.action("Send message").frame.maxX, edge - 14, accuracy: 1)
     }
 
     /// Choosing an invitation under To join in the sidebar's search shows the Inbox, which queues putting back the

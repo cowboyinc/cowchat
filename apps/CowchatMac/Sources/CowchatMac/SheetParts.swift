@@ -182,6 +182,7 @@ struct SheetChoiceRow<Mark: View>: View {
     var detail: String?
     var isChosen = false
     var isEnabled = true
+    private var showsEmptyRing = false
     private let choose: (() -> Void)?
     private let remove: (() -> Void)?
     /// Whether the row keeps the 24 mark slot and the 12 after it. A list none of whose rows has a mark, as Invites',
@@ -195,12 +196,13 @@ struct SheetChoiceRow<Mark: View>: View {
     @ViewBuilder let mark: () -> Mark
 
     init(name: String, fact: String? = nil, detail: String? = nil, isChosen: Bool, isEnabled: Bool = true,
-         choose: @escaping () -> Void, @ViewBuilder mark: @escaping () -> Mark) {
+         showsEmptyRing: Bool = false, choose: @escaping () -> Void, @ViewBuilder mark: @escaping () -> Mark) {
         self.name = name
         self.fact = fact
         self.detail = detail
         self.isChosen = isChosen
         self.isEnabled = isEnabled
+        self.showsEmptyRing = showsEmptyRing
         self.choose = choose
         remove = nil
         self.mark = mark
@@ -224,9 +226,8 @@ struct SheetChoiceRow<Mark: View>: View {
         self.mark = mark
     }
 
-    /// The row without the 12 and the 16 slot at its end. Its fact ends at the row's 16 inset, and so does Remove, as a
-    /// 36 pill the size of the sheet's other buttons. The People panel draws its rows so, and its @handles, its agents'
-    /// Remove and the right edge of Add an agent's ticks line up.
+    /// Drop the trailing slot and its spacing. In People, wake values and Remove then line up with the bot
+    /// picker's ticks at the same 16-point inset.
     func endingAtEdge() -> Self {
         var row = self
         row.endsAtEdge = true
@@ -267,6 +268,9 @@ struct SheetChoiceRow<Mark: View>: View {
                     if isChosen {
                         GallopIconView(icon: .checkmark, fallbackSystemName: "checkmark", size: 16)
                             .foregroundStyle(SemanticColor.iconPrimary)
+                    } else if showsEmptyRing {
+                        Circle().strokeBorder(SemanticColor.iconTertiary, lineWidth: 1.25)
+                            .frame(width: 14, height: 14)
                     }
                 }
                 .contentShape(Rectangle())

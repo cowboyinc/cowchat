@@ -16,18 +16,40 @@ final class SessionPickerTests: XCTestCase {
         var pick = SessionSelection()
         XCTAssertTrue(pick.canSubmit(joining: true, busy: false))
         XCTAssertFalse(pick.canSubmit(joining: false, busy: false))
-        pick.toggle("d")
+        pick.toggle("d", name: "search")
+        XCTAssertEqual(pick.countLabel(in: pick.rows(sessions, names: names)), "1 selected")
         pick.query = " billing "
         let rows = pick.rows(sessions, names: names)
         XCTAssertEqual(rows.map(\.id), ["a", "b", "c"])
-        XCTAssertEqual(rows.map(\.detail), ["Billing · chad/cards", "cowchat · billing/invoices", nil])
+        XCTAssertEqual(rows.map(\.detail), ["Billing", "billing/invoices", nil])
         pick.selectAll(rows)
         XCTAssertEqual(pick.ids, ["a", "b", "c", "d"])
+        XCTAssertEqual(pick.countLabel(in: rows), "4 selected, 1 not shown")
         pick.query = "no results"
         XCTAssertTrue(pick.rows(sessions, names: names).isEmpty)
-        XCTAssertEqual(pick.ids.count, 4)
+        XCTAssertEqual(pick.countLabel(in: []), "4 selected, 4 not shown")
+        pick.query = "  "
+        XCTAssertEqual(pick.countLabel(in: pick.rows(sessions, names: names)), "4 selected")
         pick.clear()
         XCTAssertTrue(pick.ids.isEmpty)
+    }
+
+    func testSelectAllKeepsHiddenNamesAndShowsOnlyOneMatchingField() {
+        let sessions = (1...6).map { session("s\($0)", folder: "billing", branch: "billing/task-\($0)") }
+        var pick = SessionSelection()
+        pick.toggle("hidden", name: "mail-drafts")
+        pick.query = "billing"
+        let rows = pick.rows(sessions, names: [:])
+        XCTAssertEqual(rows.map(\.detail), Array(repeating: "billing", count: 6))
+        pick.selectAll(rows)
+        XCTAssertEqual(pick.countLabel(in: rows), "7 selected, 1 not shown")
+        pick.beginRequest()
+        pick.reconcile(live: Set(rows.map(\.id)))
+        XCTAssertEqual(pick.endedMessage, "mail-drafts ended.")
+        XCTAssertEqual(pick.countLabel(in: rows), "6 selected")
+        pick.beginRequest()
+        pick.reconcile(live: Set(rows.dropFirst().map(\.id)))
+        XCTAssertEqual(pick.endedMessage, "task-1 ended.")
     }
 
     func testDuplicateNamesRemainDistinctAndRepeatedIDsDoNotCreateTwoTicks() {
@@ -36,23 +58,23 @@ final class SessionPickerTests: XCTestCase {
         let rows = pick.rows(sessions + [sessions[0]], names: ["a": "sync", "b": "sync", "c": "sync"])
         XCTAssertEqual(rows.map(\.id), ["a", "b", "c"])
         XCTAssertEqual(Set(rows.map(\.detail)).count, 3)
-        pick.toggle("b")
+        pick.toggle("b", name: "sync")
         XCTAssertEqual(pick.ids, ["b"])
     }
 
     func testLimitCountsHiddenPicksAndLeavesSelectedRowsEnabled() {
         var pick = SessionSelection()
         let live = (0..<105).map { session("id-\($0)", branch: "chad/branch-\($0)") }
-        pick.toggle("id-104")
+        pick.toggle("id-104", name: "branch-104")
         pick.selectAll(pick.rows(live, names: [:]))
         XCTAssertEqual(pick.ids.count, 100)
         XCTAssertTrue(pick.ids.contains("id-104"))
         XCTAssertTrue(pick.canToggle("id-98"))
         XCTAssertFalse(pick.canToggle("id-99"))
-        pick.toggle("id-99")
+        pick.toggle("id-99", name: "branch-99")
         XCTAssertFalse(pick.ids.contains("id-99"))
-        pick.toggle("id-98")
-        pick.toggle("id-99")
+        pick.toggle("id-98", name: "branch-98")
+        pick.toggle("id-99", name: "branch-99")
         XCTAssertTrue(pick.ids.contains("id-99"))
         XCTAssertFalse(pick.canSubmit(joining: false, busy: true))
         XCTAssertFalse(pick.canSubmit(joining: true, busy: true))
@@ -60,11 +82,11 @@ final class SessionPickerTests: XCTestCase {
 
     func testEndedPicksAreCountedOnceAndLosingTheLastRequiresAnExplicitChoice() {
         var pick = SessionSelection()
-        for id in ["one", "two", "added"] { pick.toggle(id) }
+        for id in ["one", "two", "added"] { pick.toggle(id, name: "session-\(id)") }
         pick.reconcile(live: ["two"], admitted: ["added"])
         pick.reconcile(live: ["two"])
         XCTAssertEqual(pick.ids, ["two"])
-        XCTAssertEqual(pick.endedMessage, "1 session ended.")
+        XCTAssertEqual(pick.endedMessage, "session-one ended.")
         XCTAssertTrue(pick.canSubmit(joining: false, busy: false))
         pick.reconcile(live: [])
         XCTAssertEqual(pick.endedMessage, "2 sessions ended.")
@@ -72,6 +94,24 @@ final class SessionPickerTests: XCTestCase {
         pick.clear()
         XCTAssertNil(pick.endedMessage)
         XCTAssertTrue(pick.canSubmit(joining: true, busy: false))
+    }
+
+    @MainActor
+    func testHiddenCountKeepsBothButtonsAtTheirFullWidthInPeople() throws {
+        let model = PickerModel()
+        let host = SheetHost(PickerHarness(model: model, session: session("visible", folder: "billing"), name: "cards"),
+                             size: CGSize(width: RoomPeoplePanel.width - 24, height: 300))
+        let selectAll = try host.action("Select all").frame
+        let clear = try host.action("Clear").frame
+        for index in 0..<SessionSelection.limit {
+            model.selection.toggle("hidden-\(index)", name: "mail-\(index)")
+        }
+        model.selection.query = "billing"
+        host.settle()
+        XCTAssertEqual(try host.action("Select all").frame.width, selectAll.width, accuracy: 1)
+        XCTAssertEqual(try host.action("Clear").frame.width, clear.width, accuracy: 1)
+        XCTAssertEqual(try host.action("Clear").frame.maxX, host.view.bounds.width, accuracy: 1)
+        XCTAssertLessThan(try host.action("cards, billing").frame.maxY, try host.action("Clear").frame.minY)
     }
 
     @MainActor

@@ -13,6 +13,7 @@ struct RoomPeopleList {
     let bots: [SocialAgent]
     var ownAgentNames: [String: String] = [:]
     var harnesses: [String: LiveSession.Harness] = [:]
+    var roomSessionID: String?
 
     var people: [SocialAccount] {
         room.members.filter { $0.id == viewerID } + room.members.filter { $0.id != viewerID }
@@ -62,7 +63,12 @@ struct RoomPeopleList {
     }
 
     func canRemove(_ agent: SocialAgent) -> Bool {
-        viewerID != nil && (agent.ownerId == viewerID || room.ownerId == viewerID)
+        guard let viewerID, agent.id != roomSessionID else { return false }
+        return agent.ownerId == viewerID || room.ownerId == viewerID
+    }
+
+    func ownerHandle(of agent: SocialAgent) -> String? {
+        room.members.first { $0.id == agent.ownerId }?.handle
     }
 
     var addable: [SocialAgent] {
@@ -129,7 +135,7 @@ private struct RoomPeoplePanelBody: View {
         VStack(alignment: .leading, spacing: 0) {
             if let room = participants {
                 let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
-                                          ownAgentNames: ownAgentNames, harnesses: harnesses)
+                                          ownAgentNames: ownAgentNames, harnesses: harnesses, roomSessionID: roomSessionID)
                 let admitted = list.admitted
                 let available = sessions.filter { !admitted.contains($0.id) }
                 content(list, available: available)
@@ -137,7 +143,7 @@ private struct RoomPeoplePanelBody: View {
                     .onChange(of: failure) { message in
                         if message != nil, page == .add {
                             selection.reconcile(live: liveIDs, admitted: admitted)
-                            if selection.ended > 0 { failure = nil }
+                            if selection.endedMessage != nil { failure = nil }
                         }
                     }
                     .onChange(of: list.admitted) { admitted in
@@ -183,7 +189,8 @@ private struct RoomPeoplePanelBody: View {
         guard let scene = DebugScreens.feedScene, scene.room == list.room.name else { return }
         switch scene {
         case .peer:
-            if let peer = list.agents.first(where: { $0.ownerId != list.viewerID && $0.name == "sidebar-search" }) {
+            if let peer = list.agents.first(where: { $0.ownerId != list.viewerID && $0.name == "sidebar-search" }),
+               list.canRemove(peer) {
                 showDetail(peer)
             }
         case .add, .many, .filtered, .error:
@@ -196,8 +203,7 @@ private struct RoomPeoplePanelBody: View {
     #endif
 
     @ViewBuilder private func content(_ list: RoomPeopleList, available: [LiveSession]) -> some View {
-        switch page {
-        case .add:
+        if page == .add {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     backButton
@@ -205,46 +211,40 @@ private struct RoomPeoplePanelBody: View {
                 }
                 if !available.isEmpty {
                     SessionPicker(sessions: available, names: ownAgentNames, selection: $selection, busy: busy)
-                } else if selection.ended == 0 {
+                } else if selection.endedMessage == nil {
                     SheetEmptyRow(text: "No sessions to add")
                 }
                 Spacer(minLength: 0)
-                errorLine(selection.endedMessage ?? failure)
                 HStack {
-                    Spacer()
+                    errorLine(selection.endedMessage ?? failure)
+                    Spacer(minLength: 0)
                     SessionSubmitButton(title: "Add", enabled: selection.canSubmit(joining: false, busy: busy),
                                         running: running == .sessions, submit: addSessions)
                 }
             }
             .padding(12)
-        case .detail(let id):
-            if let agent = list.agents.first(where: { $0.id == id }) {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack(spacing: 10) {
-                        backButton
-                        AgentAvatar(name: list.name(of: agent), harness: list.harness(of: agent), size: 24)
-                        if agent.id != roomSessionID {
-                            Text(list.name(of: agent))
-                                .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
-                                .lineLimit(1)
-                        }
-                    }
-                    SheetGroup(label: "Wake in shared rooms") {
-                        Text(list.wake(of: agent)).gallopText(.bodyM, color: SemanticColor.textPrimary)
-                    }
-                    if list.canRemove(agent) {
-                        PageRowSeam()
-                        Button("Remove") { remove(agent) }
-                            .buttonStyle(CowchatPillButtonStyle())
-                            .disabled(busy)
-                            .macAccessibleAction(label: "Remove", isEnabled: !busy) { remove(agent) }
-                    }
-                    errorLine(failure)
-                    Spacer(minLength: 0)
+        } else if case .detail(let id) = page, let agent = list.agents.first(where: { $0.id == id }),
+                  list.canRemove(agent) {
+            let name = list.name(of: agent)
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(spacing: 10) {
+                    backButton
+                    AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
+                    heading(name, handle: list.ownerHandle(of: agent))
                 }
-                .padding(16)
+                SheetGroup(label: "Wake in shared rooms") {
+                    Text(list.wake(of: agent)).gallopText(.bodyM, color: SemanticColor.textPrimary)
+                }
+                PageRowSeam()
+                Button("Remove") { remove(agent) }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(busy)
+                    .macAccessibleAction(label: "Remove", isEnabled: !busy) { remove(agent) }
+                errorLine(failure)
+                Spacer(minLength: 0)
             }
-        case .people:
+            .padding(16)
+        } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack {
@@ -257,8 +257,12 @@ private struct RoomPeoplePanelBody: View {
                                 .macAccessibleAction(label: "Add sessions", isEnabled: !busy, action: openPicker)
                         }
                     }
-                    ForEach(list.people) { person in
-                        member(person, in: list)
+                    let people = list.people
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(people) { person in
+                            if person.id != people.first?.id { PageRowSeam().padding(.vertical, 6) }
+                            member(person, in: list)
+                        }
                     }
                     botGroups(list)
                 }
@@ -269,37 +273,51 @@ private struct RoomPeoplePanelBody: View {
         }
     }
 
+    private func heading(_ name: String, handle: String?) -> some View {
+        HStack(spacing: 6) {
+            Text(name).gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+            if let handle {
+                Text("@\(handle)").gallopText(.bodyS, color: SemanticColor.textTertiary)
+            }
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+
     private func member(_ person: SocialAccount, in list: RoomPeopleList) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            SheetChoiceRow(name: person.displayName, fact: "@\(person.handle)") {
+            HStack(spacing: 12) {
                 SocialPersonAvatar(name: person.displayName, size: 24, letters: 1)
+                heading(person.displayName, handle: person.handle)
             }
-            .endingAtEdge()
+            .frame(height: 36)
             ForEach(list.sessions(of: person)) { agent in
-                PageRowSeam()
-                let bound = agent.id == roomSessionID
-                let name = list.name(of: agent)
-                let wake = list.wake(of: agent)
-                Button { showDetail(agent) } label: {
-                    // The header already names this room's own session.
-                    if bound {
-                        SheetGroup(label: "Wake in shared rooms") {
-                            SheetChoiceRow(name: wake) {
-                                AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
-                            }.endingAtEdge()
-                        }
-                    } else {
-                        SheetChoiceRow(name: name, fact: wake) {
-                            AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
-                        }.endingAtEdge().fittingFact()
-                    }
-                }
-                .buttonStyle(PageRowButtonStyle())
-                .focusable(false)
-                .disabled(busy)
-                .macAccessibleAction(label: bound ? "Wake in shared rooms" : name,
-                                     value: bound ? wake : "Wake in shared rooms, \(wake)", takesSpace: true,
-                                     isEnabled: !busy) { showDetail(agent) }
+                sessionRow(agent, in: list)
+                    .padding(.leading, agent.id == roomSessionID ? 0 : 8)
+            }
+        }
+    }
+
+    @ViewBuilder private func sessionRow(_ agent: SocialAgent, in list: RoomPeopleList) -> some View {
+        let wake = list.wake(of: agent)
+        if agent.id == roomSessionID {
+            // The room header already names the session.
+            RoomSessionWakeRow(wake: wake)
+        } else {
+            let name = list.name(of: agent)
+            let row = SheetChoiceRow(name: name, fact: wake) {
+                AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
+            }.endingAtEdge().fittingFact()
+            if list.canRemove(agent) {
+                Button { showDetail(agent) } label: { row }
+                    .buttonStyle(PageRowButtonStyle())
+                    .focusable(false)
+                    .disabled(busy)
+                    .macAccessibleAction(label: name, value: "Wake in shared rooms, \(wake)", takesSpace: true,
+                                         isEnabled: !busy) { showDetail(agent) }
+            } else {
+                row.accessibilityLabel(name).accessibilityValue("Wake in shared rooms, \(wake)")
             }
         }
     }
@@ -436,6 +454,24 @@ private struct RoomPeoplePanelBody: View {
             }
             running = nil
         }
+    }
+}
+
+/// Keep the label and the longest interval on one line at the People panel's fixed width.
+struct RoomSessionWakeRow: View {
+    let wake: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text("Wake in shared rooms").gallopText(.bodyS, color: SemanticColor.textPrimary)
+            Spacer(minLength: 8)
+            Text(wake).gallopText(.bodyS, color: SemanticColor.textTertiary)
+        }
+        .lineLimit(1)
+        .padding(.leading, 12)
+        .padding(.trailing, 16)
+        .frame(height: 44)
+        .accessibilityElement(children: .combine)
     }
 }
 

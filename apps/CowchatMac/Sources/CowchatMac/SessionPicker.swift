@@ -5,47 +5,59 @@ import CowchatKit
 struct SessionSelection {
     static let limit = 100
     var query = ""
-    private(set) var ids: Set<String> = []
-    private(set) var ended = 0
+    // LiveSessions drops both the row and its room name when the session ends.
+    private var selected: [String: String] = [:]
+    private var endedNames: [String] = []
+    var ids: Set<String> { Set(selected.keys) }
 
     var endedMessage: String? {
-        guard ended > 0 else { return nil }
-        return ended == 1 ? "1 session ended." : "\(ended) sessions ended."
+        guard let first = endedNames.first else { return nil }
+        return endedNames.count == 1 ? "\(first) ended." : "\(endedNames.count) sessions ended."
+    }
+
+    func countLabel(in rows: [Row]) -> String {
+        let count = "\(selected.count) selected"
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return count }
+        let hidden = ids.subtracting(rows.map(\.id)).count
+        return hidden == 0 ? count : "\(count), \(hidden) not shown"
     }
 
     /// An empty Join is intentional only before picking, or after explicitly clearing the picks.
     func canSubmit(joining: Bool, busy: Bool) -> Bool {
-        !busy && (!ids.isEmpty || (joining && ended == 0))
+        !busy && (!selected.isEmpty || (joining && endedNames.isEmpty))
     }
 
-    func canToggle(_ id: String) -> Bool { ids.contains(id) || ids.count < Self.limit }
+    func canToggle(_ id: String) -> Bool { selected[id] != nil || selected.count < Self.limit }
 
-    mutating func toggle(_ id: String) {
+    mutating func toggle(_ id: String, name: String) {
         guard canToggle(id) else { return }
-        ended = 0
-        if !ids.insert(id).inserted { ids.remove(id) }
+        endedNames.removeAll()
+        selected[id] = selected[id] == nil ? name : nil
     }
 
     mutating func selectAll(_ rows: [Row]) {
-        ended = 0
-        for row in rows where ids.count < Self.limit { ids.insert(row.id) }
+        endedNames.removeAll()
+        for row in rows where selected.count < Self.limit { selected[row.id] = row.name }
     }
 
     mutating func clear() {
-        ids.removeAll()
-        ended = 0
+        selected.removeAll()
+        endedNames.removeAll()
     }
 
-    mutating func beginRequest() { ended = 0 }
+    mutating func beginRequest() { endedNames.removeAll() }
 
     /// A failed POST says only "not found". Compare the original picks to the refreshed live list, even if a
     /// session_state arrived while the request was in flight. A newly admitted session hasn't ended.
     mutating func reconcile(live: Set<String>, admitted: Set<String> = []) {
-        ids.subtract(admitted)
-        let lost = ids.subtracting(live)
-        guard !lost.isEmpty else { return }
-        ended += lost.count
-        ids.subtract(lost)
+        for (id, name) in selected {
+            if admitted.contains(id) {
+                selected[id] = nil
+            } else if !live.contains(id) {
+                endedNames.append(name)
+                selected[id] = nil
+            }
+        }
     }
 
     struct Row: Identifiable, Equatable {
@@ -65,13 +77,15 @@ struct SessionSelection {
             let name = names[session.id] ?? session.baseName
             let matchesName = term.isEmpty || name.localizedCaseInsensitiveContains(term)
             let place = [session.folder, session.branch].filter { !$0.isEmpty && $0 != name }
-            guard matchesName || place.contains(where: { $0.localizedCaseInsensitiveContains(term) }) else { return nil }
-            var detail: String?
+            let matches = place.filter { !term.isEmpty && $0.localizedCaseInsensitiveContains(term) }
+            guard matchesName || !matches.isEmpty else { return nil }
+            var detail = matchesName ? nil : matches.first
             if let same = byName[name.lowercased()], same.count > 1 {
-                let identical = same.filter { $0.folder == session.folder && $0.branch == session.branch }
-                detail = (place + (identical.count > 1 ? [session.id] : [])).joined(separator: " · ")
-            } else if !matchesName {
-                detail = place.joined(separator: " · ")
+                let others = same.filter { $0.id != session.id }
+                let candidates = matches.isEmpty ? place : matches
+                detail = candidates.first { value in
+                    !others.contains { $0.folder == value || $0.branch == value }
+                } ?? matches.first ?? session.id
             }
             return Row(id: session.id, name: name, harness: session.harness, detail: detail)
         }
@@ -88,11 +102,12 @@ struct SessionPicker: View {
 
     var body: some View {
         let rows = selection.rows(sessions, names: names)
+        let ids = selection.ids
         VStack(alignment: .leading, spacing: 8) {
             SearchCapsule(placeholder: "Search sessions", text: $selection.query, isFocused: $searching,
-                          clearLabel: "Clear search")
+                          clearLabel: "Clear search", promptColor: SemanticColor.textTertiary)
                 .disabled(busy)
-            tools(rows)
+            tools(rows, ids: ids)
             if rows.isEmpty {
                 SheetEmptyRow(text: "No matches")
             } else {
@@ -101,9 +116,9 @@ struct SessionPicker: View {
                         ForEach(rows) { row in
                             if row.id != rows.first?.id { PageRowSeam() }
                             SheetChoiceRow(name: row.name, detail: row.detail,
-                                           isChosen: selection.ids.contains(row.id),
-                                           isEnabled: !busy && selection.canToggle(row.id)) {
-                                selection.toggle(row.id)
+                                           isChosen: ids.contains(row.id), isEnabled: !busy && selection.canToggle(row.id),
+                                           showsEmptyRing: true) {
+                                selection.toggle(row.id, name: row.name)
                             } mark: {
                                 HarnessMark(harness: row.harness, size: 24)
                             }
@@ -116,14 +131,13 @@ struct SessionPicker: View {
         }
     }
 
-    private func tools(_ rows: [SessionSelection.Row]) -> some View {
-        let count = selection.ids.count
-        let canSelect = !busy && count < SessionSelection.limit && rows.contains { !selection.ids.contains($0.id) }
-        let canClear = !busy && (count > 0 || selection.ended > 0)
+    private func tools(_ rows: [SessionSelection.Row], ids: Set<String>) -> some View {
+        let canSelect = !busy && ids.count < SessionSelection.limit && rows.contains { !ids.contains($0.id) }
+        let canClear = !busy && (!ids.isEmpty || selection.endedMessage != nil)
         return HStack(spacing: 6) {
-            Text("\(count) selected")
+            Text(selection.countLabel(in: rows))
                 .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button("Select all") { selection.selectAll(rows) }
                 .disabled(!canSelect)

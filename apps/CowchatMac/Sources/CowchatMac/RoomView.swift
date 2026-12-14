@@ -50,9 +50,8 @@ struct ChatRoomView: View {
     /// Whether the People panel shows at the room's right: where the room offers it, while the person has it open.
     private var showsPeople: Bool { offersPeople && workspace.showsRoomPeople }
 
-    /// The narrowest the feed gets beside the People panel. In a narrower room the panel covers the feed's right part
-    /// instead of squeezing it.
-    static let feedMinWidth: CGFloat = 480
+    /// The narrow panel shadow separates People from the conversation in a compact window.
+    static let compactFeedWidth: CGFloat = 480
 
     /// Whether the viewer owns this account room, which is where a typed @name of one of their live sessions becomes a
     /// mention, since the app knows only the viewer's sessions.
@@ -98,11 +97,9 @@ struct ChatRoomView: View {
         VStack(spacing: 0) {
             chatHeader
 
-            // The feed with the message field under it, which always shows, and the People panel at their right
-            // while it is open (Patrick, 8 Dec). In a room too narrow for the feed's minimum width beside the panel,
-            // the panel covers the feed's right part, and the field still ends at the panel so Send stays in reach.
+            // The feed and composer always end at the People panel, so messages wrap above Send.
             GeometryReader { area in
-                let beside = showsPeople && area.size.width - RoomPeoplePanel.width >= Self.feedMinWidth
+                let compact = area.size.width - RoomPeoplePanel.width < Self.compactFeedWidth
                 ZStack(alignment: .trailing) {
                     VStack(spacing: 0) {
                         ZStack {
@@ -118,13 +115,13 @@ struct ChatRoomView: View {
                             case .loading, .chat: EmptyView()
                             }
                         }
-                        .padding(.trailing, beside ? RoomPeoplePanel.width : 0)
+                        .padding(.trailing, showsPeople ? RoomPeoplePanel.width : 0)
                         composer
                             .padding(.trailing, showsPeople ? RoomPeoplePanel.width : 0)
                     }
                     if showsPeople {
                         peoplePanel
-                            .shadow(color: Palette.black.opacity(beside ? 0 : 0.08), radius: 12, x: -2)
+                            .shadow(color: Palette.black.opacity(compact ? 0.08 : 0), radius: 12, x: -2)
                             .transition(.move(edge: .trailing))
                     }
                 }
