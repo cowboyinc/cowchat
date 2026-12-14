@@ -7,7 +7,7 @@ enum SessionWakeChoice: Hashable {
         case fifteen = 15, thirty = 30, hour = 60
 
         // copy:
-        var words: String { self == .hour ? "hour" : "\(rawValue) min" }
+        var words: String { self == .hour ? "hourly" : "every \(rawValue) min" }
     }
 
     case mentions, roundup(Interval), all
@@ -32,22 +32,12 @@ enum SessionWakeChoice: Hashable {
     }
 
     // copy:
-    /// A menu item's words: what the session reads in the rooms it shares with other people.
+    /// What the session gets from the rooms it shares with other people, in the menus and in every list. A mention
+    /// wakes the session at once under every choice, so the words say so wherever other messages wait.
     var title: String {
         switch self {
-        case .mentions: return "Only when @mentioned"
-        case .roundup(let interval): return "@mentions, plus a catch-up every \(interval.words)"
-        case .all: return "Every message"
-        }
-    }
-
-    // copy:
-    /// The same in a list's value column, where the menu's words don't fit beside a session's name. A mention wakes
-    /// every choice, so the short words name only how often it reads the rest.
-    var summary: String {
-        switch self {
-        case .mentions: return "@mentions only"
-        case .roundup(let interval): return "Every \(interval.words)"
+        case .mentions: return "Mentions only"
+        case .roundup(let interval): return "Mentions now, others \(interval.words)"
         case .all: return "Every message"
         }
     }
@@ -78,13 +68,14 @@ enum SessionWakeChoice: Hashable {
 }
 
 // copy:
-/// The setting's name, in the menus and the session's own room.
+/// The setting's words.
 enum SessionWakeWords {
-    static let setting = "Reads shared rooms"
+    /// Its name, in the menus, People's tooltips and a session's detail.
+    static let setting = "Messages from shared rooms"
     /// Above the choices when the saved one isn't honoured right now.
-    static let notInEffect = "Reads only @mentions for now"
-    /// Under whatever showed the session when a change didn't save.
-    static let failed = "Couldn't change it. Try again."
+    static let notInEffect = "Mentions only for now"
+    /// Under whatever showed the session when a change didn't save, before Retry.
+    static let failed = "Couldn't change it."
 }
 
 /// The owner's own live Claude Code sessions' wake choices, which the sidebar's and the room's menus and Team's rows
@@ -112,8 +103,8 @@ final class SessionWakes: ObservableObject {
     @Published private(set) var readings: [String: Reading] = [:]
     /// The choice each session is changing to, shown at once until the server answers.
     @Published private(set) var saving: [String: SessionWakeChoice] = [:]
-    /// The sessions whose last change failed, for `failureDuration`.
-    @Published private(set) var failed: Set<String> = []
+    /// The choice each session failed to change to, for `failureDuration`, which Retry sends again.
+    @Published private(set) var failed: [String: SessionWakeChoice] = [:]
     /// How long a failure line stays. A debug capture holds it for the whole run.
     var failureDuration: Duration = .seconds(8)
     /// Runs before each save. A debug capture fails or slows its first save with it, as tests do.
@@ -141,7 +132,15 @@ final class SessionWakes: ObservableObject {
     }
 
     /// Whether any of `ids` failed its last change in the last few seconds.
-    func hasFailed(_ ids: [String]) -> Bool { ids.contains(where: failed.contains) }
+    func hasFailed(_ ids: [String]) -> Bool { ids.contains { failed[$0] != nil } }
+
+    /// Sends each of `ids`' failed choice again.
+    func retry(_ ids: [String], social: SocialStore, participants: RoomParticipants? = nil) async {
+        let attempts = Dictionary(grouping: ids.filter { failed[$0] != nil }) { failed[$0]! }
+        for (choice, ids) in attempts.sorted(by: { $0.value[0] < $1.value[0] }) {
+            await choose(choice, for: ids, social: social, participants: participants)
+        }
+    }
 
     /// The choice a list shows for one of the person's own sessions while it saves, else nil.
     func savingChoice(for id: String) -> SessionWakeChoice? { saving[id] }
@@ -207,15 +206,15 @@ final class SessionWakes: ObservableObject {
                     participants?.recordWake(reply.wake, supported: reply.supported, for: id, in: roomID)
                 }
             } else {
-                fail(id)
+                fail(id, choice)
             }
         }
     }
 
-    private func fail(_ id: String) {
+    private func fail(_ id: String, _ choice: SessionWakeChoice) {
         let token = UUID()
         failureTokens[id] = token
-        failed.insert(id)
+        failed[id] = choice
         let duration = failureDuration
         Task { [weak self] in
             try? await Task.sleep(for: duration)
@@ -226,7 +225,7 @@ final class SessionWakes: ObservableObject {
 
     private func clearFailure(_ id: String) {
         failureTokens[id] = nil
-        if failed.contains(id) { failed.remove(id) }
+        if failed[id] != nil { failed[id] = nil }
     }
 
     /// Sign out, or into another account: nothing carries over.
@@ -234,16 +233,16 @@ final class SessionWakes: ObservableObject {
         generation += 1
         readings = [:]
         saving = [:]
-        failed = []
+        failed = [:]
         readAt = [:]
         loading = []
         failureTokens = [:]
     }
 }
 
-/// The choices as a submenu, "Reads shared rooms ▸", in the sidebar cell's right-click menu, the session room's ⋯ menu
-/// and the right-click menu of the person's own rows on Team. Each choice is a toggle, so the menu ticks the chosen
-/// one, as the team field's menu does. Picking one applies it at once.
+/// The choices as a submenu, "Messages from shared rooms ▸", in the sidebar cell's right-click menu, the session
+/// room's ⋯ menu and the right-click menu of the person's own rows on Team. Each choice is a toggle, so the menu ticks
+/// the chosen one, as the team field's menu does. Picking one applies it at once.
 struct SessionWakeMenuItems: View {
     let menu: SessionWakes.Menu
     let choose: (SessionWakeChoice) -> Void
@@ -261,8 +260,8 @@ struct SessionWakeMenuItems: View {
         }
     }
 
-    /// The same choices as a screen reader's named actions, "Reads shared rooms: Every message", with the chosen one
-    /// marked.
+    /// The same choices as a screen reader's named actions, "Messages from shared rooms: Every message", with the
+    /// chosen one marked.
     static func namedActions(_ menu: SessionWakes.Menu?,
                              choose: @escaping (SessionWakeChoice) -> Void) -> [MacNamedAction] {
         guard let menu, menu.isEnabled else { return [] }
@@ -275,12 +274,21 @@ struct SessionWakeMenuItems: View {
     }
 }
 
-/// The failure line under a row or cell whose change didn't save: one Caption line in Text/Error, as every pane's error
-/// line is.
+/// The line under a cell or row whose change didn't save: "Couldn't change it." in Caption, Text/Error, as every pane's
+/// error line is, then Retry as a text link in Text/Primary, which sends the same choice again.
 struct SessionWakeFailureLine: View {
+    let retry: () -> Void
+
     var body: some View {
-        Text(SessionWakeWords.failed)
-            .gallopText(.caption, color: SemanticColor.textError)
-            .lineLimit(1)
+        HStack(spacing: 4) {
+            Text(SessionWakeWords.failed)
+                .gallopText(.caption, color: SemanticColor.textError)
+            // copy:
+            TextLink(title: "Retry", style: .caption, color: SemanticColor.textPrimary, action: retry)
+                .fixedSize()
+                .macAccessibleAction(label: "Retry", action: retry)
+        }
+        .lineLimit(1)
+        .frame(height: 16)
     }
 }

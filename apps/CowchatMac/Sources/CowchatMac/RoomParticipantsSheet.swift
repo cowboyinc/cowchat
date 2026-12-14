@@ -245,10 +245,20 @@ private struct RoomPeoplePanelBody: View {
         } else if let agent = detail {
             let name = list.name(of: agent)
             VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 10) {
-                    backButton
+                backButton
+                // The whole name, over its person's handle, so the session to remove is never cut short.
+                HStack(alignment: .top, spacing: 12) {
                     AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
-                    heading(name, handle: list.ownerHandle(of: agent))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name)
+                            .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let handle = list.ownerHandle(of: agent) {
+                            Text("@\(handle)").gallopText(.bodyS, color: SemanticColor.textTertiary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
                 }
                 if let wake = shownWake(of: agent, in: list) {
                     SheetGroup(label: SessionWakeWords.setting) {
@@ -264,7 +274,9 @@ private struct RoomPeoplePanelBody: View {
                 Button("Remove from room") { remove(agent) }
                     .buttonStyle(CowchatPillButtonStyle())
                     .disabled(busy)
-                    .macAccessibleAction(label: "Remove from room", isEnabled: !busy) { remove(agent) }
+                    // copy:
+                    .macAccessibleAction(label: "Remove from room",
+                                         value: "\(name) leaves \(list.room.name)", isEnabled: !busy) { remove(agent) }
                 errorLine(failure)
                 Spacer(minLength: 0)
             }
@@ -325,27 +337,35 @@ private struct RoomPeoplePanelBody: View {
                 heading(person.displayName, handle: person.handle)
             }
             .frame(height: 36)
+            // The session a room was made for is listed under its person too, as in every other room.
             ForEach(list.sessions(of: person)) { agent in
                 sessionRow(agent, in: list)
-                    .padding(.leading, agent.id == roomSessionID ? 0 : 8)
+                    .padding(.leading, 8)
             }
         }
     }
 
-    @ViewBuilder private func sessionRow(_ agent: SocialAgent, in list: RoomPeopleList) -> some View {
-        let choice = shownWake(of: agent, in: list)
-        let wake = choice?.summary
-        let ownRoom = agent.id == roomSessionID
-        let label = ownRoom ? SessionWakeWords.setting : list.name(of: agent)
+    /// A session's row, with the failure line and its Retry under it when a change of the person's own session
+    /// didn't save. The line sits outside the row's button, under the name's start.
+    private func sessionRow(_ agent: SocialAgent, in list: RoomPeopleList) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sessionLine(agent, in: list)
+            if agent.ownerId == social.account?.id, wakes.hasFailed([agent.id]) {
+                SessionWakeFailureLine { Task { await wakes.retry([agent.id], social: social, participants: participants) } }
+                    .padding(.leading, SheetChoiceRow<EmptyView>.nameLeading)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+
+    @ViewBuilder private func sessionLine(_ agent: SocialAgent, in list: RoomPeopleList) -> some View {
+        let wake = shownWake(of: agent, in: list)?.title
+        let name = list.name(of: agent)
         // copy:
-        let value = ownRoom ? wake : wake.map { "\(SessionWakeWords.setting): \($0)" }
+        let value = wake.map { "\(SessionWakeWords.setting): \($0)" }
         let opensDetail = list.offersDetail(agent)
-        let failed = agent.ownerId == social.account?.id && wakes.hasFailed([agent.id])
-        // The tooltip gives the menu's whole words, which the value column shortens.
-        let row = RoomSessionWakeRow(wake: wake, name: ownRoom ? nil : label, harness: list.harness(of: agent),
-                                     opensDetail: opensDetail, failed: failed)
-            // copy:
-            .help(choice.map { "\(SessionWakeWords.setting): \($0.title)" } ?? "")
+        let row = RoomSessionWakeRow(name: name, wake: wake, harness: list.harness(of: agent), opensDetail: opensDetail)
+            .help(value ?? "")
         if opensDetail {
             Button { showDetail(agent) } label: {
                 row.contentShape(Rectangle())
@@ -353,10 +373,10 @@ private struct RoomPeoplePanelBody: View {
             .buttonStyle(PageRowButtonStyle())
             .focusable(false)
             .disabled(busy)
-            .macAccessibleAction(label: label, value: value, takesSpace: true,
+            .macAccessibleAction(label: name, value: value, takesSpace: true,
                                  isEnabled: !busy) { showDetail(agent) }
         } else {
-            row.accessibilityLabel(label).accessibilityValue(value ?? "")
+            row.accessibilityElement(children: .ignore).accessibilityLabel(name).accessibilityValue(value ?? "")
         }
     }
 
@@ -505,53 +525,23 @@ private struct RoomPeoplePanelBody: View {
     }
 }
 
-/// A session's row in People, read-only: its mark and name with what it reads in shared rooms at the end. In the
-/// session's own room the header already names it, so the row is the setting's name and the value. A change of the
-/// person's own session that didn't save puts the failure line under the row, under the name's start.
+/// A session's row in People, read-only: its mark, and its name over what it gets from shared rooms, the app's two-line
+/// choice row, so the words have the row's width. A long name is cut in its middle, which keeps the end that tells two
+/// sessions apart. A row that opens the session's detail ends with the chevron.
 struct RoomSessionWakeRow: View {
+    let name: String
     let wake: String?
-    var name: String?
     var harness: LiveSession.Harness?
     var opensDetail = false
-    var failed = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            line
-            if failed {
-                // 4 under the row's text, which sits centred in its 44.
-                SessionWakeFailureLine()
-                    .padding(.leading, name == nil ? 12 : SheetChoiceRow<EmptyView>.nameLeading)
-                    .padding(.top, -8)
-                    .padding(.bottom, 8)
-            }
+        SheetChoiceRow(name: name, detail: wake) {
+            AgentAvatar(name: name, harness: harness, size: 24)
         }
-    }
-
-    private var line: some View {
-        Group {
-            if let name {
-                SheetChoiceRow(name: name, fact: wake) {
-                    AgentAvatar(name: name, harness: harness, size: 24)
-                }.endingAtEdge().fittingFact()
-            } else {
-                // The room header already names the session.
-                HStack(spacing: 0) {
-                    Text(SessionWakeWords.setting).gallopText(.bodyS, color: SemanticColor.textPrimary)
-                    Spacer(minLength: 8)
-                    if let wake {
-                        Text(wake).gallopText(.bodyS, color: SemanticColor.textTertiary)
-                    }
-                }
-                .lineLimit(1)
-                .padding(.leading, 12)
-                .padding(.trailing, 16)
-                .frame(height: 44)
-                .accessibilityElement(children: .combine)
-            }
-        }
+        .endingAtEdge()
+        .keepingNameEnds()
         .overlay(alignment: .trailing) {
-            // Both rows already leave 16 points after the value.
+            // The row ends 16 in, where the chevron sits.
             if opensDetail {
                 GallopIconView(icon: .chevronRightExtraSmall, fallbackSystemName: "chevron.right", size: 12)
                     .foregroundStyle(SemanticColor.iconTertiary)

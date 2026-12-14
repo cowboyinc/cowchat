@@ -1473,15 +1473,16 @@ def phase_dark(state: dict) -> None:
 # A single run can capture the feed alone or after the ordinary screens. Each Join has its own test account,
 # invitation and defaults. No capture has to undo a successful Join or hide sessions that really exist.
 FEED = {
-    "wake-people:mac-launch": "Chad and Ryan each head a group. Each session's row ends with what it reads, in plain "
-                              "words: Every hour, @mentions only for both Codex sessions and for changelog, "
-                              "whose listener isn't wake-aware, and Every message. There is no editor.",
-    "wake-peer:mac-launch": "The long sidebar-search-keyboard-shortcuts name truncates before @ryan. Reads shared "
-                            "rooms says Every message as text. Remove from room is the only button besides Back.",
-    "wake-own-detail:mac-launch": "Chad's own inbox-badges in the shared room: Back, the mark, the name and @chad, then "
-                                  "Reads shared rooms as text and Remove from room. There is no editor here either.",
-    "wake-own:inbox-badges": "In the session's own room, People has one row, Reads shared rooms, ending with "
-                             "Every hour as text and no chevron.",
+    "wake-people:mac-launch": "Chad and Ryan each head a group. Under each session's name is what it gets from shared "
+                              "rooms: Mentions now, others hourly, Mentions only for both Codex sessions and for "
+                              "changelog, whose listener isn't wake-aware, and Every message. There is no editor. "
+                              "sidebar-search-keyboard-shortcuts is cut in its middle.",
+    "wake-peer:mac-launch": "Back alone at the top, then sidebar-search-keyboard-shortcuts whole over @ryan, Messages "
+                            "from shared rooms with Every message as text, and Remove from room.",
+    "wake-own-detail:mac-launch": "Chad's own inbox-badges in the shared room: Back, the name over @chad, Messages from "
+                                  "shared rooms as text and Remove from room. There is no editor here either.",
+    "wake-own:inbox-badges": "In the session's own room, People lists Chad and under him inbox-badges, as shared rooms "
+                             "do, with Mentions now, others hourly under its name and no chevron.",
     "add-sessions:mac-launch": "The picker opens inside People with empty rings and Add disabled.",
     "add-many:mac-launch": "Thirty sessions scroll under search and the count. Three are ticked. Add stays visible.",
     "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count shows 7 selected above 1 not shown.",
@@ -1494,19 +1495,20 @@ FEED = {
 }
 # Each scene picks its choice through the menu's own handler once the room is open, as a click does.
 WAKE_CHOICES = {
-    "wake-mentions:inbox-badges": "After Only when @mentioned was picked, Reads shared rooms says @mentions only.",
-    "wake-roundup:inbox-badges": "After a catch-up every 30 min was picked, Reads shared rooms says Every 30 min.",
-    "wake-all:inbox-badges": "After Every message was picked, Reads shared rooms says Every message.",
-    "wake-error:inbox-badges": "A catch-up every 30 min was picked and refused. Reads shared rooms still says Every "
-                               "message, and “Couldn't change it. Try again.” sits under it and under inbox-badges' "
-                               "cell, first in the sidebar.",
-    "wake-codex:fix-reconnect": "A Codex session's own room. Reads shared rooms says @mentions only, although its "
-                                "saved choice is Every message, since Codex wakes only for mentions.",
+    "wake-mentions:inbox-badges": "After Mentions only was picked, inbox-badges first in the sidebar and selected, and "
+                                  "Mentions only under its name in People.",
+    "wake-roundup:inbox-badges": "After Mentions now, others every 30 min was picked, People shows it under inbox-badges.",
+    "wake-all:inbox-badges": "After Every message was picked, People shows it under inbox-badges.",
+    "wake-error:inbox-badges": "Mentions now, others every 30 min was picked and refused. inbox-badges still says Every "
+                               "message, and “Couldn't change it. Retry” sits under it in People and under its cell, "
+                               "first in the sidebar.",
+    "wake-codex:fix-reconnect": "A Codex session's own room. People says Mentions only under fix-reconnect, although "
+                                "its saved choice is Every message, since Codex wakes only for mentions.",
     "wake-paused:changelog": "A Claude Code session whose listener sent no wake-aware heartbeat. Its saved choice is "
-                             "Every message, but Reads shared rooms says @mentions only, since that is all it reads now.",
+                             "Every message, but People says Mentions only, since that is all it gets now.",
     "wake-team-error:team": "Team with thirty-odd sessions of Chad's under Ryan's three. A change to the first of "
-                            "Chad's rows with a Claude Code session was refused, so “Couldn't change it. Try again.” "
-                            "takes the place of its repo line.",
+                            "Chad's rows with a Claude Code session was refused, so “Couldn't change it. Retry” takes "
+                            "the place of its repo line, and sits under its cell in the sidebar.",
 }
 FEED.update(WAKE_CHOICES)
 EXPECTED.update({screen.partition(":")[0]: description for screen, description in FEED.items()})

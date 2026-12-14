@@ -524,7 +524,7 @@ private struct SidebarList: View {
             open: { Task { await workspace.select(room: room.room, on: room.server) } },
             addPerson: room.session.map { session in { workspace.presentAddPerson(to: session) } },
             namedActions: SessionWakeMenuItems.namedActions(wakeMenu, choose: chooseWake),
-            failed: workspace.sessionWakes.hasFailed(wakeIDs),
+            retryFailed: workspace.sessionWakes.hasFailed(wakeIDs) ? { workspace.retryWake(for: wakeIDs) } : nil,
             hovered: room.session.map { session in { workspace.refreshWake(of: session) } }
         ) {
             if room.isArchived {

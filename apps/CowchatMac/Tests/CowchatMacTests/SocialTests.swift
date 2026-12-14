@@ -1045,16 +1045,16 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(list.name(of: peer), "sidebar-search")
         XCTAssertEqual(list.ownerHandle(of: peer), "ryan")
         XCTAssertEqual(list.harness(of: peer), .codex)
-        XCTAssertEqual(list.wake(of: peer)?.summary, "Every hour")
-        XCTAssertEqual(list.wake(of: room.agents[1])?.summary, "Every message")
+        XCTAssertEqual(list.wake(of: peer)?.title, "Mentions now, others hourly")
+        XCTAssertEqual(list.wake(of: room.agents[1])?.title, "Every message")
         for (supported, mode, minutes, expected) in [
-            (false, "all", nil, "@mentions only"), (false, "roundup", 15, "@mentions only"),
-            (true, "mentions", nil, "@mentions only"), (true, "roundup", 15, "Every 15 min"),
-            (true, "roundup", 30, "Every 30 min"), (true, "roundup", 10, nil),
+            (false, "all", nil, "Mentions only"), (false, "roundup", 15, "Mentions only"),
+            (true, "mentions", nil, "Mentions only"), (true, "roundup", 15, "Mentions now, others every 15 min"),
+            (true, "roundup", 30, "Mentions now, others every 30 min"), (true, "roundup", 10, nil),
             (true, "future", nil, nil)
         ] as [(Bool, String, Int?, String?)] {
             let updated = wakeRoom(supported: supported, mode: mode, minutes: minutes)
-            XCTAssertEqual(RoomPeopleList(room: updated, viewerID: chad.id, bots: []).wake(of: peer)?.summary, expected)
+            XCTAssertEqual(RoomPeopleList(room: updated, viewerID: chad.id, bots: []).wake(of: peer)?.title, expected)
         }
         let old = SocialParticipants(roomId: room.roomId, name: room.name, ownerId: room.ownerId,
                                      historyPolicy: "full", encrypted: false, slackConnected: false,
@@ -1067,26 +1067,23 @@ final class SocialTests: XCTestCase {
         XCTAssertFalse(RoomPeopleList(room: room, viewerID: chad.id, bots: [], roomSessionID: peer.id).canRemove(peer))
     }
 
+    /// Every choice's words fit whole under a session's name in People's 44 row, at the panel's fixed width.
     @MainActor
-    func testBoundSessionWakeLabelAndValueFitInOnePeopleRow() {
-        for wake in SessionWakeChoice.menuOrder.map(\.summary) + [nil] as [String?] {
-            let size = NSHostingView(rootView: RoomSessionWakeRow(wake: wake)).fittingSize
-            XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24, wake ?? "none")
+    func testEachChoiceFitsUnderTheSessionsNameInOnePeopleRow() {
+        // The panel's 12 at each side and the 8 a session is indented, then the row's 52 before the name and 16 after.
+        let column = RoomPeoplePanel.width - 24 - 8 - SheetChoiceRow<EmptyView>.nameLeading - 16
+        for title in SessionWakeChoice.menuOrder.map(\.title) {
+            let words = NSHostingView(rootView: Text(title).gallopText(.caption, color: SemanticColor.textTertiary))
+            XCTAssertLessThanOrEqual(words.fittingSize.width, column, title)
+            let row = RoomSessionWakeRow(name: "sidebar-search", wake: title, harness: .claudeCode, opensDetail: true)
+            let size = NSHostingView(rootView: row).fittingSize
+            XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24 - 8, title)
             XCTAssertEqual(size.height, 44, accuracy: 1)
-            // A change that didn't save adds its line under the row, and the row itself keeps its height.
-            let failed = NSHostingView(rootView: RoomSessionWakeRow(wake: wake, failed: true)).fittingSize
-            XCTAssertEqual(failed.height, 44 - 8 + 16 + 8, accuracy: 1)
-            XCTAssertLessThanOrEqual(failed.width, RoomPeoplePanel.width - 24)
         }
-        let peer = RoomSessionWakeRow(wake: "Every hour", name: "sidebar-search", harness: .claudeCode,
-                                      opensDetail: true)
-        let size = NSHostingView(rootView: peer).fittingSize
-        XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24 - 8)
-        XCTAssertEqual(size.height, 44, accuracy: 1)
     }
 
     @MainActor
-    func testSessionRemoveLivesInDetailAndOwnRoomDoesNotRepeatTheSession() async throws {
+    func testSessionRemoveLivesInDetailAndTheOwnRoomsSessionIsReadOnly() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await peopleStore(chad, on: server)

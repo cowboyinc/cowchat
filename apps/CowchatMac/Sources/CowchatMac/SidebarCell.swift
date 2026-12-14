@@ -57,8 +57,9 @@ struct SidebarCell<Menu: View>: View {
     var addPerson: (() -> Void)?
     /// The right-click menu's items a screen reader lists by name, as the session's wake choices.
     var namedActions: [MacNamedAction] = []
-    /// Under the cell, the line saying a change made from its menu didn't save (`SessionWakeFailureLine`).
-    var failed = false
+    /// Under the cell, the line saying a change made from its menu didn't save, with its Retry
+    /// (`SessionWakeFailureLine`). Nil when nothing failed.
+    var retryFailed: (() -> Void)?
     /// Called as the pointer comes over the cell, so a session's menu can read what it shows first.
     var hovered: (() -> Void)?
     @ViewBuilder var menu: () -> Menu
@@ -88,12 +89,13 @@ struct SidebarCell<Menu: View>: View {
                 isHovering = hovering
                 if hovering { hovered?() }
             }
-            if failed {
+            if let retryFailed {
                 // Under the name: the row's 10, the 18 place slot and the 10 after it.
-                SessionWakeFailureLine()
+                // Clear of the selected cell's capsule.
+                SessionWakeFailureLine(retry: retryFailed)
                     .padding(.leading, 38)
                     .padding(.trailing, 10)
-                    .padding(.top, -4)
+                    .padding(.top, 2)
                     .padding(.bottom, 6)
             }
         }

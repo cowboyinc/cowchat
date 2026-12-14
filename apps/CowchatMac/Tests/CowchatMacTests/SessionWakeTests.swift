@@ -88,15 +88,13 @@ final class SessionWakeTests: XCTestCase {
     }
 
     func testTheWordsAreAUsersAndTheMenuRunsFromQuietestToBusiest() {
-        XCTAssertEqual(SessionWakeWords.setting, "Reads shared rooms")
+        XCTAssertEqual(SessionWakeWords.setting, "Messages from shared rooms")
+        // Wherever other messages wait, the words say a mention still comes at once.
         XCTAssertEqual(SessionWakeChoice.menuOrder.map(\.title), [
-            "Only when @mentioned", "@mentions, plus a catch-up every hour", "@mentions, plus a catch-up every 30 min",
-            "@mentions, plus a catch-up every 15 min", "Every message"
+            "Mentions only", "Mentions now, others hourly", "Mentions now, others every 30 min",
+            "Mentions now, others every 15 min", "Every message"
         ])
-        XCTAssertEqual(SessionWakeChoice.menuOrder.map(\.summary), [
-            "@mentions only", "Every hour", "Every 30 min", "Every 15 min", "Every message"
-        ])
-        for words in SessionWakeChoice.menuOrder.flatMap({ [$0.title, $0.summary] }) + [SessionWakeWords.setting] {
+        for words in SessionWakeChoice.menuOrder.map(\.title) + [SessionWakeWords.setting, SessionWakeWords.notInEffect] {
             XCTAssertFalse(words.lowercased().contains("wake"), words)
             XCTAssertFalse(words.lowercased().contains("roundup"), words)
         }
@@ -125,8 +123,9 @@ final class SessionWakeTests: XCTestCase {
         let social = try await store(server)
         let host = SheetHost(panel(social, room: room()), size: size)
         try await until { host.labels.contains(self.own.name) }
-        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Reads shared rooms: Every hour")
-        XCTAssertEqual(try element(other.name, in: host).accessibilityValueText, "Reads shared rooms: Every message")
+        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText,
+                       "Messages from shared rooms: Mentions now, others hourly")
+        XCTAssertEqual(try element(other.name, in: host).accessibilityValueText, "Messages from shared rooms: Every message")
         let titles = Set(SessionWakeChoice.menuOrder.map(\.title))
         XCTAssertTrue(Set(host.labels).isDisjoint(with: titles.union(["Save", "Retry"])), "\(host.labels)")
         for name in [own.name, other.name] {
@@ -138,13 +137,14 @@ final class SessionWakeTests: XCTestCase {
         }
         XCTAssertTrue(server.calls("PUT", path).isEmpty)
 
-        // In the session's own room the row is the setting's name and its value, and opens nothing.
+        // In the session's own room the session is listed under its person as anywhere else, and opens nothing.
         let ownRoom = RoomPeopleList(room: room(), viewerID: owner.id, bots: [], roomSessionID: own.id)
         XCTAssertFalse(ownRoom.offersDetail(own))
-        XCTAssertEqual(ownRoom.wake(of: own)?.summary, "Every hour")
+        XCTAssertEqual(ownRoom.sessions(of: owner).map(\.id), [own.id])
+        XCTAssertEqual(ownRoom.wake(of: own)?.title, "Mentions now, others hourly")
         let bound = SheetHost(panel(social, room: room(), bound: true), size: size)
         bound.settle()
-        XCTAssertFalse(bound.labels.contains(own.name))
+        XCTAssertFalse(bound.labels.contains(own.name), "Read-only, not a button")
         XCTAssertFalse(bound.labels.contains(SessionWakeWords.setting))
     }
 
@@ -201,7 +201,7 @@ final class SessionWakeTests: XCTestCase {
         host.settle()
         XCTAssertEqual(wakes.menu(for: [own.id], social: social),
                        SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: false))
-        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Reads shared rooms: Every message")
+        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Messages from shared rooms: Every message")
         XCTAssertFalse(social.busy, "A pick doesn't hold up the account's other buttons")
         await wakes.choose(.mentions, for: [own.id], social: social)
         XCTAssertEqual(server.calls("PUT", path).count, 1, "A second pick waits for the first")
@@ -211,7 +211,7 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertEqual(wakes.menu(for: [own.id], social: social),
                        SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: true))
         XCTAssertEqual(participants["room"]?.sessionWakes?[own.id]?.wake.mode, "all")
-        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Reads shared rooms: Every message")
+        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Messages from shared rooms: Every message")
         XCTAssertFalse(wakes.hasFailed([own.id]))
         XCTAssertNil(social.errorMessage)
 
@@ -226,9 +226,9 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertTrue(server.calls("PUT", path).allSatisfy { $0.key == "csoc_device" })
     }
 
-    /// A refused pick goes back to the saved choice and puts the failure line under the session's row for a few
-    /// seconds. Picking again clears it at once.
-    func testARefusedPickGoesBackAndShowsTheFailureLineInPlace() async throws {
+    /// A refused pick goes back to the saved choice and puts the failure line with Retry under the session's row for a
+    /// few seconds. Retry sends the same choice again, and any new pick clears the line at once.
+    func testARefusedPickGoesBackAndShowsTheFailureLineWithRetryInPlace() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await store(server)
@@ -244,24 +244,32 @@ final class SessionWakeTests: XCTestCase {
         host.settle()
         XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .roundup(.hour), "The saved choice is back")
         XCTAssertTrue(wakes.hasFailed([own.id]))
-        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Reads shared rooms: Every hour")
-        // The line sits 4 under inbox-badges' text, so Ryan's row moves down by its 16.
-        XCTAssertEqual(try host.action(other.name).frame.minY, peerRow - 16, accuracy: 1)
+        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText,
+                       "Messages from shared rooms: Mentions now, others hourly")
+        XCTAssertTrue(host.labels.contains("Retry"))
+        // The line sits under inbox-badges, so Ryan's row moves down by its 16 and the 8 under it.
+        XCTAssertEqual(try host.action(other.name).frame.minY, peerRow - 24, accuracy: 1)
+        let retry = try host.action("Retry").frame
+        XCTAssertGreaterThan(retry.minX, 12 + 8 + SheetChoiceRow<EmptyView>.nameLeading, "After the words, under the name")
+        XCTAssertLessThanOrEqual(retry.maxX, RoomPeoplePanel.width - 12, "Inside the panel")
         XCTAssertNil(social.errorMessage, "The failure stays in place, not in the window's alert")
         try await until { !wakes.hasFailed([self.own.id]) }
         host.settle()
         XCTAssertEqual(try host.action(other.name).frame.minY, peerRow, accuracy: 1)
+        XCTAssertFalse(host.labels.contains("Retry"))
 
         wakes.failureDuration = .seconds(60)
         await wakes.choose(.all, for: [own.id], social: social)
-        XCTAssertTrue(wakes.hasFailed([own.id]))
+        host.settle()
         routes(server, viewer: owner)
         server.hold("PUT " + path)
-        let retry = Task { await wakes.choose(.all, for: [own.id], social: social) }
+        try host.press("Retry")
         try await until { server.calls("PUT", self.path).count == 3 }
-        XCTAssertFalse(wakes.hasFailed([own.id]), "A new pick clears the line at once")
+        XCTAssertFalse(wakes.hasFailed([own.id]), "Retry clears the line at once")
+        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .all)
         server.release("PUT " + path)
-        await retry.value
+        try await until { wakes.savingChoice(for: self.own.id) == nil }
+        XCTAssertEqual(server.calls("PUT", path).last?.body as NSDictionary?, ["mode": "all"], "The same choice again")
         XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .all)
         XCTAssertFalse(wakes.hasFailed([own.id]))
     }
@@ -356,14 +364,21 @@ final class SessionWakeTests: XCTestCase {
         let row = SheetHost(TeamRow(branch: branch, opens: false, wakeMenu: menu, chooseWake: { picked.append($0) }) {}
             .frame(width: TeamPage.columnWidth), size: CGSize(width: TeamPage.columnWidth, height: TeamRow.height))
         let label = TeamList.accessibilityLabel(for: branch)
-        let names = SessionWakeChoice.menuOrder.map { "Reads shared rooms: \($0.title)" }
+        let names = SessionWakeChoice.menuOrder.map { "Messages from shared rooms: \($0.title)" }
         XCTAssertEqual(try namedActions(of: label, in: row),
-                       names.map { $0 == "Reads shared rooms: @mentions, plus a catch-up every hour" ? $0 + ", chosen" : $0 })
+                       names.map { $0.hasSuffix("Mentions now, others hourly") ? $0 + ", chosen" : $0 })
         let every = try XCTUnwrap(try element(label, in: row).accessibilityCustomActions()?.last)
         XCTAssertTrue(every.handler?() ?? false)
         XCTAssertEqual(picked, [.all])
         let teammate = SheetHost(TeamRow(branch: branch, opens: false) {}, size: CGSize(width: 600, height: 70))
         XCTAssertTrue(teammate.labels.isEmpty, "A teammate's row that opens nothing is not a button")
+        var retries = 0
+        let failed = SheetHost(TeamRow(branch: branch, opens: true, wakeMenu: menu, retryWake: { retries += 1 }) {}
+            .frame(width: TeamPage.columnWidth), size: CGSize(width: TeamPage.columnWidth, height: TeamRow.height))
+        XCTAssertEqual(failed.labels.filter { $0 == "Retry" }.count, 1, "One Retry, over the repo line")
+        try failed.press("Retry")
+        XCTAssertEqual(retries, 1)
+        XCTAssertGreaterThan(try failed.action("Retry").frame.minX, TeamRow.leading, "After the failure's words")
         let saving = SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: false)
         XCTAssertTrue(SessionWakeMenuItems.namedActions(saving) { _ in }.isEmpty, "No pick while one saves")
 
@@ -374,10 +389,13 @@ final class SessionWakeTests: XCTestCase {
         }.frame(width: 264), size: CGSize(width: 264, height: 36))
         let cellLabel = try XCTUnwrap(cell.labels.first)
         XCTAssertEqual(try namedActions(of: cellLabel, in: cell).count, 5)
-        XCTAssertEqual(NSHostingView(rootView: SidebarCell(name: "inbox-badges", placeIcon: .session(.claudeCode),
-                                                           time: "1m", isSelected: false, open: {}, failed: true) {
+        let failedCell = SheetHost(SidebarCell(name: "inbox-badges", placeIcon: .session(.claudeCode), time: "1m",
+                                               isSelected: false, open: {}, retryFailed: { retries += 1 }) {
             EmptyView()
-        }.frame(width: 264)).fittingSize.height, 36 - 4 + 16 + 6, accuracy: 1, "The failure line sits under the cell")
+        }.frame(width: 264), size: CGSize(width: 264, height: 64))
+        XCTAssertEqual(failedCell.view.fittingSize.height, 36 + 2 + 16 + 6, accuracy: 1, "The line sits under the cell")
+        try failedCell.press("Retry")
+        XCTAssertEqual(retries, 2)
     }
 
     #if DEBUG

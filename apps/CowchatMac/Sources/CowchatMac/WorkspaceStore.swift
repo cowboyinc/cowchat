@@ -204,6 +204,11 @@ final class WorkspaceStore: ObservableObject {
         Task { await sessionWakes.choose(choice, for: editable, social: social, participants: participants) }
     }
 
+    /// Sends the choice that failed for any of `ids` again, as the failure line's Retry does.
+    func retryWake(for ids: [String]) {
+        Task { await sessionWakes.retry(ids, social: social, participants: participants) }
+    }
+
     /// Reads one of the person's sessions' choice again when the last reading is old, as its cell comes under the
     /// pointer or its room opens, so its menu ticks what is saved.
     func refreshWake(of session: LiveSession) {
