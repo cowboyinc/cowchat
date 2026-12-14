@@ -18,6 +18,7 @@ struct ChatRoomView: View {
     @State private var isSlackPresented = false
     @State private var isLeasesPresented = false
     @State private var isArtifactPresented = false
+    @State private var isNotificationsPresented = false
     @State private var isMessageListNearBottom = true
     /// The feed's width when `isMessageListNearBottom` was last judged.
     @State private var feedWidth: CGFloat?
@@ -40,6 +41,16 @@ struct ChatRoomView: View {
     private var title: String { room.name }
 
     private var isAccountRoom: Bool { workspace.activeServer == .accountGlobal }
+
+    private var offersRoomNotifications: Bool {
+        workspace.activeServer == .global || store.isPosse(room)
+    }
+
+    private var watchedActorsMenuTitle: String {
+        let actors = store.notificationPreference(for: room).watchedActors
+        if actors.isEmpty { return "Watched actors…" }
+        return "Watched actors (\(actors.map { "@\($0)" }.joined(separator: ", ")))…"
+    }
 
     /// Whether the room offers its People panel, from the header's people button. Beside the Inbox's list it doesn't.
     private var offersPeople: Bool {
@@ -161,6 +172,9 @@ struct ChatRoomView: View {
             RoomInvitesView(room: room)
                 .environmentObject(store)
         }
+        .sheet(isPresented: $isNotificationsPresented) {
+            RoomNotificationSettingsSheet(room: room, store: store)
+        }
         .alert("Destroy \(room.name)?", isPresented: $isDestroyConfirmationPresented) {
             Button("Cancel", role: .cancel) {}
             Button("Destroy", role: .destructive) {
@@ -197,6 +211,20 @@ struct ChatRoomView: View {
                             ForEach(tags, id: \.self) { Text($0).tag(String?.some($0)) }
                         }
                         .pickerStyle(.menu)
+                    }
+                    if offersRoomNotifications {
+                        Divider()
+                        // copy:
+                        Picker("Notifications", selection: Binding(
+                            get: { store.notificationPreference(for: room).mode },
+                            set: { store.setNotificationMode($0, for: room) }
+                        )) {
+                            ForEach(RoomNotificationMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        Button(watchedActorsMenuTitle) { isNotificationsPresented = true }
                     }
                     Divider()
                     Button("Leases…") { isLeasesPresented = true }
@@ -257,7 +285,12 @@ struct ChatRoomView: View {
     private var chatHeader: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 1) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(spacing: 6) {
+                    if store.isPosse(room) {
+                        GallopIconView(icon: .posse, fallbackSystemName: "person.2", size: 16)
+                            .foregroundStyle(SemanticColor.iconSecondary)
+                            .help("Posse")
+                    }
                     Text(title)
                         .gallopText(.h4, color: SemanticColor.textPrimary)
                     if room.encrypted {

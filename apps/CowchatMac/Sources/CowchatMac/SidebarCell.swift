@@ -137,7 +137,7 @@ struct SidebarCell<Menu: View>: View {
         switch placeIcon {
         case let .session(harness):
             HarnessMark(harness: harness, size: Self.harnessMarkSize)
-        case .people:
+        case .people, .posse:
             GallopIconView(icon: .posse, fallbackSystemName: "person.2", size: 16)
                 .foregroundStyle(placeTint)
         case .thisMac:
@@ -169,7 +169,7 @@ struct SidebarCell<Menu: View>: View {
         let place: String
         switch placeIcon {
         case .session: place = placeIcon.help(connection: connection)
-        case .people, .thisMac, .thisMacFailed, .onlineDown, .onlineFailed:
+        case .people, .posse, .thisMac, .thisMacFailed, .onlineDown, .onlineFailed:
             place = placeIcon.help(connection: connection).lowercased()
         }
         let state: String?

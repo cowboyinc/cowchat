@@ -14,6 +14,7 @@ struct RoomLocalPreferences {
     static let roomReadStateKey = "CowchatMac.roomReadState"
     static let showsAllMessagesRoomIDsKey = "CowchatMac.showsAllMessagesRoomIDs"
     static let sessionRoomArchiveKey = "CowchatMac.sessionRoomArchive"
+    static let roomNotificationsKey = "CowchatMac.roomNotifications"
 
     private let defaults: UserDefaults
     private let scope: String?
@@ -55,6 +56,17 @@ struct RoomLocalPreferences {
     func saveRoomReadState(_ state: RoomReadState) {
         guard let data = try? JSONEncoder().encode(state) else { return }
         defaults.set(data, forKey: scopedKey(Self.roomReadStateKey))
+    }
+
+    /// Per-room local notification preferences (mode + watched actors), scoped by connection profile.
+    var roomNotifications: [String: RoomNotificationPreference] {
+        guard let data = defaults.data(forKey: scopedKey(Self.roomNotificationsKey)) else { return [:] }
+        return (try? JSONDecoder().decode([String: RoomNotificationPreference].self, from: data)) ?? [:]
+    }
+
+    func saveRoomNotifications(_ preferences: [String: RoomNotificationPreference]) {
+        guard let data = try? JSONEncoder().encode(preferences) else { return }
+        defaults.set(data, forKey: scopedKey(Self.roomNotificationsKey))
     }
 
     func saveArchivedRoomIDs(_ roomIDs: Set<String>) {

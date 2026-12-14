@@ -128,6 +128,8 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     private var pendingOpen: (String, SocialDestination)?
     /// Opens an Inbox message's room, for a click on its notification, by the item's ID.
     var onOpenInboxItem: ((String) -> Void)?
+    /// Opens a room directly from a local room-message notification click (`roomID`, `serverRawValue`).
+    var onOpenRoom: ((String, String) -> Void)?
     private static let enabledKey = "CowchatMac.notifications.enabled"
     private static let requestsKey = "CowchatMac.notifications.friendRequests"
     private static let acceptedKey = "CowchatMac.notifications.acceptedRequests"
@@ -313,9 +315,12 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let info = notification.request.content.userInfo
+        let scope = info["scope"] as? String
+        let isRoomNotification = info[LocalRoomNotifications.roomNotificationKindKey] as? Bool == true
         Task { @MainActor in
-            let scope = notification.request.content.userInfo["scope"] as? String
-            completionHandler(enabled && scope != nil && scope == activeScope ? [.banner, .list, .sound] : [])
+            let allowed = enabled && (isRoomNotification || (scope != nil && scope == activeScope))
+            completionHandler(allowed ? [.banner, .list, .sound] : [])
         }
     }
 
@@ -324,14 +329,23 @@ final class SocialNotifications: NSObject, ObservableObject, UNUserNotificationC
         let scope = info["scope"] as? String
         let section = (info["section"] as? String).flatMap(SocialDestination.init(rawValue:))
         let inboxItemID = info[Self.inboxItemKey] as? String
+        let isRoomNotification = info[LocalRoomNotifications.roomNotificationKindKey] as? Bool == true
+        let roomID = info[LocalRoomNotifications.roomIDKey] as? String
+        let serverRaw = info[LocalRoomNotifications.serverKey] as? String
         Task { @MainActor in
-            if response.actionIdentifier == UNNotificationDefaultActionIdentifier, let scope {
-                if let section {
-                    open(scope: scope, section: section)
-                } else if let inboxItemID, scope == activeScope {
-                    onOpenInboxItem?(inboxItemID)
+            if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+                if isRoomNotification, let roomID, let serverRaw {
+                    onOpenRoom?(roomID, serverRaw)
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     NSApplication.shared.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                } else if let scope {
+                    if let section {
+                        open(scope: scope, section: section)
+                    } else if let inboxItemID, scope == activeScope {
+                        onOpenInboxItem?(inboxItemID)
+                        NSApplication.shared.activate(ignoringOtherApps: true)
+                        NSApplication.shared.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                    }
                 }
             }
             completionHandler()
