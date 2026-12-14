@@ -219,11 +219,18 @@ final class DebugLoopbackAppTests: XCTestCase {
                                session: .init(agentId: "expired", harness: "codex", folder: "cowchat",
                                               branch: "mail-drafts", startedAt: "", endedAt: "2026-12-14T04:00:00Z"))
         XCTAssertEqual(DebugScreens.FeedScene.allCases.filter(\.pending), [.joinNone, .joinMany, .joinError])
-        XCTAssertEqual(DebugScreens.FeedScene.allCases.count, 15)
-        let editors = DebugScreens.FeedScene.allCases.filter(\.opensWakeEditor)
-        XCTAssertEqual(editors.map { "\($0.rawValue):\($0.room)" },
-                       ["wake-default:mac-launch", "wake-roundup:mac-launch", "wake-all:mac-launch", "wake-error:mac-launch"])
-        XCTAssertEqual(editors.map(\.wakeProposal), [nil, .roundup(.thirty), .all, .roundup(.thirty)])
+        XCTAssertEqual(DebugScreens.FeedScene.allCases.count, 24)
+        let choosing = DebugScreens.FeedScene.allCases.filter { $0.wakeChoice != nil }
+        XCTAssertEqual(choosing.map { "\($0.rawValue):\($0.room)" },
+                       ["wake-mentions:inbox-badges", "wake-roundup:inbox-badges", "wake-all:inbox-badges",
+                        "wake-error:inbox-badges", "wake-team-error:team", "wake-team-partial:team",
+                        "wake-paused-pick:changelog", "wake-sidebar-error:inbox-badges", "wake-longest:mac-launch"])
+        XCTAssertEqual(choosing.map(\.wakeChoice), [.mentions, .roundup(.thirty), .all] + Array(repeating: .roundup(.thirty), count: 6))
+        XCTAssertEqual(DebugScreens.FeedScene.codex.room, "fix-reconnect")
+        XCTAssertEqual(DebugScreens.FeedScene.paused.room, "changelog")
+        XCTAssertEqual(DebugScreens.FeedScene.orca.room, "tokens-sync", "The session whose record names Orca")
+        XCTAssertTrue(DebugScreens.FeedScene.orca.showsPeople)
+        XCTAssertFalse(DebugScreens.FeedScene.header.showsPeople)
         var selection = SessionSelection()
         for _ in 0..<2 {
             for scene in DebugScreens.FeedScene.allCases {

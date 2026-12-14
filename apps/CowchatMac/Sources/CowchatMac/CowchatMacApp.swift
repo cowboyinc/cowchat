@@ -134,6 +134,7 @@ struct CowchatMacApp: App {
         #if DEBUG
         // Before any window exists, so AppKit never saves a frame while the app runs against servers on this Mac.
         DebugScreens.stopSavingWindowFrames()
+        DebugScreens.stayInBackground()
         #endif
     }
 

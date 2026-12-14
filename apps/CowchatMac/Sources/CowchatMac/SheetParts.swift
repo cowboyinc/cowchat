@@ -193,6 +193,7 @@ struct SheetChoiceRow<Mark: View>: View {
     /// Whether the name keeps its whole width before the fact does (`namingFirst()`).
     private var namesFirst = false
     private var fitsFact = false
+    private var nameTruncation = Text.TruncationMode.tail
     @ViewBuilder let mark: () -> Mark
 
     init(name: String, fact: String? = nil, detail: String? = nil, isChosen: Bool, isEnabled: Bool = true,
@@ -218,9 +219,10 @@ struct SheetChoiceRow<Mark: View>: View {
         self.mark = mark
     }
 
-    init(name: String, fact: String? = nil, @ViewBuilder mark: @escaping () -> Mark) {
+    init(name: String, fact: String? = nil, detail: String? = nil, @ViewBuilder mark: @escaping () -> Mark) {
         self.name = name
         self.fact = fact
+        self.detail = detail
         choose = nil
         remove = nil
         self.mark = mark
@@ -247,6 +249,14 @@ struct SheetChoiceRow<Mark: View>: View {
     func fittingFact() -> Self {
         var row = self
         row.fitsFact = true
+        return row
+    }
+
+    /// Cut a long name in its middle, so both its start and the end that tells two sessions apart stay, as
+    /// sidebar-search and sidebar-search-keyboard-shortcuts.
+    func keepingNameEnds() -> Self {
+        var row = self
+        row.nameTruncation = .middle
         return row
     }
 
@@ -309,11 +319,12 @@ struct SheetChoiceRow<Mark: View>: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: 100, alignment: .trailing)
             } else {
-                VStack(alignment: .leading, spacing: 0) {
+                // A detail sits 2 under the name, as a Team or Inbox row's second line does.
+                VStack(alignment: .leading, spacing: 2) {
                     Text(name)
                         .gallopText(.bodyM, color: SemanticColor.textPrimary)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(nameTruncation)
                     if let detail {
                         Text(detail)
                             .gallopText(.caption, color: SemanticColor.textTertiary)

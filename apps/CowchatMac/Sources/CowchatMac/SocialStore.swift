@@ -454,8 +454,9 @@ final class SocialStore: ObservableObject {
         rooms = list.rooms
     }
 
-    /// The signed-in account's social API, for the Inbox's and Team's reads, which poll with the friends. It throws
-    /// when no account is signed in.
+    /// The signed-in account's social API, for the Inbox's and Team's reads, which poll with the friends, and for the
+    /// small writes that don't hold up the account's other buttons: the Inbox's read and done, and a session's wake
+    /// choice. It throws when no account is signed in.
     func readingAPI() throws -> SocialAPI {
         guard phase == .signedIn, savedSession != nil else { throw CowchatConnectionError.notConnected }
         return try boundAPI()

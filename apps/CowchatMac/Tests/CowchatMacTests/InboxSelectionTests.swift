@@ -510,9 +510,8 @@ final class InboxSelectionTests: XCTestCase {
         let people = SheetHost(RoomPeoplePanel(social: social, roomID: "r1", participants: RoomParticipants(initial: r1) { _ in r1 }),
                                size: CGSize(width: RoomPeoplePanel.width, height: 500))
         server.hold("DELETE /social/v1/rooms/r1/agents/s-fix")
-        try people.press("fix-reconnect")
-        people.settle()
-        try people.press("Remove")
+        try people.perform("Remove from room…", on: "fix-reconnect")
+        try people.pressInSheet("Remove")
         try await until("Remove is out") { social.busy }
 
         await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))

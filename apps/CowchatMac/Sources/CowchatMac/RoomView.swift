@@ -142,7 +142,11 @@ struct ChatRoomView: View {
         .background(SemanticColor.surface500)
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
-            if isAccountRoom { _ = await workspace.participants.load(room.id) }
+            if isAccountRoom {
+                // A session's own room reads its wake choice, so the ⋯ menu ticks what is saved.
+                if let session = sessions.session(inRoom: room.id) { workspace.refreshWake(of: session) }
+                _ = await workspace.participants.load(room.id)
+            }
         }
         .sheet(isPresented: $isRoomKeyPresented) {
             RoomKeySheet(roomName: room.name, isUnlocked: store.unlockedRoomIDs.contains(room.id),
@@ -241,6 +245,11 @@ struct ChatRoomView: View {
                     if isAccountRoom, let session = sessions.session(inRoom: room.id) {
                         // copy:
                         Button("Add person…") { workspace.presentAddPerson(to: session) }
+                        if let menu = workspace.wakeMenu(for: [session.id]) {
+                            SessionWakeMenuItems(menu: menu) {
+                                workspace.chooseWake($0, for: [session.id], from: .room(session.id))
+                            }
+                        }
                     }
                     // Rename and destroy are creator-only, so for other
                     // agents' rooms they are hidden rather than left as
@@ -314,16 +323,27 @@ struct ChatRoomView: View {
         .frame(height: 58)
     }
 
-    /// The header's controls at its right, in one row 8 apart, each 36 tall: Open in Orca or the session's app, for
-    /// one of the person's own live sessions, then People, where the room offers it.
+    /// The header's controls at its right, in one row 12 apart, each 36 tall: what the room's session gets from shared
+    /// rooms, for one of the person's own live Claude Code sessions, Open in Orca or the session's app, for one of their
+    /// own live sessions, then People, where the room offers it. Each control after the first keeps its own 12 before
+    /// it, so Open in Orca takes no gap while it isn't shown.
     private var headerControls: some View {
-        HStack(spacing: 8) {
-            SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil)
+        HStack(spacing: 0) {
+            if isAccountRoom, let session = sessions.session(inRoom: room.id),
+               let menu = workspace.wakeMenu(for: [session.id]) {
+                let origin = SessionWakes.Origin.room(session.id)
+                SessionWakeHeaderControl(menu: menu, shown: workspace.sessionWakes.shown(session.id),
+                                         failure: workspace.sessionWakes.failure(at: origin),
+                                         choose: { workspace.chooseWake($0, for: [session.id], from: origin) },
+                                         retry: { workspace.retryWake(at: origin) })
+            }
+            SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil, leadingGap: 12)
             if offersPeople {
                 // copy:
                 RoomHeaderToggle(icon: .posse, fallbackSystemName: "person.2", isOn: showsPeople,
                                  help: showsPeople ? "Hide people" : "Show people", label: "People",
                                  toggle: togglePeople)
+                    .padding(.leading, 12)
             }
         }
     }
@@ -338,7 +358,8 @@ struct ChatRoomView: View {
         return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants,
                                sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
                                roomSessionID: workspace.roomSession(of: room.id)?.id,
-                               harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages))
+                               harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
+                               wakes: workspace.sessionWakes)
     }
 
     private func copyConnectPrompt() {

@@ -14,9 +14,6 @@ struct RoomPeopleList {
     var ownAgentNames: [String: String] = [:]
     var harnesses: [String: LiveSession.Harness] = [:]
     var roomSessionID: String?
-    var liveIDs: Set<String> = []
-    var wakeEditingAvailable = false
-    var peopleAreFresh = true
 
     var people: [SocialAccount] {
         room.members.filter { $0.id == viewerID } + room.members.filter { $0.id != viewerID }
@@ -52,29 +49,22 @@ struct RoomPeopleList {
         return found
     }
 
-    /// A saved faster choice needs a recent versioned heartbeat.
-    func wake(of agent: SocialAgent) -> String {
-        guard let entry = room.sessionWakes?[agent.id] else {
-            // Older servers omit the map. A new admission on a current server still needs a read.
-            return room.sessionWakes == nil ? "Mentions" : "Unavailable"
-        }
-        guard entry.supported else { return "Mentions" }
-        return SessionWakeChoice(entry.wake)?.summary ?? "Unavailable"
+    /// What the session gets from shared rooms now (`SessionWakeChoice.shown`), or what it will get while `saving`, one
+    /// of the person's own choices, is on its way. A server older than wake choices sends no map, and every session
+    /// there wakes only for mentions. Nil for a session the server hasn't read yet, or a choice this version can't name,
+    /// which shows no value.
+    func wake(of agent: SocialAgent, saving: SessionWakeChoice? = nil) -> SessionWakeShown? {
+        guard let entry = room.sessionWakes?[agent.id] else { return room.sessionWakes == nil ? .choice(.mentions) : nil }
+        return SessionWakeChoice.shown(saving ?? SessionWakeChoice(entry.wake), supported: entry.supported,
+                                       harness: harness(of: agent))
     }
 
-    /// A failed read temporarily prevents editing. Only a confirmed change invalidates the draft.
-    func supportedWake(of agent: SocialAgent) -> SessionWakeChoice? {
-        guard wakeEditingAvailable, let viewerID, agent.ownerId == viewerID, liveIDs.contains(agent.id),
-              let entry = room.sessionWakes?[agent.id], entry.supported else { return nil }
-        return SessionWakeChoice(entry.wake)
-    }
-
-    func editableWake(of agent: SocialAgent) -> SessionWakeChoice? {
-        peopleAreFresh ? supportedWake(of: agent) : nil
-    }
-
-    func offersDetail(_ agent: SocialAgent) -> Bool {
-        canRemove(agent) || editableWake(of: agent) != nil
+    // copy:
+    /// The confirmation's question, naming the whole session, its person and the room: "Remove
+    /// sidebar-search-keyboard-shortcuts (@ryan) from mac-launch?"
+    func removalQuestion(for agent: SocialAgent) -> String {
+        let owner = ownerHandle(of: agent).map { " (@\($0))" } ?? ""
+        return "Remove \(name(of: agent))\(owner) from \(room.name)?"
     }
 
     func canRemove(_ agent: SocialAgent) -> Bool {
@@ -104,12 +94,14 @@ struct RoomPeoplePanel: View {
     var ownAgentNames: [String: String] = [:]
     var roomSessionID: String?
     var harnesses: [String: LiveSession.Harness] = [:]
+    /// The person's own sessions' choices while one changes, and the sessions whose change failed.
+    var wakes = SessionWakes()
     var refreshInterval: Duration = .seconds(30)
 
     var body: some View {
         RoomPeoplePanelBody(social: social, roomID: roomID, participants: participants,
                             sessions: sessions, ownAgentNames: ownAgentNames, roomSessionID: roomSessionID,
-                            harnesses: harnesses, refreshInterval: refreshInterval)
+                            harnesses: harnesses, wakes: wakes, refreshInterval: refreshInterval)
             .id([social.savedSession?.scopeId, social.account?.id, roomID])
             .frame(width: Self.width)
             .frame(maxHeight: .infinity)
@@ -128,9 +120,10 @@ private struct RoomPeoplePanelBody: View {
     let ownAgentNames: [String: String]
     let roomSessionID: String?
     let harnesses: [String: LiveSession.Harness]
+    @ObservedObject var wakes: SessionWakes
     let refreshInterval: Duration
 
-    private enum Page: Equatable { case people, add, detail(String) }
+    private enum Page: Equatable { case people, add }
     private enum Request { case bots, sessions, remove, leave }
     @State private var page = Page.people
     @State private var bots: Set<String> = []
@@ -140,29 +133,23 @@ private struct RoomPeoplePanelBody: View {
     /// The kept list can still be read while the first poll is pending or after a poll fails.
     @State private var loadedPeople: Bool?
     @State private var retry = 0
-    @State private var draft = SessionWakeDraft()
+    /// The session whose removal the confirmation asks about.
+    @State private var removing: SocialAgent?
     #if DEBUG
     @Environment(\.debugFeedScene) private var scene
-    @State private var attemptedCaptureSave = false
     #endif
 
-    private var busy: Bool { running != nil || draft.saving || !social.canPerform }
+    private var busy: Bool { running != nil || !social.canPerform }
     private var liveIDs: Set<String> { Set(sessions.map(\.id)) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let room = participants[roomID] {
                 let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
-                                          ownAgentNames: ownAgentNames, harnesses: harnesses, roomSessionID: roomSessionID,
-                                          liveIDs: liveIDs, wakeEditingAvailable: social.sessionWakeSupported,
-                                          peopleAreFresh: loadedPeople == true)
+                                          ownAgentNames: ownAgentNames, harnesses: harnesses, roomSessionID: roomSessionID)
                 let admitted = list.admitted
                 let available = sessions.filter { !admitted.contains($0.id) }
-                let detail = detailSession(in: list)
-                content(list, available: available, detail: detail)
-                    .onChange(of: detail.flatMap(list.supportedWake)) { saved in
-                        if saved == nil || (!draft.saving && draft.proposal == saved) { draft = SessionWakeDraft() }
-                    }
+                content(list, available: available)
                     .onChange(of: liveIDs) { selection.reconcile(live: $0, admitted: admitted) }
                     .onChange(of: failure) { message in
                         if message != nil, page == .add {
@@ -174,14 +161,18 @@ private struct RoomPeoplePanelBody: View {
                         selection.reconcile(live: liveIDs, admitted: admitted)
                         bots.subtract(admitted)
                     }
-                    .onChange(of: detail?.id) { id in
-                        if id == nil, case .detail = page { back() }
+                    .alert(removing.map(list.removalQuestion) ?? "", isPresented: Binding(
+                        get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+                        // copy:
+                        Button("Cancel", role: .cancel) { removing = nil }
+                        // copy:
+                        Button("Remove", role: .destructive) {
+                            if let agent = removing { remove(agent) }
+                            removing = nil
+                        }
                     }
                     #if DEBUG
                     .task { restoreCapture(list, available: available) }
-                    .task(id: captureSession(in: list)?.id) {
-                        if let session = captureSession(in: list) { showDetail(session) }
-                    }
                     #endif
             } else {
                 VStack(spacing: 12) {
@@ -204,16 +195,15 @@ private struct RoomPeoplePanelBody: View {
                 do { try await Task.sleep(for: refreshInterval) } catch { return }
             }
         }
-        .task(id: draft.saving) {
-            guard draft.saving, let choice = draft.proposal, case .detail(let id) = page else { return }
-            await save(choice, for: id)
-        }
     }
 
     private func reload() async {
+        let readSince = wakes.readTicket
         let result = await participants.refresh(roomID, requireFresh: true)
         guard !Task.isCancelled else { return }
         loadedPeople = result != nil
+        // The person's own sessions' choices, for their menus, unless one was saved since this read started.
+        if let result { wakes.receive(participants: result, viewer: social.account?.id, readSince: readSince) }
     }
 
     private func retryLoad() {
@@ -221,27 +211,14 @@ private struct RoomPeoplePanelBody: View {
         retry += 1
     }
 
-    private func detailSession(in list: RoomPeopleList) -> SocialAgent? {
-        guard case .detail(let id) = page else { return nil }
-        guard let agent = list.agents.first(where: { $0.id == id }) else { return nil }
-        if list.offersDetail(agent) { return agent }
-        // In the session's own room, keep Back available until the draft can be edited again.
-        return draft.proposal != nil && list.supportedWake(of: agent) != nil ? agent : nil
-    }
-
     #if DEBUG
-    private func captureSession(in list: RoomPeopleList) -> SocialAgent? {
-        guard let scene, scene.opensWakeEditor, scene.room == list.room.name else { return nil }
-        return list.agents.first { list.name(of: $0) == "inbox-badges" && list.editableWake(of: $0) != nil }
-    }
-
     private func restoreCapture(_ list: RoomPeopleList, available: [LiveSession]) {
         guard let scene, scene.room == list.room.name else { return }
         switch scene {
-        case .peer:
+        case .remove:
             if let peer = list.agents.first(where: { list.isSession($0) && $0.ownerId != list.viewerID && $0.name.count >= 30 }),
                list.canRemove(peer) {
-                showDetail(peer)
+                removing = peer
             }
         case .add, .many, .filtered, .error:
             openPicker()
@@ -252,7 +229,7 @@ private struct RoomPeoplePanelBody: View {
     }
     #endif
 
-    @ViewBuilder private func content(_ list: RoomPeopleList, available: [LiveSession], detail: SocialAgent?) -> some View {
+    @ViewBuilder private func content(_ list: RoomPeopleList, available: [LiveSession]) -> some View {
         if page == .add {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
@@ -273,42 +250,21 @@ private struct RoomPeoplePanelBody: View {
                 }
             }
             .padding(12)
-        } else if let agent = detail {
-            let name = list.name(of: agent)
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 10) {
-                    backButton
-                    AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
-                    heading(name, handle: list.ownerHandle(of: agent))
-                }
-                if let choice = list.editableWake(of: agent) {
-                    SessionWakeView(saved: choice, busy: busy, draft: $draft)
-                } else {
-                    SheetGroup(label: "Wake in shared rooms") {
-                        Text(list.wake(of: agent)).gallopText(.bodyM, color: SemanticColor.textPrimary)
-                    }
-                }
-                if list.canRemove(agent) {
-                    PageRowSeam()
-                    Button("Remove") { remove(agent) }
-                        .buttonStyle(CowchatPillButtonStyle())
-                        .disabled(busy)
-                        .macAccessibleAction(label: "Remove", isEnabled: !busy) { remove(agent) }
-                    errorLine(failure)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(16)
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    HStack {
+                    // The panel's label and its one act on a single quiet line, as an error line and its Retry are: Add
+                    // sessions is a text link in Caption, Text/Primary, so no pill stacks under the header's controls.
+                    HStack(alignment: .firstTextBaseline) {
                         Text("People").gallopText(.caption, color: SemanticColor.textTertiary)
                         Spacer()
                         if !available.isEmpty {
-                            Button("Add sessions", action: openPicker)
-                                .buttonStyle(CowchatPillButtonStyle())
+                            // copy:
+                            TextLink(title: "Add sessions", style: .caption, color: SemanticColor.textPrimary,
+                                     action: openPicker)
+                                .fixedSize()
                                 .disabled(busy)
+                                .opacity(busy ? 0.45 : 1)
                                 .macAccessibleAction(label: "Add sessions", isEnabled: !busy, action: openPicker)
                         }
                     }
@@ -322,10 +278,18 @@ private struct RoomPeoplePanelBody: View {
                     botGroups(list)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 14)
+                // The label's line sits as low as it did beside the 36 pill, level with the feed's first sender.
+                .padding(.top, 24)
+                .padding(.bottom, 14)
             }
             foot(list)
         }
+    }
+
+    /// What a row shows: what the session gets now, or for the person's own session while a pick is on its way, what
+    /// it will get, which for a session whose listener isn't honouring choices is still mentions only for now.
+    private func shownWake(of agent: SocialAgent, in list: RoomPeopleList) -> SessionWakeShown? {
+        list.wake(of: agent, saving: agent.ownerId == social.account?.id ? wakes.savingChoice(for: agent.id) : nil)
     }
 
     private func heading(_ name: String, handle: String?) -> some View {
@@ -348,32 +312,31 @@ private struct RoomPeoplePanelBody: View {
                 heading(person.displayName, handle: person.handle)
             }
             .frame(height: 36)
+            // The session a room was made for is listed under its person too, as in every other room.
             ForEach(list.sessions(of: person)) { agent in
                 sessionRow(agent, in: list)
-                    .padding(.leading, agent.id == roomSessionID ? 0 : 8)
+                    .padding(.leading, 8)
             }
         }
     }
 
+    /// A session's row, read-only: its mark, its name over what it gets. Where the person may take it out of the room,
+    /// the row has the ⋯ that Friends' rows have while the pointer is over it, and the same item in its right-click menu,
+    /// Remove from room…, which asks first.
     @ViewBuilder private func sessionRow(_ agent: SocialAgent, in list: RoomPeopleList) -> some View {
-        let wake = list.wake(of: agent)
-        let ownRoom = agent.id == roomSessionID
-        let label = ownRoom ? "Wake in shared rooms" : list.name(of: agent)
-        let value = ownRoom ? wake : "Wake in shared rooms, \(wake)"
-        let opensDetail = list.offersDetail(agent)
-        let row = RoomSessionWakeRow(wake: wake, name: ownRoom ? nil : label, harness: list.harness(of: agent),
-                                     opensDetail: opensDetail)
-        if opensDetail {
-            Button { showDetail(agent) } label: {
-                row.contentShape(Rectangle())
-            }
-            .buttonStyle(PageRowButtonStyle())
-            .focusable(false)
-            .disabled(busy)
-            .macAccessibleAction(label: label, value: value, takesSpace: true,
-                                 isEnabled: !busy) { showDetail(agent) }
+        let wake = shownWake(of: agent, in: list)?.title
+        let name = list.name(of: agent)
+        // copy:
+        let value = wake.map { "\(SessionWakeWords.setting): \($0)" }
+        if list.canRemove(agent) {
+            RoomSessionMenuRow(name: name, wake: wake, harness: list.harness(of: agent), value: value,
+                               isEnabled: !busy) { removing = agent }
         } else {
-            row.accessibilityLabel(label).accessibilityValue(value)
+            RoomSessionWakeRow(name: name, wake: wake, harness: list.harness(of: agent))
+                .help(value ?? "")
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(name)
+                .accessibilityValue(value ?? "")
         }
     }
 
@@ -414,8 +377,8 @@ private struct RoomPeoplePanelBody: View {
     private var backButton: some View {
         Button("Back", action: back)
             .buttonStyle(CowchatPillButtonStyle())
-            .disabled(running != nil || draft.saving)
-            .macAccessibleAction(label: "Back", isEnabled: running == nil && !draft.saving, action: back)
+            .disabled(running != nil)
+            .macAccessibleAction(label: "Back", isEnabled: running == nil, action: back)
     }
 
     @ViewBuilder private func errorLine(_ message: String?) -> some View {
@@ -451,7 +414,6 @@ private struct RoomPeoplePanelBody: View {
     }
 
     private func back() {
-        draft = SessionWakeDraft()
         selection = SessionSelection()
         failure = nil
         page = .people
@@ -460,40 +422,6 @@ private struct RoomPeoplePanelBody: View {
     private func openPicker() {
         failure = nil
         page = .add
-    }
-
-    private func showDetail(_ agent: SocialAgent) {
-        guard page != .detail(agent.id) else { return }
-        draft = SessionWakeDraft()
-        failure = nil
-        page = .detail(agent.id)
-    }
-
-    private func save(_ choice: SessionWakeChoice, for id: String) async {
-        guard !Task.isCancelled, let scope = social.savedSession?.scopeId,
-              let agent = participants[roomID]?.agents.first(where: { $0.id == id }),
-              social.account?.id == agent.ownerId, social.sessionWakeSupported, page == .detail(id) else { return }
-        failure = nil
-        var reply: SessionWakeChoice.Reply?
-        let succeeded = await social.perform(refreshSessionsOnFailure: true, onFailure: { _ in }) { api in
-            #if DEBUG
-            if let scene, !attemptedCaptureSave {
-                attemptedCaptureSave = true
-                try await scene.beforeWakeSave()
-            }
-            #endif
-            reply = try await choice.save(for: id, using: api)
-        }
-        guard !Task.isCancelled, social.savedSession?.scopeId == scope, page == .detail(id) else { return }
-        guard succeeded, let reply else {
-            draft.failed = true
-            draft.saving = false
-            return
-        }
-        participants.recordWake(reply.wake, supported: reply.supported, for: id, in: roomID)
-        back()
-        // Show the confirmed value immediately. Restart the poll with editing locked until it succeeds.
-        retryLoad()
     }
 
     private func remove(_ agent: SocialAgent) {
@@ -551,41 +479,65 @@ private struct RoomPeoplePanelBody: View {
     }
 }
 
-/// Keep the label and the longest interval on one line at the People panel's fixed width.
+/// A session's row in People: its mark, and its name over what it gets from shared rooms, the app's two-line choice
+/// row, so the words have the row's width. A long name is cut in its middle, which keeps the end that tells two sessions
+/// apart. `moreSlot` keeps room at the end for the ⋯ of a row the person may remove. The row is 48 tall, 2 more above
+/// and below than the 44 choice row, so the 2 between a name and its words is plainly less than the space between two
+/// sessions.
 struct RoomSessionWakeRow: View {
-    let wake: String
-    var name: String?
+    /// The ⋯'s 24 and the 4 before it, which take the row's 16 at its end and 12 more.
+    static let moreSlot: CGFloat = 28
+    static let height: CGFloat = 48
+
+    let name: String
+    let wake: String?
     var harness: LiveSession.Harness?
-    var opensDetail = false
+    var keepsMoreSlot = false
 
     var body: some View {
-        Group {
-            if let name {
-                SheetChoiceRow(name: name, fact: wake) {
-                    AgentAvatar(name: name, harness: harness, size: 24)
-                }.endingAtEdge().fittingFact()
-            } else {
-                // The room header already names the session.
-                HStack(spacing: 0) {
-                    Text("Wake in shared rooms").gallopText(.bodyS, color: SemanticColor.textPrimary)
-                    Spacer(minLength: 8)
-                    Text(wake).gallopText(.bodyS, color: SemanticColor.textTertiary)
-                }
-                .lineLimit(1)
-                .padding(.leading, 12)
-                .padding(.trailing, 16)
-                .frame(height: 44)
-                .accessibilityElement(children: .combine)
-            }
+        SheetChoiceRow(name: name, detail: wake) {
+            AgentAvatar(name: name, harness: harness, size: 24)
         }
-        .overlay(alignment: .trailing) {
-            // Both rows already leave 16 points after the value.
-            if opensDetail {
-                GallopIconView(icon: .chevronRightExtraSmall, fallbackSystemName: "chevron.right", size: 12)
-                    .foregroundStyle(SemanticColor.iconTertiary)
-                    .accessibilityHidden(true)
+        .endingAtEdge()
+        .keepingNameEnds()
+        // The row ends 16 in. With the ⋯, it ends 28 in, and the ⋯ sits at its very end.
+        .padding(.trailing, keepsMoreSlot ? Self.moreSlot - 16 : 0)
+        .frame(height: Self.height)
+    }
+}
+
+/// A session's row that the person may take out of the room, as a friend's row is drawn (`FriendMenuRow`): not a
+/// button and with no hover fill, its 24 ⋯ shown while the pointer is over the row, and the same item in its right-click
+/// menu. Its accessible element reads the name and what the session gets, with the item as its named action.
+private struct RoomSessionMenuRow: View {
+    let name: String
+    let wake: String?
+    let harness: LiveSession.Harness?
+    let value: String?
+    let isEnabled: Bool
+    let remove: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        RoomSessionWakeRow(name: name, wake: wake, harness: harness, keepsMoreSlot: true)
+            .overlay(alignment: .trailing) {
+                // copy:
+                PageRowMoreMenu(isVisible: isHovering, accessibilityLabel: "Actions for \(name)") { items }
             }
-        }
+            .help(value ?? "")
+            .contentShape(Rectangle())
+            .contextMenu { items }
+            .onHover { isHovering = $0 }
+            // The row does nothing when pressed, so its element's press does nothing either.
+            // copy:
+            .macAccessibleAction(label: name, value: value,
+                                 namedActions: isEnabled ? [MacNamedAction(name: "Remove from room…", action: remove)] : []) {}
+    }
+
+    @ViewBuilder private var items: some View {
+        // copy:
+        Button("Remove from room…", role: .destructive, action: remove)
+            .disabled(!isEnabled)
     }
 }
 
