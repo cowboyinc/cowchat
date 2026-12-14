@@ -358,7 +358,7 @@ class CaptureTests(unittest.TestCase):
             requests = pool.submit(serve, listener)
             with patch.multiple(screens, FEED={"wake-people:mac-launch": ""}, run=lambda *args: None,
                                 quit_app=lambda state: None, launch=lambda *args, **kwargs: None,
-                                capture=lambda *args: None, feed_heartbeats=lambda state: None, started=lambda *args: 1):
+                                capture=lambda *args, **kwargs: None, feed_heartbeats=lambda state: None, started=lambda *args: 1):
                 screens.phase_feed(state)
             frames = requests.result(timeout=5)
         self.assertEqual([frame["type"] for frame in frames], ["register", "join_room", "join_room", "ping", "ping", "ping"])
@@ -501,6 +501,25 @@ class CaptureTests(unittest.TestCase):
                 screens.capture(state, "wake-people", "test", "test")
             self.assertFalse(screens.captured(state, "wake-people"))
             self.assertFalse(list(self.root.glob("*.png")))
+
+
+    def test_a_capture_drawn_as_a_thumbnail_is_taken_again(self):
+        state = {"captures": []}
+        widths = [500, 1800]
+
+        def window_tool(command, pid, path):
+            Path(path).touch()
+            return {"width": widths.pop(0), "height": 1480}
+
+        with patch.multiple(screens, app_pid=lambda state: 1, tool=window_tool, log=lambda text: None), \
+                patch.object(screens.time, "sleep", lambda seconds: None):
+            name = screens.capture(state, "wake-people-narrow", "test", "test", min_width=900)
+            self.assertEqual(state["captures"][0]["size"], "1800x1480 px")
+            self.assertTrue((self.root / name).is_file())
+            widths.extend([500] * 4)
+            with self.assertRaisesRegex(SystemExit, "narrower than the window"):
+                screens.capture(state, "wake-own-narrow", "test", "test", min_width=900)
+            self.assertFalse(screens.captured(state, "wake-own-narrow"))
 
 
 class CompareTests(unittest.TestCase):

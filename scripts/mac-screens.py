@@ -811,7 +811,10 @@ def captured(state: dict, slug: str) -> bool:
                for entry in state["captures"])
 
 
-def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str:
+def capture(state: dict, slug: str, shows: str, how: str, note: str = "", min_width: int = 0) -> str:
+    """Takes the app's window as `slug`. Given `min_width`, the window's width in points, a capture narrower than that is
+    the window drawn as a thumbnail, as Mission Control draws it, so it is taken again, up to three more times 2 seconds
+    apart, before the run stops."""
     entries = state["captures"]
     existing = next((entry for entry in entries if capture_slug(entry["file"]) == slug), None)
     if existing and captured(state, slug):
@@ -820,11 +823,18 @@ def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str
     name = existing["file"] if existing else f"{number:02d}-{slug}.png"
     # A failed retake must not turn a missing image into a completed capture on the next run.
     pending = OUT / f".{name}.partial"
-    result = tool("capture", str(app_pid(state)), str(pending))
-    if not isinstance(result, dict) or result.get("error"):
-        raise SystemExit(f"capture {name} failed: {result}")
-    if result.get("black"):
-        raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
+    for attempt in range(4):
+        result = tool("capture", str(app_pid(state)), str(pending))
+        if not isinstance(result, dict) or result.get("error"):
+            raise SystemExit(f"capture {name} failed: {result}")
+        if result.get("black"):
+            raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
+        if result.get("width", 0) >= min_width:
+            break
+        if attempt == 3:
+            raise SystemExit(f"capture {name} stayed {result.get('width')} wide, narrower than the window. Stopping.")
+        log(f"capture {name} came out {result.get('width')} wide, narrower than the window; taking it again")
+        time.sleep(2)
     pending.replace(OUT / name)
     if existing is None:
         existing = {"file": name}
@@ -1556,7 +1566,13 @@ def feed_account(state: dict, login: str) -> tuple[str, dict, str]:
         private_write(folder / "debug-credentials.json", json.dumps({
             "inc.cowboy.cowchat.credentials/cowchat-social-session-v1": base64.b64encode(json.dumps(saved).encode()).decode()
         }))
-        private_write(folder / "auth.key", (RUN / "app" / ".cowchat" / "auth.key").read_text())
+        # The local server writes its key a moment after it answers, so a run straight after start waits for it.
+        local_key = RUN / "app" / ".cowchat" / "auth.key"
+        for _ in range(50):
+            if local_key.is_file():
+                break
+            time.sleep(0.2)
+        private_write(folder / "auth.key", local_key.read_text())
     return key, account, mint["api_key"]
 
 
@@ -1796,7 +1812,8 @@ def phase_feed(state: dict, prefix: str = "") -> None:
             for stream in streams:
                 feed_request(stream, "ping", {})
             capture(state, slug, f"{target.partition(':')[0]}, {appearance}, {size.replace('x', ' × ')}.",
-                    f"Launched with `-debugScreen {target}` on its loopback account.")
+                    f"Launched with `-debugScreen {target}` on its loopback account.",
+                    min_width=int(size.partition("x")[0]))
             quit_app(state)
 
 
