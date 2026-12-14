@@ -891,7 +891,7 @@ final class SocialTests: XCTestCase {
                                       agents: [coordinator, own])
         let signedOut = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: SocialMemoryCredentials(),
                                     hostedCredentialFile: .temporary())
-        try render(RoomPeoplePanel(social: signedOut, roomID: room.roomId, participants: room, reload: { _ in room }),
+        try render(RoomPeoplePanel(social: signedOut, roomID: room.roomId, participants: RoomParticipants(initial: room) { _ in room }),
                    name: "mac-room-people")
     }
 
@@ -968,8 +968,10 @@ final class SocialTests: XCTestCase {
     private func panel(_ social: SocialStore, room: SocialParticipants? = nil,
                        harnesses: [String: LiveSession.Harness] = [:]) -> RoomPeoplePanel {
         let room = room ?? sharedRoom
-        return RoomPeoplePanel(social: social, roomID: room.roomId, participants: room, harnesses: harnesses,
-                               reload: { id in try? await social.readingAPI().social(["rooms", id, "participants"]) })
+        let people = RoomParticipants(initial: room) { id in
+            try await social.readingAPI().social(["rooms", id, "participants"])
+        }
+        return RoomPeoplePanel(social: social, roomID: room.roomId, participants: people, harnesses: harnesses)
     }
 
     private static let panelSize = CGSize(width: RoomPeoplePanel.width, height: 700)
@@ -1068,10 +1070,14 @@ final class SocialTests: XCTestCase {
     @MainActor
     func testBoundSessionWakeLabelAndValueFitInOnePeopleRow() {
         for wake in ["Mentions", "Mentions + 15m", "Mentions + 30m", "Mentions + 1h", "Every message", "Unavailable"] {
-            let size = NSHostingView(rootView: RoomSessionWakeRow(wake: wake)).fittingSize
+            let size = NSHostingView(rootView: RoomSessionWakeRow(wake: wake, opensDetail: true)).fittingSize
             XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24, wake)
             XCTAssertEqual(size.height, 44, accuracy: 1)
         }
+        let peer = RoomSessionWakeRow(wake: "Every message", name: "sidebar-search", harness: .claudeCode, opensDetail: true)
+        let size = NSHostingView(rootView: peer).fittingSize
+        XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24 - 8)
+        XCTAssertEqual(size.height, 44, accuracy: 1)
     }
 
     @MainActor
@@ -1080,8 +1086,8 @@ final class SocialTests: XCTestCase {
         defer { server.close() }
         let social = try await peopleStore(chad, on: server)
         let room = wakeRoom()
-        let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: room,
-                                             roomSessionID: "own", reload: { _ in room }), size: Self.panelSize)
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: RoomParticipants(initial: room) { _ in room },
+                                             roomSessionID: "own"), size: Self.panelSize)
         XCTAssertFalse(host.labels.contains("inbox-badges"))
         XCTAssertFalse(host.labels.contains("Wake in shared rooms"), "The bound session has no detail action")
         XCTAssertFalse(host.labels.contains("Remove sidebar-search"))
@@ -1107,7 +1113,8 @@ final class SocialTests: XCTestCase {
         defer { server.close() }
         let social = try await peopleStore(ryan, on: server)
         let room = wakeRoom()
-        let host = SheetHost(panel(social, room: room), size: Self.panelSize)
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: room.roomId, participants: RoomParticipants(initial: room) { _ in room }),
+                             size: Self.panelSize)
         XCTAssertFalse(host.labels.contains("inbox-badges"), "Another owner's row is read-only")
         let session = try host.action("sidebar-search")
         XCTAssertEqual(session.frame.height, 44, accuracy: 1)
@@ -1187,7 +1194,11 @@ final class SocialTests: XCTestCase {
         host.settle()
         for control in ["Add", "Back", "Clear", "z"] { XCTAssertFalse(try host.action(control).isEnabled) }
         server.release("POST " + path)
-        try await until { participants["room"]?.agents.count == 5 }
+        try await until {
+            participants["room"]?.agents.count == 5 && !host.labels.contains("Back") &&
+                server.calls("GET", "/social/v1/rooms/room/participants").count >= 2
+        }
+        XCTAssertEqual(server.calls("GET", "/social/v1/rooms/room/participants").count, 2)
         host.settle()
         XCTAssertEqual(server.calls("POST", path).map { $0.body["agent_ids"] as? [String] }, [["a", "z"]])
         XCTAssertFalse(host.labels.contains("Back"))
@@ -1205,8 +1216,8 @@ final class SocialTests: XCTestCase {
         let sessions = (0..<30).map {
             LiveSession(id: "s\($0)", harness: .codex, folder: "cowchat", branch: "chad/task-\($0)", startedAt: .distantPast)
         }
-        let host = SheetHost(RoomPeoplePanel(social: social, roomID: room.roomId, participants: room,
-                                             sessions: sessions, reload: { _ in room }),
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: room.roomId, participants: RoomParticipants(initial: room) { _ in room },
+                                             sessions: sessions),
                              size: CGSize(width: RoomPeoplePanel.width, height: 520))
         try host.press("Add sessions")
         host.settle()
@@ -1622,8 +1633,7 @@ private struct PeoplePanelHarness: View {
     var interval: Duration = .seconds(30)
 
     var body: some View {
-        RoomPeoplePanel(social: social, roomID: shown.roomID, participants: participants[shown.roomID],
-                        sessions: shown.sessions, refreshInterval: interval,
-                        reload: { await participants.refresh($0) })
+        RoomPeoplePanel(social: social, roomID: shown.roomID, participants: participants,
+                        sessions: shown.sessions, refreshInterval: interval)
     }
 }

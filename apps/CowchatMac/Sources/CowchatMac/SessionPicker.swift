@@ -15,11 +15,12 @@ struct SessionSelection {
         return endedNames.count == 1 ? "\(first) ended." : "\(endedNames.count) sessions ended."
     }
 
-    func countLabel(in rows: [Row]) -> String {
-        let count = "\(selected.count) selected"
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return count }
+    var countLabel: String { "\(selected.count) selected" }
+
+    func hiddenLabel(in rows: [Row]) -> String? {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let hidden = ids.subtracting(rows.map(\.id)).count
-        return hidden == 0 ? count : "\(count), \(hidden) not shown"
+        return hidden == 0 ? nil : "\(hidden) not shown"
     }
 
     /// An empty Join is intentional only before picking, or after explicitly clearing the picks.
@@ -134,10 +135,17 @@ struct SessionPicker: View {
     private func tools(_ rows: [SessionSelection.Row], ids: Set<String>) -> some View {
         let canSelect = !busy && ids.count < SessionSelection.limit && rows.contains { !ids.contains($0.id) }
         let canClear = !busy && (!ids.isEmpty || selection.endedMessage != nil)
-        return HStack(spacing: 6) {
-            Text(selection.countLabel(in: rows))
-                .gallopText(.bodyS, color: SemanticColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(selection.countLabel)
+                    .gallopText(.bodyS, color: SemanticColor.textSecondary)
+                if let hidden = selection.hiddenLabel(in: rows) {
+                    Text(hidden)
+                        .gallopText(.caption, color: SemanticColor.textTertiary)
+                }
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
             Button("Select all") { selection.selectAll(rows) }
                 .disabled(!canSelect)

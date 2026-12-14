@@ -67,9 +67,7 @@ final class RoomTransitionTests: XCTestCase {
 
     @MainActor
     private func makeProfileSwitchingStore(connection: MockRoomConnection) -> ChatStore {
-        let suiteName = "RoomTransitionTests.profile.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        let defaults = try! AccountWorkspace.defaults(for: self)
         defaults.set("profile-owner", forKey: "CowchatMac.agentID")
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,
@@ -209,9 +207,7 @@ final class RoomTransitionTests: XCTestCase {
 
     @MainActor
     func testManualReconnectReloadsTransientlyUnavailableSelectedCloudProfile() async throws {
-        let suiteName = "RoomTransitionTests.cloud-reload.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
+        let defaults = try AccountWorkspace.defaults(for: self)
         let credentialStore = RoomTransitionCredentialStore()
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,
@@ -293,12 +289,11 @@ final class RoomTransitionTests: XCTestCase {
     }
 
     @MainActor
-    func testSwitchingFromLocalToCloudStopsOnlyTheOwnedHelper() async {
+    func testSwitchingFromLocalToCloudStopsOnlyTheOwnedHelper() async throws {
         let connection = MockRoomConnection()
         let supervisor = MockLocalServerSupervisor()
         supervisor.ownsRunningServer = true
-        let suiteName = "RoomTransitionTests.stop-helper.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = try AccountWorkspace.defaults(for: self)
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,
             credentialStore: RoomTransitionCredentialStore()
@@ -559,9 +554,8 @@ final class RoomTransitionTests: XCTestCase {
     }
 
     @MainActor
-    func testCloudSaveFailureReturnsFalseAndKeepsCurrentProfile() async {
-        let suiteName = "RoomTransitionTests.save-failure.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+    func testCloudSaveFailureReturnsFalseAndKeepsCurrentProfile() async throws {
+        let defaults = try AccountWorkspace.defaults(for: self)
         let credentialStore = RoomTransitionCredentialStore()
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,

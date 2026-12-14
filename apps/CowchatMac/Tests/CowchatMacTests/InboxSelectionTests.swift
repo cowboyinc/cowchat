@@ -367,20 +367,35 @@ final class InboxSelectionTests: XCTestCase {
     }
 
     func testLosingTheLastPickOnARejectedJoinCannotSilentlyJoinWithoutIt() async throws {
+        try await checkRejectedJoin(rooms: #"{"rooms":[]}"#, expectedState: nil)
+    }
+
+    func testRejectedJoinAfterMissingAnEndCannotSilentlyJoinWithoutTheLastPick() async throws {
+        try await checkRejectedJoin(rooms: """
+            {"rooms":[{"room_id":"s-gone","owner_id":"me","name":"gone","kind":"session",
+            "session":{"agent_id":"gone","harness":"codex","folder":"cowchat","branch":"chad/gone",
+            "started_at":"2026-12-08T08:00:00Z","ended_at":"2026-12-08T09:00:00Z"}}]}
+            """, expectedState: .ended)
+    }
+
+    private func checkRejectedJoin(rooms: String, expectedState: SessionStateEvent.Value?) async throws {
         let setup = try await setUp(InboxServer(rows: [], invitations: [invitation("inv1")]))
         let workspace = setup.workspace
         await refresh(setup)
         await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
         workspace.liveSessions.update(from: [sessionRoom("gone")], viewerID: "me")
+        workspace.liveSessions.apply(.init(agentID: "gone", roomID: "s-gone", state: .idle))
         let path = "/social/v1/room-invitations/inv1/accept"
         server.routes["POST " + path] = { _ in (404, #"{"error":"not found"}"#) }
-        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[]}"#) }
+        server.routes["GET /social/v1/rooms"] = { _ in (200, rooms) }
         let host = invitationPane(workspace)
         try host.press("gone")
         host.settle()
         try host.press("Join")
         try await until("refresh removed the last session") { workspace.liveSessions.sessions.isEmpty }
         host.settle()
+        XCTAssertEqual(workspace.liveSessions.state(ofRoom: "s-gone"), expectedState)
+        XCTAssertFalse(host.labels.contains("gone"))
         XCTAssertFalse(try host.action("Join").isEnabled)
         XCTAssertTrue(try host.action("Decline").isEnabled)
         XCTAssertEqual(server.calls("POST", path).count, 1)
@@ -492,7 +507,7 @@ final class InboxSelectionTests: XCTestCase {
                                     slackConnected: false, members: [me],
                                     agents: [SocialAgent(id: "s-fix", ownerId: "me", name: "fix-reconnect",
                                                          discoverable: false)])
-        let people = SheetHost(RoomPeoplePanel(social: social, roomID: "r1", participants: r1, reload: { _ in r1 }),
+        let people = SheetHost(RoomPeoplePanel(social: social, roomID: "r1", participants: RoomParticipants(initial: r1) { _ in r1 }),
                                size: CGSize(width: RoomPeoplePanel.width, height: 500))
         server.hold("DELETE /social/v1/rooms/r1/agents/s-fix")
         try people.press("fix-reconnect")
@@ -688,6 +703,22 @@ final class InboxSelectionTests: XCTestCase {
         let edge = size.width - 8 - RoomPeoplePanel.width
         XCTAssertEqual(feed.maxX, edge, accuracy: 1)
         XCTAssertEqual(try host.action("Send message").frame.maxX, edge - 14, accuracy: 1)
+
+        let original = AgentAppResolver.findApplication
+        defer { AgentAppResolver.findApplication = original }
+        AgentAppResolver.findApplication = { _ in URL(fileURLWithPath: "/Applications/Claude.app") }
+        let message = try XCTUnwrap(setup.account.messages.first)
+        let now = try XCTUnwrap(message.timestamp.cowchatDate).addingTimeInterval(20)
+        for name in ["inbox-badges", "Ryan's sidebar-search"] {
+            let row = MessageFeedRow(message: message, isMine: false, now: now, senderName: name, harness: .claudeCode)
+            let label = "\(name), open in Claude"
+            func headerWidth(_ width: CGFloat) throws -> CGFloat {
+                let host = SheetHost(row, size: CGSize(width: width, height: 200))
+                return try host.action(label).frame.width
+            }
+            // The feed has 20 points of padding on each side. The action covers the name and time.
+            XCTAssertEqual(try headerWidth(feed.width - 40), try headerWidth(600), accuracy: 1, name)
+        }
     }
 
     /// Choosing an invitation under To join in the sidebar's search shows the Inbox, which queues putting back the
@@ -848,6 +879,27 @@ final class InboxSelectionTests: XCTestCase {
             XCTAssertEqual(try host.action("Clear all").frame.maxX, list - 20, accuracy: 1, "A page \(page) wide")
             let send = try host.action("Send message")
             XCTAssertEqual(send.frame.maxX, page - 14, accuracy: 2, "The right side reaches the page's end")
+        }
+    }
+
+    func testInvitationFitsTheNarrowListAndKeepsTheFullRoomNameForVoiceOver() throws {
+        let width = InboxPage.listColumnMinWidth - 2 * (InboxPage.listMargin + InboxRowFace.inset)
+        let textWidth = width - 20 - 8 // The unread dot and the gap after it.
+        XCTAssertLessThanOrEqual(NSHostingView(rootView: InboxInvitationLine(room: "pricing-page")).fittingSize.width,
+                                 textWidth)
+        let now = Date()
+        for room in ["pricing-page", String(repeating: "long-room-name", count: 8)] {
+            let item = InboxItem(id: "invitation.x", sender: .person("Cal Fisher"), roomID: "r", roomName: room,
+                                 server: .accountGlobal, at: now, message: InboxItem.invitationLine(for: room),
+                                 invitationID: "x", isOpen: true)
+            let row = InboxRow(item: item, title: item.title { _ in nil }, room: item.roomColumn(rooms: []),
+                               isUnread: true, isSelected: false, now: now, select: {}, toggleRead: {}, done: nil, decline: nil)
+            let host = SheetHost(row, size: CGSize(width: width + 2 * InboxRowFace.inset, height: InboxRow.height))
+            XCTAssertEqual(host.labels, ["Cal Fisher, now, Invited you to \(room)."])
+            let line = NSHostingController(rootView: InboxInvitationLine(room: room))
+            let size = line.sizeThatFits(in: CGSize(width: textWidth, height: 100))
+            XCTAssertLessThanOrEqual(size.width, textWidth)
+            XCTAssertEqual(size.height, 20)
         }
     }
 

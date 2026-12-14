@@ -247,7 +247,7 @@ struct InboxRowFace: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             InboxTitleLine(title: title, isUnread: isUnread)
                                 .layoutPriority(1)
-                            if !room.isEmpty {
+                            if !item.isInvitation && !room.isEmpty {
                                 Text(room)
                                     .gallopText(.bodyS, color: SemanticColor.textTertiary)
                                     .lineLimit(1)
@@ -261,7 +261,11 @@ struct InboxRowFace: View {
                                     .fixedSize()
                             }
                         }
-                        InboxMessageLine(message: item.message)
+                        if item.isInvitation {
+                            InboxInvitationLine(room: item.roomName)
+                        } else {
+                            InboxMessageLine(message: item.message)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -371,6 +375,21 @@ struct InboxTitleLine: View {
             .lineLimit(1)
             .truncationMode(.tail)
             .frame(height: 20)
+    }
+}
+
+/// Only the room name yields space on a narrow invitation row.
+struct InboxInvitationLine: View {
+    let room: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(InboxItem.invitationPrefix).fixedSize()
+            Text(room).lineLimit(1).truncationMode(.tail)
+            Text(".").fixedSize()
+        }
+        .gallopText(.bodyS, color: SemanticColor.textTertiary)
+        .frame(height: 20)
     }
 }
 

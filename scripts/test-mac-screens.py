@@ -255,6 +255,24 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(compare.tour_images(self.root), {"wake-people": tour})
             tour.unlink()
 
+    def test_wake_peer_has_a_long_session_beside_the_short_name_used_in_people(self):
+        state = {"sessions": {}, "rooms": {"mac-launch": "launch", "pricing-page": "pricing"}}
+        names = {}
+        admitted = []
+
+        def social(state, key, method, path, body):
+            if path == "sessions":
+                names[body["id"]] = body["name"]
+                return {"session_token": "token"}
+            if path == "rooms/launch/agents" and key == "ryan":
+                admitted.extend(names[agent_id] for agent_id in body["agent_ids"])
+            return {}
+
+        with patch.multiple(screens, JOIN_USERS={}, social=social, feed_account=lambda state, login: (login, {}, login)):
+            screens.seed_feed(state)
+        self.assertIn("sidebar-search", admitted)
+        self.assertEqual([name for name in admitted if len(name) >= 30], ["sidebar-search-keyboard-shortcuts"])
+
     def test_feed_keeps_admitted_sessions_connected_until_the_last_capture(self):
         account = self.root / "acct" / ".cowchat"
         account.mkdir(parents=True)

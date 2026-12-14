@@ -226,7 +226,6 @@ final class FirstSessionRoomTests: XCTestCase {
     private let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
     private var server: AccountServer!
     private var defaults: UserDefaults!
-    private var suite = ""
 
     /// The room the server made for the session as it registered, as the account's rooms list it.
     private static let listedSession = #"{"rooms":[{"room_id":"r-badges","name":"inbox-badges","owner_id":"me","kind":"session","session":{"agent_id":"s-badges","harness":"claude-code","folder":"cowchat","branch":"inbox-badges","started_at":"2026-12-07T10:00:00Z","ended_at":null}}]}"#
@@ -238,13 +237,11 @@ final class FirstSessionRoomTests: XCTestCase {
     override func setUp() async throws {
         server = AccountServer()
         server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[]}"#) }
-        suite = "FirstSessionRoomTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)
+        defaults = try AccountWorkspace.defaults(for: self)
     }
 
     override func tearDown() async throws {
         server.close()
-        defaults.removePersistentDomain(forName: suite)
     }
 
     private var firstRunDone: Bool {

@@ -17,19 +17,22 @@ final class SessionPickerTests: XCTestCase {
         XCTAssertTrue(pick.canSubmit(joining: true, busy: false))
         XCTAssertFalse(pick.canSubmit(joining: false, busy: false))
         pick.toggle("d", name: "search")
-        XCTAssertEqual(pick.countLabel(in: pick.rows(sessions, names: names)), "1 selected")
+        XCTAssertEqual(pick.countLabel, "1 selected")
+        XCTAssertNil(pick.hiddenLabel(in: pick.rows(sessions, names: names)))
         pick.query = " billing "
         let rows = pick.rows(sessions, names: names)
         XCTAssertEqual(rows.map(\.id), ["a", "b", "c"])
         XCTAssertEqual(rows.map(\.detail), ["Billing", "billing/invoices", nil])
         pick.selectAll(rows)
         XCTAssertEqual(pick.ids, ["a", "b", "c", "d"])
-        XCTAssertEqual(pick.countLabel(in: rows), "4 selected, 1 not shown")
+        XCTAssertEqual(pick.countLabel, "4 selected")
+        XCTAssertEqual(pick.hiddenLabel(in: rows), "1 not shown")
         pick.query = "no results"
         XCTAssertTrue(pick.rows(sessions, names: names).isEmpty)
-        XCTAssertEqual(pick.countLabel(in: []), "4 selected, 4 not shown")
+        XCTAssertEqual(pick.hiddenLabel(in: []), "4 not shown")
         pick.query = "  "
-        XCTAssertEqual(pick.countLabel(in: pick.rows(sessions, names: names)), "4 selected")
+        XCTAssertEqual(pick.countLabel, "4 selected")
+        XCTAssertNil(pick.hiddenLabel(in: pick.rows(sessions, names: names)))
         pick.clear()
         XCTAssertTrue(pick.ids.isEmpty)
     }
@@ -42,11 +45,13 @@ final class SessionPickerTests: XCTestCase {
         let rows = pick.rows(sessions, names: [:])
         XCTAssertEqual(rows.map(\.detail), Array(repeating: "billing", count: 6))
         pick.selectAll(rows)
-        XCTAssertEqual(pick.countLabel(in: rows), "7 selected, 1 not shown")
+        XCTAssertEqual(pick.countLabel, "7 selected")
+        XCTAssertEqual(pick.hiddenLabel(in: rows), "1 not shown")
         pick.beginRequest()
         pick.reconcile(live: Set(rows.map(\.id)))
         XCTAssertEqual(pick.endedMessage, "mail-drafts ended.")
-        XCTAssertEqual(pick.countLabel(in: rows), "6 selected")
+        XCTAssertEqual(pick.countLabel, "6 selected")
+        XCTAssertNil(pick.hiddenLabel(in: rows))
         pick.beginRequest()
         pick.reconcile(live: Set(rows.dropFirst().map(\.id)))
         XCTAssertEqual(pick.endedMessage, "task-1 ended.")
@@ -115,6 +120,28 @@ final class SessionPickerTests: XCTestCase {
     }
 
     @MainActor
+    func testSearchUsesItsOwnPromptAndTypingAndClearingStillFilterTheRows() throws {
+        let model = PickerModel()
+        let host = SheetHost(PickerHarness(model: model, session: session("visible"), name: "cards")
+            .environment(\.colorScheme, .dark), size: CGSize(width: 276, height: 300))
+        func textField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField { return field }
+            return view.subviews.lazy.compactMap { textField(in: $0) }.first
+        }
+        let field = try XCTUnwrap(textField(in: host.view))
+        XCTAssertTrue(field.placeholderString?.isEmpty ?? true)
+        XCTAssertTrue(host.window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(host.window.fieldEditor(false, for: field) as? NSTextView)
+        editor.insertText("missing", replacementRange: editor.selectedRange())
+        host.settle()
+        XCTAssertFalse(host.labels.contains("cards"))
+        try host.press("Clear search")
+        host.settle()
+        XCTAssertEqual(model.selection.query, "")
+        XCTAssertTrue(host.labels.contains("cards"))
+    }
+
+    @MainActor
     func testRowsTakeSpaceAndExposeTheWholeNameAndBothValuesWithoutTakingReturn() throws {
         let name = "a-session-with-a-name-longer-than-the-width-of-the-people-panel"
         let model = PickerModel()
@@ -167,6 +194,11 @@ final class SessionPickerTests: XCTestCase {
             XCTAssertEqual(call.key, "csoc_test")
             XCTAssertEqual(call.body as? [String: [String]], ["agent_ids": ["a", "b"]])
         }
+        server.routes["POST " + add] = { _ in (200, #"{"ok":false}"#) }
+        do {
+            try await api.admit(["a"], to: "r")
+            XCTFail("An unconfirmed batch cannot be shown as admitted")
+        } catch CowchatConnectionError.invalidResponse {}
     }
 }
 

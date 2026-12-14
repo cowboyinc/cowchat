@@ -15,6 +15,9 @@ final class SessionWakeTests: XCTestCase {
     private let mentions = "Only when mentioned"
     private let roundup = "Mentions and roundup"
     private let all = "Every message"
+    private var badges: LiveSession {
+        LiveSession(id: own.id, harness: .claudeCode, folder: "cowchat", branch: own.name, startedAt: .distantPast)
+    }
 
     private func room(_ wake: SocialWake = .init(mode: "mentions"), supported: Bool = true,
                       id: String = "room") -> SocialParticipants {
@@ -53,8 +56,8 @@ final class SessionWakeTests: XCTestCase {
         let mine = room.agents.filter { $0.ownerId == social.account?.id }.map {
             LiveSession(id: $0.id, harness: .claudeCode, folder: "cowchat", branch: $0.name, startedAt: .distantPast)
         }
-        return RoomPeoplePanel(social: social, roomID: room.roomId, participants: room, sessions: live ? mine : [],
-                               roomSessionID: bound ? own.id : nil, reload: { _ in room })
+        return RoomPeoplePanel(social: social, roomID: room.roomId, participants: RoomParticipants(initial: room) { _ in room },
+                               sessions: live ? mine : [], roomSessionID: bound ? own.id : nil)
     }
 
     private func until(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
@@ -137,11 +140,11 @@ final class SessionWakeTests: XCTestCase {
         host.settle()
         XCTAssertFalse(try host.action("Save").isEnabled)
         XCTAssertEqual(try action(mentions, in: host).accessibilityValue() as? String, "Selected")
-        XCTAssertTrue(controls(NSSegmentedControl.self, in: host.view).isEmpty)
+        XCTAssertFalse(host.labels.contains("1 hour"))
         XCTAssertTrue(server.calls("PUT", path).isEmpty)
     }
 
-    func testAllIntervalsUseOneControlAndSendOnlyTheOwnerChoice() async throws {
+    func testEqualIntervalButtonsTakeSpaceAndSendOnlyTheOwnerChoice() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await store(server)
@@ -155,17 +158,25 @@ final class SessionWakeTests: XCTestCase {
             XCTAssertFalse(host.labels.contains("Remove"))
             try host.press(roundup)
             host.settle()
-            let controls = controls(NSSegmentedControl.self, in: host.view)
-            XCTAssertEqual(controls.count, 1)
-            let control = try XCTUnwrap(controls.first)
-            XCTAssertEqual((0..<control.segmentCount).map { control.label(forSegment: $0) }, ["15 min", "30 min", "1 hour"])
-            XCTAssertEqual(control.selectedSegment, 2)
-            let frame = control.convert(control.bounds, to: nil)
-            XCTAssertLessThan(frame.midY, try host.action(roundup).frame.minY)
-            XCTAssertGreaterThan(frame.midY, try host.action(all).frame.maxY)
-            control.selectedSegment = index
-            XCTAssertTrue(control.sendAction(control.action, to: control.target))
+            let labels = ["15 min", "30 min", "1 hour"]
+            let buttons = try labels.map { try action($0, in: host) }
+            XCTAssertEqual(buttons.map(\.accessibilityValueText), ["Not selected", "Not selected", "Selected"])
+            for button in buttons {
+                let frame = button.convert(button.bounds, to: nil)
+                XCTAssertEqual(frame.height, 28, accuracy: 1)
+                XCTAssertEqual(frame.width, buttons[0].bounds.width, accuracy: 1)
+                XCTAssertLessThan(frame.maxY, try host.action(roundup).frame.minY + 1)
+                XCTAssertGreaterThan(frame.minY, try host.action(all).frame.maxY)
+                XCTAssertTrue(button.acceptsFirstResponder)
+            }
+            XCTAssertTrue(host.window.makeFirstResponder(buttons[index]))
+            let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                       windowNumber: host.window.windowNumber, context: nil, characters: " ",
+                                                       charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+            host.window.firstResponder?.keyDown(with: space)
             host.settle()
+            XCTAssertEqual(buttons.filter { $0.accessibilityValueText == "Selected" }.map(\.label), [labels[index]])
+            XCTAssertFalse(host.pressReturn())
             try host.press("Save")
             try await until { host.labels.contains(label) }
             let calls = server.calls("PUT", path)
@@ -212,8 +223,8 @@ final class SessionWakeTests: XCTestCase {
             loads += 1
             return current
         }
-        let session = LiveSession(id: own.id, harness: .claudeCode, folder: "repo", branch: "", startedAt: .distantPast)
-        let host = SheetHost(WakePanel(social: social, people: participants, roomID: "room", sessions: [session]), size: size)
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: participants,
+                                             sessions: [badges]), size: size)
         try await until { host.labels.contains(self.own.name) }
         try host.press(own.name)
         try await until { host.labels.contains(self.all) }
@@ -236,13 +247,139 @@ final class SessionWakeTests: XCTestCase {
         current = room(.init(mode: "all"))
         server.routes["PUT " + path] = { _ in (200, #"{"wake":{"mode":"all","set_by":"owner"},"supported":true}"#) }
         try host.press("Retry")
-        try await until { host.labels.contains(self.own.name) }
+        try await until { loads == 2 && host.labels.contains(self.own.name) }
         XCTAssertEqual(loads, 2)
         XCTAssertEqual(participants["room"]?.sessionWakes?[own.id]?.wake.mode, "all")
         XCTAssertEqual(server.calls("PUT", path).map { $0.body as NSDictionary }, [["mode": "all"], ["mode": "all"]])
         try host.press(own.name)
-        host.settle()
+        try await until { host.labels.contains("Save") }
         XCTAssertFalse(try host.action("Save").isEnabled)
+    }
+
+    func testConfirmedSaveAndAddSurviveAFailedRefreshAndALatePoll() async throws {
+        for adding in [false, true] {
+            let server = AccountServer()
+            defer { server.close() }
+            let social = try await store(server)
+            let original = room()
+            let addPath = "/social/v1/rooms/room/agents"
+            server.routes["POST " + addPath] = { _ in (200, #"{"ok":true}"#) }
+            server.routes["PUT " + path] = { _ in
+                (200, #"{"wake":{"mode":"all","set_by":"owner","set_at":"confirmed"},"supported":true}"#)
+            }
+            let added = LiveSession(id: "new", harness: .codex, folder: "repo", branch: "new-tab", startedAt: .distantPast)
+            var next: SocialParticipants? = original
+            var delayPoll = false
+            var poll: CheckedContinuation<SocialParticipants, Never>?
+            var failures = 0
+            let people = RoomParticipants { _ in
+                if delayPoll {
+                    delayPoll = false
+                    return await withCheckedContinuation { poll = $0 }
+                }
+                guard let next else {
+                    failures += 1
+                    throw URLError(.notConnectedToInternet)
+                }
+                return next
+            }
+            defer { poll?.resume(returning: original) }
+            let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: people,
+                                                 sessions: adding ? [badges, added] : [badges],
+                                                 refreshInterval: .milliseconds(200)), size: size)
+            try await until { host.labels.contains(self.own.name) }
+            try host.press(adding ? "Add sessions" : own.name)
+            try await until { host.labels.contains(adding ? "new-tab" : self.all) }
+            try host.press(adding ? "new-tab" : all)
+            delayPoll = true
+            try await until { poll != nil }
+            next = nil
+            try host.press(adding ? "Add" : "Save")
+            try await until { failures == 1 && host.labels.contains(self.own.name) }
+            let value = adding ? "Mentions" : "Every message"
+            XCTAssertEqual(try action(own.name, in: host).accessibilityValueText, "Wake in shared rooms, \(value)")
+            if adding {
+                XCTAssertFalse(host.labels.contains("Add sessions"))
+                XCTAssertEqual(try action("new-tab", in: host).accessibilityValueText, "Wake in shared rooms, Unavailable")
+            } else {
+                XCTAssertEqual(people["room"]?.sessionWakes?[own.id]?.wake,
+                               SocialWake(mode: "all", setBy: "owner", setAt: "confirmed"))
+            }
+
+            // Hold the next regular check too, so it cannot mask an old poll that re-enabled editing.
+            delayPoll = true
+            poll?.resume(returning: original)
+            poll = nil
+            try await until { poll != nil }
+            XCTAssertEqual(try action(own.name, in: host).accessibilityValueText, "Wake in shared rooms, \(value)")
+            if adding { XCTAssertTrue(host.labels.contains("new-tab")) }
+            try host.press(own.name)
+            host.settle()
+            XCTAssertEqual(Set(host.labels), ["Back", "Remove"])
+            next = people["room"]
+            poll?.resume(returning: try XCTUnwrap(next))
+            poll = nil
+            try await until { host.labels.contains("Save") }
+            XCTAssertEqual(try action(adding ? mentions : all, in: host).accessibilityValueText, "Selected")
+            XCTAssertFalse(try host.action("Save").isEnabled)
+            XCTAssertEqual(server.calls("PUT", path).count, adding ? 0 : 1)
+            XCTAssertEqual(server.calls("POST", addPath).count, adding ? 1 : 0)
+        }
+    }
+
+    func testFailedSaveKeepsTheDraftAndRetryUntilSupportIsCheckedAgainOrTheViewerLeaves() async throws {
+        for bound in [false, true] {
+            let server = AccountServer()
+            defer { server.close() }
+            let social = try await store(server)
+            var next: SocialParticipants? = room()
+            let people = RoomParticipants { _ in
+                guard let next else { throw URLError(.notConnectedToInternet) }
+                return next
+            }
+            let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: people,
+                                                 sessions: [badges], roomSessionID: bound ? own.id : nil,
+                                                 refreshInterval: .milliseconds(100)), size: size)
+            let label = bound ? "Wake in shared rooms" : own.name
+            try await until { host.labels.contains(label) }
+            try host.press(label)
+            try await until { host.labels.contains("Save") }
+            try host.press(roundup)
+            host.settle()
+            try host.press("30 min")
+            host.settle()
+            server.routes["PUT " + path] = { _ in (500, "{}") }
+            try host.press("Save")
+            try await until { host.labels.contains("Retry") }
+            next = nil
+            try await until { !host.labels.contains("Retry") }
+            XCTAssertFalse(host.labels.contains(roundup))
+            XCTAssertTrue(host.labels.contains("Back"))
+            next = room()
+            try await until { host.labels.contains("Retry") }
+            XCTAssertTrue(try host.action("Retry").isEnabled)
+            XCTAssertEqual(try action("30 min", in: host).accessibilityValueText, "Selected")
+            XCTAssertEqual(server.calls("PUT", path).count, 1)
+
+            next = nil
+            try await until { !host.labels.contains("Retry") }
+            if bound {
+                try host.press("Back")
+                host.settle()
+                next = room()
+                try await until { host.labels.contains(label) }
+                try host.press(label)
+            } else {
+                next = room(supported: false)
+                try await until { people["room"]?.sessionWakes?[self.own.id]?.supported == false }
+                host.settle()
+                next = room()
+            }
+            try await until { host.labels.contains("Save") }
+            XCTAssertFalse(try host.action("Save").isEnabled)
+            XCTAssertFalse(host.labels.contains("30 min"))
+            XCTAssertEqual(try action(mentions, in: host).accessibilityValueText, "Selected")
+        }
     }
 
     func testLateRepliesCannotChangeAnotherRoomSessionOrAccount() async throws {
@@ -301,11 +438,14 @@ final class SessionWakeTests: XCTestCase {
         let social = try await store(server)
         let room = room()
         var reachable = false
-        let host = SheetHost(RoomPeoplePanel(social: social, roomID: room.roomId, participants: room,
+        let people = RoomParticipants(initial: room) { _ in
+            guard reachable else { throw URLError(.notConnectedToInternet) }
+            return room
+        }
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: room.roomId, participants: people,
                                              sessions: [.init(id: own.id, harness: .claudeCode, folder: "app",
                                                               branch: "main", startedAt: .distantPast)],
-                                             roomSessionID: own.id, refreshInterval: .milliseconds(100),
-                                             reload: { _ in reachable ? room : nil }), size: size)
+                                             roomSessionID: own.id, refreshInterval: .milliseconds(100)), size: size)
         let label = "Wake in shared rooms"
         host.settle()
         XCTAssertFalse(host.labels.contains(label))
@@ -322,6 +462,24 @@ final class SessionWakeTests: XCTestCase {
     }
 
     #if DEBUG
+    func testPeerCaptureOpensTheLongSessionForRemovalOnly() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await store(server)
+        let long = SocialAgent(id: "session:keys", ownerId: peer.id, name: "sidebar-search-keyboard-shortcuts",
+                               discoverable: false)
+        let people = SocialParticipants(roomId: "room", name: "mac-launch", ownerId: owner.id, historyPolicy: "full",
+                                        encrypted: false, slackConnected: false, members: [owner, peer], agents: [long],
+                                        sessionWakes: [long.id: .init(harness: "claude", wake: .init(mode: "all"),
+                                                                     supported: true)])
+        let list = RoomPeopleList(room: people, viewerID: owner.id, bots: [])
+        XCTAssertEqual(list.ownerHandle(of: long), "ryan")
+        let host = SheetHost(panel(social, room: people).environment(\.debugFeedScene, .peer), size: size)
+        try await until { host.labels.contains("Remove") }
+        XCTAssertEqual(Set(host.labels), ["Back", "Remove"])
+        XCTAssertEqual(try host.action("Back").frame.minX, 16, accuracy: 1)
+    }
+
     func testEachEditorCaptureOpensWithItsChoiceAndActions() async throws {
         for scene in DebugScreens.FeedScene.allCases.filter(\.opensWakeEditor) {
             let server = AccountServer()
@@ -333,9 +491,9 @@ final class SessionWakeTests: XCTestCase {
             host.settle()
             let selected = controls(AccessibleActionOverlay.ActionView.self, in: host.view)
                 .filter { $0.accessibilityValue() as? String == "Selected" }.map(\.label)
-            XCTAssertEqual(selected, [scene == .wakeDefault ? mentions : scene == .wakeAll ? all : roundup])
-            let intervals = controls(NSSegmentedControl.self, in: host.view)
-            XCTAssertEqual(intervals.map(\.selectedSegment), selected == [roundup] ? [1] : [])
+            XCTAssertEqual(selected, scene == .wakeDefault ? [mentions] : scene == .wakeAll ? [all] : [roundup, "30 min"])
+            let intervals = host.labels.filter { ["15 min", "30 min", "1 hour"].contains($0) }
+            XCTAssertEqual(intervals, selected.contains(roundup) ? ["15 min", "30 min", "1 hour"] : [])
             XCTAssertEqual(try host.action(button).isEnabled, scene == .wakeRoundup || scene == .wakeError)
             for name in ["Back", mentions, roundup, all, "Remove"] {
                 XCTAssertEqual(try host.action(name).isEnabled, scene != .wakeAll)
@@ -366,17 +524,18 @@ final class SessionWakeTests: XCTestCase {
         live.update(from: social.rooms, viewerID: viewer.id)
         let session = try XCTUnwrap(live.sessions.first)
         let people = RoomParticipants { id in try await social.readingAPI().social(["rooms", id, "participants"]) }
-        let host = SheetHost(WakePanel(social: social, people: people, roomID: roomID, sessions: live.sessions), size: size)
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: roomID, participants: people, sessions: live.sessions),
+                             size: size)
         try await until { host.labels.contains(live.name(of: session)) }
         XCTAssertEqual(people[roomID]?.sessionWakes?[session.id]?.supported, true)
         try host.press(live.name(of: session))
         try await until { host.labels.contains(self.all) }
         XCTAssertFalse(try host.action("Save").isEnabled)
-        let interval = try XCTUnwrap(controls(NSSegmentedControl.self, in: host.view).first)
-        XCTAssertEqual(interval.selectedSegment, 2)
+        let hour = controls(AccessibleActionOverlay.ActionView.self, in: host.view).first { $0.label == "1 hour" }
+        XCTAssertEqual(hour?.accessibilityValueText, "Selected")
         try host.press(all)
         host.settle()
-        XCTAssertTrue(controls(NSSegmentedControl.self, in: host.view).isEmpty)
+        XCTAssertFalse(host.labels.contains("1 hour"))
         try host.press("Save")
         try await until { host.labels.contains(live.name(of: session)) }
         XCTAssertEqual(people[roomID]?.sessionWakes?[session.id]?.wake.mode, "all")
@@ -410,17 +569,5 @@ final class SessionWakeTests: XCTestCase {
             XCTAssertEqual(Set(host.labels), ["Back", "Remove"])
         }
         XCTAssertTrue(server.calls("PUT", path).isEmpty)
-    }
-}
-
-private struct WakePanel: View {
-    @ObservedObject var social: SocialStore
-    @ObservedObject var people: RoomParticipants
-    let roomID: String
-    let sessions: [LiveSession]
-
-    var body: some View {
-        RoomPeoplePanel(social: social, roomID: roomID, participants: people[roomID], sessions: sessions,
-                        reload: { await people.refresh($0, requireFresh: true) })
     }
 }

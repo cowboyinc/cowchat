@@ -193,9 +193,19 @@ struct SearchCapsule<Accessory: View>: View {
                 GallopIconView(icon: .search, fallbackSystemName: "magnifyingglass", size: 13)
                     .foregroundStyle(SemanticColor.iconTertiary)
             }
-            TextField(placeholder, text: $text, prompt: promptColor.map { Text(placeholder).foregroundColor($0) })
+            TextField(placeholder, text: $text, prompt: promptColor == nil ? nil : Text(""))
                 .textFieldStyle(.plain)
                 .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                .overlay(alignment: .leading) {
+                    // AppKit dims the native placeholder even when a prompt color is supplied.
+                    if text.isEmpty, let promptColor {
+                        Text(placeholder)
+                            .gallopText(.bodyM, color: promptColor)
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .focused(isFocused)
                 .onSubmit { onSubmit?() }
                 .onExitCommand {

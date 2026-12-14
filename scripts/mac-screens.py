@@ -1474,13 +1474,15 @@ def phase_dark(state: dict) -> None:
 FEED = {
     "wake-people:mac-launch": "Chad and Ryan each head a group. Mentions, Mentions + 1h and Every message "
                               "end at the right edge. The silent session has its Codex mark.",
-    "wake-peer:mac-launch": "The heading shows sidebar-search and @ryan. Chad can remove the session.",
-    "wake-own:inbox-badges": "Wake in shared rooms and its value share one row without a harness mark.",
+    "wake-peer:mac-launch": "The long sidebar-search-keyboard-shortcuts name truncates before @ryan. "
+                            "Chad can remove the session.",
+    "wake-own:inbox-badges": "Wake in shared rooms and its value share one row with a chevron and no harness mark.",
     "add-sessions:mac-launch": "The picker opens inside People with empty rings and Add disabled.",
     "add-many:mac-launch": "Thirty sessions scroll under search and the count. Three are ticked. Add stays visible.",
-    "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count says 7 selected, 1 not shown.",
+    "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count shows 7 selected above 1 not shown.",
     "add-error:mac-launch": "The message “mail-drafts ended.” sits beside Add. The other picks remain selected.",
-    "join-none:pricing-page": "Decline and Join sit together below Cal's invitation with no session list.",
+    "join-none:pricing-page": "The row says “Invited you to pricing-page.” under Cal Fisher. Decline and Join sit "
+                              "together below Cal's invitation with no session list.",
     "join-many:pricing-page": "Thirty sessions, three selected, beside the Inbox. Decline and Join stay visible.",
     "join-error:pricing-page": "The message “mail-drafts ended.” sits above Decline and Join. Valid picks remain.",
     "join-complete:pricing-page": "The joined room has People open with the admitted sessions and their choices.",
@@ -1584,7 +1586,8 @@ def seed_feed(state: dict) -> None:
     own = [register("chad", "inbox-badges", "claude", "roundup"),
            register("chad", "fix-reconnect", "codex", "all", legacy=True)]
     peer = [register("ryan", "sidebar-search", "claude", "all", prefix="ryan"),
-            register("ryan", "share-sheet", "codex", prefix="ryan")]
+            register("ryan", "share-sheet", "codex", prefix="ryan"),
+            register("ryan", "sidebar-search-keyboard-shortcuts", "claude", "all", prefix="ryan")]
     for key, ids in ((chad, own), (ryan, peer)):
         social(state, key, "POST", f"rooms/{launch_room}/agents", {"agent_ids": sorted(ids)})
     if "mac-launch" not in state["rooms"]:

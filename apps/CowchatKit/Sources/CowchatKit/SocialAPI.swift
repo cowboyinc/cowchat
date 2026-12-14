@@ -190,10 +190,10 @@ public struct SocialParticipants: Decodable {
     public let encrypted: Bool
     public let slackConnected: Bool
     public let members: [SocialAccount]
-    public let agents: [SocialAgent]
+    public internal(set) var agents: [SocialAgent]
 
     /// Keyed by admitted session ID. Older servers omit the map.
-    public let sessionWakes: [String: SessionWake]?
+    public internal(set) var sessionWakes: [String: SessionWake]?
 
     public init(roomId: String, name: String, ownerId: String, historyPolicy: String, encrypted: Bool, slackConnected: Bool,
                 members: [SocialAccount], agents: [SocialAgent], sessionWakes: [String: SessionWake]? = nil) {

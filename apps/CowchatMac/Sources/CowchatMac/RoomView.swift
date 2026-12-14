@@ -302,11 +302,10 @@ struct ChatRoomView: View {
     /// The session bound to this room already has its name in the header.
     private var peoplePanel: some View {
         let senders = senders
-        return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants[room.id],
+        return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants,
                                sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
                                roomSessionID: workspace.roomSession(of: room.id)?.id,
-                               harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
-                               reload: { await workspace.participants.refresh($0, requireFresh: true) })
+                               harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages))
     }
 
     private func copyConnectPrompt() {
@@ -927,22 +926,22 @@ struct MessageFeedRow: View, Equatable {
             HStack(alignment: .top, spacing: 11) {
                 AgentAvatar(name: senderName, harness: harness, size: 24)
                 VStack(alignment: .leading, spacing: 7) {
-                    // One line: in a narrow room, such as beside the Inbox's list, the name is cut with "…" so the
-                    // time and the chip keep their whole width.
+                    // The chip replaces the time on hover, leaving the name all remaining space.
                     HStack(spacing: 8) {
                         Text(senderName)
                             .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Text(relativeTimestamp)
-                            .gallopText(.caption, color: SemanticColor.textTertiary)
-                            .lineLimit(1)
-                            .fixedSize()
-                        if let resolvedApp {
-                            OpenInAgentAppChip(app: resolvedApp, isVisible: isHovering)
+                        if isHovering, let resolvedApp {
+                            OpenInAgentAppChip(app: resolvedApp).fixedSize()
+                        } else {
+                            Text(relativeTimestamp)
+                                .gallopText(.caption, color: SemanticColor.textTertiary)
+                                .lineLimit(1)
                                 .fixedSize()
                         }
                     }
+                    .frame(minHeight: resolvedApp == nil ? nil : 22)
                     .modifier(OpenInAppAccessibility(label: openInLabel, value: relativeTimestamp, action: openInApp))
                     ExpandableMessageText(
                         content: message.content,
@@ -1047,11 +1046,9 @@ struct MessageFeedRow: View, Equatable {
     private func openInApp() { if let resolvedApp { AgentAppResolver.open(resolvedApp) } }
 }
 
-/// Cowboy hover pattern: layout-reserved, opacity-faded, hit-test-gated —
-/// siblings never jump, VoiceOver gets a persistent action instead.
+/// The sender's accessible action remains available without hovering.
 private struct OpenInAgentAppChip: View {
     let app: AgentAppResolver.ResolvedApp
-    let isVisible: Bool
     @State private var isChipHovering = false
 
     var body: some View {
@@ -1074,9 +1071,6 @@ private struct OpenInAgentAppChip: View {
         }
         .buttonStyle(.plain)
         .onHover { isChipHovering = $0 }
-        .opacity(isVisible ? 1 : 0)
-        .allowsHitTesting(isVisible)
-        .accessibilityHidden(!isVisible)
         .help("Open \(app.displayName)")
     }
 }

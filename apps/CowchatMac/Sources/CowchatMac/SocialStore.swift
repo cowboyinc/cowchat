@@ -1048,7 +1048,8 @@ extension SocialAPI {
             guard reply.roomId == roomID else { throw CowchatConnectionError.invalidResponse }
         } else {
             guard !ids.isEmpty else { throw CowchatConnectionError.invalidResponse }
-            let _: SocialAcknowledgement = try await social(["rooms", roomID, "agents"], method: "POST", body: body)
+            let reply: SocialAcknowledgement = try await social(["rooms", roomID, "agents"], method: "POST", body: body)
+            guard reply.ok else { throw CowchatConnectionError.invalidResponse }
         }
     }
 }
