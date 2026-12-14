@@ -218,7 +218,9 @@ struct ChatRoomView: View {
                         // copy:
                         Button("Add person…") { workspace.presentAddPerson(to: session) }
                         if let menu = workspace.wakeMenu(for: [session.id]) {
-                            SessionWakeMenuItems(menu: menu) { workspace.chooseWake($0, for: [session.id]) }
+                            SessionWakeMenuItems(menu: menu) {
+                                workspace.chooseWake($0, for: [session.id], from: .room(session.id))
+                            }
                         }
                     }
                     // Rename and destroy are creator-only, so for other
@@ -288,10 +290,19 @@ struct ChatRoomView: View {
         .frame(height: 58)
     }
 
-    /// The header's controls at its right, in one row 8 apart, each 36 tall: Open in Orca or the session's app, for
-    /// one of the person's own live sessions, then People, where the room offers it.
+    /// The header's controls at its right, in one row 8 apart, each 36 tall: what the room's session gets from shared
+    /// rooms, for one of the person's own live Claude Code sessions, Open in Orca or the session's app, for one of their
+    /// own live sessions, then People, where the room offers it.
     private var headerControls: some View {
         HStack(spacing: 8) {
+            if isAccountRoom, let session = sessions.session(inRoom: room.id),
+               let menu = workspace.wakeMenu(for: [session.id]) {
+                let origin = SessionWakes.Origin.room(session.id)
+                SessionWakeHeaderControl(menu: menu, shown: workspace.sessionWakes.shown(session.id),
+                                         failure: workspace.sessionWakes.failure(at: origin),
+                                         choose: { workspace.chooseWake($0, for: [session.id], from: origin) },
+                                         retry: { workspace.retryWake(at: origin) })
+            }
             SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil)
             if offersPeople {
                 // copy:

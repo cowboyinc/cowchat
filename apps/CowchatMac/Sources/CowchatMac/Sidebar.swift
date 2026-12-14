@@ -516,7 +516,8 @@ private struct SidebarList: View {
         }
         let wakeIDs = room.isArchived ? [] : room.session.map { [$0.id] } ?? []
         let wakeMenu = workspace.wakeMenu(for: wakeIDs)
-        let chooseWake: (SessionWakeChoice) -> Void = { workspace.chooseWake($0, for: wakeIDs) }
+        let origin = SessionWakes.Origin.sidebar(room.session?.id ?? "")
+        let chooseWake: (SessionWakeChoice) -> Void = { workspace.chooseWake($0, for: wakeIDs, from: origin) }
         return SidebarCell(
             name: room.room.name, placeIcon: placeIcon, connection: connection, mark: mark,
             time: room.time(relativeTo: now), isUnread: room.isUnread,
@@ -524,7 +525,8 @@ private struct SidebarList: View {
             open: { Task { await workspace.select(room: room.room, on: room.server) } },
             addPerson: room.session.map { session in { workspace.presentAddPerson(to: session) } },
             namedActions: SessionWakeMenuItems.namedActions(wakeMenu, choose: chooseWake),
-            retryFailed: workspace.sessionWakes.hasFailed(wakeIDs) ? { workspace.retryWake(for: wakeIDs) } : nil,
+            retryFailed: !wakeIDs.isEmpty && workspace.sessionWakes.failure(at: origin) != nil
+                ? { workspace.retryWake(at: origin) } : nil,
             hovered: room.session.map { session in { workspace.refreshWake(of: session) } }
         ) {
             if room.isArchived {

@@ -307,6 +307,10 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(tokens[created["changelog"]["id"]], ["changelog-token", False],
                          "changelog's heartbeats never say its listener is wake-aware")
         self.assertEqual(tokens[created["inbox-badges"]["id"]], ["inbox-badges-token", True])
+        train = [created[name] for name in ("release-train", "release-train-docs", "release-train-tests")]
+        self.assertEqual({body["branch"] for body in train}, {"chad/release-train"}, "One Team row")
+        self.assertEqual([(body["harness"], body["wake"]["mode"]) for body in train],
+                         [("claude", "all"), ("claude", "mentions"), ("codex", "mentions")])
 
     def test_feed_keeps_admitted_sessions_connected_until_the_last_capture(self):
         account = self.root / "acct" / ".cowchat"
@@ -372,16 +376,19 @@ class CaptureTests(unittest.TestCase):
         def social(state, key, method, route, body=None):
             self.assertEqual(key, "test-owner")
             if method == "GET" and route == "rooms":
-                return {"rooms": [{"owner_id": owner, "name": "inbox-badges", "room_id": owner + "-room",
-                                   "session": {"agent_id": owner + "-id"}} for owner in ("ryan", "chad")]}
-            self.assertEqual((method, route), ("PUT", "sessions/chad-id/wake"))
-            updates.append(body)
+                return {"rooms": [{"owner_id": owner, "name": name, "room_id": owner + name,
+                                   "session": {"agent_id": owner + "-" + name}}
+                                  for owner in ("ryan", "chad") for name in ("inbox-badges", "changelog")]}
+            self.assertEqual(method, "PUT")
+            updates.append((route, body))
 
         with patch.object(screens, "social", social):
             with ExitStack() as stack:
                 screens.restore_wake_choice({}, stack)
                 self.assertEqual(updates, [], "The scenes pick their own choices through the app")
-            self.assertEqual(updates, [{"mode": "roundup", "roundup_minutes": 60}])
+            self.assertEqual(sorted(updates, key=lambda update: update[0]),
+                             [("sessions/chad-changelog/wake", {"mode": "all"}),
+                              ("sessions/chad-inbox-badges/wake", {"mode": "roundup", "roundup_minutes": 60})])
 
     def test_the_wake_scenes_put_inbox_badges_first_in_the_sidebar(self):
         saved = {"deviceKey": "test-owner", "account": {"id": "chad"}}
@@ -423,12 +430,13 @@ class CaptureTests(unittest.TestCase):
                             started=lambda *args: 1, tool=window_tool,
                             log=lambda text: None):
             screens.phase_feed(state)
-            self.assertEqual(len(launches), 57)
-            self.assertEqual(len(screens.FEED), 19)
-            for name in ("mentions", "roundup", "all", "error"):
+            self.assertEqual(len(launches), 69)
+            self.assertEqual(len(screens.FEED), 23)
+            for name in ("mentions", "roundup", "all", "error", "header", "sidebar-error"):
                 self.assertIn(f"wake-{name}:inbox-badges", screens.FEED)
-            for scene in ("wake-codex:fix-reconnect", "wake-paused:changelog", "wake-team-error:team",
-                          "wake-own-detail:mac-launch"):
+            for scene in ("wake-codex:fix-reconnect", "wake-paused:changelog", "wake-paused-pick:changelog",
+                          "wake-team-error:team", "wake-team-partial:team", "wake-remove:mac-launch",
+                          "wake-longest:mac-launch"):
                 self.assertIn(scene, screens.FEED)
             for scene in screens.FEED:
                 self.assertEqual([t[1:] for t in launches if t[0] == scene],
@@ -445,8 +453,8 @@ class CaptureTests(unittest.TestCase):
             screens.phase_feed(state)
             screens.phase_feed(state)
             self.assertEqual(launches, [("wake-people:mac-launch", "1080x740", "dark")])
-            self.assertEqual(len(state["captures"]), 58)
-            self.assertEqual(len(compare.captures(self.root)), 58)
+            self.assertEqual(len(state["captures"]), 70)
+            self.assertEqual(len(compare.captures(self.root)), 70)
             manifest = (self.root / "manifest.md").read_text()
             self.assertEqual(manifest.count("## 100-wake-people-narrow.png"), 1)
             self.assertEqual(manifest.count("## 101-dark-wake-people.png"), 1)
@@ -467,7 +475,7 @@ class CaptureTests(unittest.TestCase):
                             started=lambda *args: 1,
                             tool=window_tool, log=lambda text: None):
             screens.PHASES["wake"](state)
-        self.assertEqual(len(launches), 33)
+        self.assertEqual(len(launches), 45)
         self.assertTrue(all(target.startswith("wake-") for target in launches))
         self.assertEqual(launches[:3], ["wake-people:mac-launch"] * 3)
 

@@ -1045,12 +1045,12 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(list.name(of: peer), "sidebar-search")
         XCTAssertEqual(list.ownerHandle(of: peer), "ryan")
         XCTAssertEqual(list.harness(of: peer), .codex)
-        XCTAssertEqual(list.wake(of: peer)?.title, "Mentions now, others hourly")
+        XCTAssertEqual(list.wake(of: peer)?.title, "Mentions now, rest hourly")
         XCTAssertEqual(list.wake(of: room.agents[1])?.title, "Every message")
         for (supported, mode, minutes, expected) in [
             (false, "all", nil, "Mentions only"), (false, "roundup", 15, "Mentions only"),
-            (true, "mentions", nil, "Mentions only"), (true, "roundup", 15, "Mentions now, others every 15 min"),
-            (true, "roundup", 30, "Mentions now, others every 30 min"), (true, "roundup", 10, nil),
+            (true, "mentions", nil, "Mentions only"), (true, "roundup", 15, "Mentions now, rest every 15 min"),
+            (true, "roundup", 30, "Mentions now, rest every 30 min"), (true, "roundup", 10, nil),
             (true, "future", nil, nil)
         ] as [(Bool, String, Int?, String?)] {
             let updated = wakeRoom(supported: supported, mode: mode, minutes: minutes)
@@ -1060,7 +1060,7 @@ final class SocialTests: XCTestCase {
                                      historyPolicy: "full", encrypted: false, slackConnected: false,
                                      members: room.members, agents: room.agents)
         let legacy = RoomPeopleList(room: old, viewerID: "member", bots: [])
-        XCTAssertEqual(legacy.wake(of: peer), .mentions)
+        XCTAssertEqual(legacy.wake(of: peer), .choice(.mentions))
         XCTAssertFalse(legacy.canRemove(peer))
         XCTAssertTrue(list.canRemove(peer))
         XCTAssertTrue(RoomPeopleList(room: room, viewerID: ryan.id, bots: []).canRemove(peer))
@@ -1070,39 +1070,41 @@ final class SocialTests: XCTestCase {
     /// Every choice's words fit whole under a session's name in People's 44 row, at the panel's fixed width.
     @MainActor
     func testEachChoiceFitsUnderTheSessionsNameInOnePeopleRow() {
-        // The panel's 12 at each side and the 8 a session is indented, then the row's 52 before the name and 16 after.
-        let column = RoomPeoplePanel.width - 24 - 8 - SheetChoiceRow<EmptyView>.nameLeading - 16
-        for title in SessionWakeChoice.menuOrder.map(\.title) {
+        // The panel's 12 at each side and the 8 a session is indented, then the row's 52 before the name and, on a row
+        // the person may remove, the 28 the ⋯ keeps at its end.
+        let column = RoomPeoplePanel.width - 24 - 8 - SheetChoiceRow<EmptyView>.nameLeading - RoomSessionWakeRow.moreSlot
+        for title in SessionWakeChoice.menuOrder.map(\.title) + [SessionWakeWords.notInEffect] {
             let words = NSHostingView(rootView: Text(title).gallopText(.caption, color: SemanticColor.textTertiary))
             XCTAssertLessThanOrEqual(words.fittingSize.width, column, title)
-            let row = RoomSessionWakeRow(name: "sidebar-search", wake: title, harness: .claudeCode, opensDetail: true)
+            let row = RoomSessionWakeRow(name: "sidebar-search", wake: title, harness: .claudeCode, keepsMoreSlot: true)
             let size = NSHostingView(rootView: row).fittingSize
             XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24 - 8, title)
             XCTAssertEqual(size.height, 44, accuracy: 1)
         }
     }
 
+    /// A session's row has no chevron or detail page. Where the viewer may take it out of the room it offers Remove
+    /// from room…, which asks first, and the session a room was made for is listed but can't be removed.
     @MainActor
-    func testSessionRemoveLivesInDetailAndTheOwnRoomsSessionIsReadOnly() async throws {
+    func testSessionRemovalAsksFirstAndTheOwnRoomsSessionIsReadOnly() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await peopleStore(chad, on: server)
         let room = wakeRoom()
         let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: RoomParticipants(initial: room) { _ in room },
                                              roomSessionID: "own"), size: Self.panelSize)
-        XCTAssertFalse(host.labels.contains("inbox-badges"))
-        XCTAssertFalse(host.labels.contains(SessionWakeWords.setting), "The bound session has no detail action")
-        XCTAssertFalse(host.labels.contains("Remove sidebar-search"))
-        try host.press("sidebar-search")
-        host.settle()
-        XCTAssertEqual(reading(host), ["Back", "Remove from room"])
-        try host.press("Back")
-        host.settle()
+        XCTAssertFalse(host.labels.contains("inbox-badges"), "The room's own session has no actions")
+        XCTAssertFalse(host.labels.contains(SessionWakeWords.setting))
+        XCTAssertFalse(host.labels.contains("Back"))
+        try host.perform("Remove from room…", on: "sidebar-search")
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").isEmpty, "It asks first")
+        let sheet = try XCTUnwrap(host.sheetTexts, "The confirmation")
+        XCTAssertTrue(sheet.contains("Remove sidebar-search (@ryan) from mac-launch?"), "\(sheet)")
+        try host.pressInSheet("Cancel")
         XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").isEmpty)
-        try host.press("sidebar-search")
-        host.settle()
         server.routes["DELETE /social/v1/rooms/room/agents/peer"] = { _ in (200, #"{"ok":true}"#) }
-        try host.press("Remove from room")
+        try host.perform("Remove from room…", on: "sidebar-search")
+        try host.pressInSheet("Remove")
         try await until { !server.calls("DELETE", "/social/v1/rooms/room/agents/peer").isEmpty && !social.busy }
         host.settle()
         XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").count, 1)
@@ -1110,7 +1112,7 @@ final class SocialTests: XCTestCase {
     }
 
     @MainActor
-    func testMemberCanOpenOnlyTheirOwnRemovableSession() async throws {
+    func testMemberCanRemoveOnlyTheirOwnSession() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await peopleStore(ryan, on: server)
@@ -1121,9 +1123,7 @@ final class SocialTests: XCTestCase {
         let session = try host.action("sidebar-search")
         XCTAssertEqual(session.frame.height, 44, accuracy: 1)
         XCTAssertGreaterThan(session.frame.minX, 12)
-        try host.press("sidebar-search")
-        host.settle()
-        XCTAssertEqual(reading(host), ["Back", "Remove from room"])
+        XCTAssertEqual(host.labels.filter { $0 == "Back" }, [])
     }
 
     @MainActor

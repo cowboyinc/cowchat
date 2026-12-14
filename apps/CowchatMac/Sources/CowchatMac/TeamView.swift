@@ -68,12 +68,13 @@ struct TeamPage: View {
                             if index > 0 { PageRowSeam() }
                             // Only the person's own rows take a wake choice, for their live Claude Code sessions.
                             let wakeIDs = group.isViewer ? branch.sessionIDs : []
+                            let origin = SessionWakes.Origin.team(branch.id)
                             TeamRow(branch: branch,
                                     opens: TeamList.opensRoom(branch, accountRoomIDs: roomIDs),
                                     wakeMenu: workspace.wakeMenu(for: wakeIDs),
-                                    chooseWake: { workspace.chooseWake($0, for: wakeIDs) },
-                                    retryWake: workspace.sessionWakes.hasFailed(wakeIDs)
-                                        ? { workspace.retryWake(for: wakeIDs) } : nil) {
+                                    chooseWake: { workspace.chooseWake($0, for: wakeIDs, from: origin) },
+                                    wakeFailure: wakeIDs.isEmpty ? nil : workspace.sessionWakes.failure(at: origin),
+                                    retryWake: { workspace.retryWake(at: origin) }) {
                                 Task { await workspace.open(branch) }
                             }
                         }
@@ -146,16 +147,18 @@ struct TeamGroupHead: View {
 /// links to GitHub when the branch has somewhere to go there, and a press on the rest of the row still opens the room.
 ///
 /// The person's own row whose branch has a live Claude Code session takes the wake choice in its right-click menu, as
-/// the session's cell in the sidebar does (`SessionWakeMenuItems`). When a change doesn't save, the failure line and its
-/// Retry take the place of the repo and pull request line for a few seconds. Retry, like the name's link, lies over the
-/// row outside its button.
+/// the session's cell in the sidebar does (`SessionWakeMenuItems`), titled with the count of sessions when there is
+/// more than one. When a pick made here doesn't save, its words and Retry take the place of the repo and pull request
+/// line until a retry succeeds or another pick is made. Retry, like the name's link, lies over the row outside its
+/// button.
 struct TeamRow: View {
     let branch: TeamBranch
     let opens: Bool
     var wakeMenu: SessionWakes.Menu?
     var chooseWake: (SessionWakeChoice) -> Void = { _ in }
-    /// Sends a change that failed again. Nil when nothing failed.
-    var retryWake: (() -> Void)?
+    /// A pick made on this row that the server refused for some or all of its sessions.
+    var wakeFailure: SessionWakes.Failure?
+    var retryWake: () -> Void = {}
     let press: () -> Void
 
     /// The head's 16, its 24 avatar and the 11 after it.
@@ -184,7 +187,7 @@ struct TeamRow: View {
                 .overlay { retryLink }
                 .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: namedActions,
                                      action: press)
-        } else if wakeMenu != nil || retryWake != nil {
+        } else if wakeMenu != nil || wakeFailure != nil {
             label
                 .overlay { nameLink }
                 .overlay { retryLink }
@@ -242,11 +245,11 @@ struct TeamRow: View {
 
     /// The failure line with a live Retry over the row, the rest laid out again unseen, as `nameLink` is.
     @ViewBuilder private var retryLink: some View {
-        if let retryWake {
+        if let wakeFailure {
             layout {
                 Color.clear.allowsHitTesting(false)
             } detail: {
-                SessionWakeFailureLine(retry: retryWake)
+                SessionWakeFailureLine(failure: wakeFailure, retry: retryWake)
             } end: {
                 end.hidden().allowsHitTesting(false)
             }
@@ -275,7 +278,7 @@ struct TeamRow: View {
     /// The repo and the pull request, then 4 and the pull request's checks mark when its checks are done. A wake
     /// change that didn't save shows its failure line here instead.
     @ViewBuilder private var detail: some View {
-        if retryWake != nil {
+        if wakeFailure != nil {
             // `retryLink` draws the line over the row, where its Retry can be pressed.
             Color.clear.frame(height: 16)
         } else if let line = TeamList.detail(of: branch) {

@@ -104,11 +104,13 @@ enum DebugScreens {
     }
 
     enum FeedScene: String, CaseIterable {
-        case people = "wake-people", peer = "wake-peer", ownDetail = "wake-own-detail", own = "wake-own"
+        case people = "wake-people", remove = "wake-remove", header = "wake-header", own = "wake-own"
         case add = "add-sessions", many = "add-many", filtered = "add-filtered", error = "add-error"
         case joinNone = "join-none", joinMany = "join-many", joinError = "join-error", complete = "join-complete"
         case wakeMentions = "wake-mentions", wakeRoundup = "wake-roundup", wakeAll = "wake-all", wakeError = "wake-error"
         case codex = "wake-codex", paused = "wake-paused", teamError = "wake-team-error"
+        case teamPartial = "wake-team-partial", pausedPick = "wake-paused-pick", sidebarError = "wake-sidebar-error"
+        case longest = "wake-longest"
 
         var pending: Bool { self == .joinNone || self == .joinMany || self == .joinError }
 
@@ -116,27 +118,33 @@ enum DebugScreens {
         var room: String {
             switch self {
             case .joinNone, .joinMany, .joinError, .complete: return "pricing-page"
-            case .own, .wakeMentions, .wakeRoundup, .wakeAll, .wakeError: return "inbox-badges"
+            case .header, .own, .wakeMentions, .wakeRoundup, .wakeAll, .wakeError, .sidebarError: return "inbox-badges"
             case .codex: return "fix-reconnect"
-            case .paused: return "changelog"
-            case .teamError: return "team"
+            case .paused, .pausedPick: return "changelog"
+            case .teamError, .teamPartial: return "team"
             default: return "mac-launch"
             }
         }
 
-        /// The choice the scene picks once its screen is open, through the menu's own handler.
+        /// Whether the room opens with People shown.
+        var showsPeople: Bool { self != .header }
+
+        /// The choice the scene picks once its screen is open, through the handler its menu calls.
         var wakeChoice: SessionWakeChoice? {
             switch self {
             case .wakeMentions: return .mentions
-            case .wakeRoundup, .wakeError, .teamError: return .roundup(.thirty)
+            case .wakeRoundup, .wakeError, .teamError, .teamPartial, .pausedPick, .sidebarError, .longest:
+                return .roundup(.thirty)
             case .wakeAll: return .all
             default: return nil
             }
         }
 
-        /// The failure scenes fail their first save on the loopback fixture, before it reaches the server.
+        /// Whether the scene's first save fails on the loopback fixture, before it reaches the server.
+        var failsFirstSave: Bool { [.wakeError, .teamError, .teamPartial, .sidebarError].contains(self) }
+
         func beforeWakeSave() async throws {
-            if self == .wakeError || self == .teamError { throw URLError(.notConnectedToInternet) }
+            if failsFirstSave { throw URLError(.notConnectedToInternet) }
         }
 
         /// Recreate the picks on every launch. For a rejected request include a real ended fixture in the
@@ -298,33 +306,48 @@ struct DebugScreenOpener: ViewModifier {
     /// A People or wake scene: its room with People open, or the Team page. A scene with a choice then picks it as a
     /// click on the menu does, for the session the room was made for or for the person's newest Claude Code row on
     /// Team. A failure scene's line stays for the whole capture.
+    /// A People or wake scene: its room, with People open but in the header scene, or the Team page. A scene with a
+    /// choice then picks it through the handler its menu calls: the room's header for the room's session, the sidebar
+    /// cell's menu for the sidebar scene, the first of the person's Team rows with one Claude Code session, or with
+    /// more than one for the partial failure, and for the longest words, inbox-badges from mac-launch.
     private func open(_ scene: DebugScreens.FeedScene) async {
-        let wakes = workspace.sessionWakes
-        wakes.failureDuration = .seconds(3600)
         var failed = false
-        wakes.beforeSave = { _ in
+        workspace.sessionWakes.beforeSave = { _ in
             guard !failed else { return }
             failed = true
             try await scene.beforeWakeSave()
         }
         var ids: [String] = []
-        if scene == .teamError {
+        var origin = SessionWakes.Origin.room("")
+        if scene.room == "team" {
             workspace.show(.team)
             for _ in 0..<240 {
-                ids = workspace.team.groups.first(where: \.isViewer)?.branches.lazy
-                    .map { SessionWakes.editable($0.sessionIDs, live: self.workspace.liveSessions.sessions) }
-                    .first { !$0.isEmpty } ?? []
-                if !ids.isEmpty { break }
+                let rows = workspace.team.groups.first(where: \.isViewer)?.branches ?? []
+                let found = rows.lazy.map { branch in
+                    (branch, SessionWakes.editable(branch.sessionIDs, live: self.workspace.liveSessions.sessions))
+                }.first { scene == .teamPartial ? $0.1.count > 1 : $0.1.count == 1 }
+                if let (branch, editable) = found {
+                    ids = editable
+                    origin = .team(branch.id)
+                    break
+                }
                 try? await Task.sleep(for: .milliseconds(250))
             }
         } else if let room = await select(scene.room) {
-            workspace.showRoomPeople(true, keep: false)
-            ids = workspace.liveSessions.session(inRoom: room.id).map { [$0.id] } ?? []
+            if scene.showsPeople { workspace.showRoomPeople(true, keep: false) }
+            let session = scene == .longest
+                ? workspace.liveSessions.sessions.first { workspace.liveSessions.name(of: $0) == "inbox-badges" }
+                : workspace.liveSessions.session(inRoom: room.id)
+            if let session {
+                ids = [session.id]
+                origin = scene == .sidebarError ? .sidebar(session.id) : .room(session.id)
+                workspace.refreshWake(of: session)
+            }
         }
         guard let choice = scene.wakeChoice, !ids.isEmpty else { return }
-        // Let People load first, so the confirmed choice goes into its list.
+        // Let People and the session's reading load first, so the confirmed choice goes into both.
         try? await Task.sleep(for: .seconds(1))
-        workspace.chooseWake(choice, for: ids)
+        workspace.chooseWake(choice, for: ids, from: origin)
     }
 
     private func split(_ screen: String) -> (String, String?) {

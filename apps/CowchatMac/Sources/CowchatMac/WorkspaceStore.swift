@@ -198,15 +198,15 @@ final class WorkspaceStore: ObservableObject {
         sessionWakes.menu(for: SessionWakes.editable(ids, live: liveSessions.sessions), social: social)
     }
 
-    /// Applies a menu's choice to the person's own sessions among `ids`.
-    func chooseWake(_ choice: SessionWakeChoice, for ids: [String]) {
+    /// Applies a menu's choice to the person's own sessions among `ids`, with its failure shown at `origin`.
+    func chooseWake(_ choice: SessionWakeChoice, for ids: [String], from origin: SessionWakes.Origin) {
         let editable = SessionWakes.editable(ids, live: liveSessions.sessions)
-        Task { await sessionWakes.choose(choice, for: editable, social: social, participants: participants) }
+        Task { await sessionWakes.choose(choice, for: editable, from: origin, social: social, participants: participants) }
     }
 
-    /// Sends the choice that failed for any of `ids` again, as the failure line's Retry does.
-    func retryWake(for ids: [String]) {
-        Task { await sessionWakes.retry(ids, social: social, participants: participants) }
+    /// Picks the choice that failed at `origin` again, as its Retry does.
+    func retryWake(at origin: SessionWakes.Origin) {
+        Task { await sessionWakes.retry(origin, social: social, participants: participants) }
     }
 
     /// Reads one of the person's sessions' choice again when the last reading is old, as its cell comes under the
@@ -772,8 +772,11 @@ final class WorkspaceStore: ObservableObject {
     func refreshPages() async {
         guard let session = social.savedSession else { return }
         team.use(teamID: teams.chosen?.id)
-        await team.refresh(social: social)
-        sessionWakes.receive(team: team.people, viewer: session.account.id)
+        // Only a Team reply that arrived now says what is saved. One from before a save can't undo it.
+        let readSince = sessionWakes.readTicket
+        if await team.refresh(social: social) {
+            sessionWakes.receive(team: team.people, viewer: session.account.id, readSince: readSince)
+        }
         let people = social.friends.map(\.account) + [session.account]
         await inbox.refresh(social: social, community: global, people: people) { [team] in team.owner(of: $0) }
         guard social.savedSession?.account.id == session.account.id, inbox.isLoaded else { return }

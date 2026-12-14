@@ -4,8 +4,9 @@ import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
 
-/// The wake choice lives on the session: the sidebar cell's and the room's menus and the person's own Team rows change
-/// it, a pick applies at once, a refused one goes back with a failure line, and People only reads it.
+/// The wake choice lives on the session: the room header's pop-up, the room's and the sidebar cell's menus and the
+/// person's own Team rows change it, a pick applies at once, a refused one goes back with its failure shown once where
+/// it was made, and People only reads it.
 @MainActor
 final class SessionWakeTests: XCTestCase {
     private let owner = SocialAccount(id: "chad", handle: "chad", displayName: "Chad DePue")
@@ -38,9 +39,12 @@ final class SessionWakeTests: XCTestCase {
                              "room-invitations": "invitations", "rooms": "rooms"] {
             server.routes["GET /social/v1/\(route)"] = { _ in (200, #"{"\#(key)":[]}"#) }
         }
-        server.routes["PUT " + path] = { body in
+        let echo: ([String: Any]) throws -> (Int, String) = { body in
             let json = try JSONSerialization.data(withJSONObject: ["wake": body, "supported": true] as [String: Any])
             return (200, String(decoding: json, as: UTF8.self))
+        }
+        for id in ["session:badges", "session:docs", "session:tests", "session:search"] {
+            server.routes["PUT /social/v1/sessions/\(id)/wake"] = echo
         }
     }
 
@@ -87,69 +91,88 @@ final class SessionWakeTests: XCTestCase {
         try element(label, in: host).accessibilityCustomActions()?.map(\.name) ?? []
     }
 
-    func testTheWordsAreAUsersAndTheMenuRunsFromQuietestToBusiest() {
+    func testTheWordsAreAUsersAndSayMentionsComeAtOnce() {
         XCTAssertEqual(SessionWakeWords.setting, "Messages from shared rooms")
-        // Wherever other messages wait, the words say a mention still comes at once.
         XCTAssertEqual(SessionWakeChoice.menuOrder.map(\.title), [
-            "Mentions only", "Mentions now, others hourly", "Mentions now, others every 30 min",
-            "Mentions now, others every 15 min", "Every message"
+            "Mentions only", "Mentions now, rest hourly", "Mentions now, rest every 30 min",
+            "Mentions now, rest every 15 min", "Every message"
         ])
-        for words in SessionWakeChoice.menuOrder.map(\.title) + [SessionWakeWords.setting, SessionWakeWords.notInEffect] {
+        XCTAssertEqual(SessionWakeWords.setting(count: 1), "Messages from shared rooms")
+        XCTAssertEqual(SessionWakeWords.setting(count: 3), "Messages from shared rooms (3 sessions)")
+        for words in SessionWakeChoice.menuOrder.map(\.title) + [SessionWakeWords.setting, SessionWakeWords.notInEffect,
+                                                                 SessionWakeWords.different] {
             XCTAssertFalse(words.lowercased().contains("wake"), words)
             XCTAssertFalse(words.lowercased().contains("roundup"), words)
+            XCTAssertFalse(words.lowercased().contains("others"), words)
         }
-        // Only a listener that is honouring a saved choice shows it. Any other reads only mentions.
-        for choice in SessionWakeChoice.menuOrder {
-            let wake: SocialWake
-            switch choice {
-            case .mentions: wake = .init(mode: "mentions")
-            case .roundup(let interval): wake = .init(mode: "roundup", roundupMinutes: interval.rawValue)
-            case .all: wake = .init(mode: "all")
-            }
-            XCTAssertEqual(SessionWakeChoice.inEffect(wake, supported: true), choice)
-            XCTAssertEqual(SessionWakeChoice.inEffect(wake, supported: false), .mentions)
-        }
-        for unknown in [SocialWake(mode: "future"), .init(mode: "roundup"), .init(mode: "roundup", roundupMinutes: 10),
-                        .init(mode: "all", roundupMinutes: 30)] {
-            XCTAssertNil(SessionWakeChoice.inEffect(unknown, supported: true))
-        }
+        XCTAssertEqual(SessionWakes.Failure(choice: .all, attempted: 1, failed: ["a"]).words, "Didn't change.")
+        XCTAssertEqual(SessionWakes.Failure(choice: .all, attempted: 3, failed: ["a"]).words, "Changed 2 of 3.")
     }
 
-    /// People reads every session's choice and has no editor. A session the viewer may take out of the room opens a
-    /// detail with the choice as text and Remove from room, and nothing else.
-    func testPeopleShowsEachChoiceAsTextAndItsDetailOnlyRemovesFromTheRoom() async throws {
+    /// A listener honouring choices shows the saved one. A Codex session always gets mentions only. A Claude Code
+    /// session whose listener isn't honouring a saved choice other than mentions shows Mentions only for now, so it
+    /// doesn't look lost.
+    func testAPausedSessionIsToldApartFromASavedMentionsOnly() {
+        for choice in SessionWakeChoice.menuOrder {
+            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: true, harness: .claudeCode), .choice(choice))
+            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: false, harness: .codex), .choice(.mentions))
+            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: false, harness: .claudeCode),
+                           choice == .mentions ? .choice(.mentions) : .mentionsForNow)
+        }
+        XCTAssertEqual(SessionWakeShown.mentionsForNow.title, "Mentions only for now")
+        XCTAssertNil(SessionWakeChoice.shown(nil, supported: true, harness: .claudeCode))
+        let paused = RoomPeopleList(room: room(.init(mode: "all"), supported: false), viewerID: owner.id, bots: [])
+        XCTAssertEqual(paused.wake(of: own), .mentionsForNow)
+        XCTAssertEqual(paused.wake(of: own, saving: .roundup(.thirty)), .mentionsForNow,
+                       "A pick on a paused session still shows what it gets")
+        XCTAssertEqual(paused.wake(of: own, saving: .mentions), .choice(.mentions))
+        let codex = SocialParticipants(roomId: "room", name: "mac-launch", ownerId: owner.id, historyPolicy: "full",
+                                       encrypted: false, slackConnected: false, members: [owner], agents: [own],
+                                       sessionWakes: [own.id: .init(harness: "codex", wake: .init(mode: "all"),
+                                                                    supported: false)])
+        XCTAssertEqual(RoomPeopleList(room: codex, viewerID: owner.id, bots: []).wake(of: own), .choice(.mentions))
+    }
+
+    /// People reads every session's choice and has no editor, chevron or detail page. A session the viewer may take
+    /// out of the room offers Remove from room…, which asks first with the whole session, its person and the room.
+    func testPeopleShowsEachChoiceAsTextAndRemovalAsksFirst() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await store(server)
         let host = SheetHost(panel(social, room: room()), size: size)
         try await until { host.labels.contains(self.own.name) }
         XCTAssertEqual(try element(own.name, in: host).accessibilityValueText,
-                       "Messages from shared rooms: Mentions now, others hourly")
+                       "Messages from shared rooms: Mentions now, rest hourly")
         XCTAssertEqual(try element(other.name, in: host).accessibilityValueText, "Messages from shared rooms: Every message")
         let titles = Set(SessionWakeChoice.menuOrder.map(\.title))
-        XCTAssertTrue(Set(host.labels).isDisjoint(with: titles.union(["Save", "Retry"])), "\(host.labels)")
-        for name in [own.name, other.name] {
-            try host.press(name)
-            host.settle()
-            XCTAssertEqual(Set(host.labels), ["Back", "Remove from room"])
-            try host.press("Back")
-            host.settle()
-        }
-        XCTAssertTrue(server.calls("PUT", path).isEmpty)
+        XCTAssertTrue(Set(host.labels).isDisjoint(with: titles.union(["Save", "Retry", "Back"])), "\(host.labels)")
+        XCTAssertEqual(try namedActions(of: other.name, in: host), ["Remove from room…"])
 
-        // In the session's own room the session is listed under its person as anywhere else, and opens nothing.
+        let list = RoomPeopleList(room: room(), viewerID: owner.id, bots: [])
+        XCTAssertEqual(list.removalQuestion(for: other), "Remove sidebar-search (@ryan) from mac-launch?")
+        try host.perform("Remove from room…", on: other.name)
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room/agents/session:search").isEmpty, "It asks first")
+        let sheet = try XCTUnwrap(host.sheetTexts, "The confirmation")
+        XCTAssertTrue(sheet.contains("Remove sidebar-search (@ryan) from mac-launch?"), "\(sheet)")
+        XCTAssertTrue(sheet.contains("Cancel") && sheet.contains("Remove"), "\(sheet)")
+        try host.pressInSheet("Cancel")
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room/agents/session:search").isEmpty)
+        server.routes["DELETE /social/v1/rooms/room/agents/session:search"] = { _ in (200, #"{"ok":true}"#) }
+        try host.perform("Remove from room…", on: other.name)
+        try host.pressInSheet("Remove")
+        try await until { !server.calls("DELETE", "/social/v1/rooms/room/agents/session:search").isEmpty }
+
+        // In the session's own room the session is listed under its person as anywhere else, and can't be removed.
         let ownRoom = RoomPeopleList(room: room(), viewerID: owner.id, bots: [], roomSessionID: own.id)
-        XCTAssertFalse(ownRoom.offersDetail(own))
+        XCTAssertFalse(ownRoom.canRemove(own))
         XCTAssertEqual(ownRoom.sessions(of: owner).map(\.id), [own.id])
-        XCTAssertEqual(ownRoom.wake(of: own)?.title, "Mentions now, others hourly")
+        XCTAssertEqual(ownRoom.wake(of: own)?.title, "Mentions now, rest hourly")
         let bound = SheetHost(panel(social, room: room(), bound: true), size: size)
         bound.settle()
-        XCTAssertFalse(bound.labels.contains(own.name), "Read-only, not a button")
-        XCTAssertFalse(bound.labels.contains(SessionWakeWords.setting))
+        XCTAssertFalse(bound.labels.contains(own.name), "Read-only, with no actions")
     }
 
-    /// Only the person's own live Claude Code sessions take a choice, and only on a server that keeps one. Codex's
-    /// listener waits on mentions only, so its sessions have none, and another person's session never has one.
+    /// Only the person's own live Claude Code sessions take a choice, and only on a server that keeps one.
     func testOnlyTheOwnersLiveClaudeCodeSessionsTakeAChoice() async throws {
         let server = AccountServer()
         defer { server.close() }
@@ -168,7 +191,7 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertNotNil(workspace.wakeMenu(for: ["session:badges"]))
         for id in ["session:codex", "session:search", "session:old"] {
             XCTAssertNil(workspace.wakeMenu(for: [id]), id)
-            workspace.chooseWake(.all, for: [id])
+            workspace.chooseWake(.all, for: [id], from: .room(id))
         }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/session:search/wake").count, 0)
@@ -180,8 +203,8 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertNil(SessionWakes().menu(for: [own.id], social: oldSocial), "A server without wake choices")
     }
 
-    /// A pick shows at once in the menu and in People, holds the menu while it saves, and once the server confirms it
-    /// goes into every room's participants. It never holds up the account's other buttons.
+    /// A pick shows at once in the menu and in People, holds only that session's menu while it saves, and once the
+    /// server confirms it goes into every room's participants. It never holds up the account's other buttons.
     func testAPickAppliesAtOnceAndTheConfirmedChoiceReachesPeople() async throws {
         let server = AccountServer()
         defer { server.close() }
@@ -194,16 +217,19 @@ final class SessionWakeTests: XCTestCase {
         try await until { host.labels.contains(self.own.name) }
         XCTAssertEqual(wakes.menu(for: [own.id], social: social),
                        SessionWakes.Menu(chosen: .roundup(.hour), inEffect: true, isEnabled: true))
+        XCTAssertEqual(wakes.shown(own.id), .choice(.roundup(.hour)))
 
         server.hold("PUT " + path)
-        let saving = Task { await wakes.choose(.all, for: [own.id], social: social, participants: participants) }
+        let saving = Task { await wakes.choose(.all, for: [own.id], from: .room(own.id), social: social,
+                                               participants: participants) }
         try await until { server.calls("PUT", self.path).count == 1 }
         host.settle()
         XCTAssertEqual(wakes.menu(for: [own.id], social: social),
                        SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: false))
+        XCTAssertEqual(wakes.shown(own.id), .choice(.all))
         XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Messages from shared rooms: Every message")
         XCTAssertFalse(social.busy, "A pick doesn't hold up the account's other buttons")
-        await wakes.choose(.mentions, for: [own.id], social: social)
+        await wakes.choose(.mentions, for: [own.id], from: .sidebar(own.id), social: social)
         XCTAssertEqual(server.calls("PUT", path).count, 1, "A second pick waits for the first")
         server.release("PUT " + path)
         await saving.value
@@ -212,11 +238,11 @@ final class SessionWakeTests: XCTestCase {
                        SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: true))
         XCTAssertEqual(participants["room"]?.sessionWakes?[own.id]?.wake.mode, "all")
         XCTAssertEqual(try element(own.name, in: host).accessibilityValueText, "Messages from shared rooms: Every message")
-        XCTAssertFalse(wakes.hasFailed([own.id]))
+        XCTAssertNil(wakes.failure(at: .room(own.id)))
         XCTAssertNil(social.errorMessage)
 
         for choice in SessionWakeChoice.menuOrder {
-            await wakes.choose(choice, for: [own.id], social: social, participants: participants)
+            await wakes.choose(choice, for: [own.id], from: .room(own.id), social: social, participants: participants)
             XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, choice)
         }
         let bodies = server.calls("PUT", path).map { $0.body as NSDictionary }
@@ -226,56 +252,113 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertTrue(server.calls("PUT", path).allSatisfy { $0.key == "csoc_device" })
     }
 
-    /// A refused pick goes back to the saved choice and puts the failure line with Retry under the session's row for a
-    /// few seconds. Retry sends the same choice again, and any new pick clears the line at once.
-    func testARefusedPickGoesBackAndShowsTheFailureLineWithRetryInPlace() async throws {
+    /// A refused pick goes back to the confirmed choice. Its failure shows once, where the pick was made, and stays
+    /// until a retry succeeds or another pick is made. People shows no failure, and no row changes height.
+    func testARefusedPickShowsOnceWhereItWasMadeUntilARetrySucceeds() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await store(server)
         let wakes = SessionWakes()
-        wakes.failureDuration = .milliseconds(400)
         wakes.record(hourly, supported: true, for: own.id)
-        let host = SheetHost(panel(social, room: room(), wakes: wakes), size: size)
-        try await until { host.labels.contains(self.other.name) }
-        let peerRow = try host.action(other.name).frame.minY
+        let people = SheetHost(panel(social, room: room(), wakes: wakes), size: size)
+        try await until { people.labels.contains(self.other.name) }
+        let peerRow = try people.action(other.name).frame.minY
 
         server.routes["PUT " + path] = { _ in (500, #"{"error":"failed"}"#) }
-        await wakes.choose(.all, for: [own.id], social: social)
-        host.settle()
-        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .roundup(.hour), "The saved choice is back")
-        XCTAssertTrue(wakes.hasFailed([own.id]))
-        XCTAssertEqual(try element(own.name, in: host).accessibilityValueText,
-                       "Messages from shared rooms: Mentions now, others hourly")
-        XCTAssertTrue(host.labels.contains("Retry"))
-        // The line sits under inbox-badges, so Ryan's row moves down by its 16 and the 8 under it.
-        XCTAssertEqual(try host.action(other.name).frame.minY, peerRow - 24, accuracy: 1)
-        let retry = try host.action("Retry").frame
-        XCTAssertGreaterThan(retry.minX, 12 + 8 + SheetChoiceRow<EmptyView>.nameLeading, "After the words, under the name")
-        XCTAssertLessThanOrEqual(retry.maxX, RoomPeoplePanel.width - 12, "Inside the panel")
+        await wakes.choose(.all, for: [own.id], from: .room(own.id), social: social)
+        people.settle()
+        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .roundup(.hour), "The confirmed choice is back")
+        XCTAssertEqual(wakes.failure(at: .room(own.id)), .init(choice: .all, attempted: 1, failed: [own.id]))
+        XCTAssertNil(wakes.failure(at: .sidebar(own.id)), "Only where the pick was made")
+        XCTAssertFalse(people.labels.contains("Retry"), "People stays read-only")
+        XCTAssertEqual(try people.action(other.name).frame.minY, peerRow, accuracy: 1, "No row moves")
+        XCTAssertEqual(try element(own.name, in: people).accessibilityValueText,
+                       "Messages from shared rooms: Mentions now, rest hourly")
         XCTAssertNil(social.errorMessage, "The failure stays in place, not in the window's alert")
-        try await until { !wakes.hasFailed([self.own.id]) }
-        host.settle()
-        XCTAssertEqual(try host.action(other.name).frame.minY, peerRow, accuracy: 1)
-        XCTAssertFalse(host.labels.contains("Retry"))
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNotNil(wakes.failure(at: .room(own.id)), "It stays until a retry or a new pick")
 
-        wakes.failureDuration = .seconds(60)
-        await wakes.choose(.all, for: [own.id], social: social)
-        host.settle()
+        // The header shows the failure and Retry before its pop-up.
+        var retries = 0
+        let header = SheetHost(SessionWakeHeaderControl(menu: try XCTUnwrap(wakes.menu(for: [own.id], social: social)),
+                                                        shown: wakes.shown(own.id),
+                                                        failure: wakes.failure(at: .room(own.id)),
+                                                        choose: { _ in }, retry: { retries += 1 }),
+                               size: CGSize(width: 480, height: 36))
+        try header.press("Retry")
+        XCTAssertEqual(retries, 1)
+
         routes(server, viewer: owner)
         server.hold("PUT " + path)
-        try host.press("Retry")
-        try await until { server.calls("PUT", self.path).count == 3 }
-        XCTAssertFalse(wakes.hasFailed([own.id]), "Retry clears the line at once")
+        let retry = Task { await wakes.retry(.room(own.id), social: social) }
+        try await until { server.calls("PUT", self.path).count == 2 }
+        XCTAssertNil(wakes.failure(at: .room(own.id)), "Retry clears the failure at once")
         XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .all)
         server.release("PUT " + path)
-        try await until { wakes.savingChoice(for: self.own.id) == nil }
+        await retry.value
         XCTAssertEqual(server.calls("PUT", path).last?.body as NSDictionary?, ["mode": "all"], "The same choice again")
-        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .all)
-        XCTAssertFalse(wakes.hasFailed([own.id]))
+        XCTAssertNil(wakes.failure(at: .room(own.id)))
+
+        // A failure from the sidebar clears when the same session is picked anywhere else.
+        server.routes["PUT " + path] = { _ in (500, "{}") }
+        await wakes.choose(.mentions, for: [own.id], from: .sidebar(own.id), social: social)
+        XCTAssertNotNil(wakes.failure(at: .sidebar(own.id)))
+        routes(server, viewer: owner)
+        await wakes.choose(.mentions, for: [own.id], from: .room(own.id), social: social)
+        XCTAssertNil(wakes.failure(at: .sidebar(own.id)))
+        XCTAssertNil(wakes.failure(at: .room(own.id)))
     }
 
-    /// A saved choice the listener isn't honouring stays ticked for its owner, under a line saying the session reads
-    /// only mentions for now, and every list shows what it reads now.
+    /// A Team row changes every Claude Code session on its branch. Its menu says how many, ticks nothing when they
+    /// differ and says so, and a pick refused for some says how many changed and retries only the others.
+    func testATeamPickNamesItsSessionsAndRetriesOnlyTheOnesThatFailed() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await store(server)
+        let docs = "session:docs", tests = "session:tests"
+        let live = [badges,
+                    LiveSession(id: docs, harness: .claudeCode, folder: "cowchat", branch: "chad/release-train",
+                                startedAt: .distantPast),
+                    LiveSession(id: tests, harness: .codex, folder: "cowchat", branch: "chad/release-train",
+                                startedAt: .distantPast)]
+        let ids = SessionWakes.editable([own.id, docs, tests], live: live)
+        XCTAssertEqual(ids, [own.id, docs], "The Codex session takes no choice")
+        let wakes = SessionWakes()
+        wakes.record(.init(mode: "all"), supported: true, for: own.id)
+        wakes.record(.init(mode: "mentions"), supported: true, for: docs)
+        let mixed = try XCTUnwrap(wakes.menu(for: ids, social: social))
+        XCTAssertEqual(mixed, SessionWakes.Menu(chosen: nil, inEffect: true, isEnabled: true, count: 2, differs: true))
+        XCTAssertEqual(SessionWakeMenuItems.namedActions(mixed) { _ in }.first?.name,
+                       "Messages from shared rooms (2 sessions): Mentions only")
+
+        var failedOnce = false
+        server.routes["PUT /social/v1/sessions/\(docs)/wake"] = { body in
+            if !failedOnce {
+                failedOnce = true
+                return (500, "{}")
+            }
+            let json = try JSONSerialization.data(withJSONObject: ["wake": body, "supported": true] as [String: Any])
+            return (200, String(decoding: json, as: UTF8.self))
+        }
+        let origin = SessionWakes.Origin.team("chad/cowchat/chad/release-train")
+        await wakes.choose(.roundup(.thirty), for: ids, from: origin, social: social)
+        let failure = try XCTUnwrap(wakes.failure(at: origin))
+        XCTAssertEqual(failure.words, "Changed 1 of 2.")
+        XCTAssertEqual(failure.failed, [docs])
+        XCTAssertEqual(wakes.menu(for: ids, social: social)?.differs, true, "One changed, one didn't")
+        XCTAssertNil(wakes.failure(at: .sidebar(own.id)))
+
+        await wakes.retry(origin, social: social)
+        XCTAssertNil(wakes.failure(at: origin))
+        XCTAssertEqual(server.calls("PUT", path).count, 1, "Retry doesn't send the one that changed again")
+        XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/\(docs)/wake").count, 2)
+        XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/\(tests)/wake").count, 0)
+        XCTAssertEqual(wakes.menu(for: ids, social: social),
+                       SessionWakes.Menu(chosen: .roundup(.thirty), inEffect: true, isEnabled: true, count: 2))
+    }
+
+    /// A saved choice the listener isn't honouring stays ticked for its owner, under a line saying the session gets
+    /// mentions only for now, and the header says the same.
     func testAChoiceTheListenerIsNotHonouringIsTickedButNotShownAsActive() async throws {
         let server = AccountServer()
         defer { server.close() }
@@ -284,20 +367,72 @@ final class SessionWakeTests: XCTestCase {
         wakes.record(.init(mode: "all"), supported: false, for: own.id)
         XCTAssertEqual(wakes.menu(for: [own.id], social: social),
                        SessionWakes.Menu(chosen: .all, inEffect: false, isEnabled: true))
+        XCTAssertEqual(wakes.shown(own.id), .mentionsForNow)
+        server.hold("PUT " + path)
+        let saving = Task { await wakes.choose(.roundup(.thirty), for: [own.id], from: .room(own.id), social: social) }
+        try await until { !server.calls("PUT", self.path).isEmpty }
+        XCTAssertEqual(wakes.shown(own.id), .mentionsForNow, "While it saves, still what it gets")
+        server.release("PUT " + path)
+        await saving.value
         wakes.record(.init(mode: "mentions"), supported: false, for: own.id)
-        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.inEffect, true, "Mentions is what it reads")
+        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.inEffect, true, "Mentions is what it gets")
+        XCTAssertEqual(wakes.shown(own.id), .choice(.mentions))
         wakes.record(.init(mode: "all"), supported: true, for: own.id)
         XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.inEffect, true)
-        let unsupported = RoomPeopleList(room: room(.init(mode: "all"), supported: false), viewerID: owner.id, bots: [])
-        XCTAssertEqual(unsupported.wake(of: own), .mentions)
-
-        // A Team row's sessions tick a choice only when they all have it.
-        let second = "session:second"
-        wakes.record(.init(mode: "all"), supported: true, for: second)
-        XCTAssertEqual(wakes.menu(for: [own.id, second], social: social)?.chosen, .all)
-        wakes.record(hourly, supported: true, for: second)
-        XCTAssertNil(wakes.menu(for: [own.id, second], social: social)?.chosen)
         XCTAssertNil(wakes.menu(for: [own.id, "never-read"], social: social)?.chosen)
+    }
+
+    /// A read that started before a save of the same session finished can't put the old choice back, whether it is
+    /// the session's own read or Team's, and a Team poll that failed changes nothing.
+    func testAnOldReadCannotUndoAConfirmedChoice() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await store(server)
+        let wakes = SessionWakes()
+        server.routes["GET " + path] = { _ in (200, #"{"wake":{"mode":"mentions"},"supported":true}"#) }
+        server.hold("GET " + path)
+        let read = Task { await wakes.refresh(own.id, social: social) }
+        try await until { !server.calls("GET", self.path).isEmpty }
+        await wakes.choose(.all, for: [own.id], from: .room(own.id), social: social)
+        server.release("GET " + path)
+        await read.value
+        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .all, "The slow read is dropped")
+
+        let started = wakes.readTicket
+        await wakes.choose(.roundup(.hour), for: [own.id], from: .room(own.id), social: social)
+        let old = [TeamPerson(account: owner, sessions: [
+            TeamSession(id: own.id, folder: "cowchat", branch: "chad/inbox-badges", state: "idle", startedAt: "",
+                        room: nil, pullRequest: nil, wake: .init(mode: "all"), supported: true)
+        ])]
+        wakes.receive(team: old, viewer: owner.id, readSince: started)
+        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .roundup(.hour), "Team's older reply is dropped")
+        wakes.receive(team: old, viewer: owner.id, readSince: wakes.readTicket)
+        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .all, "A reply after the save is kept")
+    }
+
+    /// The workspace feeds Team's reply only when Team's poll succeeded.
+    func testAFailedTeamPollAfterAChangeKeepsTheChange() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        routes(server, viewer: owner)
+        let claudeRoom = #"{"room_id":"r-badges","name":"inbox-badges","owner_id":"chad","kind":"session","session":{"agent_id":"session:badges","harness":"claude","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-14T08:00:00Z"}}"#
+        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[\#(claudeRoom)]}"#) }
+        server.routes["GET /social/v1/inbox"] = { _ in (200, #"{"items":[]}"#) }
+        server.routes["GET /social/v1/team"] = { _ in
+            (200, #"{"sharing":true,"people":[{"account":{"id":"chad","handle":"chad","display_name":"Chad DePue"},"sessions":[{"id":"session:badges","folder":"cowchat","branch":"chad/inbox-badges","state":"idle","started_at":"2026-12-14T08:00:00Z","room":null,"pull_request":null,"wake":{"mode":"mentions"},"supported":true}]}]}"#)
+        }
+        let workspace = try AccountWorkspace.make(server: server,
+                                                  credentials: try .signedIn(owner, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
+        await workspace.social.refresh()
+        try await until { !workspace.liveSessions.sessions.isEmpty }
+        await workspace.refreshPages()
+        XCTAssertTrue(workspace.team.isLoaded)
+        XCTAssertEqual(workspace.wakeMenu(for: [own.id])?.chosen, .mentions)
+        await workspace.sessionWakes.choose(.all, for: [own.id], from: .room(own.id), social: workspace.social)
+        server.routes["GET /social/v1/team"] = { _ in (500, #"{"error":"down"}"#) }
+        await workspace.refreshPages()
+        XCTAssertEqual(workspace.wakeMenu(for: [own.id])?.chosen, .all, "The failed poll's old people are not read again")
     }
 
     /// A reply after a sign-out or another account's sign-in changes nothing and shows no failure.
@@ -309,7 +444,7 @@ final class SessionWakeTests: XCTestCase {
             let wakes = SessionWakes()
             server.routes["PUT " + path] = { _ in (500, "{}") }
             server.hold("PUT " + path)
-            let saving = Task { await wakes.choose(.all, for: [own.id], social: social) }
+            let saving = Task { await wakes.choose(.all, for: [own.id], from: .room(own.id), social: social) }
             try await until { !server.calls("PUT", self.path).isEmpty }
             if change == "clear" {
                 wakes.clear()
@@ -319,13 +454,14 @@ final class SessionWakeTests: XCTestCase {
             }
             server.release("PUT " + path)
             await saving.value
-            XCTAssertFalse(wakes.hasFailed([own.id]), change)
+            XCTAssertNil(wakes.failure(at: .room(own.id)), change)
             XCTAssertNil(wakes.savingChoice(for: own.id), change)
             XCTAssertNil(wakes.readings[own.id], change)
         }
     }
 
-    /// Reading a session's choice asks the server at most once in a while, and never while a pick saves.
+    /// Reading a session's choice asks the server at most once in a while, and Team's and People's replies bring the
+    /// person's own sessions and none of a teammate's.
     func testAReadingIsTakenOnlyWhenTheLastIsOld() async throws {
         let server = AccountServer()
         defer { server.close() }
@@ -340,7 +476,6 @@ final class SessionWakeTests: XCTestCase {
         await wakes.refresh(own.id, social: social, maxAge: 0)
         XCTAssertEqual(server.calls("GET", path).count, 2)
 
-        // Team's poll brings the person's own sessions and none of a teammate's.
         let team = [TeamPerson(account: owner, sessions: [
             TeamSession(id: own.id, folder: "cowchat", branch: "chad/inbox-badges", state: "idle", startedAt: "",
                         room: nil, pullRequest: nil, wake: .init(mode: "mentions"), supported: true)
@@ -348,14 +483,18 @@ final class SessionWakeTests: XCTestCase {
             TeamSession(id: other.id, folder: "cowchat", branch: "ryan/sidebar-search", state: "idle", startedAt: "",
                         room: nil, pullRequest: nil, wake: .init(mode: "all"), supported: true)
         ])]
-        wakes.receive(team: team, viewer: owner.id)
+        wakes.receive(team: team, viewer: owner.id, readSince: wakes.readTicket)
         XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .mentions)
+        XCTAssertNil(wakes.readings[other.id])
+        wakes.receive(participants: room(.init(mode: "all")), viewer: owner.id, readSince: wakes.readTicket)
+        XCTAssertEqual(wakes.menu(for: [own.id], social: social)?.chosen, .all)
         XCTAssertNil(wakes.readings[other.id])
     }
 
     /// The person's own Team rows and session cells list the choices as named actions, the right-click menu's for a
-    /// screen reader, with the chosen one marked. Picking one calls the menu's handler. A teammate's row has none.
-    func testOwnRowsAndCellsOfferTheChoicesByName() throws {
+    /// screen reader. A refused pick from a Team row takes its repo line, and one from a cell takes its time slot, so
+    /// neither changes height.
+    func testOwnRowsAndCellsOfferTheChoicesAndShowTheirOwnFailureInPlace() throws {
         let menu = SessionWakes.Menu(chosen: .roundup(.hour), inEffect: true, isEnabled: true)
         var picked: [SessionWakeChoice] = []
         let branch = TeamBranch(id: "chad/cowchat/chad/inbox-badges", name: "inbox-badges", folder: "cowchat",
@@ -366,21 +505,25 @@ final class SessionWakeTests: XCTestCase {
         let label = TeamList.accessibilityLabel(for: branch)
         let names = SessionWakeChoice.menuOrder.map { "Messages from shared rooms: \($0.title)" }
         XCTAssertEqual(try namedActions(of: label, in: row),
-                       names.map { $0.hasSuffix("Mentions now, others hourly") ? $0 + ", chosen" : $0 })
+                       names.map { $0.hasSuffix("Mentions now, rest hourly") ? $0 + ", chosen" : $0 })
         let every = try XCTUnwrap(try element(label, in: row).accessibilityCustomActions()?.last)
         XCTAssertTrue(every.handler?() ?? false)
         XCTAssertEqual(picked, [.all])
         let teammate = SheetHost(TeamRow(branch: branch, opens: false) {}, size: CGSize(width: 600, height: 70))
         XCTAssertTrue(teammate.labels.isEmpty, "A teammate's row that opens nothing is not a button")
+        let saving = SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: false)
+        XCTAssertTrue(SessionWakeMenuItems.namedActions(saving) { _ in }.isEmpty, "No pick while one saves")
+
         var retries = 0
-        let failed = SheetHost(TeamRow(branch: branch, opens: true, wakeMenu: menu, retryWake: { retries += 1 }) {}
+        let failure = SessionWakes.Failure(choice: .all, attempted: 3, failed: ["a"])
+        let failed = SheetHost(TeamRow(branch: branch, opens: true, wakeMenu: menu, wakeFailure: failure,
+                                       retryWake: { retries += 1 }) {}
             .frame(width: TeamPage.columnWidth), size: CGSize(width: TeamPage.columnWidth, height: TeamRow.height))
         XCTAssertEqual(failed.labels.filter { $0 == "Retry" }.count, 1, "One Retry, over the repo line")
         try failed.press("Retry")
         XCTAssertEqual(retries, 1)
-        XCTAssertGreaterThan(try failed.action("Retry").frame.minX, TeamRow.leading, "After the failure's words")
-        let saving = SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: false)
-        XCTAssertTrue(SessionWakeMenuItems.namedActions(saving) { _ in }.isEmpty, "No pick while one saves")
+        XCTAssertEqual(NSHostingView(rootView: TeamRow(branch: branch, opens: true, wakeFailure: failure) {}
+            .frame(width: TeamPage.columnWidth)).fittingSize.height, TeamRow.height, accuracy: 1)
 
         let cell = SheetHost(SidebarCell(name: "inbox-badges", placeIcon: .session(.claudeCode), time: "1m",
                                          isSelected: false, open: {},
@@ -392,27 +535,31 @@ final class SessionWakeTests: XCTestCase {
         let failedCell = SheetHost(SidebarCell(name: "inbox-badges", placeIcon: .session(.claudeCode), time: "1m",
                                                isSelected: false, open: {}, retryFailed: { retries += 1 }) {
             EmptyView()
-        }.frame(width: 264), size: CGSize(width: 264, height: 64))
-        XCTAssertEqual(failedCell.view.fittingSize.height, 36 + 2 + 16 + 6, accuracy: 1, "The line sits under the cell")
+        }.frame(width: 264), size: CGSize(width: 264, height: 36))
+        XCTAssertEqual(failedCell.view.fittingSize.height, 36, accuracy: 1, "The cell stays one line")
+        let retry = try failedCell.action("Retry")
+        XCTAssertGreaterThan(retry.frame.minX, 264 - 10 - 60, "In the end slot")
         try failedCell.press("Retry")
         XCTAssertEqual(retries, 2)
     }
 
     #if DEBUG
-    /// The failure scenes fail their first save before it reaches the server, and the others save as a click does.
+    /// The failure scenes fail their first save before it reaches the server, and the others save as a pick does.
     func testOnlyTheFailureScenesFailTheirSave() async throws {
         for scene in DebugScreens.FeedScene.allCases {
             do {
                 try await scene.beforeWakeSave()
-                XCTAssertFalse(scene == .wakeError || scene == .teamError, scene.rawValue)
+                XCTAssertFalse(scene.failsFirstSave, scene.rawValue)
             } catch {
-                XCTAssertTrue(scene == .wakeError || scene == .teamError, scene.rawValue)
+                XCTAssertTrue(scene.failsFirstSave, scene.rawValue)
             }
         }
+        XCTAssertEqual(DebugScreens.FeedScene.allCases.filter(\.failsFirstSave),
+                       [.wakeError, .teamError, .teamPartial, .sidebarError])
     }
 
-    /// The peer and own-detail captures open the detail with Remove from room and nothing to edit.
-    func testDetailCapturesOpenForRemovalOnly() async throws {
+    /// The remove capture asks about Ryan's long session, naming it whole.
+    func testTheRemoveCaptureAsksAboutTheLongSession() async throws {
         let server = AccountServer()
         defer { server.close() }
         let social = try await store(server)
@@ -424,12 +571,14 @@ final class SessionWakeTests: XCTestCase {
                                         sessionWakes: [long.id: .init(harness: "claude", wake: .init(mode: "all"),
                                                                      supported: true),
                                                        own.id: .init(harness: "claude", wake: hourly, supported: true)])
-        for scene in [DebugScreens.FeedScene.peer, .ownDetail] {
-            let host = SheetHost(panel(social, room: people).environment(\.debugFeedScene, scene), size: size)
-            try await until { host.labels.contains("Remove from room") }
-            XCTAssertEqual(Set(host.labels), ["Back", "Remove from room"])
-            XCTAssertEqual(try host.action("Back").frame.minX, 16, accuracy: 1)
-        }
+        XCTAssertEqual(RoomPeopleList(room: people, viewerID: owner.id, bots: []).removalQuestion(for: long),
+                       "Remove sidebar-search-keyboard-shortcuts (@ryan) from mac-launch?")
+        let host = SheetHost(panel(social, room: people).environment(\.debugFeedScene, .remove), size: size)
+        try await until { host.labels.contains(long.name) }
+        host.settle(for: 0.5)
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room/agents/session:keys").isEmpty)
+        let sheet = try XCTUnwrap(host.sheetTexts, "The confirmation")
+        XCTAssertTrue(sheet.contains("Remove sidebar-search-keyboard-shortcuts (@ryan) from mac-launch?"), "\(sheet)")
     }
 
     /// The companion script starts the real waiter and checks that this pick releases the pending post.
@@ -455,9 +604,9 @@ final class SessionWakeTests: XCTestCase {
         await wakes.refresh(session.id, social: social)
         XCTAssertEqual(wakes.menu(for: [session.id], social: social),
                        SessionWakes.Menu(chosen: .roundup(.hour), inEffect: true, isEnabled: true))
-        await wakes.choose(.all, for: SessionWakes.editable([session.id], live: live.sessions), social: social,
-                           participants: people)
-        XCTAssertFalse(wakes.hasFailed([session.id]))
+        await wakes.choose(.all, for: SessionWakes.editable([session.id], live: live.sessions),
+                           from: .room(session.id), social: social, participants: people)
+        XCTAssertNil(wakes.failure(at: .room(session.id)))
         XCTAssertEqual(people[roomID]?.sessionWakes?[session.id]?.wake.mode, "all")
         XCTAssertEqual(people[roomID]?.sessionWakes?[session.id]?.wake.setBy, "owner")
     }

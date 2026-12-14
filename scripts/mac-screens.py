@@ -1474,15 +1474,15 @@ def phase_dark(state: dict) -> None:
 # invitation and defaults. No capture has to undo a successful Join or hide sessions that really exist.
 FEED = {
     "wake-people:mac-launch": "Chad and Ryan each head a group. Under each session's name is what it gets from shared "
-                              "rooms: Mentions now, others hourly, Mentions only for both Codex sessions and for "
-                              "changelog, whose listener isn't wake-aware, and Every message. There is no editor. "
-                              "sidebar-search-keyboard-shortcuts is cut in its middle.",
-    "wake-peer:mac-launch": "Back alone at the top, then sidebar-search-keyboard-shortcuts whole over @ryan, Messages "
-                            "from shared rooms with Every message as text, and Remove from room.",
-    "wake-own-detail:mac-launch": "Chad's own inbox-badges in the shared room: Back, the name over @chad, Messages from "
-                                  "shared rooms as text and Remove from room. There is no editor here either.",
-    "wake-own:inbox-badges": "In the session's own room, People lists Chad and under him inbox-badges, as shared rooms "
-                             "do, with Mentions now, others hourly under its name and no chevron.",
+                              "rooms: Mentions now, rest hourly, Mentions only for the Codex sessions, Mentions only "
+                              "for now for changelog, whose listener isn't wake-aware, and Every message. No row has a "
+                              "chevron, and sidebar-search-keyboard-shortcuts is cut in its middle.",
+    "wake-remove:mac-launch": "Remove from room… asks first: “Remove sidebar-search-keyboard-shortcuts (@ryan) from "
+                              "mac-launch?” with Cancel and Remove side by side, over People.",
+    "wake-header:inbox-badges": "inbox-badges' own room with People closed. Beside the People button, the pop-up says "
+                                "Mentions now, rest hourly.",
+    "wake-own:inbox-badges": "In the session's own room the pop-up says Mentions now, rest hourly, and People lists Chad "
+                             "and under him inbox-badges with the same words and no ⋯.",
     "add-sessions:mac-launch": "The picker opens inside People with empty rings and Add disabled.",
     "add-many:mac-launch": "Thirty sessions scroll under search and the count. Three are ticked. Add stays visible.",
     "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count shows 7 selected above 1 not shown.",
@@ -1495,20 +1495,28 @@ FEED = {
 }
 # Each scene picks its choice through the menu's own handler once the room is open, as a click does.
 WAKE_CHOICES = {
-    "wake-mentions:inbox-badges": "After Mentions only was picked, inbox-badges first in the sidebar and selected, and "
-                                  "Mentions only under its name in People.",
-    "wake-roundup:inbox-badges": "After Mentions now, others every 30 min was picked, People shows it under inbox-badges.",
-    "wake-all:inbox-badges": "After Every message was picked, People shows it under inbox-badges.",
-    "wake-error:inbox-badges": "Mentions now, others every 30 min was picked and refused. inbox-badges still says Every "
-                               "message, and “Couldn't change it. Retry” sits under it in People and under its cell, "
-                               "first in the sidebar.",
-    "wake-codex:fix-reconnect": "A Codex session's own room. People says Mentions only under fix-reconnect, although "
-                                "its saved choice is Every message, since Codex wakes only for mentions.",
+    "wake-mentions:inbox-badges": "After Mentions only was picked in the header's pop-up, the pop-up and People say "
+                                  "Mentions only.",
+    "wake-roundup:inbox-badges": "After Mentions now, rest every 30 min was picked, the pop-up and People say it.",
+    "wake-all:inbox-badges": "After Every message was picked, the pop-up and People say it.",
+    "wake-error:inbox-badges": "Mentions now, rest every 30 min was picked in the pop-up and refused. The pop-up and "
+                               "People still say Every message, and “Didn't change. Retry” sits before the pop-up, and "
+                               "nowhere else.",
+    "wake-codex:fix-reconnect": "A Codex session's own room has no pop-up. People says Mentions only under "
+                                "fix-reconnect, although its saved choice is Every message.",
     "wake-paused:changelog": "A Claude Code session whose listener sent no wake-aware heartbeat. Its saved choice is "
-                             "Every message, but People says Mentions only, since that is all it gets now.",
-    "wake-team-error:team": "Team with thirty-odd sessions of Chad's under Ryan's three. A change to the first of "
-                            "Chad's rows with a Claude Code session was refused, so “Couldn't change it. Retry” takes "
-                            "the place of its repo line, and sits under its cell in the sidebar.",
+                             "Every message, so the pop-up and People say Mentions only for now.",
+    "wake-team-error:team": "Team. A pick on the first of Chad's rows with one Claude Code session was refused, so "
+                            "“Didn't change. Retry” takes the place of its repo line. Its sidebar cell keeps its time.",
+    "wake-team-partial:team": "Team. release-train holds two Claude Code sessions and a Codex one. A pick for the two "
+                              "was refused for one, so “Changed 1 of 2. Retry” takes the place of its repo line.",
+    "wake-paused-pick:changelog": "Mentions now, rest every 30 min was picked for changelog, whose listener isn't "
+                                  "wake-aware. The pop-up and People still say Mentions only for now, which is what "
+                                  "it gets.",
+    "wake-sidebar-error:inbox-badges": "A pick from inbox-badges' cell in the sidebar was refused. The cell stays one "
+                                       "line, with Retry in the error colour where its time was.",
+    "wake-longest:mac-launch": "inbox-badges set to Mentions now, rest every 30 min, the longest words, under its name "
+                               "in mac-launch's People, a row with room kept for its ⋯.",
 }
 FEED.update(WAKE_CHOICES)
 EXPECTED.update({screen.partition(":")[0]: description for screen, description in FEED.items()})
@@ -1559,7 +1567,7 @@ def seed_feed(state: dict) -> None:
         return social(state, owner, "POST", f"rooms/{room}/invitations", {"friend_id": account["id"]})["id"]
 
     def register(login: str, name: str, harness: str, mode: str = "mentions", *, legacy=False,
-                 folder="cowchat", prefix="chad", ended=False) -> str:
+                 folder="cowchat", prefix="chad", ended=False, branch=None) -> str:
         key, _, mint = users[login]
         wake = {"mode": mode}
         if mode == "roundup":
@@ -1574,7 +1582,7 @@ def seed_feed(state: dict) -> None:
             session_id = f"session:{uuid.uuid4()}"
             created = social(state, mint, "POST", "sessions", {
                 "id": session_id, "name": name, "harness": harness, "folder": folder,
-                "branch": f"{prefix}/{name}", "wake": wake})
+                "branch": branch or f"{prefix}/{name}", "wake": wake})
             token = created["session_token"]
         if ended:
             social(state, token, "POST", f"sessions/{session_id}/end", {})
@@ -1628,6 +1636,10 @@ def seed_feed(state: dict) -> None:
             social(state, key, "PUT", "team/sharing", {"sharing": True})
         state["rooms"]["Cowboy"] = team
     choices("chad", 30)
+    # One branch with two Claude Code sessions with different choices and a Codex session, for Team's partial failure.
+    for name, harness, mode in (("release-train", "claude", "all"), ("release-train-docs", "claude", "mentions"),
+                                ("release-train-tests", "codex", "mentions")):
+        register("chad", name, harness, mode, branch="chad/release-train", legacy=harness == "codex")
     register("chad", "mail-drafts", "codex", ended=True)
 
     pricing = state["rooms"].get("pricing-page")
@@ -1699,31 +1711,40 @@ def connect_feed_sessions(stack: ExitStack) -> list:
     return list(streams.values())
 
 
-def own_badges(state: dict) -> tuple[str, str, str]:
-    """The signed-in person's device key, and inbox-badges' session and room IDs."""
+# The choices the wake scenes change, as the other captures show them.
+SAVED_CHOICES = {"inbox-badges": {"mode": "roundup", "roundup_minutes": 60}, "changelog": {"mode": "all"},
+                 "release-train": {"mode": "all"}, "release-train-docs": {"mode": "mentions"}}
+
+
+def own_sessions(state: dict) -> tuple[str, dict]:
+    """The signed-in person's device key, and their session rooms by name."""
     folder = RUN / "feed" / SIGNED_IN / ".cowchat"
     credentials = json.loads((folder / "debug-credentials.json").read_text())
     saved = json.loads(base64.b64decode(credentials["inc.cowboy.cowchat.credentials/cowchat-social-session-v1"]))
     key = saved["deviceKey"]
     rooms = social(state, key, "GET", "rooms")["rooms"]
-    room = next(room for room in rooms if room["name"] == "inbox-badges" and room["owner_id"] == saved["account"]["id"])
-    return key, room["session"]["agent_id"], room["room_id"]
+    return key, {room["name"]: room for room in rooms
+                 if room.get("session") and room["owner_id"] == saved["account"]["id"]}
 
 
 def restore_wake_choice(state: dict, stack: ExitStack) -> None:
-    """The wake scenes change inbox-badges' choice through the app. Put back the hourly catch-up the other captures
-    show when the run ends, whether it finished or failed."""
-    key, session_id, _ = own_badges(state)
-    stack.callback(social, state, key, "PUT", f"sessions/{session_id}/wake", {"mode": "roundup", "roundup_minutes": 60})
+    """The wake scenes change choices through the app. Put back the ones the other captures show when the run ends,
+    whether it finished or failed."""
+    key, rooms = own_sessions(state)
+    for name, wake in SAVED_CHOICES.items():
+        if name in rooms:
+            stack.callback(social, state, key, "PUT", f"sessions/{rooms[name]['session']['agent_id']}/wake", wake)
 
 
 def lift_inbox_badges(state: dict) -> None:
     """A new message from inbox-badges in its own room puts its cell first in the sidebar, so the wake scenes show the
-    cell whose choice changes, and the failure line under it."""
-    _, session_id, room_id = own_badges(state)
+    cell whose choice changes, and its Retry."""
+    _, rooms = own_sessions(state)
+    room = rooms["inbox-badges"]
+    session_id = room["session"]["agent_id"]
     token = json.loads((RUN / "feed" / "heartbeats.json").read_text())[session_id][0]
     social(state, token, "POST", f"sessions/{session_id}/messages", {
-        "room_id": room_id, "content": "Invitations now leave the count as soon as they are answered.",
+        "room_id": room["room_id"], "content": "Invitations now leave the count as soon as they are answered.",
         "metadata": {"display_external": True}})
 
 

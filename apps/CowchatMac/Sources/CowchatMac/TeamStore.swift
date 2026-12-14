@@ -242,16 +242,19 @@ final class TeamStore: ObservableObject {
         expanded = []
     }
 
-    /// Asks the server for the chosen team's work. A server without the route leaves the page as it was.
-    func refresh(social: SocialStore) async {
-        guard let accountID, social.savedSession?.account.id == accountID else { return }
+    /// Asks the server for the chosen team's work. A server without the route leaves the page as it was. True when a
+    /// reply for this account and team arrived.
+    @discardableResult
+    func refresh(social: SocialStore) async -> Bool {
+        guard let accountID, social.savedSession?.account.id == accountID else { return false }
         let ticket = generation
         let query = teamID.map { [URLQueryItem(name: "team_id", value: $0)] } ?? []
         guard let reply: TeamReply = try? await social.readingAPI().social(["team"], query: query),
               ticket == generation else {
-            return
+            return false
         }
         receive(reply)
+        return true
     }
 
     func receive(_ reply: TeamReply) {
