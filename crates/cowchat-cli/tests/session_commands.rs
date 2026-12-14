@@ -1774,6 +1774,29 @@ async fn until_listening(human: &CowchatClient, room: &str, agent: &str, wanted:
     panic!("{agent} listening in {room} never became {wanted}");
 }
 
+/// Waits until no waiter holds `<cursor>.lock`. A killed listener's child
+/// leaves the room before it exits and drops the lock, so a waiter started
+/// as soon as the room shows it gone can find the cursor still busy. The
+/// Claude listener retries that after a second.
+async fn until_unlocked(cursor: &std::path::Path) {
+    use std::os::unix::io::AsRawFd;
+    let mut name = cursor.as_os_str().to_owned();
+    name.push(".lock");
+    for _ in 0..200 {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(std::path::Path::new(&name))
+            .unwrap();
+        // SAFETY: flock only reads the descriptor, which `file` keeps open.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return;
+        }
+        drop(file);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} stayed locked", cursor.display());
+}
+
 #[tokio::test]
 async fn without_admitted_seq_a_lost_cursor_does_not_wake_a_session_again() {
     let mut social = social().await;
@@ -3314,6 +3337,7 @@ sys.exit(listener.main(dict(session_id=identifier, hook_event_name="Stop")))
         joined(&human, &f.session.room, &f.session.id).await;
         parent.kill().await.unwrap();
         until_listening(&human, &f.session.room, &f.session.id, false).await;
+        until_unlocked(&f.file).await;
         f.post(&f.session.room, "while absent", json!({}));
         let batch = notice(f.wait()).await;
         assert_eq!(batch["count"], 1);
