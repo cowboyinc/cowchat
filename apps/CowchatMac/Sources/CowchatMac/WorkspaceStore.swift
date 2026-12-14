@@ -57,7 +57,12 @@ final class WorkspaceStore: ObservableObject {
     let inbox: InboxStore
     let team = TeamStore()
     /// The page the main area shows, or nil while it shows the open room.
-    @Published private(set) var page: Page? { didSet { showSelectedRooms() } }
+    @Published private(set) var page: Page? {
+        didSet {
+            if oldValue != page { invitationContextChanged() }
+            showSelectedRooms()
+        }
+    }
     /// Where first run stands, and its wait for the first session to register.
     lazy var firstRun: FirstRun = {
         let firstRun = FirstRun(sessions: liveSessions, defaults: defaults)
@@ -204,7 +209,7 @@ final class WorkspaceStore: ObservableObject {
         watchingAccount = []
         liveSessions.clear()
         participants.clear()
-        invitationFailure = nil
+        invitationContextChanged()
         inbox.use(account: session?.account, scope: session.map(Self.accountScope))
         team.use(accountID: session?.account.id)
         // The teams load as the account signs in. Waiting for the Team page would load the default team first and then
@@ -676,6 +681,8 @@ final class WorkspaceStore: ObservableObject {
     /// opening it does, so the right side's feed, field and Send all use that room and nothing goes to a room that isn't
     /// shown. An open invitation shows its answer instead, and stays unread until it is answered.
     func selectInInbox(_ item: InboxItem?) async {
+        // A successful Join removes its own row on the next poll. Only navigation cancels opening the room.
+        if item?.id != inbox.selectedID { invitationContextChanged() }
         inbox.select(item)
         inboxRoomProblem = nil
         guard let item, !item.isOpenInvitation else { return }
@@ -781,46 +788,59 @@ final class WorkspaceStore: ObservableObject {
 
     @Published private(set) var invitationFailure: InvitationFailure?
 
-    /// Runs Join's or Decline's request as an account request, and keeps its error for the item's pane. True once the
-    /// request succeeded.
-    private func answer(_ item: InboxItem, _ request: (SocialAPI) async throws -> Void) async -> Bool {
-        invitationFailure = nil
-        var succeeded = false
-        var failure: String?
-        await social.perform { api in
-            do {
-                try await request(api)
-                succeeded = true
-            } catch {
-                failure = error.localizedDescription
-                throw error
-            }
-        }
-        if let failure { invitationFailure = InvitationFailure(itemID: item.id, message: failure) }
-        return succeeded
+    private var invitationContext = UUID()
+
+    private func invitationContextChanged() {
+        invitationContext = UUID()
+        if invitationFailure != nil { invitationFailure = nil }
     }
 
-    /// Join, beside the list: accepts the invitation with the chosen session, or none, then opens the room. The item
-    /// is read once it is answered.
+    /// A selection can move away and back while the request is out. A new visit has its own picks and error.
+    private func answer(_ item: InboxItem, with ids: Set<String> = [],
+                        _ request: (SocialAPI) async throws -> Void) async -> Bool {
+        guard let scope = social.savedSession?.scopeId, item.isOpenInvitation, social.canPerform else { return false }
+        let context = invitationContext
+        invitationFailure = nil
+        var failure: String?
+        let success = await social.perform(refreshSessionsOnFailure: !ids.isEmpty, onFailure: { failure = $0 }, request)
+        guard social.savedSession?.scopeId == scope, context == invitationContext else { return false }
+        // The picker reports ended sessions itself. Clearing that message must not reveal a second, generic error.
+        if let failure, inbox.selectedID == item.id, ids.isSubset(of: liveSessions.sessions.map(\.id)) {
+            invitationFailure = InvitationFailure(itemID: item.id, message: failure)
+        }
+        return success
+    }
+
+    /// Join is allowed with no sessions. Never filter the selection down to an empty request here.
     @discardableResult
-    func accept(_ item: InboxItem, with session: LiveSession?) async -> Bool {
-        guard let invitationID = item.invitationID else { return false }
-        let accepted = await answer(item) { api in
-            struct Reply: Decodable { let roomId: String }
-            let _: Reply = try await api.social(["room-invitations", invitationID, "accept"], method: "POST",
-                                                 body: ["agent_ids": session.map { [$0.id] } ?? []])
+    func accept(_ item: InboxItem, with ids: Set<String>) async -> Bool {
+        guard page == .inbox, inbox.selectedID == item.id, let invitationID = item.invitationID,
+              let invitation = inbox.invitation(for: item), invitation.to.id == social.account?.id,
+              invitation.roomId == item.roomID, let store = accountGlobal else { return false }
+        let context = invitationContext
+        let accepted = await answer(item, with: ids) { api in
+            try await api.admit(ids, to: item.roomID, invitationID: invitationID)
         }
         guard accepted else { return false }
         inbox.markRead(item)
         await refreshPages()
-        await open(item)
+        guard context == invitationContext, accountGlobal === store else { return false }
+        if !store.rooms.contains(where: { $0.id == item.roomID }) { try? await store.refreshRooms() }
+        guard context == invitationContext, accountGlobal === store else { return false }
+        guard let room = store.rooms.first(where: { $0.id == item.roomID }) else {
+            activeStore.errorMessage = "Can't open this room. You may no longer be in it."
+            return false
+        }
+        if !ids.isEmpty { showRoomPeople(true, keep: false) }
+        await select(room: room, on: .accountGlobal)
         return true
     }
 
     /// Decline, beside the list or in the row's menu: the invitation is declined and its row leaves the Inbox.
     @discardableResult
     func decline(_ item: InboxItem) async -> Bool {
-        guard let invitationID = item.invitationID else { return false }
+        guard let invitationID = item.invitationID, let invitation = inbox.invitation(for: item),
+              invitation.to.id == social.account?.id, invitation.roomId == item.roomID else { return false }
         let declined = await answer(item) { api in
             let _: SocialAcknowledgement = try await api.social(["room-invitations", invitationID, "decline"],
                                                                 method: "POST")

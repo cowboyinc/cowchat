@@ -1,40 +1,45 @@
 import SwiftUI
 import CowchatKit
 
-/// Which rooms offer the People panel: rooms on the account's server, which signs in with a `csoc_` key, where the
-/// API-key server's rooms offer Invites… instead.
 enum RoomPeople {
     static func isOffered(isLocal: Bool, apiKey: String) -> Bool {
         !isLocal && apiKey.hasPrefix("csoc_")
     }
 }
 
-/// What the People panel shows for one account room (Mac redesign plan, D2): its people, its agents named and marked
-/// as the room names and marks them (`SenderName`, `RoomSenders`), which of those agents the viewer may remove, and
-/// which of the viewer's bots can be added.
 struct RoomPeopleList {
     let room: SocialParticipants
     let viewerID: String?
-    /// The viewer's bots as Settings lists them (`SocialStore.listedBots`).
     let bots: [SocialAgent]
-    /// The viewer's own sessions' names by agent ID, as their rooms name them.
     var ownAgentNames: [String: String] = [:]
-    /// The harness of each session the room knows one for, by agent ID (`harnesses(senders:messages:)`).
     var harnesses: [String: LiveSession.Harness] = [:]
 
-    var people: [SocialAccount] { room.members }
+    var people: [SocialAccount] {
+        room.members.filter { $0.id == viewerID } + room.members.filter { $0.id != viewerID }
+    }
     var agents: [SocialAgent] { room.agents }
+    var admitted: Set<String> { Set(agents.map(\.id)) }
 
-    func name(of agent: SocialAgent) -> String {
-        SenderName(viewerID: viewerID, members: room.members, ownAgentNames: ownAgentNames).agent(agent)
+    /// Participants lists bots as discoverable and sessions as private, including before session_wakes.
+    func isSession(_ agent: SocialAgent) -> Bool {
+        !agent.discoverable || room.sessionWakes?[agent.id] != nil
     }
 
-    /// The harness whose mark an agent's row draws, as the room draws the agent's messages (C3). Nil for a bot, or for
-    /// a session the room has no harness for, which draws its first letter as the room does.
-    func harness(of agent: SocialAgent) -> LiveSession.Harness? { harnesses[agent.id] }
+    func sessions(of person: SocialAccount) -> [SocialAgent] {
+        agents.filter { $0.ownerId == person.id && isSession($0) }
+    }
 
-    /// The harnesses the room draws its senders' marks with: the viewer's live sessions, and each agent whose loaded
-    /// messages carry one (`RoomSenders.harness(of:)`), the newest message winning.
+    var roomBots: [SocialAgent] { agents.filter { !isSession($0) } }
+
+    func name(of agent: SocialAgent) -> String {
+        if isSession(agent) { return ownAgentNames[agent.id] ?? agent.name }
+        return SenderName(viewerID: viewerID, members: room.members, ownAgentNames: ownAgentNames).agent(agent)
+    }
+
+    func harness(of agent: SocialAgent) -> LiveSession.Harness? {
+        room.sessionWakes?[agent.id].flatMap { LiveSession.Harness(rawValue: $0.harness) } ?? harnesses[agent.id]
+    }
+
     static func harnesses(senders: RoomSenders, messages: [ChatMessage]) -> [String: LiveSession.Harness] {
         var found = senders.harnesses
         for message in messages {
@@ -43,110 +48,114 @@ struct RoomPeopleList {
         return found
     }
 
-    /// Remove shows on an agent the viewer owns, and on every agent in a room the viewer owns, as the server allows.
+    /// The shipped listeners only wait for mentions. A saved faster choice needs a recent versioned heartbeat.
+    func wake(of agent: SocialAgent) -> String {
+        guard let entry = room.sessionWakes?[agent.id], entry.supported else { return "Mentions" }
+        switch (entry.wake.mode, entry.wake.roundupMinutes) {
+        case ("mentions", nil): return "Mentions"
+        case ("roundup", 15): return "Mentions + 15m"
+        case ("roundup", 30): return "Mentions + 30m"
+        case ("roundup", 60): return "Mentions + 1h"
+        case ("all", nil): return "Every message"
+        default: return "Unavailable"
+        }
+    }
+
     func canRemove(_ agent: SocialAgent) -> Bool {
         viewerID != nil && (agent.ownerId == viewerID || room.ownerId == viewerID)
     }
 
-    /// The viewer's bots that aren't in the room.
-    var addable: [SocialAgent] { bots.filter { bot in !room.agents.contains { $0.id == bot.id } } }
-
-    /// Leave is for a member who doesn't own the room.
+    var addable: [SocialAgent] {
+        let present = admitted
+        return bots.filter { !present.contains($0.id) }
+    }
     var canLeave: Bool { viewerID != nil && room.ownerId != viewerID }
 }
 
-/// One of the People panel's requests, with the account and room it was for. The panel stays open as the person
-/// moves from room to room (Patrick, 8 Dec), so a request's answer is taken only by the panel showing its room for its
-/// account.
-struct RoomPeopleRequest: Equatable {
-    enum Kind { case add, remove, leave }
-
-    let kind: Kind
-    let accountID: String?
-    let roomID: String
-
-    func isFor(roomID: String, accountID: String?) -> Bool {
-        self.roomID == roomID && self.accountID == accountID
-    }
-}
-
-/// The People panel at an account room's right (Patrick, 8 Dec), which the room header's people button opens and
-/// closes; the panel has no close button of its own. It lists what People… listed, drawn from Add person and the Join
-/// sheet: "People" with a row per member and their @handle, "Agents" with a row per agent, its Claude or Codex mark,
-/// and Remove on those the viewer may take out, and "Add an agent" with a tick row per bot of the viewer's that isn't
-/// in the room. The @handles, the Remove buttons and the ticks end on one right edge, and the parts scroll. At the
-/// panel's foot are Leave at the left for a member who doesn't own the room, and Add at the right once a bot is
-/// ticked, with a request's error in Caption and Text/Error above them; a panel with none of these has no foot.
-/// Neither Escape nor Return presses them, since the message field beside the panel takes both.
-///
-/// Each room's panel holds its own picks and requests (`RoomPeoplePanelBody`), so nothing ticked or started in one room
-/// carries to the next. Add, Remove and Leave each carry the account and room they were for (`RoomPeopleRequest`):
-/// their answer reloads that room's people, by its ID, and an error shows only in that room's panel.
+/// Each account and room has its own navigation, picks and request results. The composer keeps Return and Escape.
 struct RoomPeoplePanel: View {
     static let width: CGFloat = 300
 
     @ObservedObject var social: SocialStore
     let roomID: String
-    /// The room's people as they last loaded, or nil until they have.
     let participants: SocialParticipants?
+    var sessions: [LiveSession] = []
     var ownAgentNames: [String: String] = [:]
-    /// The harness of each session the room knows one for (`RoomPeopleList.harnesses(senders:messages:)`).
+    var roomSessionID: String?
     var harnesses: [String: LiveSession.Harness] = [:]
-    /// Loads a room's people again, by that room's ID, and gives them back, or nil when none have loaded.
+    var refreshInterval: Duration = .seconds(30)
     let reload: (String) async -> SocialParticipants?
 
     var body: some View {
         RoomPeoplePanelBody(social: social, roomID: roomID,
                             participants: participants?.roomId == roomID ? participants : nil,
-                            ownAgentNames: ownAgentNames, harnesses: harnesses, reload: reload)
-            .id(roomID)
+                            sessions: sessions, ownAgentNames: ownAgentNames, roomSessionID: roomSessionID,
+                            harnesses: harnesses, refreshInterval: refreshInterval, reload: reload)
+            .id([social.savedSession?.scopeId, social.account?.id, roomID])
             .frame(width: Self.width)
             .frame(maxHeight: .infinity)
             .background(SemanticColor.surface500)
             .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(SemanticColor.borderDefault)
-                    .frame(width: 1)
-                    .accessibilityHidden(true)
+                Rectangle().fill(SemanticColor.borderDefault).frame(width: 1).accessibilityHidden(true)
             }
     }
 }
 
-/// One room's People panel, which a new room replaces with its own.
 private struct RoomPeoplePanelBody: View {
     @ObservedObject var social: SocialStore
     let roomID: String
     let participants: SocialParticipants?
+    let sessions: [LiveSession]
     let ownAgentNames: [String: String]
+    let roomSessionID: String?
     let harnesses: [String: LiveSession.Harness]
+    let refreshInterval: Duration
     let reload: (String) async -> SocialParticipants?
-    @State private var picked: Set<String> = []
-    /// The request the person started here, which `social.busy`, shared with every request, can't tell apart.
-    @State private var running: RoomPeopleRequest?
-    /// The last request's error, with the request it came from.
-    @State private var failure: (request: RoomPeopleRequest, message: String)?
+
+    private enum Page: Equatable { case people, add, detail(String) }
+    private enum Request { case bots, sessions, remove, leave }
+    @State private var page = Page.people
+    @State private var bots: Set<String> = []
+    @State private var selection = SessionSelection()
+    @State private var running: Request?
+    @State private var failure: String?
     @State private var couldNotLoad = false
+    @State private var retry = 0
+
+    private var busy: Bool { running != nil || !social.canPerform }
+    private var liveIDs: Set<String> { Set(sessions.map(\.id)) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let room = participants {
                 let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
                                           ownAgentNames: ownAgentNames, harnesses: harnesses)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) { parts(list) }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 14)
-                }
-                .scrollIndicators(.automatic)
-                foot(list)
+                let admitted = list.admitted
+                let available = sessions.filter { !admitted.contains($0.id) }
+                content(list, available: available)
+                    .onChange(of: liveIDs) { selection.reconcile(live: $0, admitted: admitted) }
+                    .onChange(of: failure) { message in
+                        if message != nil, page == .add {
+                            selection.reconcile(live: liveIDs, admitted: admitted)
+                            if selection.ended > 0 { failure = nil }
+                        }
+                    }
+                    .onChange(of: list.admitted) { admitted in
+                        if case .detail(let id) = page, !admitted.contains(id) { back() }
+                        selection.reconcile(live: liveIDs, admitted: admitted)
+                        bots.subtract(admitted)
+                    }
+                    #if DEBUG
+                    .task { restoreCapture(list, available: available) }
+                    #endif
             } else {
-                Group {
+                VStack(spacing: 12) {
                     if couldNotLoad {
-                        // copy:
                         Text("Couldn't load people.")
                             .gallopText(.bodyS, color: SemanticColor.textTertiary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
+                        Button("Retry", action: retryLoad)
+                            .buttonStyle(CowchatPillButtonStyle())
+                            .macAccessibleAction(label: "Retry", action: retryLoad)
                     } else {
                         GallopSpinner()
                     }
@@ -154,102 +163,211 @@ private struct RoomPeoplePanelBody: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task {
-            couldNotLoad = await reload(roomID) == nil
+        .task(id: retry) {
+            while !Task.isCancelled {
+                let result = await reload(roomID)
+                guard !Task.isCancelled else { return }
+                couldNotLoad = result == nil
+                do { try await Task.sleep(for: refreshInterval) } catch { return }
+            }
         }
     }
 
-    @ViewBuilder private func parts(_ list: RoomPeopleList) -> some View {
-        // copy:
-        SheetGroup(label: "People") {
-            rows(list.people) { person in
-                SheetChoiceRow(name: person.displayName, fact: "@\(person.handle)") {
-                    SocialPersonAvatar(name: person.displayName, size: 24, letters: 1)
+    private func retryLoad() {
+        couldNotLoad = false
+        retry += 1
+    }
+
+    #if DEBUG
+    private func restoreCapture(_ list: RoomPeopleList, available: [LiveSession]) {
+        guard let scene = DebugScreens.feedScene, scene.room == list.room.name else { return }
+        switch scene {
+        case .peer:
+            if let peer = list.agents.first(where: { $0.ownerId != list.viewerID && $0.name == "sidebar-search" }) {
+                showDetail(peer)
+            }
+        case .add, .many, .filtered, .error:
+            openPicker()
+            scene.prepare(&selection, sessions: available, names: ownAgentNames, rooms: social.rooms)
+            if scene == .error, scene.hasEndedPick(selection, among: available) { addSessions() }
+        default: break
+        }
+    }
+    #endif
+
+    @ViewBuilder private func content(_ list: RoomPeopleList, available: [LiveSession]) -> some View {
+        switch page {
+        case .add:
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    backButton
+                    Text("Add sessions").gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
                 }
-                .endingAtEdge()
+                if !available.isEmpty {
+                    SessionPicker(sessions: available, names: ownAgentNames, selection: $selection, busy: busy)
+                } else if selection.ended == 0 {
+                    SheetEmptyRow(text: "No sessions to add")
+                }
+                Spacer(minLength: 0)
+                errorLine(selection.endedMessage ?? failure)
+                HStack {
+                    Spacer()
+                    SessionSubmitButton(title: "Add", enabled: selection.canSubmit(joining: false, busy: busy),
+                                        running: running == .sessions, submit: addSessions)
+                }
+            }
+            .padding(12)
+        case .detail(let id):
+            if let agent = list.agents.first(where: { $0.id == id }) {
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(spacing: 10) {
+                        backButton
+                        AgentAvatar(name: list.name(of: agent), harness: list.harness(of: agent), size: 24)
+                        if agent.id != roomSessionID {
+                            Text(list.name(of: agent))
+                                .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
+                                .lineLimit(1)
+                        }
+                    }
+                    SheetGroup(label: "Wake in shared rooms") {
+                        Text(list.wake(of: agent)).gallopText(.bodyM, color: SemanticColor.textPrimary)
+                    }
+                    if list.canRemove(agent) {
+                        PageRowSeam()
+                        Button("Remove") { remove(agent) }
+                            .buttonStyle(CowchatPillButtonStyle())
+                            .disabled(busy)
+                            .macAccessibleAction(label: "Remove", isEnabled: !busy) { remove(agent) }
+                    }
+                    errorLine(failure)
+                    Spacer(minLength: 0)
+                }
+                .padding(16)
+            }
+        case .people:
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        Text("People").gallopText(.caption, color: SemanticColor.textTertiary)
+                        Spacer()
+                        if !available.isEmpty {
+                            Button("Add sessions", action: openPicker)
+                                .buttonStyle(CowchatPillButtonStyle())
+                                .disabled(busy)
+                                .macAccessibleAction(label: "Add sessions", isEnabled: !busy, action: openPicker)
+                        }
+                    }
+                    ForEach(list.people) { person in
+                        member(person, in: list)
+                    }
+                    botGroups(list)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 14)
+            }
+            foot(list)
+        }
+    }
+
+    private func member(_ person: SocialAccount, in list: RoomPeopleList) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SheetChoiceRow(name: person.displayName, fact: "@\(person.handle)") {
+                SocialPersonAvatar(name: person.displayName, size: 24, letters: 1)
+            }
+            .endingAtEdge()
+            ForEach(list.sessions(of: person)) { agent in
+                PageRowSeam()
+                let bound = agent.id == roomSessionID
+                let name = list.name(of: agent)
+                let wake = list.wake(of: agent)
+                Button { showDetail(agent) } label: {
+                    // The header already names this room's own session.
+                    if bound {
+                        SheetGroup(label: "Wake in shared rooms") {
+                            SheetChoiceRow(name: wake) {
+                                AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
+                            }.endingAtEdge()
+                        }
+                    } else {
+                        SheetChoiceRow(name: name, fact: wake) {
+                            AgentAvatar(name: name, harness: list.harness(of: agent), size: 24)
+                        }.endingAtEdge().fittingFact()
+                    }
+                }
+                .buttonStyle(PageRowButtonStyle())
+                .focusable(false)
+                .disabled(busy)
+                .macAccessibleAction(label: bound ? "Wake in shared rooms" : name,
+                                     value: bound ? wake : "Wake in shared rooms, \(wake)", takesSpace: true,
+                                     isEnabled: !busy) { showDetail(agent) }
             }
         }
-        if !list.agents.isEmpty {
-            // copy:
-            SheetGroup(label: "Agents") {
-                rows(list.agents) { agent in
+    }
+
+    @ViewBuilder private func botGroups(_ list: RoomPeopleList) -> some View {
+        if !list.roomBots.isEmpty {
+            SheetGroup(label: "Bots") {
+                rows(list.roomBots) { agent in
                     let name = list.name(of: agent)
-                    let harness = list.harness(of: agent)
                     if list.canRemove(agent) {
-                        SheetChoiceRow(name: name, isEnabled: !social.busy) {
-                            remove(agent, from: list.room)
-                        } mark: {
-                            AgentAvatar(name: name, harness: harness, size: 24)
-                        }
-                        .endingAtEdge()
-                    } else {
-                        SheetChoiceRow(name: name) { AgentAvatar(name: name, harness: harness, size: 24) }
+                        SheetChoiceRow(name: name, isEnabled: !busy, remove: { remove(agent) }) { BotMark() }
                             .endingAtEdge()
+                    } else {
+                        SheetChoiceRow(name: name) { BotMark() }.endingAtEdge()
                     }
                 }
             }
         }
         if !list.addable.isEmpty {
-            // copy:
-            SheetGroup(label: "Add an agent") {
+            SheetGroup(label: "Add a bot") {
                 rows(list.addable) { bot in
-                    SheetChoiceRow(name: bot.name, isChosen: picked.contains(bot.id), isEnabled: !social.busy) {
-                        if picked.contains(bot.id) { picked.remove(bot.id) } else { picked.insert(bot.id) }
-                    } mark: {
-                        BotMark()
-                    }
+                    SheetChoiceRow(name: bot.name, isChosen: bots.contains(bot.id), isEnabled: !busy) {
+                        if !bots.insert(bot.id).inserted { bots.remove(bot.id) }
+                    } mark: { BotMark() }
                 }
             }
         }
     }
 
-    private func rows<Item: Identifiable, Row: View>(_ items: [Item],
-                                                     @ViewBuilder row: @escaping (Item) -> Row) -> some View {
+    private func rows<Row: View>(_ items: [SocialAgent], @ViewBuilder row: @escaping (SocialAgent) -> Row) -> some View {
         VStack(spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { PageRowSeam() }
+            ForEach(items) { item in
+                if item.id != items.first?.id { PageRowSeam() }
                 row(item)
             }
         }
     }
 
-    /// The request's error, then Leave at the left and Add at the right as 36 pills. With no error, no Leave and no
-    /// ticked bot there is no foot, and the parts take the panel's height.
+    private var backButton: some View {
+        Button("Back", action: back)
+            .buttonStyle(CowchatPillButtonStyle())
+            .disabled(running != nil)
+            .macAccessibleAction(label: "Back", isEnabled: running == nil, action: back)
+    }
+
+    @ViewBuilder private func errorLine(_ message: String?) -> some View {
+        if let message {
+            Text(message).gallopText(.caption, color: SemanticColor.textError)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     @ViewBuilder private func foot(_ list: RoomPeopleList) -> some View {
-        let ticked = !picked.isEmpty
-        let adding = running?.kind == .add
-        let error = failure.flatMap { $0.request.isFor(roomID: roomID, accountID: social.account?.id) ? $0.message : nil }
-        if error != nil || list.canLeave || ticked {
+        if failure != nil || list.canLeave || !bots.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                if let error {
-                    Text(error)
-                        .gallopText(.caption, color: SemanticColor.textError)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if list.canLeave || ticked {
+                errorLine(failure)
+                if list.canLeave || !bots.isEmpty {
                     HStack(spacing: 10) {
                         if list.canLeave {
-                            // copy:
-                            Button("Leave") { leave(list.room) }
+                            Button("Leave", action: leave)
                                 .buttonStyle(CowchatPillButtonStyle())
-                                .disabled(social.busy)
-                                .macAccessibleAction(label: "Leave", isEnabled: !social.busy) { leave(list.room) }
+                                .disabled(busy)
+                                .macAccessibleAction(label: "Leave", isEnabled: !busy, action: leave)
                         }
                         Spacer(minLength: 0)
-                        if ticked {
-                            Button { add(to: list.room) } label: {
-                                HStack(spacing: 6) {
-                                    if adding {
-                                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault)
-                                            .frame(width: 16, height: 16)
-                                    }
-                                    // copy:
-                                    Text("Add")
-                                }
-                            }
-                            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: adding))
-                            .disabled(social.busy)
-                            .macAccessibleAction(label: "Add", isEnabled: !social.busy) { add(to: list.room) }
+                        if !bots.isEmpty {
+                            SessionSubmitButton(title: "Add", enabled: !busy, running: running == .bots,
+                                                submit: addBots)
                         }
                     }
                 }
@@ -259,59 +377,68 @@ private struct RoomPeoplePanelBody: View {
         }
     }
 
-    private func remove(_ agent: SocialAgent, from room: SocialParticipants) {
+    private func back() {
+        selection = SessionSelection()
+        failure = nil
+        page = .people
+    }
+
+    private func openPicker() {
+        failure = nil
+        page = .add
+    }
+
+    private func showDetail(_ agent: SocialAgent) {
+        failure = nil
+        page = .detail(agent.id)
+    }
+
+    private func remove(_ agent: SocialAgent) {
         start(.remove) { api in
-            let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents", agent.id],
-                                                                method: "DELETE")
+            let _: SocialAcknowledgement = try await api.social(["rooms", roomID, "agents", agent.id], method: "DELETE")
         }
     }
 
-    private func add(to room: SocialParticipants) {
-        let ids = picked.sorted()
-        start(.add, then: { picked = [] }) { api in
-            let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "agents"], method: "POST",
-                                                                body: ["agent_ids": ids])
-        }
+    private func addBots() {
+        let ids = bots
+        start(.bots) { try await $0.admit(ids, to: roomID) }
     }
 
-    /// Leaving takes the room out of the account's rooms list, which `SocialStore.perform` lists again.
-    private func leave(_ room: SocialParticipants) {
+    private func addSessions() {
+        guard selection.canSubmit(joining: false, busy: busy) else { return }
+        let ids = selection.ids
+        selection.beginRequest()
+        start(.sessions) { try await $0.admit(ids, to: roomID) }
+    }
+
+    private func leave() {
         start(.leave) { api in
-            let _: SocialAcknowledgement = try await api.social(["rooms", room.roomId, "membership"],
-                                                                method: "DELETE")
+            let _: SocialAcknowledgement = try await api.social(["rooms", roomID, "membership"], method: "DELETE")
         }
     }
 
-    /// Runs one of the panel's requests and remembers it until it ends. Its answer is for its own account and room:
-    /// once the account has changed it is dropped, an error shows only in its room's panel, and Add and Remove reload
-    /// its room's people by the room's ID, so the panel of a room the person has moved to never takes them.
-    private func start(_ kind: RoomPeopleRequest.Kind, then succeeded: @escaping () -> Void = {},
-                       _ operation: @escaping (SocialAPI) async throws -> Void) {
-        guard running == nil else { return }
-        let request = RoomPeopleRequest(kind: kind, accountID: social.account?.id, roomID: roomID)
-        running = request
+    private func start(_ kind: Request, _ operation: @escaping (SocialAPI) async throws -> Void) {
+        guard !busy, let scope = social.savedSession?.scopeId else { return }
+        running = kind
         failure = nil
         Task {
+            guard social.savedSession?.scopeId == scope else { return }
             var message: String?
-            await social.perform { api in
-                do { try await operation(api) } catch {
-                    message = error.localizedDescription
-                    throw error
-                }
+            let succeeded = await social.perform(refreshSessionsOnFailure: kind == .sessions,
+                                                 onFailure: { message = $0 }, operation)
+            guard social.savedSession?.scopeId == scope else { return }
+            if succeeded {
+                if kind == .bots { bots.removeAll() }
+                if kind != .leave { _ = await reload(roomID) }
+                back()
+            } else {
+                failure = message
             }
             running = nil
-            guard social.account?.id == request.accountID else { return }
-            if let message {
-                failure = (request, message)
-                return
-            }
-            succeeded()
-            if kind != .leave { _ = await reload(request.roomID) }
         }
     }
 }
 
-/// A bot's mark in Add an agent's rows: Gallop's 20 chatbot glyph in Icon/Secondary, as Settings' bot rows draw it.
 private struct BotMark: View {
     var body: some View {
         GallopIconView(icon: .chatbot, fallbackSystemName: "cpu", size: 20)

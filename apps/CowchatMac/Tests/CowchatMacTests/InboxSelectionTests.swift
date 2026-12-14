@@ -97,20 +97,15 @@ final class InboxServer: @unchecked Sendable {
 final class InboxSelectionTests: XCTestCase {
     private let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
     private var server: AccountServer!
-    private var suites: [String] = []
 
     override func setUp() async throws { server = AccountServer() }
 
     override func tearDown() async throws {
         server.close()
-        for suite in suites { UserDefaults().removePersistentDomain(forName: suite) }
-        suites = []
     }
 
     private func defaults() throws -> UserDefaults {
-        let suite = "InboxSelectionTests.\(UUID().uuidString)"
-        suites.append(suite)
-        return try XCTUnwrap(UserDefaults(suiteName: suite))
+        try AccountWorkspace.defaults(for: self)
     }
 
     private func room(_ id: String) -> Room {
@@ -278,8 +273,155 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(workspace.highlightsInSidebar(room("r2"), on: .accountGlobal))
     }
 
-    /// An invitation's Join and Decline stay in the window however many sessions its picker lists. With 16 live
-    /// sessions shown after Show more, in a window at its smallest, 900 by 600, the sessions scroll and the buttons stay
+    private func invitationPane(_ workspace: WorkspaceStore) -> SheetHost<some View> {
+        SheetHost(InboxDetailPane(inbox: workspace.inbox, sessions: workspace.liveSessions,
+                                  isSidebarVisible: .constant(true))
+                    .environmentObject(workspace), size: CGSize(width: 350, height: 560))
+    }
+
+    private func sessionRoom(_ id: String) -> SocialRoom {
+        SocialRoom(roomId: "s-\(id)", name: id, ownerId: "me", kind: "session",
+                   session: .init(agentId: id, harness: "codex", folder: "cowchat", branch: "chad/\(id)",
+                                  startedAt: "2026-12-08T08:00:00Z", endedAt: nil))
+    }
+
+    func testEmptyJoinSendsAnEmptyArrayAndOpensTheRoomWithoutAPicker() async throws {
+        let setup = try await setUp(InboxServer(rows: [], invitations: [invitation("inv1")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
+        setup.accountConnection.listedRooms.append(room("room-inv1"))
+        let path = "/social/v1/room-invitations/inv1/accept"
+        server.routes["POST " + path] = { _ in (200, #"{"room_id":"room-inv1"}"#) }
+        // The real Inbox lists only pending invitations. Refreshing after Join removes this row.
+        server.routes["GET /social/v1/inbox"] = { _ in (200, #"{"items":[],"next_cursor":null}"#) }
+        let host = invitationPane(workspace)
+        XCTAssertEqual(Set(host.labels), ["Join", "Decline"])
+        try host.press("Join")
+        try await until("opens the new room") { workspace.page == nil && setup.account.selectedRoomID == "room-inv1" }
+        XCTAssertNil(workspace.inbox.selectedID)
+        XCTAssertEqual(server.calls("POST", path).map { $0.body["agent_ids"] as? [String] }, [[]])
+    }
+
+    func testSigningOutDuringJoinDropsTheReplyAndTheInvitation() async throws {
+        let setup = try await setUp(InboxServer(rows: [], invitations: [invitation("inv1")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        let invitation = try item("invitation.inv1", in: workspace.inbox)
+        await workspace.selectInInbox(invitation)
+        let path = "/social/v1/room-invitations/inv1/accept"
+        server.routes["POST " + path] = { _ in (200, #"{"room_id":"room-inv1"}"#) }
+        server.routes["POST /social/v1/logout"] = { _ in (200, #"{"ok":true}"#) }
+        server.hold("POST " + path)
+        let join = Task { await workspace.accept(invitation, with: []) }
+        try await until("Join sent") { !self.server.calls("POST", path).isEmpty }
+        let logout = Task { await workspace.social.signOut() }
+        try await until("Signed out") { workspace.social.savedSession == nil }
+        server.release("POST " + path)
+        await logout.value
+        let success = await join.value
+        XCTAssertFalse(success)
+        XCTAssertNil(workspace.invitationFailure)
+        XCTAssertNil(workspace.accountGlobal)
+        XCTAssertNil(workspace.inbox.selectedID)
+    }
+
+    func testJoinWhileASessionEndsKeepsValidPicksAndWaitsForAnotherPress() async throws {
+        let setup = try await setUp(InboxServer(rows: [], invitations: [invitation("inv1")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
+        workspace.liveSessions.update(from: ["z", "a", "expired"].map(sessionRoom), viewerID: "me")
+        let path = "/social/v1/room-invitations/inv1/accept"
+        server.routes["POST " + path] = { _ in (404, #"{"error":"not found"}"#) }
+        server.hold("POST " + path)
+        let host = invitationPane(workspace)
+        try host.press("Select all")
+        host.settle()
+        try host.press("Join")
+        try await until("Join is out") { !self.server.calls("POST", path).isEmpty }
+        host.settle()
+        for label in ["Join", "Decline", "Clear", "a"] { XCTAssertFalse(try host.action(label).isEnabled) }
+        workspace.liveSessions.apply(.init(agentID: "expired", roomID: "s-expired", state: .ended))
+        server.release("POST " + path)
+        try await until("Join rejected") { !workspace.social.busy }
+        host.settle()
+        XCTAssertNil(workspace.invitationFailure)
+        XCTAssertEqual(server.calls("POST", path).map { $0.body["agent_ids"] as? [String] }, [["a", "expired", "z"]])
+        XCTAssertFalse(host.labels.contains("expired"))
+        XCTAssertTrue(try host.action("Join").isEnabled)
+        XCTAssertEqual(workspace.inbox.selectedID, "invitation.inv1")
+        setup.accountConnection.listedRooms.append(room("room-inv1"))
+        server.routes["POST " + path] = { _ in (200, #"{"room_id":"room-inv1"}"#) }
+        try host.press("Join")
+        try await until("second press joins") { workspace.page == nil && setup.account.selectedRoomID == "room-inv1" }
+        XCTAssertEqual(server.calls("POST", path).last?.body["agent_ids"] as? [String], ["a", "z"])
+        XCTAssertTrue(workspace.showsRoomPeople)
+    }
+
+    func testLosingTheLastPickOnARejectedJoinCannotSilentlyJoinWithoutIt() async throws {
+        let setup = try await setUp(InboxServer(rows: [], invitations: [invitation("inv1")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
+        workspace.liveSessions.update(from: [sessionRoom("gone")], viewerID: "me")
+        let path = "/social/v1/room-invitations/inv1/accept"
+        server.routes["POST " + path] = { _ in (404, #"{"error":"not found"}"#) }
+        server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[]}"#) }
+        let host = invitationPane(workspace)
+        try host.press("gone")
+        host.settle()
+        try host.press("Join")
+        try await until("refresh removed the last session") { workspace.liveSessions.sessions.isEmpty }
+        host.settle()
+        XCTAssertFalse(try host.action("Join").isEnabled)
+        XCTAssertTrue(try host.action("Decline").isEnabled)
+        XCTAssertEqual(server.calls("POST", path).count, 1)
+        try host.press("Clear")
+        host.settle()
+        XCTAssertNil(workspace.invitationFailure)
+        XCTAssertTrue(try host.action("Join").isEnabled)
+        XCTAssertEqual(server.calls("POST", path).count, 1)
+    }
+
+    func testAnswerAfterAnotherInvitationOrRoomIsSelectedDoesNotMoveTheViewerOrCarryPicks() async throws {
+        let setup = try await setUp(InboxServer(rows: [], invitations: [invitation("inv1"), invitation("inv2")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        let first = try item("invitation.inv1", in: workspace.inbox)
+        let second = try item("invitation.inv2", in: workspace.inbox)
+        await workspace.selectInInbox(first)
+        workspace.liveSessions.update(from: [sessionRoom("report")], viewerID: "me")
+        let host = invitationPane(workspace)
+        let path = "/social/v1/room-invitations/inv1/accept"
+        server.routes["POST " + path] = { _ in (404, #"{"error":"not found"}"#) }
+        server.hold("POST " + path)
+        try host.press("report")
+        host.settle()
+        try host.press("Join")
+        try await until("first Join") { !self.server.calls("POST", path).isEmpty }
+        await workspace.selectInInbox(second)
+        host.settle()
+        server.release("POST " + path)
+        try await until("first answer") { !workspace.social.busy }
+        host.settle()
+        XCTAssertNil(workspace.invitationFailure)
+        XCTAssertFalse(try host.action("Clear").isEnabled)
+        let secondPath = "/social/v1/room-invitations/inv2/accept"
+        server.routes["POST " + secondPath] = { _ in (200, #"{"room_id":"room-inv2"}"#) }
+        server.hold("POST " + secondPath)
+        try host.press("Join")
+        try await until("second Join") { !self.server.calls("POST", secondPath).isEmpty }
+        await workspace.select(room: room("r2"), on: .accountGlobal)
+        server.release("POST " + secondPath)
+        try await until("second answer") { !workspace.social.busy }
+        XCTAssertEqual(setup.account.selectedRoomID, "r2")
+        XCTAssertNil(workspace.invitationFailure)
+        XCTAssertEqual(server.calls("POST", secondPath).first?.body["agent_ids"] as? [String], [])
+    }
+
+    /// An invitation's Join and Decline stay in the window however many sessions its picker lists. With 30 live
+    /// sessions, in a window at its smallest, 900 by 600, the sessions scroll and the buttons stay
     /// at the pane's foot. With three, the buttons sit under the sessions (Codex, round 2).
     func testJoinAndDeclineStayInTheWindowWithManySessions() async throws {
         let setup = try await setUp(InboxServer(rows: rows, invitations: [invitation("inv1")]))
@@ -294,36 +436,37 @@ final class InboxSelectionTests: XCTestCase {
                                           state: "idle"))
             }
         }
-        workspace.liveSessions.update(from: live(16), viewerID: "me")
+        workspace.liveSessions.update(from: live(30), viewerID: "me")
         await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
         let size = CGSize(width: 900, height: 600)
         let window = SheetHost(ContentView().environmentObject(workspace).environmentObject(workspace.activeStore),
                                size: size)
         for _ in 0..<100 where !window.labels.contains("Join") { window.settle(for: 0.05) }
-        try window.press("Show 11 more")
-        window.settle(for: 0.3)
-        XCTAssertTrue(window.labels.contains("Hide 11 sessions"))
+        XCTAssertTrue(window.labels.contains("Select all"))
+        XCTAssertEqual(window.labels.filter { $0.hasPrefix("session-") }.count, 30)
+        try window.press("session-30")
+        try window.press("session-29")
+        window.settle()
         for label in ["Decline", "Join"] {
             let button = try window.action(label)
             XCTAssertGreaterThanOrEqual(button.frame.minY, 8, "\(label) is inside the window's card")
             XCTAssertLessThanOrEqual(button.frame.maxY, size.height - 8, label)
             XCTAssertTrue(button.isEnabled, label)
         }
-        try window.snapshot("inbox-invitation-sixteen-sessions")
+        try window.snapshot("inbox-invitation-thirty-sessions")
 
         let atTheFoot = try window.action("Join").frame
 
         workspace.liveSessions.update(from: live(3), viewerID: "me")
         window.settle(for: 0.3)
         let join = try window.action("Join").frame
-        let lastSession = try XCTUnwrap(window.actions.first { $0.label.hasPrefix("session-1,") }).frame
+        let lastSession = try XCTUnwrap(window.actions.first { $0.label == "session-1" }).frame
         XCTAssertLessThan(join.maxY, lastSession.minY, "With three sessions the buttons sit under them")
         XCTAssertGreaterThan(join.minY, atTheFoot.minY + 100, "and not at the pane's foot")
         try window.snapshot("inbox-invitation-three-sessions")
     }
 
-    /// The invitation pane shows only its own Join's or Decline's error. People's Remove, started in a room before the
-    /// invitation is selected and failing while it shows, sets the account's shared error, which the pane leaves out.
+    /// A late Remove failure belongs only in People, even if an invitation is selected while the request runs.
     /// The invitation's own failed Join shows its error there (Codex, round 2). The error line sits above Decline and
     /// Join, so a line that shows moves them down.
     func testTheInvitationShowsOnlyItsOwnError() async throws {
@@ -344,7 +487,9 @@ final class InboxSelectionTests: XCTestCase {
         let people = SheetHost(RoomPeoplePanel(social: social, roomID: "r1", participants: r1, reload: { _ in r1 }),
                                size: CGSize(width: RoomPeoplePanel.width, height: 500))
         server.hold("DELETE /social/v1/rooms/r1/agents/s-fix")
-        try people.press("Remove fix-reconnect")
+        try people.press("fix-reconnect")
+        people.settle()
+        try people.press("Remove")
         try await until("Remove is out") { social.busy }
 
         await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))
@@ -358,7 +503,7 @@ final class InboxSelectionTests: XCTestCase {
         for _ in 0..<100 where !page.labels.contains("Join") { page.settle(for: 0.05) }
         let withNoError = try page.action("Join").frame
         server.release("DELETE /social/v1/rooms/r1/agents/s-fix")
-        try await until("Remove fails") { !social.busy && social.errorMessage != nil }
+        try await until("Remove fails") { !social.busy && !server.calls("DELETE", "/social/v1/rooms/r1/agents/s-fix").isEmpty }
         page.settle(for: 0.2)
         let afterRemove = try page.action("Join")
         XCTAssertEqual(afterRemove.frame.minY, withNoError.minY, accuracy: 1, "Remove's error stays out of the invitation")

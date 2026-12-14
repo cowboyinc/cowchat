@@ -950,7 +950,7 @@ final class SocialTests: XCTestCase {
                 "room_id": room.roomId, "name": room.name, "owner_id": room.ownerId,
                 "history_policy": "full", "encrypted": false, "slack_connected": false,
                 "members": room.members.map { ["id": $0.id, "handle": $0.handle, "display_name": $0.displayName] },
-                "agents": room.agents.map { ["id": $0.id, "owner_id": $0.ownerId, "name": $0.name, "discoverable": true] },
+                "agents": room.agents.map { ["id": $0.id, "owner_id": $0.ownerId, "name": $0.name, "discoverable": $0.discoverable] },
             ]), encoding: .utf8)!)
         }
     }
@@ -1019,6 +1019,223 @@ final class SocialTests: XCTestCase {
         for _ in 0..<200 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
     }
 
+    /// A session can be silent. Its registered harness and its owner's group still come from participants.
+    private func wakeRoom(supported: Bool = true, mode: String = "roundup", minutes: Int? = 60) -> SocialParticipants {
+        let peer = SocialAgent(id: "peer", ownerId: ryan.id, name: "sidebar-search", discoverable: false)
+        let own = SocialAgent(id: "own", ownerId: chad.id, name: "inbox-badges", discoverable: false)
+        let bot = SocialAgent(id: "bot", ownerId: chad.id, name: "Notes bot", discoverable: true)
+        return SocialParticipants(roomId: "room", name: "mac-launch", ownerId: chad.id, historyPolicy: "full",
+                                  encrypted: false, slackConnected: false, members: [ryan, chad], agents: [peer, own, bot],
+                                  sessionWakes: [
+                                    peer.id: .init(harness: "codex", wake: .init(mode: mode, roundupMinutes: minutes),
+                                                   supported: supported),
+                                    own.id: .init(harness: "claude", wake: .init(mode: "all"), supported: true)
+                                  ])
+    }
+
+    func testPeopleGroupsSilentSessionsByOwnerAndShowsOnlySupportedChoices() throws {
+        let room = wakeRoom()
+        let list = RoomPeopleList(room: room, viewerID: chad.id, bots: [], harnesses: ["peer": .claudeCode])
+        let peer = try XCTUnwrap(list.sessions(of: ryan).first)
+        XCTAssertEqual(list.people.map(\.id), ["chad", "ryan"])
+        XCTAssertEqual(list.sessions(of: chad).map(\.id), ["own"])
+        XCTAssertEqual(list.roomBots.map(\.id), ["bot"])
+        XCTAssertEqual(list.name(of: peer), "sidebar-search")
+        XCTAssertEqual(list.harness(of: peer), .codex)
+        XCTAssertEqual(list.wake(of: peer), "Mentions + 1h")
+        XCTAssertEqual(list.wake(of: room.agents[1]), "Every message")
+        for (supported, mode, minutes, expected) in [
+            (false, "all", nil, "Mentions"), (false, "roundup", 15, "Mentions"),
+            (true, "mentions", nil, "Mentions"), (true, "roundup", 15, "Mentions + 15m"),
+            (true, "roundup", 30, "Mentions + 30m"), (true, "roundup", 10, "Unavailable"),
+            (true, "future", nil, "Unavailable")
+        ] {
+            let updated = wakeRoom(supported: supported, mode: mode, minutes: minutes)
+            XCTAssertEqual(RoomPeopleList(room: updated, viewerID: chad.id, bots: []).wake(of: peer), expected)
+        }
+        let old = SocialParticipants(roomId: room.roomId, name: room.name, ownerId: room.ownerId,
+                                     historyPolicy: "full", encrypted: false, slackConnected: false,
+                                     members: room.members, agents: room.agents)
+        let legacy = RoomPeopleList(room: old, viewerID: "member", bots: [])
+        XCTAssertEqual(legacy.wake(of: peer), "Mentions")
+        XCTAssertFalse(legacy.canRemove(peer))
+        XCTAssertTrue(list.canRemove(peer))
+        XCTAssertTrue(RoomPeopleList(room: room, viewerID: ryan.id, bots: []).canRemove(peer))
+    }
+
+    @MainActor
+    func testSessionRemoveLivesInDetailAndOwnRoomDoesNotRepeatTheSession() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        let room = wakeRoom()
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: room,
+                                             roomSessionID: "own", reload: { _ in room }), size: Self.panelSize)
+        XCTAssertFalse(host.labels.contains("inbox-badges"))
+        XCTAssertTrue(host.labels.contains("Wake in shared rooms"))
+        XCTAssertFalse(host.labels.contains("Remove sidebar-search"))
+        try host.press("sidebar-search")
+        host.settle()
+        XCTAssertEqual(reading(host), ["Back", "Remove"])
+        try host.press("Back")
+        host.settle()
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").isEmpty)
+        try host.press("sidebar-search")
+        host.settle()
+        server.routes["DELETE /social/v1/rooms/room/agents/peer"] = { _ in (200, #"{"ok":true}"#) }
+        try host.press("Remove")
+        try await until { !server.calls("DELETE", "/social/v1/rooms/room/agents/peer").isEmpty && !social.busy }
+        host.settle()
+        XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").count, 1)
+        XCTAssertTrue(host.labels.contains("Release bot"))
+    }
+
+    @MainActor
+    func testPeopleLoadsRetriesPollsAndKeepsTheLastGoodList() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        let path = "/social/v1/rooms/room/participants"
+        server.routes["GET " + path] = { _ in (500, #"{"error":"no"}"#) }
+        server.hold("GET " + path)
+        let participants = RoomParticipants { id in try await social.readingAPI().social(["rooms", id, "participants"]) }
+        let host = SheetHost(PeoplePanelHarness(social: social, participants: participants,
+                                               shown: PeopleRoomShown(roomID: "room"), interval: .milliseconds(400)),
+                             size: Self.panelSize)
+        XCTAssertTrue(host.labels.isEmpty)
+        server.release("GET " + path)
+        try await until { host.labels.contains("Retry") }
+        serve(wakeRoom(), on: server)
+        try host.press("Retry")
+        try await until { participants["room"] != nil }
+        host.settle()
+        XCTAssertTrue(host.labels.contains("sidebar-search"))
+        server.routes["GET " + path] = { _ in (500, #"{"error":"no"}"#) }
+        try await until { server.calls("GET", path).count >= 3 }
+        host.settle()
+        XCTAssertGreaterThanOrEqual(server.calls("GET", path).count, 3)
+        XCTAssertTrue(host.labels.contains("sidebar-search"))
+        XCTAssertFalse(host.labels.contains("Retry"))
+    }
+
+    @MainActor
+    func testAddExcludesMembersSendsOneSortedBatchAndReturnsToRefreshedPeople() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        let first = wakeRoom()
+        serve(first, on: server)
+        let sessions = ["own", "z", "a"].map {
+            LiveSession(id: $0, harness: .codex, folder: "cowchat", branch: "chad/\($0)", startedAt: .distantPast)
+        }
+        let participants = RoomParticipants { id in try await social.readingAPI().social(["rooms", id, "participants"]) }
+        let shown = PeopleRoomShown(roomID: "room")
+        shown.sessions = sessions
+        let host = SheetHost(PeoplePanelHarness(social: social, participants: participants, shown: shown),
+                             size: Self.panelSize)
+        try await until { participants["room"] != nil }
+        host.settle()
+        try host.press("Add sessions")
+        host.settle()
+        XCTAssertFalse(host.labels.contains("own"))
+        XCTAssertFalse(try host.action("Add").isEnabled)
+        try host.press("z")
+        host.settle()
+        try host.press("Back")
+        host.settle()
+        try host.press("Add sessions")
+        host.settle()
+        XCTAssertFalse(try host.action("Add").isEnabled, "Back cancelled the pick")
+        try host.press("Select all")
+        host.settle()
+        let added = ["z", "a"].map { SocialAgent(id: $0, ownerId: chad.id, name: $0, discoverable: false) }
+        serve(SocialParticipants(roomId: first.roomId, name: first.name, ownerId: chad.id, historyPolicy: "full",
+                                 encrypted: false, slackConnected: false, members: first.members,
+                                 agents: first.agents + added), on: server)
+        let path = "/social/v1/rooms/room/agents"
+        server.routes["POST " + path] = { _ in (200, #"{"ok":true}"#) }
+        server.hold("POST " + path)
+        try host.press("Add")
+        try await until { !server.calls("POST", path).isEmpty }
+        host.settle()
+        for control in ["Add", "Back", "Clear", "z"] { XCTAssertFalse(try host.action(control).isEnabled) }
+        server.release("POST " + path)
+        try await until { participants["room"]?.agents.count == 5 }
+        host.settle()
+        XCTAssertEqual(server.calls("POST", path).map { $0.body["agent_ids"] as? [String] }, [["a", "z"]])
+        XCTAssertFalse(host.labels.contains("Back"))
+        XCTAssertFalse(host.labels.contains("Add sessions"))
+        XCTAssertTrue(host.labels.contains("z"))
+        XCTAssertTrue(host.labels.contains("Release bot"))
+    }
+
+    @MainActor
+    func testThirtySessionsScrollBetweenTheToolsAndAddInThePeoplePanel() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        let room = wakeRoom()
+        let sessions = (0..<30).map {
+            LiveSession(id: "s\($0)", harness: .codex, folder: "cowchat", branch: "chad/task-\($0)", startedAt: .distantPast)
+        }
+        let host = SheetHost(RoomPeoplePanel(social: social, roomID: room.roomId, participants: room,
+                                             sessions: sessions, reload: { _ in room }),
+                             size: CGSize(width: RoomPeoplePanel.width, height: 520))
+        try host.press("Add sessions")
+        host.settle()
+        let add = try host.action("Add")
+        XCTAssertFalse(add.isEnabled)
+        XCTAssertGreaterThanOrEqual(add.frame.minY, 12)
+        XCTAssertEqual(add.frame.maxX, RoomPeoplePanel.width - 12, accuracy: 1)
+        let all = try host.action("Select all")
+        let first = try host.action("task-0")
+        XCTAssertGreaterThan(first.frame.minY, add.frame.maxY)
+        XCTAssertLessThan(first.frame.maxY, all.frame.minY)
+        XCTAssertLessThan(try host.action("task-29").frame.minY, 0)
+        try host.press("Select all")
+        host.settle()
+        XCTAssertTrue(try host.action("Add").isEnabled)
+        XCTAssertEqual(try host.action("Add").frame, add.frame)
+        XCTAssertFalse(try host.action("Select all").isEnabled)
+    }
+
+    @MainActor
+    func testAddLosesOneSessionDuringTheRequestAndRequiresAnotherPressForTheRest() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await peopleStore(chad, on: server)
+        serve(wakeRoom(), on: server)
+        let participants = RoomParticipants { id in try await social.readingAPI().social(["rooms", id, "participants"]) }
+        let shown = PeopleRoomShown(roomID: "room")
+        shown.sessions = ["current", "ending"].map {
+            LiveSession(id: $0, harness: .codex, folder: "cowchat", branch: "chad/\($0)", startedAt: .distantPast)
+        }
+        let host = SheetHost(PeoplePanelHarness(social: social, participants: participants, shown: shown),
+                             size: Self.panelSize)
+        try await until { host.labels.contains("Add sessions") }
+        try host.press("Add sessions")
+        host.settle()
+        try host.press("Select all")
+        host.settle()
+        let path = "/social/v1/rooms/room/agents"
+        server.routes["POST " + path] = { _ in (404, #"{"error":"not found"}"#) }
+        server.hold("POST " + path)
+        try host.press("Add")
+        try await until { !server.calls("POST", path).isEmpty }
+        shown.sessions.removeLast()
+        host.settle()
+        server.release("POST " + path)
+        try await until { host.actions.contains { $0.label == "Add" && $0.isEnabled } }
+        XCTAssertEqual(server.calls("POST", path).count, 1)
+        XCTAssertFalse(host.labels.contains("ending"))
+        XCTAssertNil(social.errorMessage)
+        server.routes["POST " + path] = { _ in (200, #"{"ok":true}"#) }
+        try host.press("Add")
+        try await until { !host.labels.contains("Back") }
+        XCTAssertEqual(server.calls("POST", path).map { $0.body["agent_ids"] as? [String] },
+                       [["current", "ending"], ["current"]])
+    }
+
     func testPeopleNamesAgentsByTheRoomsRuleAndOffersTheViewersOtherBots() {
         let list = RoomPeopleList(room: sharedRoom, viewerID: "ryan", bots: [
             SocialAgent(id: "search", ownerId: "ryan", name: "sidebar-search", discoverable: true),
@@ -1056,7 +1273,9 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(add.frame.maxX, RoomPeoplePanel.width - 12, accuracy: 1, "Add at the bottom right")
         XCTAssertTrue(host.actions.allSatisfy { $0.frame.minY >= add.frame.minY })
         try host.press("Add")
-        try await until { !server.calls("POST", "/social/v1/rooms/room/agents").isEmpty && !social.busy }
+        try await until {
+            !host.labels.contains("Add") && host.actions.contains { $0.label == "Remove Ryan's sidebar-search" && $0.isEnabled }
+        }
         XCTAssertEqual(server.calls("POST", "/social/v1/rooms/room/agents").first?.body["agent_ids"] as? [String], ["release"])
 
         try host.press("Remove Ryan's sidebar-search")
@@ -1090,8 +1309,8 @@ final class SocialTests: XCTestCase {
         XCTAssertFalse(try host.action("Add").isEnabled, "Add waits for Remove")
         XCTAssertEqual(try host.action("Add").frame.width, add.frame.width, "with no spinner")
         server.release("DELETE /social/v1/rooms/room/agents/search")
-        try await until { !social.busy }
-        host.settle()
+        // The panel still waits for the participants reload after the account request has finished.
+        try await until { host.actions.contains { $0.label == "Add" && $0.isEnabled } }
 
         server.hold("POST /social/v1/rooms/room/agents")
         try host.press("Add")
@@ -1209,7 +1428,7 @@ final class SocialTests: XCTestCase {
         server.release("DELETE /social/v1/rooms/room/agents/search")
         try await until { !social.busy }
         host.settle()
-        XCTAssertNotNil(social.errorMessage, "The Remove failed")
+        XCTAssertNil(social.errorMessage, "A previous room's error stays out of the account")
         XCTAssertEqual(try inkAtTheFoot(host), 0, "The room moved to shows no error line")
 
         try host.press("Remove notes")
@@ -1228,9 +1447,7 @@ final class SocialTests: XCTestCase {
         defer { server.close() }
         _ = try await peopleStore(chad, on: server)
         serve(otherRoom, on: server)
-        let suite = "SocialTests.people.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try AccountWorkspace.defaults(for: self)
         func relaunched() throws -> WorkspaceStore {
             try AccountWorkspace.make(server: server, defaults: defaults,
                                       credentials: .signedIn(chad, endpoint: server.endpoint), test: self)
@@ -1367,6 +1584,7 @@ final class SocialTests: XCTestCase {
 @MainActor
 private final class PeopleRoomShown: ObservableObject {
     @Published var roomID: String
+    @Published var sessions: [LiveSession] = []
     init(roomID: String) { self.roomID = roomID }
 }
 
@@ -1376,9 +1594,11 @@ private struct PeoplePanelHarness: View {
     @ObservedObject var social: SocialStore
     @ObservedObject var participants: RoomParticipants
     @ObservedObject var shown: PeopleRoomShown
+    var interval: Duration = .seconds(30)
 
     var body: some View {
         RoomPeoplePanel(social: social, roomID: shown.roomID, participants: participants[shown.roomID],
+                        sessions: shown.sessions, refreshInterval: interval,
                         reload: { await participants.refresh($0) })
     }
 }

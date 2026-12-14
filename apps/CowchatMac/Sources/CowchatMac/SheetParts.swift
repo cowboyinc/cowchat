@@ -179,6 +179,7 @@ struct SheetChoiceRow<Mark: View>: View {
 
     let name: String
     var fact: String?
+    var detail: String?
     var isChosen = false
     var isEnabled = true
     private let choose: (() -> Void)?
@@ -190,12 +191,14 @@ struct SheetChoiceRow<Mark: View>: View {
     private var endsAtEdge = false
     /// Whether the name keeps its whole width before the fact does (`namingFirst()`).
     private var namesFirst = false
+    private var fitsFact = false
     @ViewBuilder let mark: () -> Mark
 
-    init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true,
+    init(name: String, fact: String? = nil, detail: String? = nil, isChosen: Bool, isEnabled: Bool = true,
          choose: @escaping () -> Void, @ViewBuilder mark: @escaping () -> Mark) {
         self.name = name
         self.fact = fact
+        self.detail = detail
         self.isChosen = isChosen
         self.isEnabled = isEnabled
         self.choose = choose
@@ -239,6 +242,13 @@ struct SheetChoiceRow<Mark: View>: View {
         return row
     }
 
+    /// Give a short, known value (such as a wake choice) just its natural width.
+    func fittingFact() -> Self {
+        var row = self
+        row.fitsFact = true
+        return row
+    }
+
     var body: some View {
         if let remove, endsAtEdge {
             row {
@@ -263,10 +273,12 @@ struct SheetChoiceRow<Mark: View>: View {
                 .opacity(isEnabled ? 1 : 0.45)
             }
             .buttonStyle(PageRowButtonStyle())
+            .focusable(false)
             .disabled(!isEnabled)
             // copy:
-            .macAccessibleAction(label: [name, fact].compactMap { $0 }.joined(separator: ", "),
-                                 value: isChosen ? "chosen" : nil, isEnabled: isEnabled, action: choose)
+            .macAccessibleAction(label: [name, detail, fact].compactMap { $0 }.joined(separator: ", "),
+                                 value: isChosen ? "Selected" : "Not selected", takesSpace: true,
+                                 isEnabled: isEnabled, action: choose)
         } else {
             row { EmptyView() }
                 .accessibilityElement(children: .combine)
@@ -293,17 +305,27 @@ struct SheetChoiceRow<Mark: View>: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: 100, alignment: .trailing)
             } else {
-                Text(name)
-                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(name)
+                        .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let detail {
+                        Text(detail)
+                            .gallopText(.caption, color: SemanticColor.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if let fact {
                     Text(fact)
                         .gallopText(.bodyS, color: SemanticColor.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(width: 100, alignment: .trailing)
+                        .fixedSize(horizontal: fitsFact, vertical: false)
+                        .frame(width: fitsFact ? nil : 100, alignment: .trailing)
+                        .padding(.leading, fitsFact ? 8 : 0)
                 }
             }
             if endsAtEdge {

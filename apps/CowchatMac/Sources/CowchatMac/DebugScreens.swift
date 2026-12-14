@@ -11,12 +11,13 @@ import CowchatKit
 ///   step of first run can be captured at two widths.
 /// - `-debugNoActivate` keeps the app from bringing itself forward when it launches, so a capture run never takes the
 ///   person's focus, and keeps the window from taking pointer events.
-/// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `inbox:<room>` (the Inbox
+/// - `-debugScreen <screen>` opens one screen. Pending invitations need no joined rooms.
+///   `inbox`, `inbox:<room>` (the Inbox
 ///   with the newest message from that room selected, or else the open invitation to it), `team`, `friends`,
 ///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
 ///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`,
-///   `notifications` and `updates`.
+///   `notifications` and `updates`. `FeedScene` lists the People and invitation captures.
 /// - `-debugAppearance light|dark` draws the whole app, first run included, in that appearance whatever the system's
 ///   is, so a run at night still captures the light screens. The Theme setting still applies inside the main window.
 ///
@@ -77,9 +78,11 @@ enum DebugScreens {
 
     /// The Inbox item `inbox:<room>` selects: the newest message from the room named `roomName`, or else the open
     /// invitation to that room. Nil when the Inbox holds neither.
-    static func inboxItem(inRoom roomName: String, among items: [InboxItem]) -> InboxItem? {
+    static func inboxItem(inRoom roomName: String, among items: [InboxItem], invitationOnly: Bool = false) -> InboxItem? {
+        let open = items.first { $0.isOpenInvitation && $0.roomName == roomName }
+        if invitationOnly { return open }
         let messages = items.filter { !$0.isInvitation && $0.roomName == roomName }
-        return messages.max { $0.at < $1.at } ?? items.first { $0.isOpenInvitation && $0.roomName == roomName }
+        return messages.max { $0.at < $1.at } ?? open
     }
 
     /// `inbox:<room>`: shows the Inbox and, once its poll has brought the item `inboxItem(inRoom:among:)` finds,
@@ -87,14 +90,65 @@ enum DebugScreens {
     /// and Decline do. Waits up to `attempts` times 250 milliseconds, and says whether it found the item.
     @MainActor @discardableResult
     static func openInbox(selectingFrom roomName: String, in workspace: WorkspaceStore,
-                          attempts: Int = 240) async -> Bool {
+                          invitationOnly: Bool = false, attempts: Int = 240) async -> Bool {
         workspace.show(.inbox)
-        for _ in 0..<attempts where inboxItem(inRoom: roomName, among: workspace.inbox.items) == nil {
+        for _ in 0..<attempts {
+            if let item = inboxItem(inRoom: roomName, among: workspace.inbox.items, invitationOnly: invitationOnly) {
+                await workspace.selectInInbox(item)
+                return true
+            }
+            if Task.isCancelled { break }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        guard let item = inboxItem(inRoom: roomName, among: workspace.inbox.items) else { return false }
-        await workspace.selectInInbox(item)
-        return true
+        return false
+    }
+
+    enum FeedScene: String, CaseIterable {
+        case people = "wake-people", peer = "wake-peer", own = "wake-own"
+        case add = "add-sessions", many = "add-many", filtered = "add-filtered", error = "add-error"
+        case joinNone = "join-none", joinMany = "join-many", joinError = "join-error", complete = "join-complete"
+
+        var pending: Bool { self == .joinNone || self == .joinMany || self == .joinError }
+
+        var room: String {
+            if pending || self == .complete { return "pricing-page" }
+            return self == .own ? "inbox-badges" : "mac-launch"
+        }
+
+        /// Recreate the picks on every launch. For a rejected request include a real ended fixture in the
+        /// original selection, then let the ordinary Add or Join handler reconcile it after the server's rejection.
+        func prepare(_ selection: inout SessionSelection, sessions: [LiveSession], names: [String: String],
+                     rooms: [SocialRoom]) {
+            selection = SessionSelection()
+            switch self {
+            case .many, .joinMany, .error, .joinError:
+                for session in sessions.prefix(5).enumerated() where session.offset.isMultiple(of: 2) {
+                    selection.toggle(session.element.id)
+                }
+                if self == .error || self == .joinError,
+                   let ended = rooms.first(where: { $0.name == "mail-drafts" && $0.session?.endedAt != nil }) {
+                    if let id = ended.session?.agentId { selection.toggle(id) }
+                }
+            case .filtered:
+                selection.query = "billing"
+                let matches = selection.rows(sessions, names: names)
+                if let hidden = sessions.first(where: { session in !matches.contains { $0.id == session.id } }) {
+                    selection.toggle(hidden.id)
+                }
+                selection.selectAll(matches)
+            default: break
+            }
+        }
+
+        func hasEndedPick(_ selection: SessionSelection, among sessions: [LiveSession]) -> Bool {
+            selection.ids.subtracting(sessions.map(\.id)).count == 1
+        }
+    }
+
+    static var feedScene: FeedScene? {
+        guard let screen, let scene = FeedScene.allCases.first(where: { "\($0.rawValue):\($0.room)" == screen })
+        else { return nil }
+        return scene
     }
 }
 
@@ -147,6 +201,13 @@ struct DebugScreenOpener: ViewModifier {
     private func open() async {
         guard let screen = DebugScreens.screen else { return }
         let (kind, argument) = split(screen)
+        if let scene = DebugScreens.feedScene, scene.pending {
+            // A person invited to their first room may have no account rooms at all.
+            if !(await DebugScreens.openInbox(selectingFrom: scene.room, in: workspace, invitationOnly: true)) {
+                NSLog("Cowchat -debugScreen: no pending invitation to %@", scene.room)
+            }
+            return
+        }
         if kind != "settings" {
             // An account screen waits for the account's rooms, and a room's screen for that room's cell. The Inbox's
             // argument names a room that may have no cell yet, such as one the person is invited to, so it waits for
@@ -155,6 +216,10 @@ struct DebugScreenOpener: ViewModifier {
             for _ in 0..<240 where !isReady(for: room) { try? await Task.sleep(for: .milliseconds(250)) }
         }
         try? await Task.sleep(for: .milliseconds(500))
+        if let scene = DebugScreens.feedScene {
+            if await select(scene.room) != nil { workspace.showRoomPeople(true, keep: false) }
+            return
+        }
         switch kind {
         case "inbox":
             if let argument {

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("mac_screens", Path(__file__).with_name("mac-screens.py"))
 screens = importlib.util.module_from_spec(spec)
@@ -23,6 +24,15 @@ spec.loader.exec_module(compare)
 
 
 class FolderTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        (root / "target").mkdir()
+        folders = patch.multiple(screens, ROOT=root, TARGET=root / "target")
+        folders.start()
+        self.addCleanup(folders.stop)
+
     def test_only_folders_strictly_inside_target_are_taken(self):
         for value in ["", "   ", ".", "..", "target", "target/", "/tmp/elsewhere", "target/../..",
                       "target/../scripts", str(Path.home())]:
@@ -47,44 +57,41 @@ class FolderTests(unittest.TestCase):
 
     def test_it_deletes_only_inside_its_own_marked_folders(self):
         root = screens.TARGET / f"test-mac-screens-{uuid.uuid4().hex}"
-        try:
-            # A folder with files the script didn't make is neither taken on nor deleted.
-            (root / "someone").mkdir(parents=True)
-            (root / "someone" / "notes.txt").write_text("keep")
-            with self.assertRaises(SystemExit):
-                screens.own_folder(root / "someone")
-            with self.assertRaises(SystemExit):
-                screens.remove(root / "someone", root / "someone")
-            self.assertTrue((root / "someone" / "notes.txt").exists())
+        # A folder with files the script didn't make is neither taken on nor deleted.
+        (root / "someone").mkdir(parents=True)
+        (root / "someone" / "notes.txt").write_text("keep")
+        with self.assertRaises(SystemExit):
+            screens.own_folder(root / "someone")
+        with self.assertRaises(SystemExit):
+            screens.remove(root / "someone", root / "someone")
+        self.assertTrue((root / "someone" / "notes.txt").exists())
 
-            # Its own folder: a subfolder goes, a path outside it is refused.
-            run = root / "run"
-            screens.own_folder(run)
-            (run / "logs").mkdir()
-            (run / "logs" / "app.log").write_text("log")
-            screens.remove(run / "logs", run)
-            self.assertFalse((run / "logs").exists())
-            with self.assertRaises(SystemExit):
-                screens.remove(root / "someone", run)
-            with self.assertRaises(SystemExit):
-                screens.remove(run / ".." / "someone", run)
+        # Its own folder: a subfolder goes, a path outside it is refused.
+        run = root / "run"
+        screens.own_folder(run)
+        (run / "logs").mkdir()
+        (run / "logs" / "app.log").write_text("log")
+        screens.remove(run / "logs", run)
+        self.assertFalse((run / "logs").exists())
+        with self.assertRaises(SystemExit):
+            screens.remove(root / "someone", run)
+        with self.assertRaises(SystemExit):
+            screens.remove(run / ".." / "someone", run)
 
-            # A link inside it that leads out of target/ is refused, and what it leads to stays.
-            with tempfile.TemporaryDirectory() as elsewhere:
-                (Path(elsewhere) / "real.txt").write_text("keep")
-                (run / "acct").symlink_to(elsewhere)
-                with self.assertRaises(SystemExit):
-                    screens.remove(run / "acct", run)
-                self.assertTrue((Path(elsewhere) / "real.txt").exists())
-        finally:
-            subprocess.run(["rm", "-rf", str(root)])
+        # A link inside it that leads out of target/ is refused, and what it leads to stays.
+        with tempfile.TemporaryDirectory() as elsewhere:
+            (Path(elsewhere) / "real.txt").write_text("keep")
+            (run / "acct").symlink_to(elsewhere)
+            with self.assertRaises(SystemExit):
+                screens.remove(run / "acct", run)
+            self.assertTrue((Path(elsewhere) / "real.txt").exists())
 
 
 class ProcessTests(unittest.TestCase):
     def setUp(self):
         self.state_file = screens.STATE
         screens.STATE = Path(tempfile.mkdtemp()) / "state.json"
-        self.child = subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE)
+        self.child = subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, env=screens.child_env())
 
     def tearDown(self):
         self.child.stdin.close()
@@ -195,6 +202,113 @@ class SeedTests(unittest.TestCase):
         self.assertIsNone(screens.newest_message_item(items, "pricing-page"), "an invitation is never marked")
 
 
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        locations = patch.multiple(screens, RUN=self.root, OUT=self.root, STATE=self.root / "state.json",
+                                   SECRET=self.root / "secret", made_from=lambda: "test")
+        locations.start()
+        self.addCleanup(locations.stop)
+        screens.own_folder(self.root)
+        screens.SECRET.write_text("test")
+
+    def test_the_app_and_child_processes_drop_inherited_bindings(self):
+        inherited = {"ORCA_HANDLE": "term_old", "ORCA_MORE": "x", "COWCHAT_SESSION_FILE": "old",
+                     "CODEX_HOME": "old", "CLAUDE_CONFIG_DIR": "old"}
+        with patch.dict(os.environ, inherited):
+            env = screens.app_env({"account_port": 19231, "local_port": 19232})
+            for name in inherited:
+                self.assertNotIn(name, env)
+                self.assertNotIn(name, screens.child_env())
+        self.assertEqual(env["HOME"], str(self.root / "app"))
+        self.assertEqual(env["COWCHAT_DEBUG_SERVER"], "ws://127.0.0.1:19231/ws")
+
+    def test_the_build_uses_cargo_on_path(self):
+        with patch.object(screens.shutil, "which", return_value="/tools/cargo") as which, \
+                patch.object(screens, "run") as run:
+            screens.phase_build({})
+        which.assert_called_once_with("cargo")
+        self.assertEqual(run.call_args_list[0].args[0][0], "/tools/cargo")
+
+    def test_capture_and_manifest_read_the_whole_number(self):
+        for prefix in ("1", "99", "100", "1001"):
+            name = prefix + "-wake-people.png"
+            path = self.root / name
+            path.touch()
+            state = {"captures": [{"file": name, "how": "test", "shows": "people"}]}
+            self.assertTrue(screens.captured(state, "wake-people"))
+            self.assertFalse(screens.captured(state, "wake-people-narrow"))
+            screens.write_manifest(state)
+            self.assertEqual(compare.captures(self.root)["wake-people"], path)
+            self.assertEqual(compare.manifest_notes(self.root)["wake-people"],
+                             ["Expected: " + screens.EXPECTED["wake-people"]])
+            path.unlink()
+            tour = self.root / (prefix + "-scene-wake-people.png")
+            tour.touch()
+            self.assertEqual(compare.tour_images(self.root), {"wake-people": tour})
+            tour.unlink()
+
+    def test_feed_resumes_each_appearance_and_size_without_repeating_entries(self):
+        state = {"captures": [{"file": "98-inbox.png", "shows": "inbox", "how": "test"}],
+                 "account_port": 19231, "local_port": 19232, "feed": {"ready": True}}
+        (self.root / "98-inbox.png").touch()
+        launches = []
+
+        def window_tool(command, pid, path):
+            self.assertEqual(command, "capture")
+            Path(path).touch()
+            return {"width": 2160, "height": 1480}
+
+        def launch(state, target, size, appearance, wait):
+            launches.append((target, size, appearance))
+
+        with patch.multiple(screens, run=lambda *args: None, quit_app=lambda state: None, launch=launch,
+                            feed_heartbeats=lambda state: None, started=lambda *args: 1, tool=window_tool,
+                            log=lambda text: None):
+            screens.phase_feed(state)
+            self.assertEqual(len(launches), 33)
+            self.assertEqual(len(screens.FEED), 11)
+            for scene in screens.FEED:
+                self.assertEqual([t[1:] for t in launches if t[0] == scene],
+                                 [("1080x740", "light"), ("900x740", "light"), ("1080x740", "dark")])
+            self.assertEqual(len({screens.app_env(state, target)["HOME"] for target in screens.FEED
+                                  if target.startswith("join-")}), 4)
+            launches.clear()
+            self.assertTrue((self.root / "99-wake-people.png").exists())
+            (self.root / "100-wake-people-narrow.png").unlink()
+            screens.phase_feed(state)
+            self.assertEqual(launches, [("wake-people:mac-launch", "900x740", "light")])
+            launches.clear()
+            (self.root / "101-dark-wake-people.png").unlink()
+            screens.phase_feed(state)
+            screens.phase_feed(state)
+            self.assertEqual(launches, [("wake-people:mac-launch", "1080x740", "dark")])
+            self.assertEqual(len(state["captures"]), 34)
+            self.assertEqual(len(compare.captures(self.root)), 34)
+            manifest = (self.root / "manifest.md").read_text()
+            self.assertEqual(manifest.count("## 100-wake-people-narrow.png"), 1)
+            self.assertEqual(manifest.count("## 101-dark-wake-people.png"), 1)
+            self.assertIn("dark-join-complete", compare.manifest_notes(self.root))
+
+    def test_a_black_capture_does_not_enter_the_manifest(self):
+        state = {"captures": []}
+        def locked_screen(command, pid, path):
+            Path(path).touch()
+            return {"black": True}
+
+        with patch.object(screens, "app_pid", return_value=1), patch.object(screens, "tool", locked_screen):
+            with self.assertRaisesRegex(SystemExit, "black"):
+                screens.capture(state, "wake-people", "test", "test")
+            self.assertEqual(state["captures"], [])
+            state["captures"].append({"file": "103-wake-people.png"})
+            with self.assertRaisesRegex(SystemExit, "black"):
+                screens.capture(state, "wake-people", "test", "test")
+            self.assertFalse(screens.captured(state, "wake-people"))
+            self.assertFalse(list(self.root.glob("*.png")))
+
+
 class CompareTests(unittest.TestCase):
     def test_a_screen_gets_its_approved_base_and_branch_images_side_by_side(self):
         try:
@@ -216,8 +330,9 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             inbox = next((root / "out").glob("*-inbox.png"))
             # Three panels of 1080 points at the panel height, the gaps around them, and the labels over them.
-            self.assertEqual(Image.open(inbox).size, (3 * 1080 + 4 * compare.GAP, compare.TITLE + compare.LABEL
-                                                      + compare.PANEL_HEIGHT + compare.GAP))
+            with Image.open(inbox) as image:
+                self.assertEqual(image.size, (3 * 1080 + 4 * compare.GAP, compare.TITLE + compare.LABEL
+                                              + compare.PANEL_HEIGHT + compare.GAP))
             self.assertIn("The lobby sits last.", (root / "out" / "index.html").read_text())
             self.assertIn("missing: session-room: no image for scene session-working", result.stdout)
 

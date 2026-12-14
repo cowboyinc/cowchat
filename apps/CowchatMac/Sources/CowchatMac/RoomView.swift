@@ -134,7 +134,7 @@ struct ChatRoomView: View {
         .background(SemanticColor.surface500)
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
-            if isAccountRoom { await workspace.participants.load(room.id) }
+            if isAccountRoom { _ = await workspace.participants.load(room.id) }
         }
         .sheet(isPresented: $isRoomKeyPresented) {
             RoomKeySheet(roomName: room.name, isUnlocked: store.unlockedRoomIDs.contains(room.id),
@@ -260,6 +260,7 @@ struct ChatRoomView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(title)
                         .gallopText(.h4, color: SemanticColor.textPrimary)
+                        .lineLimit(1)
                     if room.encrypted {
                         GallopIconView(icon: .lock, fallbackSystemName: "lock.fill", size: 12)
                             .foregroundStyle(SemanticColor.iconTertiary)
@@ -301,12 +302,12 @@ struct ChatRoomView: View {
         workspace.showRoomPeople(!workspace.showsRoomPeople)
     }
 
-    /// The People panel for this room, with its people from the room's participants, named and marked as the room
-    /// names and marks its senders.
+    /// The session bound to this room already has its name in the header.
     private var peoplePanel: some View {
         let senders = senders
         return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants[room.id],
-                               ownAgentNames: sessions.roomNames,
+                               sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
+                               roomSessionID: workspace.roomSession(of: room.id)?.id,
                                harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
                                reload: { await workspace.participants.refresh($0) })
     }

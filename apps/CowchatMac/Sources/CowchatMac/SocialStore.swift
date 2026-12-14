@@ -70,6 +70,8 @@ final class SocialStore: ObservableObject {
     private let hostedCredentialFile: HostedAgentCredentialFile
     private let session: URLSession
     private var generation = UUID()
+    private var roomRequest = 0
+    private var lastRooms = 0
     private var loginTask: Task<Void, Never>?
     private var oauthCallback: SocialOAuthCallback?
     private enum RefreshState { case idle, running, queued }
@@ -185,6 +187,8 @@ final class SocialStore: ObservableObject {
             guard ticket == generation, !Task.isCancelled else { return }
             let invitationList: SocialInvitations = try await boundAPI.social(["room-invitations"])
             guard ticket == generation, !Task.isCancelled else { return }
+            roomRequest += 1
+            let number = roomRequest
             let roomList: SocialRooms = try await boundAPI.social(["rooms"])
             guard ticket == generation, !Task.isCancelled else { return }
             var loadedSetup: SetupReply?
@@ -199,7 +203,7 @@ final class SocialStore: ObservableObject {
             agents = agentList.agents
             invitations = invitationList.invitations.filter { $0.status == "pending" && $0.to.id == me.account.id }
             sentInvitations = invitationList.invitations.filter { $0.status == "pending" && $0.from.id == me.account.id }
-            rooms = roomList.rooms
+            applyRooms(roomList, request: number)
             if let loadedSetup {
                 setup = loadedSetup.setup
                 managedBotID = loadedSetup.managedBotID
@@ -399,18 +403,32 @@ final class SocialStore: ObservableObject {
         catch { if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm session revocation. \(error.localizedDescription)" } }
     }
 
-    func perform(_ operation: (SocialAPI) async throws -> Void) async {
-        guard !busy, phase == .signedIn, oauthFlow == nil else { return }
+    var canPerform: Bool { !busy && phase == .signedIn && oauthFlow == nil }
+
+    /// A pane that owns its error keeps it out of the account's shared error message. A rejected selection needs
+    /// a fresh live list before the buttons are enabled again, since the server validates the whole batch.
+    @discardableResult
+    func perform(refreshSessionsOnFailure: Bool = false, onFailure: ((String) -> Void)? = nil,
+                 _ operation: (SocialAPI) async throws -> Void) async -> Bool {
+        guard canPerform else { return false }
         let ticket = generation
         busy = true
         errorMessage = nil
         defer { if ticket == generation { busy = false } }
         do {
             try await operation(try boundAPI())
-            guard ticket == generation else { return }
+            guard ticket == generation else { return false }
             await refresh()
+            guard ticket == generation else { return false }
             onRoomsChanged?()
-        } catch { if ticket == generation { errorMessage = error.localizedDescription } }
+            return true
+        } catch {
+            guard ticket == generation else { return false }
+            if refreshSessionsOnFailure { await refreshRooms() }
+            guard ticket == generation else { return false }
+            if let onFailure { onFailure(error.localizedDescription) } else { errorMessage = error.localizedDescription }
+            return false
+        }
     }
 
     /// Lists the account's rooms again on their own, as a `session_state` that names a room not yet listed asks, so a
@@ -418,7 +436,16 @@ final class SocialStore: ObservableObject {
     func refreshRooms() async {
         guard phase == .signedIn, savedSession != nil else { return }
         let ticket = generation
+        roomRequest += 1
+        let number = roomRequest
         guard let list: SocialRooms = try? await boundAPI().social(["rooms"]), ticket == generation else { return }
+        applyRooms(list, request: number)
+    }
+
+    /// An earlier account poll must not put a session back after a failed Add or Join refreshed the list.
+    private func applyRooms(_ list: SocialRooms, request: Int) {
+        guard request > lastRooms else { return }
+        lastRooms = request
         rooms = list.rooms
     }
 
@@ -1000,5 +1027,21 @@ private struct SetupReply: Decodable {
         setup = try container.decodeIfPresent(SocialSetup.self, forKey: .setup)
         let fields = setup == nil ? nil : try? container.nestedContainer(keyedBy: Keys.self, forKey: .setup)
         botCreated = (try? fields?.decodeIfPresent(Bool.self, forKey: .botCreated)) ?? nil
+    }
+}
+
+extension SocialAPI {
+    /// Both admission routes validate every ID before writing. Keep reapproval idempotent on older servers too.
+    func admit(_ ids: Set<String>, to roomID: String, invitationID: String? = nil) async throws {
+        guard ids.count <= SessionSelection.limit else { throw CowchatConnectionError.invalidResponse }
+        let body = ["agent_ids": ids.sorted()]
+        if let invitationID {
+            struct Reply: Decodable { let roomId: String }
+            let reply: Reply = try await social(["room-invitations", invitationID, "accept"], method: "POST", body: body)
+            guard reply.roomId == roomID else { throw CowchatConnectionError.invalidResponse }
+        } else {
+            guard !ids.isEmpty else { throw CowchatConnectionError.invalidResponse }
+            let _: SocialAcknowledgement = try await social(["rooms", roomID, "agents"], method: "POST", body: body)
+        }
     }
 }
