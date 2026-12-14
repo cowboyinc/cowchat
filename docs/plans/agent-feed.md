@@ -44,7 +44,7 @@ bash scripts/test-social-contract.sh
 (cd apps/CowchatiOS && xcodegen generate && xcodebuild -project CowchatiOS.xcodeproj -scheme CowchatiOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build)
 ```
 
-Each task gets one local commit. Stage its files explicitly from the repository root. Use `git -c user.name=Patrick -c user.email=pmandia@me.com commit -m "…"` and check the author. Keep `.superpowers/`, `target/` and build output out of Git. No push, PR, merge, tag or deployment tonight.
+Each task gets one local commit. Stage its files explicitly from the repository root. Commit as Patrick and check the author. Keep `.superpowers/`, `target/` and build output out of Git. No push, PR, merge, tag or deployment tonight.
 
 Astra lists every check run, its result, every check it couldn't run and why in `.superpowers/sdd/agent-feed/<task>-report.md`. Claude records the outside results. **Never call a task done while a required check is unrun or failing.**
 
