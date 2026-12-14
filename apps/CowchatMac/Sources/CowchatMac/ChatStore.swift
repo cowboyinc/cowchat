@@ -52,6 +52,20 @@ final class ChatStore: ObservableObject {
     @Published private(set) var readState = RoomReadState()
     /// Rooms whose switch shows every message, agents' unmarked ones included. Kept on this Mac.
     @Published private(set) var showsAllMessagesRoomIDs: Set<String> = []
+    /// Per-room local notification preferences (mode + watched actors). Kept on this Mac.
+    @Published private(set) var roomNotificationPreferences: [String: RoomNotificationPreference] = [:]
+    /// Rooms where a posse door presence or forwarded actor message has been observed.
+    @Published private(set) var posseRoomIDs: Set<String> = []
+    /// Called on every live or background-polled non-thinking/non-activity message with its decrypted text (if available) and room.
+    var onIncomingMessage: ((ChatMessage, String?, Room) -> Void)? {
+        didSet {
+            if onIncomingMessage != nil {
+                startBackgroundNotificationPolling()
+            } else {
+                stopBackgroundNotificationPolling()
+            }
+        }
+    }
     @Published private var tagFilterByRoomID: [String: String] = [:]
     @Published private(set) var isSearchingMessages = false
     @Published private(set) var roomMessagePreviews: [String: String] = [:]
@@ -103,6 +117,7 @@ final class ChatStore: ObservableObject {
     private let localServerSupervisor: (any LocalServerSupervising)?
     private let localServerRetryDelaysNanoseconds: [UInt64]
     private let memberRefreshRetryDelayNanoseconds: UInt64
+    private let backgroundNotificationPollIntervalNanoseconds: UInt64
     private let defaults: UserDefaults
     private var connectionConfigurationError: Error?
     private var connectionAttemptTask: Task<Void, Never>?
@@ -122,6 +137,10 @@ final class ChatStore: ObservableObject {
     private var messageSearchTask: Task<Void, Never>?
     private var setupReadinessTask: Task<Void, Never>?
     private var roomPreviewTask: Task<Void, Never>?
+    private var backgroundNotificationTask: Task<Void, Never>?
+    private var activeBackgroundNotificationPollTask: Task<Void, Never>?
+    private var backgroundNotificationGeneration = 0
+    private var lastSeenSeqByRoomID: [String: Int] = [:]
     private var messageSearchGeneration = 0
     private var activeMessageSearchContext: MessageSearchContext?
     private var completedMessageSearchContext: MessageSearchContext?
@@ -240,7 +259,8 @@ final class ChatStore: ObservableObject {
             800_000_000,
             1_600_000_000,
         ],
-        memberRefreshRetryDelayNanoseconds: UInt64 = 2_000_000_000
+        memberRefreshRetryDelayNanoseconds: UInt64 = 2_000_000_000,
+        backgroundNotificationPollIntervalNanoseconds: UInt64 = 5_000_000_000
     ) {
         self.roomCredentialStore = roomCredentialStore
         self.connection = connection
@@ -250,6 +270,7 @@ final class ChatStore: ObservableObject {
         self.connectionConfigurationError = connectionConfigurationError
         self.localServerRetryDelaysNanoseconds = localServerRetryDelaysNanoseconds
         self.memberRefreshRetryDelayNanoseconds = memberRefreshRetryDelayNanoseconds
+        self.backgroundNotificationPollIntervalNanoseconds = backgroundNotificationPollIntervalNanoseconds
         self.defaults = defaults
         let hadExistingAgentID = !(defaults.string(forKey: "CowchatMac.agentID") ?? "").isEmpty
         CowchatOnboarding.migrateExistingUser(
@@ -266,6 +287,7 @@ final class ChatStore: ObservableObject {
         setupRoomIDs = localPreferences.pendingSetupRoomIDs
         readState = localPreferences.roomReadState ?? RoomReadState()
         showsAllMessagesRoomIDs = localPreferences.showsAllMessagesRoomIDs
+        roomNotificationPreferences = localPreferences.roomNotifications
         // One-time cleanup: the setup-screen takeover was removed in the
         // onboarding redesign (spec 2026-08-07); stale persisted IDs would
         // otherwise sit orphaned forever.
@@ -424,6 +446,7 @@ final class ChatStore: ObservableObject {
             }
             guard expectedProfileGeneration == profileGeneration else { return }
             startSetupReadinessPolling()
+            startBackgroundNotificationPolling()
             onConnected?()
         } catch {
             guard expectedProfileGeneration == profileGeneration,
@@ -562,14 +585,84 @@ final class ChatStore: ObservableObject {
         try await connection.revokeInvite(inviteID: id)
     }
 
-    /// Redeems an invite for THIS store's key and returns the granted room
-    /// once it lands in the refreshed room list.
-    func redeemInvite(token: String) async throws -> Room? {
+    /// What an invite redeem did: the room it let the person into, the room itself once it is in the room list, and
+    /// whether the room's saved key was kept over the pasted one.
+    struct InviteRedemption: Equatable {
+        let roomID: String
+        let room: Room?
+        var keptSavedRoomKey = false
+    }
+
+    /// Redeems an invite for THIS store's key, optionally saves its room key
+    /// immediately so encrypted messages decrypt on first load, and returns the
+    /// granted room once it lands in the refreshed room list.
+    func redeemInvite(token: String, roomKey: String? = nil) async throws -> InviteRedemption {
         let roomID = try await connection.redeemInvite(
             token: token.trimmingCharacters(in: .whitespacesAndNewlines)
         )
+        var kept = false
+        if let roomKey = ParsedInvite.normalizeRoomKey(roomKey) {
+            let redeemed = RedeemedRoom(roomID: roomID, profile: connectionProfile)
+            kept = try await saveRedeemedRoomSecret(roomKey, for: redeemed) == .keptSaved
+        }
         try? await refreshRooms(selectFallbackForMissingSelection: false)
-        return rooms.first { $0.id == roomID }
+        return InviteRedemption(roomID: roomID, room: rooms.first { $0.id == roomID }, keptSavedRoomKey: kept)
+    }
+
+    // copy:
+    /// What the person is told when a redeem keeps the room's saved key and drops the pasted one.
+    static let keptSavedRoomKeyNotice = "Kept the key already saved for this room. The pasted key wasn't used."
+
+    enum RedeemedRoomKey: Equatable {
+        case saved
+        case keptSaved
+    }
+
+    /// Saves a pasted room key for a room an invite let the person into, on the connection that redeemed it. The key
+    /// is checked against the encrypted messages in that room's own history, since the open room may be another one,
+    /// and that one check decides: the feed check of `saveRoomSecret`, for a key typed into a room's key sheet, is not
+    /// applied again. A room's history can mix keys, so the check asks which keys open any of its messages, not only the
+    /// newest:
+    /// - With no saved key, a pasted key that opens none of them is refused. One that opens some, or a room with nothing
+    ///   encrypted yet, is saved.
+    /// - A saved key is replaced only when it opens none of them and the pasted key opens some. Otherwise it is kept,
+    ///   so a stale or mistyped key never locks history that could be read before. Switching keys on purpose is the
+    ///   room key sheet's job.
+    ///
+    /// Nothing is written once the connection's profile has changed since the redeem, even mid-check. Every failure
+    /// names the room, since the invite is spent by now.
+    func saveRedeemedRoomSecret(_ secret: String, for redeemed: RedeemedRoom) async throws -> RedeemedRoomKey {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let roomID = redeemed.roomID
+        let profile = connectionProfile
+        let generation = profileGeneration
+        guard RedeemedRoom(roomID: roomID, profile: profile) == redeemed else {
+            throw InviteRedeemError.redeemedRoomMoved
+        }
+        do {
+            let saved = try roomCredentialStore.credential(for: redeemed.keyScope).flatMap { $0.isEmpty ? nil : $0 }
+            if saved == trimmed { return .saved }
+            let history = try await connection.history(roomID: roomID, limit: 50)
+            guard generation == profileGeneration, connectionProfile == profile else {
+                throw InviteRedeemError.redeemedRoomMoved
+            }
+            let encrypted = history.filter { $0.content.hasPrefix("cow1:") }
+            func opensAny(_ key: String) -> Bool {
+                encrypted.contains { (try? RoomCrypto.decrypt($0.content, secret: key, roomID: roomID)) != nil }
+            }
+            let pastedOpens = encrypted.isEmpty || opensAny(trimmed)
+            if let saved {
+                guard !encrypted.isEmpty, pastedOpens, !opensAny(saved) else { return .keptSaved }
+            } else if !pastedOpens {
+                throw InviteRedeemError.roomKeyMismatch(redeemed)
+            }
+            try storeRoomSecret(trimmed, forRoomID: roomID)
+            return .saved
+        } catch let error as InviteRedeemError {
+            throw error
+        } catch {
+            throw InviteRedeemError.roomKeyNotSaved(redeemed)
+        }
     }
 
     /// Full paste-able prompt around an explicitly minted token.
@@ -639,6 +732,7 @@ final class ChatStore: ObservableObject {
         reconnectTask = nil
         connectionAttemptTask?.cancel()
         connectionAttemptTask = nil
+        stopBackgroundNotificationPolling()
         connectionAttemptGeneration += 1
         // A manual retry starts a new transport session even when the selected
         // profile is unchanged. Fence every operation still awaiting the old
@@ -680,6 +774,7 @@ final class ChatStore: ObservableObject {
         reconnectTask = nil
         connectionAttemptTask?.cancel()
         connectionAttemptTask = nil
+        stopBackgroundNotificationPolling()
         connectionAttemptGeneration += 1
         profileGeneration += 1
         isRefreshingRooms = false
@@ -782,6 +877,7 @@ final class ChatStore: ObservableObject {
         reconnectTask = nil
         connectionAttemptTask?.cancel()
         connectionAttemptTask = nil
+        stopBackgroundNotificationPolling()
         connectionAttemptGeneration += 1
         profileGeneration += 1
         connection.disconnect()
@@ -821,6 +917,8 @@ final class ChatStore: ObservableObject {
         setupReadinessTask = nil
         roomPreviewTask?.cancel()
         roomPreviewTask = nil
+        stopBackgroundNotificationPolling()
+        lastSeenSeqByRoomID = [:]
         memberRefreshTask?.cancel()
         memberRefreshTask = nil
         cancelMemberRefreshRetry()
@@ -837,6 +935,7 @@ final class ChatStore: ObservableObject {
         slackRefreshTask?.cancel()
         slackRefreshTask = nil
         slackConnectedRoomIDs = []
+        posseRoomIDs = []
         rooms = []
         selectedRoomID = nil
         messages = []
@@ -873,6 +972,7 @@ final class ChatStore: ObservableObject {
         setupRoomIDs = localPreferences.pendingSetupRoomIDs
         readState = localPreferences.roomReadState ?? RoomReadState()
         showsAllMessagesRoomIDs = localPreferences.showsAllMessagesRoomIDs
+        roomNotificationPreferences = localPreferences.roomNotifications
         connectionStatus = .disconnected
         surfacedSpawnFailureDescription = nil
     }
@@ -1091,6 +1191,11 @@ final class ChatStore: ObservableObject {
                       generation == roomSelectionGeneration,
                       selectedRoomID == room.roomID else { return }
                 recordHistoricalAgentActivity(in: rawHistory, now: Date())
+                if rawHistory.contains(where: \.isFromPosseDoor) {
+                    posseRoomIDs.insert(room.roomID)
+                }
+                let maxSeq = rawHistory.map(\.seq).max() ?? 0
+                lastSeenSeqByRoomID[room.roomID] = max(lastSeenSeqByRoomID[room.roomID] ?? 0, maxSeq)
                 let history = Self.visibleMessages(in: rawHistory)
                 messages = Self.merging(history: history, live: messages)
                 if let latest = messages.last(where: showsInFeed) { updateRoomPreview(from: latest) }
@@ -1227,6 +1332,43 @@ final class ChatStore: ObservableObject {
 
     func showsAllMessages(in roomID: String) -> Bool {
         showsAllMessagesRoomIDs.contains(roomID)
+    }
+
+    func isPosse(_ room: Room) -> Bool {
+        room.isPosse || posseRoomIDs.contains(room.id)
+    }
+
+    func notificationPreference(for room: Room) -> RoomNotificationPreference {
+        roomNotificationPreferences[room.id]
+            ?? RoomNotificationPreference.defaultPreference(isPosse: isPosse(room))
+    }
+
+    func setNotificationMode(_ mode: RoomNotificationMode, for room: Room) {
+        var preference = notificationPreference(for: room)
+        guard preference.mode != mode else { return }
+        preference.mode = mode
+        setNotificationPreference(preference, for: room)
+    }
+
+    func setWatchedActors(_ actors: [String], for room: Room) {
+        let normalized = RoomNotificationPreference.normalizeActors(actors)
+        var preference = notificationPreference(for: room)
+        guard preference.watchedActors != normalized else { return }
+        preference.watchedActors = normalized
+        setNotificationPreference(preference, for: room)
+    }
+
+    func setNotificationPreference(_ preference: RoomNotificationPreference, for room: Room) {
+        let normalized = RoomNotificationPreference(
+            mode: preference.mode,
+            watchedActors: preference.watchedActors
+        )
+        guard roomNotificationPreferences[room.id] != normalized else { return }
+        roomNotificationPreferences[room.id] = normalized
+        localPreferences.saveRoomNotifications(roomNotificationPreferences)
+        if normalized.mode != .muted {
+            startBackgroundNotificationPolling()
+        }
     }
 
     /// The room menu's switch: every message in the room, or only what people wrote and what agents marked for people.
@@ -1446,6 +1588,25 @@ final class ChatStore: ObservableObject {
         RenderCaches.clearPlaintext()
     }
 
+    func decryptedContent(for message: ChatMessage) -> String? {
+        guard message.content.hasPrefix("cow1:") else { return message.content }
+        let secret: String?
+        if let cached = roomSecrets[message.roomID] {
+            secret = cached
+        } else {
+            let account = RoomCrypto.credentialAccount(profile: connectionProfile, roomID: message.roomID)
+            if let loaded = try? roomCredentialStore.credential(for: account), !loaded.isEmpty {
+                roomSecrets[message.roomID] = loaded
+                unlockedRoomIDs.insert(message.roomID)
+                secret = loaded
+            } else {
+                secret = nil
+            }
+        }
+        guard let secret else { return nil }
+        return try? RoomCrypto.decrypt(message.content, secret: secret, roomID: message.roomID)
+    }
+
     private func loadRoomSecret(for room: Room) {
         guard room.encrypted else { return }
         do {
@@ -1459,15 +1620,28 @@ final class ChatStore: ObservableObject {
         } catch { present(error) }
     }
 
-    func saveRoomSecret(_ secret: String, for room: Room) throws {
-        guard !secret.isEmpty else { throw RoomCrypto.Failure.invalidText }
-        if let encrypted = messages.first(where: { $0.roomID == room.id && $0.content.hasPrefix("cow1:") }) {
-            _ = try RoomCrypto.decrypt(encrypted.content, secret: secret, roomID: room.id)
+    func saveRoomSecret(_ secret: String, forRoomID roomID: String) throws {
+        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw RoomCrypto.Failure.invalidText }
+        if let encrypted = messages.first(where: { $0.roomID == roomID && $0.content.hasPrefix("cow1:") }) {
+            _ = try RoomCrypto.decrypt(encrypted.content, secret: trimmed, roomID: roomID)
         }
-        try roomCredentialStore.setCredential(secret, for: RoomCrypto.credentialAccount(profile: connectionProfile, roomID: room.id))
+        try storeRoomSecret(trimmed, forRoomID: roomID)
+    }
+
+    /// Writes a room key that has passed its check to Keychain and unlocks the room with it.
+    private func storeRoomSecret(_ trimmed: String, forRoomID roomID: String) throws {
+        try roomCredentialStore.setCredential(
+            trimmed,
+            for: RoomCrypto.credentialAccount(profile: connectionProfile, roomID: roomID)
+        )
         clearDisplayedPlaintext()
-        roomSecrets[room.id] = secret
-        unlockedRoomIDs.insert(room.id)
+        roomSecrets[roomID] = trimmed
+        unlockedRoomIDs.insert(roomID)
+    }
+
+    func saveRoomSecret(_ secret: String, for room: Room) throws {
+        try saveRoomSecret(secret, forRoomID: room.id)
     }
 
     /// Export only the selected room's saved secret, over authenticated HTTPS,
@@ -1513,6 +1687,7 @@ final class ChatStore: ObservableObject {
             do {
                 let message = try await connection.send(roomID: room.roomID, content: wireContent, mentions: mentions)
                 guard expectedProfileGeneration == profileGeneration else { return }
+                lastSeenSeqByRoomID[message.roomID] = max(lastSeenSeqByRoomID[message.roomID] ?? 0, message.seq)
                 if selectedRoomID == room.roomID { append(message) }
             } catch {
                 guard expectedProfileGeneration == profileGeneration else { return }
@@ -1542,6 +1717,7 @@ final class ChatStore: ObservableObject {
         switch type {
         case "message_received":
             if let message = try? decode(ChatMessage.self, payload) {
+                lastSeenSeqByRoomID[message.roomID] = max(lastSeenSeqByRoomID[message.roomID] ?? 0, message.seq)
                 let receivedAt = Date()
                 recordLiveAgentActivity(message, receivedAt: receivedAt)
                 lastThinkingAt = RoomSidebarPresentation.updatedThinkingByAgent(
@@ -1559,6 +1735,9 @@ final class ChatStore: ObservableObject {
                     updateRoomActivity(from: message)
                     break
                 }
+                if message.isFromPosseDoor {
+                    posseRoomIDs.insert(message.roomID)
+                }
                 if message.agentID != agentID {
                     markSetupRoomReadyIfNeeded(roomID: message.roomID)
                 }
@@ -1572,6 +1751,7 @@ final class ChatStore: ObservableObject {
                 } else {
                     updateRoomActivity(from: message)
                 }
+                deliverIncomingMessageNotification(for: message)
             }
         case "room_created":
             if let room = try? decode(Room.self, payload),
@@ -1673,6 +1853,7 @@ final class ChatStore: ObservableObject {
             setupReadinessGeneration += 1
             roomPreviewTask?.cancel()
             roomPreviewTask = nil
+            stopBackgroundNotificationPolling()
         }
         if case .failed = status {
             scheduleReconnect()
@@ -1832,6 +2013,9 @@ final class ChatStore: ObservableObject {
         lastAppliedMemberRefreshGeneration = generation
         roomMembers = members.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        if members.contains(where: \.isPosseDoor) {
+            posseRoomIDs.insert(roomID)
         }
         updateRoomMemberCount(
             roomID: roomID,
@@ -2066,6 +2250,150 @@ final class ChatStore: ObservableObject {
         if selectedRoomAwaitingFirstAgent { await refreshMembers() }
     }
 
+    private func startBackgroundNotificationPolling() {
+        guard backgroundNotificationTask == nil,
+              connectionStatus.isConnected,
+              onIncomingMessage != nil else { return }
+        backgroundNotificationGeneration += 1
+        let generation = backgroundNotificationGeneration
+        let expectedProfileGeneration = profileGeneration
+        let interval = backgroundNotificationPollIntervalNanoseconds
+        backgroundNotificationTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self,
+                      expectedProfileGeneration == profileGeneration,
+                      generation == backgroundNotificationGeneration,
+                      connectionStatus.isConnected,
+                      onIncomingMessage != nil else { break }
+                await pollBackgroundRoomNotifications()
+                guard !Task.isCancelled,
+                      expectedProfileGeneration == profileGeneration,
+                      generation == backgroundNotificationGeneration,
+                      connectionStatus.isConnected,
+                      onIncomingMessage != nil else { break }
+                do {
+                    try await Task.sleep(nanoseconds: interval)
+                } catch {
+                    break
+                }
+            }
+            guard let self,
+                  expectedProfileGeneration == profileGeneration,
+                  generation == backgroundNotificationGeneration else { return }
+            backgroundNotificationTask = nil
+        }
+    }
+
+    private func stopBackgroundNotificationPolling() {
+        backgroundNotificationGeneration += 1
+        backgroundNotificationTask?.cancel()
+        backgroundNotificationTask = nil
+        activeBackgroundNotificationPollTask?.cancel()
+        activeBackgroundNotificationPollTask = nil
+    }
+
+    /// Checks non-selected rooms with active notification preferences for new messages
+    /// using `get_history(since_seq:)` so notifications still fire after switching rooms
+    /// on the same server (since live `message_received` broadcasts only reach the
+    /// currently joined room).
+    func pollBackgroundRoomNotifications() async {
+        if let inFlight = activeBackgroundNotificationPollTask {
+            await inFlight.value
+        }
+        guard !Task.isCancelled,
+              connectionStatus.isConnected,
+              onIncomingMessage != nil else { return }
+        let task = Task<Void, Never> { [weak self] in
+            await self?.performBackgroundRoomNotificationsPoll()
+        }
+        activeBackgroundNotificationPollTask = task
+        await task.value
+        if activeBackgroundNotificationPollTask == task {
+            activeBackgroundNotificationPollTask = nil
+        }
+    }
+
+    private func performBackgroundRoomNotificationsPoll() async {
+        guard !Task.isCancelled,
+              connectionStatus.isConnected,
+              onIncomingMessage != nil else { return }
+        let expectedProfileGeneration = profileGeneration
+
+        let candidates = rooms.filter { room in
+            room.id != selectedRoomID
+                && !isArchived(room)
+                && notificationPreference(for: room).mode != .muted
+        }
+
+        for room in candidates {
+            guard !Task.isCancelled,
+                  expectedProfileGeneration == profileGeneration,
+                  connectionStatus.isConnected,
+                  onIncomingMessage != nil else { return }
+            guard room.id != selectedRoomID else { continue }
+
+            if let lastSeenSeq = lastSeenSeqByRoomID[room.id] {
+                guard let newer = try? await connection.history(
+                    roomID: room.id,
+                    limit: 50,
+                    sinceSeq: lastSeenSeq
+                ) else { continue }
+                guard !Task.isCancelled,
+                      expectedProfileGeneration == profileGeneration,
+                      connectionStatus.isConnected else { return }
+
+                let sorted = newer.filter { $0.seq > lastSeenSeq }.sorted { $0.seq < $1.seq }
+                guard !sorted.isEmpty else { continue }
+                var maxSeq = lastSeenSeq
+                for message in sorted {
+                    if message.seq > maxSeq { maxSeq = message.seq }
+                    if message.isThinking { continue }
+                    if message.isFromPosseDoor {
+                        posseRoomIDs.insert(message.roomID)
+                    }
+                    if message.agentID != agentID {
+                        markSetupRoomReadyIfNeeded(roomID: message.roomID)
+                    }
+                    updateRoomActivity(from: message)
+                    deliverIncomingMessageNotification(for: message)
+                }
+                lastSeenSeqByRoomID[room.id] = max(lastSeenSeqByRoomID[room.roomID] ?? 0, maxSeq)
+            } else {
+                // First time observing this non-selected room in this session: seed
+                // its sequence watermark without firing notifications for older history.
+                guard let latest = try? await connection.history(
+                    roomID: room.id,
+                    limit: 1,
+                    before: nil
+                ) else { continue }
+                guard !Task.isCancelled,
+                      expectedProfileGeneration == profileGeneration,
+                      connectionStatus.isConnected else { return }
+                let seedSeq = latest.map(\.seq).max() ?? 0
+                lastSeenSeqByRoomID[room.id] = max(lastSeenSeqByRoomID[room.id] ?? 0, seedSeq)
+            }
+        }
+    }
+
+    private func deliverIncomingMessageNotification(for message: ChatMessage) {
+        guard !message.isThinking, !message.isActivity, let onIncomingMessage else { return }
+        let room = rooms.first(where: { $0.id == message.roomID }) ?? Room(
+            roomID: message.roomID,
+            name: "Room",
+            description: nil,
+            parentID: nil,
+            createdAt: message.timestamp,
+            createdBy: nil,
+            visibility: "private",
+            lastActivity: message.timestamp,
+            memberCount: nil,
+            encrypted: message.content.hasPrefix("cow1:"),
+            kind: posseRoomIDs.contains(message.roomID) ? "posse" : nil
+        )
+        let decrypted = decryptedContent(for: message)
+        onIncomingMessage(message, decrypted, room)
+    }
+
     private func append(_ message: ChatMessage) {
         guard !messages.contains(where: { $0.id == message.id }) else { return }
         messages.append(message)
@@ -2247,6 +2575,11 @@ final class ChatStore: ObservableObject {
         rooms.removeAll { $0.roomID == roomID }
         archivedRoomIDs.remove(roomID)
         setupRoomIDs.remove(roomID)
+        posseRoomIDs.remove(roomID)
+        lastSeenSeqByRoomID.removeValue(forKey: roomID)
+        if roomNotificationPreferences.removeValue(forKey: roomID) != nil {
+            localPreferences.saveRoomNotifications(roomNotificationPreferences)
+        }
         localPreferences.savePendingSetupRoomIDs(setupRoomIDs)
         draftsByRoomID.removeValue(forKey: roomID)
         failedDraftRestorationsByRoomID.removeValue(forKey: roomID)
@@ -2291,7 +2624,8 @@ final class ChatStore: ObservableObject {
             visibility: room.visibility,
             lastActivity: room.lastActivity ?? existing.lastActivity,
             memberCount: room.memberCount ?? existing.memberCount,
-            encrypted: room.encrypted
+            encrypted: room.encrypted,
+            kind: room.kind ?? existing.kind
         )
         rooms[index] = merged
         if joinedRoomID == room.id, room.memberCount != nil {

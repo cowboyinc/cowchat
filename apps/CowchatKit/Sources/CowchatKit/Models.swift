@@ -25,8 +25,17 @@ public struct Room: Codable, Identifiable, Hashable {
     public let lastActivity: String?
     public let memberCount: Int?
     public let encrypted: Bool
+    public let kind: String?
 
     public var id: String { roomID }
+
+    public var isPosse: Bool {
+        kind?.localizedCaseInsensitiveCompare("posse") == .orderedSame
+    }
+
+    public func isPosse(members: [AgentPresence]) -> Bool {
+        isPosse || members.contains(where: \.isPosseDoor)
+    }
 
     public enum CodingKeys: String, CodingKey {
         case roomID = "room_id"
@@ -38,6 +47,34 @@ public struct Room: Codable, Identifiable, Hashable {
         case lastActivity = "last_activity"
         case memberCount = "member_count"
         case encrypted
+        case kind
+    }
+
+    private enum ExtraCodingKeys: String, CodingKey {
+        case roomKind = "room_kind"
+        case metadata
+    }
+
+    private struct MetadataKindPayload: Decodable {
+        let kind: String?
+        let roomKind: String?
+        let posse: Bool?
+        let posseID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case kind
+            case roomKind = "room_kind"
+            case posse
+            case posseID = "posse_id"
+        }
+
+        var resolvedKind: String? {
+            if let kind, !kind.isEmpty { return kind }
+            if let roomKind, !roomKind.isEmpty { return roomKind }
+            if posse == true { return "posse" }
+            if let posseID, !posseID.isEmpty { return "posse" }
+            return nil
+        }
     }
 
     public init(
@@ -50,7 +87,8 @@ public struct Room: Codable, Identifiable, Hashable {
         visibility: String,
         lastActivity: String?,
         memberCount: Int?,
-        encrypted: Bool
+        encrypted: Bool,
+        kind: String? = nil
     ) {
         self.roomID = roomID
         self.name = name
@@ -62,10 +100,12 @@ public struct Room: Codable, Identifiable, Hashable {
         self.lastActivity = lastActivity
         self.memberCount = memberCount
         self.encrypted = encrypted
+        self.kind = kind
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        let extra = try decoder.container(keyedBy: ExtraCodingKeys.self)
         roomID = try values.decode(String.self, forKey: .roomID)
         name = try values.decode(String.self, forKey: .name)
         description = try values.decodeIfPresent(String.self, forKey: .description)
@@ -76,6 +116,10 @@ public struct Room: Codable, Identifiable, Hashable {
         lastActivity = try values.decodeIfPresent(String.self, forKey: .lastActivity)
         memberCount = try values.decodeIfPresent(Int.self, forKey: .memberCount)
         encrypted = try values.decodeIfPresent(Bool.self, forKey: .encrypted) ?? false
+        let metadataKind = (try? extra.decodeIfPresent(MetadataKindPayload.self, forKey: .metadata))?.resolvedKind
+        kind = try values.decodeIfPresent(String.self, forKey: .kind)
+            ?? extra.decodeIfPresent(String.self, forKey: .roomKind)
+            ?? metadataKind
     }
 
     public func updating(lastActivity: String) -> Room {
@@ -89,7 +133,8 @@ public struct Room: Codable, Identifiable, Hashable {
             visibility: visibility,
             lastActivity: lastActivity,
             memberCount: memberCount,
-            encrypted: encrypted
+            encrypted: encrypted,
+            kind: kind
         )
     }
 
@@ -104,7 +149,8 @@ public struct Room: Codable, Identifiable, Hashable {
             visibility: visibility,
             lastActivity: lastActivity,
             memberCount: memberCount,
-            encrypted: encrypted
+            encrypted: encrypted,
+            kind: kind
         )
     }
 }
@@ -178,9 +224,11 @@ public struct MessageMetadata: Codable, Equatable {
     public let mentions: [String]
     /// Labels on the message, in `metadata.tags`: what its author set and what the server found in its text.
     public let tags: [MessageTag]
+    /// Posse actor handle when a door forwards an actor's line, e.g. `"scout"`.
+    public let actor: String?
 
     public enum CodingKeys: String, CodingKey {
-        case type, name, sha256, size, attachments, mentions, tags
+        case type, name, sha256, size, attachments, mentions, tags, actor
         case displayExternal = "display_external"
         case blobID = "blob_id"
         case senderKind = "sender_kind"
@@ -202,7 +250,8 @@ public struct MessageMetadata: Codable, Equatable {
         pullRequest: MessagePullRequest? = nil,
         attachments: [MessageAttachment] = [],
         mentions: [String] = [],
-        tags: [MessageTag] = []
+        tags: [MessageTag] = [],
+        actor: String? = nil
     ) {
         self.displayExternal = displayExternal
         self.type = type
@@ -217,6 +266,7 @@ public struct MessageMetadata: Codable, Equatable {
         self.attachments = attachments
         self.mentions = mentions
         self.tags = tags
+        self.actor = actor
     }
 
     public init(from decoder: Decoder) throws {
@@ -236,6 +286,7 @@ public struct MessageMetadata: Codable, Equatable {
             .compactMap(\.attachment) ?? []
         mentions = (try? values.decodeIfPresent([String].self, forKey: .mentions)) ?? []
         tags = (try? values.decodeIfPresent([MessageTag.Lenient].self, forKey: .tags))?.compactMap(\.tag) ?? []
+        actor = try? values.decodeIfPresent(String.self, forKey: .actor)
     }
 }
 
@@ -276,6 +327,28 @@ public struct ChatMessage: Codable, Identifiable, Equatable {
         case timestamp, seq
     }
 
+    public init(
+        messageID: String,
+        roomID: String,
+        agentID: String,
+        agentName: String,
+        content: String,
+        replyToMessage: String? = nil,
+        metadata: MessageMetadata = MessageMetadata(),
+        timestamp: String = "",
+        seq: Int = 0
+    ) {
+        self.messageID = messageID
+        self.roomID = roomID
+        self.agentID = agentID
+        self.agentName = agentName
+        self.content = content
+        self.replyToMessage = replyToMessage
+        self.metadata = metadata
+        self.timestamp = timestamp
+        self.seq = seq
+    }
+
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         messageID = try values.decode(String.self, forKey: .messageID)
@@ -296,6 +369,22 @@ public struct ChatMessage: Codable, Identifiable, Equatable {
 
     public var isThinking: Bool {
         metadata.type?.localizedCaseInsensitiveCompare("thinking") == .orderedSame
+    }
+
+    public var isActivity: Bool {
+        metadata.type?.localizedCaseInsensitiveCompare("activity") == .orderedSame
+    }
+
+    public var isFromPosseDoor: Bool {
+        if let actor = metadata.actor, !actor.isEmpty { return true }
+        let id = agentID.lowercased()
+        let name = agentName.lowercased()
+        return id == "posse"
+            || name == "posse"
+            || id.contains("posse-door")
+            || name.contains("posse-door")
+            || id.contains("cowchat-door")
+            || name.contains("cowchat-door")
     }
 
     public var fileAttachment: FileAttachment? {
@@ -385,6 +474,20 @@ public struct AgentPresence: Codable, Identifiable, Equatable {
             statusDetail: detail,
             progress: progress
         )
+    }
+
+    public var isPosseDoor: Bool {
+        let id = agentID.lowercased()
+        let lowerName = name.lowercased()
+        if id == "posse" || lowerName == "posse"
+            || id.contains("posse-door") || lowerName.contains("posse-door")
+            || id.contains("cowchat-door") || lowerName.contains("cowchat-door") {
+            return true
+        }
+        return capabilities.contains { cap in
+            let lower = cap.lowercased()
+            return lower == "posse-door" || lower == "cowchat-door" || lower == "posse"
+        }
     }
 }
 
