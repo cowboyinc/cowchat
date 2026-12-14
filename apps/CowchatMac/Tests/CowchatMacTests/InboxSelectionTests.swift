@@ -512,7 +512,7 @@ final class InboxSelectionTests: XCTestCase {
         server.hold("DELETE /social/v1/rooms/r1/agents/s-fix")
         try people.press("fix-reconnect")
         people.settle()
-        try people.press("Remove")
+        try people.press("Remove from room")
         try await until("Remove is out") { social.busy }
 
         await workspace.selectInInbox(try item("invitation.inv1", in: workspace.inbox))

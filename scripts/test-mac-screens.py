@@ -256,7 +256,7 @@ class CaptureTests(unittest.TestCase):
             tour.unlink()
 
     def test_wake_peer_has_a_long_session_beside_the_short_name_used_in_people(self):
-        state = {"sessions": {}, "rooms": {"mac-launch": "launch", "pricing-page": "pricing"}}
+        state = {"sessions": {}, "rooms": {"mac-launch": "launch", "pricing-page": "pricing", "Cowboy": "team"}}
         names = {}
         admitted = []
 
@@ -272,6 +272,41 @@ class CaptureTests(unittest.TestCase):
             screens.seed_feed(state)
         self.assertIn("sidebar-search", admitted)
         self.assertEqual([name for name in admitted if len(name) >= 30], ["sidebar-search-keyboard-shortcuts"])
+
+    def test_feed_seeds_a_team_and_a_claude_session_whose_listener_is_not_wake_aware(self):
+        state = {"sessions": {}, "rooms": {"mac-launch": "launch", "pricing-page": "pricing"}}
+        calls = []
+        created = {}
+
+        def social(state, key, method, path, body=None):
+            calls.append((key, method, path, body))
+            if path == "sessions":
+                created[body["name"]] = body
+                return {"session_token": body["name"] + "-token"}
+            if path == "rooms":
+                return {"room_id": "team"}
+            if path == "rooms/team/invitations":
+                return {"id": "invitation"}
+            return {}
+
+        accounts = {"chad": {"id": "chad-id"}, "ryan": {"id": "ryan-id"}, "cal": {"id": "cal-id"}}
+        with patch.multiple(screens, JOIN_USERS={}, social=social,
+                            feed_account=lambda state, login: (login, accounts[login], login)):
+            screens.seed_feed(state)
+        self.assertEqual(state["rooms"]["Cowboy"], "team")
+        self.assertIn(("chad", "POST", "rooms", {"name": "Cowboy", "kind": "team"}), calls)
+        self.assertIn(("chad", "POST", "rooms/team/invitations", {"friend_id": "ryan-id", "proposed_agent_ids": []}),
+                      calls)
+        self.assertIn(("ryan", "POST", "room-invitations/invitation/accept", {"agent_ids": []}), calls)
+        self.assertEqual([key for key, method, path, body in calls if path == "team/sharing"], ["chad", "ryan"])
+        self.assertEqual((created["changelog"]["harness"], created["changelog"]["wake"]), ("claude", {"mode": "all"}))
+        admitted = next(body["agent_ids"] for key, method, path, body in calls
+                        if key == "chad" and path == "rooms/launch/agents")
+        self.assertIn(created["changelog"]["id"], admitted)
+        tokens = json.loads((self.root / "feed" / "heartbeats.json").read_text())
+        self.assertEqual(tokens[created["changelog"]["id"]], ["changelog-token", False],
+                         "changelog's heartbeats never say its listener is wake-aware")
+        self.assertEqual(tokens[created["inbox-badges"]["id"]], ["inbox-badges-token", True])
 
     def test_feed_keeps_admitted_sessions_connected_until_the_last_capture(self):
         account = self.root / "acct" / ".cowchat"
@@ -325,9 +360,9 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(json.loads(metadata), {"harness": "codex", "folder": "repo", "branch": "chad/fix"})
         self.assertEqual({frame["payload"]["room_id"] for frame in frames[1:3]}, {"shared", "second"})
 
-    def test_editor_starts_at_mentions_and_restores_the_own_room_choice(self):
+    def test_wake_scenes_put_back_the_hourly_choice_when_the_run_ends(self):
         saved = {"deviceKey": "test-owner", "account": {"id": "chad"}}
-        path = screens.feed_home("wake-default:mac-launch") / ".cowchat" / "debug-credentials.json"
+        path = screens.feed_home("wake-mentions:inbox-badges") / ".cowchat" / "debug-credentials.json"
         screens.private_write(path, json.dumps({
             "inc.cowboy.cowchat.credentials/cowchat-social-session-v1":
                 base64.b64encode(json.dumps(saved).encode()).decode()
@@ -337,16 +372,36 @@ class CaptureTests(unittest.TestCase):
         def social(state, key, method, route, body=None):
             self.assertEqual(key, "test-owner")
             if method == "GET" and route == "rooms":
-                return {"rooms": [{"owner_id": owner, "name": "inbox-badges", "session": {"agent_id": owner + "-id"}}
-                                  for owner in ("ryan", "chad")]}
+                return {"rooms": [{"owner_id": owner, "name": "inbox-badges", "room_id": owner + "-room",
+                                   "session": {"agent_id": owner + "-id"}} for owner in ("ryan", "chad")]}
             self.assertEqual((method, route), ("PUT", "sessions/chad-id/wake"))
             updates.append(body)
 
         with patch.object(screens, "social", social):
             with ExitStack() as stack:
-                screens.prepare_wake_editor({}, stack)
-                self.assertEqual(updates, [{"mode": "mentions"}])
-            self.assertEqual(updates[-1], {"mode": "roundup", "roundup_minutes": 60})
+                screens.restore_wake_choice({}, stack)
+                self.assertEqual(updates, [], "The scenes pick their own choices through the app")
+            self.assertEqual(updates, [{"mode": "roundup", "roundup_minutes": 60}])
+
+    def test_the_wake_scenes_put_inbox_badges_first_in_the_sidebar(self):
+        saved = {"deviceKey": "test-owner", "account": {"id": "chad"}}
+        path = screens.feed_home("wake-mentions:inbox-badges") / ".cowchat" / "debug-credentials.json"
+        screens.private_write(path, json.dumps({
+            "inc.cowboy.cowchat.credentials/cowchat-social-session-v1":
+                base64.b64encode(json.dumps(saved).encode()).decode()
+        }))
+        screens.private_write(self.root / "feed" / "heartbeats.json", json.dumps({"chad-id": ["badges-token", True]}))
+        posts = []
+
+        def social(state, key, method, route, body=None):
+            if method == "GET" and route == "rooms":
+                return {"rooms": [{"owner_id": "chad", "name": "inbox-badges", "room_id": "badges-room",
+                                   "session": {"agent_id": "chad-id"}}]}
+            posts.append((key, method, route, body["room_id"]))
+
+        with patch.object(screens, "social", social):
+            screens.lift_inbox_badges({})
+        self.assertEqual(posts, [("badges-token", "POST", "sessions/chad-id/messages", "badges-room")])
 
     def test_feed_resumes_each_appearance_and_size_without_repeating_entries(self):
         state = {"captures": [{"file": "98-inbox.png", "shows": "inbox", "how": "test"}],
@@ -364,14 +419,17 @@ class CaptureTests(unittest.TestCase):
 
         with patch.multiple(screens, run=lambda *args: None, quit_app=lambda state: None, launch=launch,
                             feed_heartbeats=lambda state: None, connect_feed_sessions=lambda stack: [],
-                            prepare_wake_editor=lambda state, stack: None,
+                            restore_wake_choice=lambda state, stack: None, lift_inbox_badges=lambda state: None,
                             started=lambda *args: 1, tool=window_tool,
                             log=lambda text: None):
             screens.phase_feed(state)
-            self.assertEqual(len(launches), 45)
-            self.assertEqual(len(screens.FEED), 15)
-            for name in ("default", "roundup", "all", "error"):
-                self.assertIn(f"wake-{name}:mac-launch", screens.FEED)
+            self.assertEqual(len(launches), 57)
+            self.assertEqual(len(screens.FEED), 19)
+            for name in ("mentions", "roundup", "all", "error"):
+                self.assertIn(f"wake-{name}:inbox-badges", screens.FEED)
+            for scene in ("wake-codex:fix-reconnect", "wake-paused:changelog", "wake-team-error:team",
+                          "wake-own-detail:mac-launch"):
+                self.assertIn(scene, screens.FEED)
             for scene in screens.FEED:
                 self.assertEqual([t[1:] for t in launches if t[0] == scene],
                                  [("1080x740", "light"), ("900x740", "light"), ("1080x740", "dark")])
@@ -387,12 +445,31 @@ class CaptureTests(unittest.TestCase):
             screens.phase_feed(state)
             screens.phase_feed(state)
             self.assertEqual(launches, [("wake-people:mac-launch", "1080x740", "dark")])
-            self.assertEqual(len(state["captures"]), 46)
-            self.assertEqual(len(compare.captures(self.root)), 46)
+            self.assertEqual(len(state["captures"]), 58)
+            self.assertEqual(len(compare.captures(self.root)), 58)
             manifest = (self.root / "manifest.md").read_text()
             self.assertEqual(manifest.count("## 100-wake-people-narrow.png"), 1)
             self.assertEqual(manifest.count("## 101-dark-wake-people.png"), 1)
             self.assertIn("dark-join-complete", compare.manifest_notes(self.root))
+
+    def test_the_wake_phase_captures_only_the_wake_scenes(self):
+        state = {"captures": [], "account_port": 19231, "local_port": 19232, "feed": {"ready": True}}
+        launches = []
+
+        def window_tool(command, pid, path):
+            Path(path).touch()
+            return {"width": 2160, "height": 1480}
+
+        with patch.multiple(screens, run=lambda *args: None, quit_app=lambda state: None,
+                            launch=lambda state, target, size, appearance, wait: launches.append(target),
+                            feed_heartbeats=lambda state: None, connect_feed_sessions=lambda stack: [],
+                            restore_wake_choice=lambda state, stack: None, lift_inbox_badges=lambda state: None,
+                            started=lambda *args: 1,
+                            tool=window_tool, log=lambda text: None):
+            screens.PHASES["wake"](state)
+        self.assertEqual(len(launches), 33)
+        self.assertTrue(all(target.startswith("wake-") for target in launches))
+        self.assertEqual(launches[:3], ["wake-people:mac-launch"] * 3)
 
     def test_a_black_capture_does_not_enter_the_manifest(self):
         state = {"captures": []}

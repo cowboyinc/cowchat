@@ -1045,22 +1045,22 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(list.name(of: peer), "sidebar-search")
         XCTAssertEqual(list.ownerHandle(of: peer), "ryan")
         XCTAssertEqual(list.harness(of: peer), .codex)
-        XCTAssertEqual(list.wake(of: peer), "Mentions + 1h")
-        XCTAssertEqual(list.wake(of: room.agents[1]), "Every message")
+        XCTAssertEqual(list.wake(of: peer)?.summary, "Every hour")
+        XCTAssertEqual(list.wake(of: room.agents[1])?.summary, "Every message")
         for (supported, mode, minutes, expected) in [
-            (false, "all", nil, "Mentions"), (false, "roundup", 15, "Mentions"),
-            (true, "mentions", nil, "Mentions"), (true, "roundup", 15, "Mentions + 15m"),
-            (true, "roundup", 30, "Mentions + 30m"), (true, "roundup", 10, "Unavailable"),
-            (true, "future", nil, "Unavailable")
-        ] {
+            (false, "all", nil, "@mentions only"), (false, "roundup", 15, "@mentions only"),
+            (true, "mentions", nil, "@mentions only"), (true, "roundup", 15, "Every 15 min"),
+            (true, "roundup", 30, "Every 30 min"), (true, "roundup", 10, nil),
+            (true, "future", nil, nil)
+        ] as [(Bool, String, Int?, String?)] {
             let updated = wakeRoom(supported: supported, mode: mode, minutes: minutes)
-            XCTAssertEqual(RoomPeopleList(room: updated, viewerID: chad.id, bots: []).wake(of: peer), expected)
+            XCTAssertEqual(RoomPeopleList(room: updated, viewerID: chad.id, bots: []).wake(of: peer)?.summary, expected)
         }
         let old = SocialParticipants(roomId: room.roomId, name: room.name, ownerId: room.ownerId,
                                      historyPolicy: "full", encrypted: false, slackConnected: false,
                                      members: room.members, agents: room.agents)
         let legacy = RoomPeopleList(room: old, viewerID: "member", bots: [])
-        XCTAssertEqual(legacy.wake(of: peer), "Mentions")
+        XCTAssertEqual(legacy.wake(of: peer), .mentions)
         XCTAssertFalse(legacy.canRemove(peer))
         XCTAssertTrue(list.canRemove(peer))
         XCTAssertTrue(RoomPeopleList(room: room, viewerID: ryan.id, bots: []).canRemove(peer))
@@ -1069,12 +1069,17 @@ final class SocialTests: XCTestCase {
 
     @MainActor
     func testBoundSessionWakeLabelAndValueFitInOnePeopleRow() {
-        for wake in ["Mentions", "Mentions + 15m", "Mentions + 30m", "Mentions + 1h", "Every message", "Unavailable"] {
-            let size = NSHostingView(rootView: RoomSessionWakeRow(wake: wake, opensDetail: true)).fittingSize
-            XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24, wake)
+        for wake in SessionWakeChoice.menuOrder.map(\.summary) + [nil] as [String?] {
+            let size = NSHostingView(rootView: RoomSessionWakeRow(wake: wake)).fittingSize
+            XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24, wake ?? "none")
             XCTAssertEqual(size.height, 44, accuracy: 1)
+            // A change that didn't save adds its line under the row, and the row itself keeps its height.
+            let failed = NSHostingView(rootView: RoomSessionWakeRow(wake: wake, failed: true)).fittingSize
+            XCTAssertEqual(failed.height, 44 - 8 + 16 + 8, accuracy: 1)
+            XCTAssertLessThanOrEqual(failed.width, RoomPeoplePanel.width - 24)
         }
-        let peer = RoomSessionWakeRow(wake: "Every message", name: "sidebar-search", harness: .claudeCode, opensDetail: true)
+        let peer = RoomSessionWakeRow(wake: "Every hour", name: "sidebar-search", harness: .claudeCode,
+                                      opensDetail: true)
         let size = NSHostingView(rootView: peer).fittingSize
         XCTAssertLessThanOrEqual(size.width, RoomPeoplePanel.width - 24 - 8)
         XCTAssertEqual(size.height, 44, accuracy: 1)
@@ -1089,18 +1094,18 @@ final class SocialTests: XCTestCase {
         let host = SheetHost(RoomPeoplePanel(social: social, roomID: "room", participants: RoomParticipants(initial: room) { _ in room },
                                              roomSessionID: "own"), size: Self.panelSize)
         XCTAssertFalse(host.labels.contains("inbox-badges"))
-        XCTAssertFalse(host.labels.contains("Wake in shared rooms"), "The bound session has no detail action")
+        XCTAssertFalse(host.labels.contains(SessionWakeWords.setting), "The bound session has no detail action")
         XCTAssertFalse(host.labels.contains("Remove sidebar-search"))
         try host.press("sidebar-search")
         host.settle()
-        XCTAssertEqual(reading(host), ["Back", "Remove"])
+        XCTAssertEqual(reading(host), ["Back", "Remove from room"])
         try host.press("Back")
         host.settle()
         XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").isEmpty)
         try host.press("sidebar-search")
         host.settle()
         server.routes["DELETE /social/v1/rooms/room/agents/peer"] = { _ in (200, #"{"ok":true}"#) }
-        try host.press("Remove")
+        try host.press("Remove from room")
         try await until { !server.calls("DELETE", "/social/v1/rooms/room/agents/peer").isEmpty && !social.busy }
         host.settle()
         XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room/agents/peer").count, 1)
@@ -1121,7 +1126,7 @@ final class SocialTests: XCTestCase {
         XCTAssertGreaterThan(session.frame.minX, 12)
         try host.press("sidebar-search")
         host.settle()
-        XCTAssertEqual(reading(host), ["Back", "Remove"])
+        XCTAssertEqual(reading(host), ["Back", "Remove from room"])
     }
 
     @MainActor

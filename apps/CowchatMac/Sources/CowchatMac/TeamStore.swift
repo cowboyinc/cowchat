@@ -27,6 +27,8 @@ struct TeamBranch: Identifiable, Equatable {
     let pullRequest: MessagePullRequest?
     /// The newest session's repository, "owner/name", when the server sent one.
     var repository: String?
+    /// Every live session on the branch, newest first, which the person's own rows change the wake choice of.
+    var sessionIDs: [String] = []
 
     /// The repo a row shows under its name: the folder, or nothing when the name already is the folder.
     var repo: String { name == folder ? "" : folder }
@@ -106,7 +108,8 @@ enum TeamList {
                 branch: first.branch, state: LiveSession.State(of: sessions.map(\.live)),
                 latestStart: newestFirst.first?.startedAt.cowchatDate ?? .distantPast,
                 room: newestFirst.lazy.compactMap(\.room).first,
-                pullRequest: posted.max { $0.1 < $1.1 }?.0, repository: newestFirst.first?.repository)
+                pullRequest: posted.max { $0.1 < $1.1 }?.0, repository: newestFirst.first?.repository,
+                sessionIDs: newestFirst.map(\.id))
         }
         .sorted { ($0.latestStart, $0.id) > ($1.latestStart, $1.id) }
     }
@@ -210,7 +213,8 @@ final class TeamStore: ObservableObject {
     /// The team chosen in the Team page's team field, or nil for the server's choice when the account has no teams.
     private(set) var teamID: String?
     private var generation = 0
-    private var people: [TeamPerson] = []
+    /// The server's last reply's people, sessions and all.
+    private(set) var people: [TeamPerson] = []
 
     /// Starts over for the account signed in, with no search.
     func use(accountID: String?) {

@@ -3,6 +3,7 @@
 
     python3 scripts/mac-screens.py all          # build, start, seed, capture, stop
     python3 scripts/mac-screens.py build start feed stop  # only the shared-room wake and admission screens
+    python3 scripts/mac-screens.py build start wake stop  # only the wake choice's screens
     python3 scripts/mac-screens.py <phase>...   # build start seed-others first-run seed capture dark feed disconnected
                                                 # join stop, or manifest to write manifest.md again
 
@@ -1472,11 +1473,15 @@ def phase_dark(state: dict) -> None:
 # A single run can capture the feed alone or after the ordinary screens. Each Join has its own test account,
 # invitation and defaults. No capture has to undo a successful Join or hide sessions that really exist.
 FEED = {
-    "wake-people:mac-launch": "Chad and Ryan each head a group. Mentions, Mentions + 1h and Every message "
-                              "end at the right edge. The silent session has its Codex mark.",
-    "wake-peer:mac-launch": "The long sidebar-search-keyboard-shortcuts name truncates before @ryan. "
-                            "Chad can remove the session.",
-    "wake-own:inbox-badges": "Wake in shared rooms and its value share one row with a chevron and no harness mark.",
+    "wake-people:mac-launch": "Chad and Ryan each head a group. Each session's row ends with what it reads, in plain "
+                              "words: Every hour, @mentions only for both Codex sessions and for changelog, "
+                              "whose listener isn't wake-aware, and Every message. There is no editor.",
+    "wake-peer:mac-launch": "The long sidebar-search-keyboard-shortcuts name truncates before @ryan. Reads shared "
+                            "rooms says Every message as text. Remove from room is the only button besides Back.",
+    "wake-own-detail:mac-launch": "Chad's own inbox-badges in the shared room: Back, the mark, the name and @chad, then "
+                                  "Reads shared rooms as text and Remove from room. There is no editor here either.",
+    "wake-own:inbox-badges": "In the session's own room, People has one row, Reads shared rooms, ending with "
+                             "Every hour as text and no chevron.",
     "add-sessions:mac-launch": "The picker opens inside People with empty rings and Add disabled.",
     "add-many:mac-launch": "Thirty sessions scroll under search and the count. Three are ticked. Add stays visible.",
     "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count shows 7 selected above 1 not shown.",
@@ -1487,13 +1492,23 @@ FEED = {
     "join-error:pricing-page": "The message “mail-drafts ended.” sits above Decline and Join. Valid picks remain.",
     "join-complete:pricing-page": "The joined room has People open with the admitted sessions and their choices.",
 }
-WAKE_EDITORS = {
-    "wake-default:mac-launch": "Back sits beside the mark and inbox-badges. Only when mentioned is ticked. Save is disabled.",
-    "wake-roundup:mac-launch": "Mentions and roundup is ticked. The interval is 30 min and Save is enabled.",
-    "wake-all:mac-launch": "Every message is ticked. The interval is hidden and the controls are disabled while saving.",
-    "wake-error:mac-launch": "The proposed 30 min roundup stays selected. “Couldn't save.” appears beside Retry.",
+# Each scene picks its choice through the menu's own handler once the room is open, as a click does.
+WAKE_CHOICES = {
+    "wake-mentions:inbox-badges": "After Only when @mentioned was picked, Reads shared rooms says @mentions only.",
+    "wake-roundup:inbox-badges": "After a catch-up every 30 min was picked, Reads shared rooms says Every 30 min.",
+    "wake-all:inbox-badges": "After Every message was picked, Reads shared rooms says Every message.",
+    "wake-error:inbox-badges": "A catch-up every 30 min was picked and refused. Reads shared rooms still says Every "
+                               "message, and “Couldn't change it. Try again.” sits under it and under inbox-badges' "
+                               "cell, first in the sidebar.",
+    "wake-codex:fix-reconnect": "A Codex session's own room. Reads shared rooms says @mentions only, although its "
+                                "saved choice is Every message, since Codex wakes only for mentions.",
+    "wake-paused:changelog": "A Claude Code session whose listener sent no wake-aware heartbeat. Its saved choice is "
+                             "Every message, but Reads shared rooms says @mentions only, since that is all it reads now.",
+    "wake-team-error:team": "Team with thirty-odd sessions of Chad's under Ryan's three. A change to the first of "
+                            "Chad's rows with a Claude Code session was refused, so “Couldn't change it. Try again.” "
+                            "takes the place of its repo line.",
 }
-FEED.update(WAKE_EDITORS)
+FEED.update(WAKE_CHOICES)
 EXPECTED.update({screen.partition(":")[0]: description for screen, description in FEED.items()})
 
 # Each login is a separate copy of Chad. Only the last invitation is accepted.
@@ -1583,8 +1598,10 @@ def seed_feed(state: dict) -> None:
         launch_room = social(state, chad, "POST", "rooms", {"name": "mac-launch"})["room_id"]
         invitation = invite(chad, "ryan", launch_room)
         social(state, ryan, "POST", f"room-invitations/{invitation}/accept", {"agent_ids": []})
+    # changelog's listener never sends a wake-aware heartbeat, as one of an older plugin's or in a long turn.
     own = [register("chad", "inbox-badges", "claude", "roundup"),
-           register("chad", "fix-reconnect", "codex", "all", legacy=True)]
+           register("chad", "fix-reconnect", "codex", "all", legacy=True),
+           register("chad", "changelog", "claude", "all", legacy=True)]
     peer = [register("ryan", "sidebar-search", "claude", "all", prefix="ryan"),
             register("ryan", "share-sheet", "codex", prefix="ryan"),
             register("ryan", "sidebar-search-keyboard-shortcuts", "claude", "all", prefix="ryan")]
@@ -1599,6 +1616,15 @@ def seed_feed(state: dict) -> None:
                       if r["name"] == "inbox-badges")
         post(own[0], badges, "The unread count now matches the Inbox, including pending invitations.")
     social(state, chad, "POST", "agents", {"name": "Release bot", "mint_only": True})
+    if "Cowboy" not in state["rooms"]:
+        # The team, so Team shows Ryan's sessions over Chad's own.
+        team = social(state, chad, "POST", "rooms", {"name": "Cowboy", "kind": "team"})["room_id"]
+        invitation = social(state, chad, "POST", f"rooms/{team}/invitations",
+                            {"friend_id": users["ryan"][1]["id"], "proposed_agent_ids": []})
+        social(state, ryan, "POST", f"room-invitations/{invitation['id']}/accept", {"agent_ids": []})
+        for key in (chad, ryan):
+            social(state, key, "PUT", "team/sharing", {"sharing": True})
+        state["rooms"]["Cowboy"] = team
     choices("chad", 30)
     register("chad", "mail-drafts", "codex", ended=True)
 
@@ -1671,25 +1697,42 @@ def connect_feed_sessions(stack: ExitStack) -> list:
     return list(streams.values())
 
 
-def prepare_wake_editor(state: dict, stack: ExitStack) -> None:
-    """Start the editor at mentions. Restore the hourly choice for the People and own-room captures."""
+def own_badges(state: dict) -> tuple[str, str, str]:
+    """The signed-in person's device key, and inbox-badges' session and room IDs."""
     folder = RUN / "feed" / SIGNED_IN / ".cowchat"
     credentials = json.loads((folder / "debug-credentials.json").read_text())
     saved = json.loads(base64.b64decode(credentials["inc.cowboy.cowchat.credentials/cowchat-social-session-v1"]))
     key = saved["deviceKey"]
     rooms = social(state, key, "GET", "rooms")["rooms"]
-    session = next(room["session"] for room in rooms
-                   if room["name"] == "inbox-badges" and room["owner_id"] == saved["account"]["id"])
-    path = f"sessions/{session['agent_id']}/wake"
-    stack.callback(social, state, key, "PUT", path, {"mode": "roundup", "roundup_minutes": 60})
-    social(state, key, "PUT", path, {"mode": "mentions"})
+    room = next(room for room in rooms if room["name"] == "inbox-badges" and room["owner_id"] == saved["account"]["id"])
+    return key, room["session"]["agent_id"], room["room_id"]
 
 
-def phase_feed(state: dict) -> None:
-    """Each file is resumable independently, including a missing narrow image between two completed images."""
+def restore_wake_choice(state: dict, stack: ExitStack) -> None:
+    """The wake scenes change inbox-badges' choice through the app. Put back the hourly catch-up the other captures
+    show when the run ends, whether it finished or failed."""
+    key, session_id, _ = own_badges(state)
+    stack.callback(social, state, key, "PUT", f"sessions/{session_id}/wake", {"mode": "roundup", "roundup_minutes": 60})
+
+
+def lift_inbox_badges(state: dict) -> None:
+    """A new message from inbox-badges in its own room puts its cell first in the sidebar, so the wake scenes show the
+    cell whose choice changes, and the failure line under it."""
+    _, session_id, room_id = own_badges(state)
+    token = json.loads((RUN / "feed" / "heartbeats.json").read_text())[session_id][0]
+    social(state, token, "POST", f"sessions/{session_id}/messages", {
+        "room_id": room_id, "content": "Invitations now leave the count as soon as they are answered.",
+        "metadata": {"display_external": True}})
+
+
+def phase_feed(state: dict, prefix: str = "") -> None:
+    """Each file is resumable independently, including a missing narrow image between two completed images. A
+    `prefix` keeps only the scenes whose names start with it, as the wake phase keeps the wake choice's."""
     pending = []
     for target in FEED:
         base = target.partition(":")[0]
+        if not base.startswith(prefix):
+            continue
         for appearance, size, slug in (("light", DEFAULT_SIZE, base), ("light", NARROW_SIZE, base + "-narrow"),
                                        ("dark", DEFAULT_SIZE, "dark-" + base)):
             if not captured(state, slug):
@@ -1706,11 +1749,12 @@ def phase_feed(state: dict) -> None:
         start_heartbeats(state)
     with ExitStack() as stack:
         streams = connect_feed_sessions(stack)
-        prepared_editor = False
+        restoring = False
         for target, appearance, size, slug in pending:
-            if target in WAKE_EDITORS and not prepared_editor:
-                prepare_wake_editor(state, stack)
-                prepared_editor = True
+            if target in WAKE_CHOICES and not restoring:
+                restore_wake_choice(state, stack)
+                lift_inbox_badges(state)
+                restoring = True
             prefs = feed_home(target) / ".cowchat" / "debug-settings"
             run(["defaults", "write", prefs, "CowchatMac.completedOnboardingVersion", "-int", "1"])
             run(["defaults", "write", prefs, "CowchatMac.appearance", "-string", appearance])
@@ -1762,6 +1806,7 @@ def phase_manifest(state: dict) -> None:
 PHASES = {
     "build": phase_build, "start": phase_start, "seed-others": phase_seed_others, "first-run": phase_first_run,
     "seed": phase_seed, "capture": phase_capture, "dark": phase_dark, "feed": phase_feed,
+    "wake": lambda state: phase_feed(state, prefix="wake-"),
     "disconnected": phase_disconnected,
     "join": phase_join, "stop": phase_stop, "manifest": phase_manifest,
 }

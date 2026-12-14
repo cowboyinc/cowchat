@@ -131,7 +131,11 @@ struct ChatRoomView: View {
         .background(SemanticColor.surface500)
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
-            if isAccountRoom { _ = await workspace.participants.load(room.id) }
+            if isAccountRoom {
+                // A session's own room reads its wake choice, so the ⋯ menu ticks what is saved.
+                if let session = sessions.session(inRoom: room.id) { workspace.refreshWake(of: session) }
+                _ = await workspace.participants.load(room.id)
+            }
         }
         .sheet(isPresented: $isRoomKeyPresented) {
             RoomKeySheet(roomName: room.name, isUnlocked: store.unlockedRoomIDs.contains(room.id),
@@ -213,6 +217,9 @@ struct ChatRoomView: View {
                     if isAccountRoom, let session = sessions.session(inRoom: room.id) {
                         // copy:
                         Button("Add person…") { workspace.presentAddPerson(to: session) }
+                        if let menu = workspace.wakeMenu(for: [session.id]) {
+                            SessionWakeMenuItems(menu: menu) { workspace.chooseWake($0, for: [session.id]) }
+                        }
                     }
                     // Rename and destroy are creator-only, so for other
                     // agents' rooms they are hidden rather than left as
@@ -305,7 +312,8 @@ struct ChatRoomView: View {
         return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants,
                                sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
                                roomSessionID: workspace.roomSession(of: room.id)?.id,
-                               harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages))
+                               harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
+                               wakes: workspace.sessionWakes)
     }
 
     private func copyConnectPrompt() {

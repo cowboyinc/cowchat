@@ -66,8 +66,13 @@ struct TeamPage: View {
                         TeamGroupHead(person: group.person)
                         ForEach(Array(team.rows(of: group).enumerated()), id: \.element.id) { index, branch in
                             if index > 0 { PageRowSeam() }
+                            // Only the person's own rows take a wake choice, for their live Claude Code sessions.
+                            let wakeIDs = group.isViewer ? branch.sessionIDs : []
                             TeamRow(branch: branch,
-                                    opens: TeamList.opensRoom(branch, accountRoomIDs: roomIDs)) {
+                                    opens: TeamList.opensRoom(branch, accountRoomIDs: roomIDs),
+                                    wakeMenu: workspace.wakeMenu(for: wakeIDs),
+                                    wakeFailed: workspace.sessionWakes.hasFailed(wakeIDs),
+                                    chooseWake: { workspace.chooseWake($0, for: wakeIDs) }) {
                                 Task { await workspace.open(branch) }
                             }
                         }
@@ -138,9 +143,16 @@ struct TeamGroupHead: View {
 /// Only a row that opens a room (`TeamList.opensRoom`) is a button, with the page row's hover and press and the
 /// chevron. Another row has neither, and keeps the chevron's place empty so every state starts on one edge. The name
 /// links to GitHub when the branch has somewhere to go there, and a press on the rest of the row still opens the room.
+///
+/// The person's own row whose branch has a live Claude Code session takes the wake choice in its right-click menu, as
+/// the session's cell in the sidebar does (`SessionWakeMenuItems`). When a change doesn't save, the failure line takes
+/// the place of the repo and pull request line for a few seconds.
 struct TeamRow: View {
     let branch: TeamBranch
     let opens: Bool
+    var wakeMenu: SessionWakes.Menu?
+    var wakeFailed = false
+    var chooseWake: (SessionWakeChoice) -> Void = { _ in }
     let press: () -> Void
 
     /// The head's 16, its 24 avatar and the 11 after it.
@@ -152,14 +164,27 @@ struct TeamRow: View {
     static let stateWidth: CGFloat = 72
 
     var body: some View {
+        if let wakeMenu {
+            rowBody.contextMenu { SessionWakeMenuItems(menu: wakeMenu, choose: chooseWake) }
+        } else {
+            rowBody
+        }
+    }
+
+    @ViewBuilder private var rowBody: some View {
         if opens, let room = branch.room {
             Button(action: press) { label }
                 .buttonStyle(PageRowButtonStyle())
                 // copy:
                 .help("Open \(room.name)")
                 .overlay { nameLink }
-                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: gitHubAction,
+                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: namedActions,
                                      action: press)
+        } else if wakeMenu != nil {
+            label
+                .overlay { nameLink }
+                // The row does nothing when pressed, so its element's press does nothing either.
+                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: namedActions) {}
         } else {
             label
                 .overlay { nameLink }
@@ -174,9 +199,10 @@ struct TeamRow: View {
         }
     }
 
-    private var gitHubAction: [MacNamedAction] {
+    private var namedActions: [MacNamedAction] {
         // copy:
-        branch.gitHubURL.map { url in [MacNamedAction(name: "Open on GitHub") { MessageLinks.open(url) }] } ?? []
+        (branch.gitHubURL.map { url in [MacNamedAction(name: "Open on GitHub") { MessageLinks.open(url) }] } ?? [])
+            + SessionWakeMenuItems.namedActions(wakeMenu, choose: chooseWake)
     }
 
     private var label: some View {
@@ -228,9 +254,13 @@ struct TeamRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// The repo and the pull request, then 4 and the pull request's checks mark when its checks are done.
+    /// The repo and the pull request, then 4 and the pull request's checks mark when its checks are done. A wake
+    /// change that didn't save shows its failure line here instead.
     @ViewBuilder private var detail: some View {
-        if let line = TeamList.detail(of: branch) {
+        if wakeFailed {
+            SessionWakeFailureLine()
+                .frame(height: 16)
+        } else if let line = TeamList.detail(of: branch) {
             let text = HStack(spacing: 4) {
                 Text(line)
                     .gallopText(.caption, color: SemanticColor.textTertiary)

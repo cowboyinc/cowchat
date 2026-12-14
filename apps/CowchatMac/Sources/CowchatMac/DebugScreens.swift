@@ -17,7 +17,7 @@ import CowchatKit
 ///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
 ///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`,
-///   `notifications` and `updates`. `FeedScene` lists the People and invitation captures.
+///   `notifications` and `updates`. `FeedScene` lists the People, invitation and wake choice captures.
 /// - `-debugAppearance light|dark` draws the whole app, first run included, in that appearance whatever the system's
 ///   is, so a run at night still captures the light screens. The Theme setting still applies inside the main window.
 ///
@@ -104,32 +104,39 @@ enum DebugScreens {
     }
 
     enum FeedScene: String, CaseIterable {
-        case people = "wake-people", peer = "wake-peer", own = "wake-own"
+        case people = "wake-people", peer = "wake-peer", ownDetail = "wake-own-detail", own = "wake-own"
         case add = "add-sessions", many = "add-many", filtered = "add-filtered", error = "add-error"
         case joinNone = "join-none", joinMany = "join-many", joinError = "join-error", complete = "join-complete"
-        case wakeDefault = "wake-default", wakeRoundup = "wake-roundup", wakeAll = "wake-all", wakeError = "wake-error"
+        case wakeMentions = "wake-mentions", wakeRoundup = "wake-roundup", wakeAll = "wake-all", wakeError = "wake-error"
+        case codex = "wake-codex", paused = "wake-paused", teamError = "wake-team-error"
 
         var pending: Bool { self == .joinNone || self == .joinMany || self == .joinError }
 
+        /// The room the scene opens, or `team` for the Team page.
         var room: String {
-            if pending || self == .complete { return "pricing-page" }
-            return self == .own ? "inbox-badges" : "mac-launch"
+            switch self {
+            case .joinNone, .joinMany, .joinError, .complete: return "pricing-page"
+            case .own, .wakeMentions, .wakeRoundup, .wakeAll, .wakeError: return "inbox-badges"
+            case .codex: return "fix-reconnect"
+            case .paused: return "changelog"
+            case .teamError: return "team"
+            default: return "mac-launch"
+            }
         }
 
-        var opensWakeEditor: Bool { self == .wakeDefault || wakeProposal != nil }
-
-        var wakeProposal: SessionWakeChoice? {
+        /// The choice the scene picks once its screen is open, through the menu's own handler.
+        var wakeChoice: SessionWakeChoice? {
             switch self {
-            case .wakeRoundup, .wakeError: return .roundup(.thirty)
+            case .wakeMentions: return .mentions
+            case .wakeRoundup, .wakeError, .teamError: return .roundup(.thirty)
             case .wakeAll: return .all
             default: return nil
             }
         }
 
-        /// Exercise the ordinary Save handler. Delay or fail only the first attempt on the loopback fixture.
+        /// The failure scenes fail their first save on the loopback fixture, before it reaches the server.
         func beforeWakeSave() async throws {
-            if self == .wakeAll { try await Task.sleep(for: .seconds(30)) }
-            if self == .wakeError { throw URLError(.notConnectedToInternet) }
+            if self == .wakeError || self == .teamError { throw URLError(.notConnectedToInternet) }
         }
 
         /// Recreate the picks on every launch. For a rejected request include a real ended fixture in the
@@ -242,12 +249,12 @@ struct DebugScreenOpener: ViewModifier {
             // An account screen waits for the account's rooms, and a room's screen for that room's cell. The Inbox's
             // argument names a room that may have no cell yet, such as one the person is invited to, so it waits for
             // the Inbox item instead.
-            let room = kind == "inbox" ? nil : argument
+            let room = kind == "inbox" || DebugScreens.feedScene?.room == "team" ? nil : argument
             for _ in 0..<240 where !isReady(for: room) { try? await Task.sleep(for: .milliseconds(250)) }
         }
         try? await Task.sleep(for: .milliseconds(500))
         if let scene = DebugScreens.feedScene {
-            if await select(scene.room) != nil { workspace.showRoomPeople(true, keep: false) }
+            await open(scene)
             return
         }
         switch kind {
@@ -286,6 +293,38 @@ struct DebugScreenOpener: ViewModifier {
         case "newMenu": DebugNewMenu.open()
         default: NSLog("Cowchat -debugScreen: unknown screen %@", screen)
         }
+    }
+
+    /// A People or wake scene: its room with People open, or the Team page. A scene with a choice then picks it as a
+    /// click on the menu does, for the session the room was made for or for the person's newest Claude Code row on
+    /// Team. A failure scene's line stays for the whole capture.
+    private func open(_ scene: DebugScreens.FeedScene) async {
+        let wakes = workspace.sessionWakes
+        wakes.failureDuration = .seconds(3600)
+        var failed = false
+        wakes.beforeSave = { _ in
+            guard !failed else { return }
+            failed = true
+            try await scene.beforeWakeSave()
+        }
+        var ids: [String] = []
+        if scene == .teamError {
+            workspace.show(.team)
+            for _ in 0..<240 {
+                ids = workspace.team.groups.first(where: \.isViewer)?.branches.lazy
+                    .map { SessionWakes.editable($0.sessionIDs, live: self.workspace.liveSessions.sessions) }
+                    .first { !$0.isEmpty } ?? []
+                if !ids.isEmpty { break }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        } else if let room = await select(scene.room) {
+            workspace.showRoomPeople(true, keep: false)
+            ids = workspace.liveSessions.session(inRoom: room.id).map { [$0.id] } ?? []
+        }
+        guard let choice = scene.wakeChoice, !ids.isEmpty else { return }
+        // Let People load first, so the confirmed choice goes into its list.
+        try? await Task.sleep(for: .seconds(1))
+        workspace.chooseWake(choice, for: ids)
     }
 
     private func split(_ screen: String) -> (String, String?) {

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""After cargo build --locked -p cowchat-server -p cowchat-cli, test a Mac save against one running waiter.
+"""After cargo build --locked -p cowchat-server -p cowchat-cli, test a Mac pick against one running waiter.
 
-The Swift test presses Save in an offscreen People panel. No app, menu, screenshot or installed helper is used.
+The Swift test picks Every message through the handler the session's menus call. No app, menu, screenshot or
+installed helper is used.
 """
 import argparse
 import importlib.util
@@ -54,11 +55,11 @@ def exercise(state, scratch):
     command = [screens.CLI, "--url", url, "--agent-id", session_id, "wait", session["room_id"],
                "--approved-rooms", "--session-wake", "--loop", "--heartbeat-secs", "0", "--cursor-file", cursor]
     with running(command, env=env, stdout=subprocess.PIPE, text=True) as waiter:
-        post = "One ordinary post before Save"
+        post = "One ordinary post before the pick"
         screens.person_says(state, login, room, post)
         for _ in range(100):
             if waiter.poll() is not None:
-                raise RuntimeError("Waiter exited before Save")
+                raise RuntimeError("Waiter exited before the pick")
             status = json.loads(screens.run([screens.CLI, "session", "wake"], env=env).stdout)
             if status["supported"] and status["pending_count"] == 1:
                 break
@@ -66,11 +67,11 @@ def exercise(state, scratch):
         else:
             raise RuntimeError("The waiter did not queue the ordinary post")
         if status["wake"]["mode"] != "roundup" or status["unread_ids"]:
-            raise RuntimeError("Expected an unfrozen roundup before Save")
+            raise RuntimeError("Expected an unfrozen roundup before the pick")
 
         mac = screens.app_env(state, "wake-people:mac-launch")
         mac.update(DEVELOPER_DIR=screens.DEVELOPER_DIR, COWCHAT_TEST_WAKE_ROOM=room)
-        test = "SessionWakeTests/testSaveReleasesARunningWaitersRoundup"
+        test = "SessionWakeTests/testAMenuPickReleasesARunningWaitersRoundup"
         args = ["swift", "test", "--disable-sandbox", "--package-path", screens.ROOT / "apps/CowchatMac",
                 "--filter", test]
         if scratch:
@@ -84,11 +85,11 @@ def exercise(state, scratch):
             raise RuntimeError(f"Waiter exited with status {waiter.returncode}")
         notice = json.loads(output)
         if notice["kind"] != "message" or notice["count"] != 1:
-            raise AssertionError("Expected one immediate message after Save")
+            raise AssertionError("Expected one immediate message after the pick")
         read = screens.run([screens.CLI, "session", "read", "--wake", notice["wake_id"]], env=env)
         if post not in read.stdout or room not in read.stdout:
             raise AssertionError("The wake did not contain the original post and room")
-        print("A Mac save switched the running waiter to Every message and released its one pending post.")
+        print("A Mac menu pick switched the running waiter to Every message and released its one pending post.")
 
 
 def main():

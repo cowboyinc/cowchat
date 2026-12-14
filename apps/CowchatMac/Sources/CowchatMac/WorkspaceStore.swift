@@ -185,6 +185,32 @@ final class WorkspaceStore: ObservableObject {
         participants.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &watchingSocial)
         return participants
     }()
+    /// The person's own sessions' wake choices, which the sidebar's, the room's and Team's menus change.
+    lazy var sessionWakes: SessionWakes = {
+        let wakes = SessionWakes()
+        wakes.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &watchingSocial)
+        return wakes
+    }()
+
+    /// The menu for the person's own sessions among `ids`: their live Claude Code sessions, on a server that keeps wake
+    /// choices. Nil when none can take a choice.
+    func wakeMenu(for ids: [String]) -> SessionWakes.Menu? {
+        sessionWakes.menu(for: SessionWakes.editable(ids, live: liveSessions.sessions), social: social)
+    }
+
+    /// Applies a menu's choice to the person's own sessions among `ids`.
+    func chooseWake(_ choice: SessionWakeChoice, for ids: [String]) {
+        let editable = SessionWakes.editable(ids, live: liveSessions.sessions)
+        Task { await sessionWakes.choose(choice, for: editable, social: social, participants: participants) }
+    }
+
+    /// Reads one of the person's sessions' choice again when the last reading is old, as its cell comes under the
+    /// pointer or its room opens, so its menu ticks what is saved.
+    func refreshWake(of session: LiveSession) {
+        guard session.harness == .claudeCode, social.sessionWakeSupported else { return }
+        Task { await sessionWakes.refresh(session.id, social: social) }
+    }
+
     /// The account's teams loading, cancelled when another account signs in.
     private var loadingTeams: Task<Void, Never>?
 
@@ -209,6 +235,7 @@ final class WorkspaceStore: ObservableObject {
         watchingAccount = []
         liveSessions.clear()
         participants.clear()
+        sessionWakes.clear()
         invitationContextChanged()
         inbox.use(account: session?.account, scope: session.map(Self.accountScope))
         team.use(accountID: session?.account.id)
@@ -741,6 +768,7 @@ final class WorkspaceStore: ObservableObject {
         guard let session = social.savedSession else { return }
         team.use(teamID: teams.chosen?.id)
         await team.refresh(social: social)
+        sessionWakes.receive(team: team.people, viewer: session.account.id)
         let people = social.friends.map(\.account) + [session.account]
         await inbox.refresh(social: social, community: global, people: people) { [team] in team.owner(of: $0) }
         guard social.savedSession?.account.id == session.account.id, inbox.isLoaded else { return }

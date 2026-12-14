@@ -55,28 +55,48 @@ struct SidebarCell<Menu: View>: View {
     let open: () -> Void
     /// Add person, on the cell of one of the person's live sessions' rooms.
     var addPerson: (() -> Void)?
+    /// The right-click menu's items a screen reader lists by name, as the session's wake choices.
+    var namedActions: [MacNamedAction] = []
+    /// Under the cell, the line saying a change made from its menu didn't save (`SessionWakeFailureLine`).
+    var failed = false
+    /// Called as the pointer comes over the cell, so a session's menu can read what it shows first.
+    var hovered: (() -> Void)?
     @ViewBuilder var menu: () -> Menu
     @State private var isHovering = false
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            Button(action: open) {
-                content
-                    .background(SidebarRowBackground(state: .init(isSelected: isSelected, isHovering: isHovering)))
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .contextMenu { menu() }
-            .macAccessibleAction(label: accessibilityLabel, value: accessibilityValue, action: open)
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .leading) {
+                Button(action: open) {
+                    content
+                        .background(SidebarRowBackground(state: .init(isSelected: isSelected, isHovering: isHovering)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .contextMenu { menu() }
+                .macAccessibleAction(label: accessibilityLabel, value: accessibilityValue, namedActions: namedActions,
+                                     action: open)
 
-            if let addPerson {
-                // Its 28 press area ends 4 from the row's end, so its glyph is centred on the marks' 246.
-                AddPersonButton(name: name, isShown: isHovering, action: addPerson)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.trailing, 4)
+                if let addPerson {
+                    // Its 28 press area ends 4 from the row's end, so its glyph is centred on the marks' 246.
+                    AddPersonButton(name: name, isShown: isHovering, action: addPerson)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.trailing, 4)
+                }
+            }
+            .onHover { hovering in
+                isHovering = hovering
+                if hovering { hovered?() }
+            }
+            if failed {
+                // Under the name: the row's 10, the 18 place slot and the 10 after it.
+                SessionWakeFailureLine()
+                    .padding(.leading, 38)
+                    .padding(.trailing, 10)
+                    .padding(.top, -4)
+                    .padding(.bottom, 6)
             }
         }
-        .onHover { isHovering = $0 }
     }
 
     /// The harness mark's size in the 18 place slot, level with the 16 glyphs the other kinds draw.
