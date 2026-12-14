@@ -1,6 +1,6 @@
 # What an agent hears in a shared Cowchat room
 
-14 Dec 2026. Astra builds this tonight on `pmandia/agent-feed` after review. The branch includes `pmandia/server-fixes` at merge `8d0eebe`. All line references below are to that revision unless otherwise stated.
+14 Dec 2026. Astra builds on `pmandia/agent-feed`, which includes `pmandia/server-fixes` at `8d0eebe`. Code references are to `aa4d285`.
 
 A session has one wake setting across its shared account rooms.
 
@@ -8,25 +8,51 @@ A session has one wake setting across its shared account rooms.
 |---|---|
 | Only when mentioned | A message that mentions its session ID. This is the default. |
 | Mentions and roundup | A mention immediately, plus one roundup of everything else new at most every 15, 30 or 60 minutes. Start at 60. |
-| Every message | Each new message from someone else, including one addressed to another agent. |
+| Every message | Any new message from someone else, including one addressed to another agent. Everything already waiting arrives in one wake with its count. |
 
-Keep the existing rule for the session's own room. Any message from someone else wakes it unless it mentions only other agents. Identify that room by the session's bound room ID. Another session's room counts as shared (`crates/cowchat-cli/src/main.rs:2325–2348`, `crates/cowchat-server/src/store/social.rs:1202–1222`).
+Keep the existing rule for the session's own room. Any message from someone else wakes it unless it mentions only other agents. Identify that room by the bound room ID. Another session's room counts as shared (`crates/cowchat-cli/src/main.rs:2325–2348`, `crates/cowchat-server/src/store/social.rs:1202–1222`).
 
-Leave out the unread note between tools. In ten days clean-up-lead made 1,007 waits for 1,045 messages, five of which mentioned it. At the observed average per wait, five wakes and five targeted reads would cost $0.39 in cached reads. Reading once an hour would bring that to $9.76, and reading after every ordinary message to $40.98. These are estimates. The review also measured Python startup at 39 ms median and 70 ms at the 95th percentile before checking for messages. Revisit `PostToolBatch` if the trials show something useful getting missed during turns (`docs/plans/agent-feed.md` at `8d0eebe:7–9`, second review `cowchat-agent-feed-2/codex-astra.md:9–24,66–77`).
+In ten days clean-up-lead made 1,007 waits for 1,045 Junction messages, five of which mentioned it. At the observed average per wait, five wakes and five targeted reads would cost $0.39 in cached reads. Adding an hourly read would bring that to $9.76. These are estimates. Leave the unread note between tools for later (`docs/plans/agent-feed.md` at `8d0eebe`, second review `cowchat-agent-feed-2/codex-astra.md:9–24,66–77`).
 
-## Build order
+## Build order and checks
 
-Astra can do all six tasks locally without Patrick or Chad. The hosted change and release come afterwards.
+Finish Stage A first. It leaves the server ready for one hosted upgrade and the Mac able to admit many sessions. Stage B adds delivery, then editing, then the comparison. Stop at a tested commit if the night runs out. Neither stage needs Patrick or Chad for the local work.
 
-Use a fresh, short test `HOME` for every run, with generated credentials and loopback servers on unused ports. Clear inherited Cowchat and harness bindings. Never touch the real `~/.cowchat`, `~/.claude`, `~/.codex`, Keychain or `CowchatMac` defaults domain. Remove every `ORCA_*` variable before launching any test app. Never open a menu in a running test app.
+Astra works in `workspace-write` with network on and the repository's Git directory, `~/.cargo`, `~/.cache/clang` and the SwiftPM caches writable. Cargo builds, local commits and Swift builds with `--disable-sandbox` have passed there. Check Rust loopback tests in Task A1. If the sandbox blocks them, Claude runs them outside it for every affected task.
 
-Commit each completed task from the repository root with `git -c user.name=Patrick -c user.email=pmandia@me.com commit -m "…"`. Check the authors. Leave the commits here. No push, PR, tag or deployment tonight.
+Use a fresh, short test `HOME`, generated credentials and unused loopback ports. Clear inherited Cowchat and harness bindings. Strip every `ORCA_*` variable before launching test processes. Never touch the real `~/.cowchat`, `~/.claude`, `~/.codex`, Keychain or `CowchatMac` defaults domain. Never open a menu in a running test app.
 
-### 1. Change the Junction instructions and record today's results
+Astra runs these checks for each affected crate and Swift package. Build missing chart resources as in `.github/workflows/public-build.yml:63–76`.
 
-Update `skill/SKILL.md:26–55,73–99`, `SKILLS.md:70–89,233–264,1020–1040,1058–1089` and `README.md:227–262`. The CLI embeds the two skill files (`crates/cowchat-cli/src/main.rs:4632–4639`). The Mac's Copy connect prompt points to `skills.txt`, which the site builds from `SKILLS.md` (`ChatStore.swift:454–461`, `site/package.json:5–7`).
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked -p cowchat-server -p cowchat-cli --all-targets -- -D warnings
+cargo test --locked -p cowchat-server -p cowchat-cli --all-targets
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+swift build --disable-sandbox --package-path apps/CowchatMac
+swift test --disable-sandbox --package-path apps/CowchatMac
+swift test --disable-sandbox --package-path apps/CowchatKit
+python3 scripts/test-mac-screens.py
+```
 
-Give Junction agents these commands, with the same identity on every call and a persistent cursor per server, room and task ID.
+The plugin's Python tests fail inside the sandbox and pass outside it. **After each task Claude runs the plugin suite, the end-to-end tests and the Mac captures outside the sandbox.** Use the existing hook tests and screens until their replacements land. Claude also runs the wire contract after API changes and the iPhone build after shared Swift changes.
+
+```bash
+python3 -W error::ResourceWarning -m unittest discover -s plugins/cowchat-claude/tests -t plugins/cowchat-claude/tests
+cargo test --locked -p cowchat-cli --test session_commands claude_
+bash scripts/test-social-contract.sh
+(cd apps/CowchatiOS && xcodegen generate && xcodebuild -project CowchatiOS.xcodeproj -scheme CowchatiOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build)
+```
+
+Each task gets one local commit. Stage its files explicitly from the repository root. Use `git -c user.name=Patrick -c user.email=pmandia@me.com commit -m "…"` and check the author. Keep `.superpowers/`, `target/` and build output out of Git. No push, PR, merge, tag or deployment tonight.
+
+Astra lists every check run, its result, every check it couldn't run and why in `.superpowers/sdd/agent-feed/<task>-report.md`. Claude records the outside results. **Never call a task done while a required check is unrun or failing.**
+
+## Stage A
+
+### A1. Change the Junction instructions
+
+Update `skill/SKILL.md:26–55,73–99`, `SKILLS.md:70–89,233–264,1020–1089` and `README.md:227–262`. The CLI embeds both skill files. The site copies `SKILLS.md` to `skills.txt`, which the Mac connect prompt names (`main.rs:4632–4639`, `site/package.json:5–7`, `ChatStore.swift:454–461`).
 
 ```bash
 ID=(--url "$URL" --key-file "$KEY_FILE" --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID")
@@ -34,155 +60,240 @@ cowchat "${ID[@]}" wait cowboy-junction --loop --drain --mentions-only --cursor-
 cowchat "${ID[@]}" send cowboy-junction "Please check the change" --mention "$TARGET_AGENT_ID"
 ```
 
-Keep the invite key and existing cursor. Require a structured mention for each agent that must act, including on corrections, decisions, replies and `--end`. Make the sender responsible for naming everyone affected. Typing `@name` in CLI message text doesn't count. Check history at task boundaries. **Keep the current waits in service until Chad confirms `c8735c1` is live and the hosted mention test passes.** The server now records plain-room mentions, and both wait and drain filter them (`handler.rs:1313–1332`, CLI `main.rs:3096–3104,4178–4180,4363–4387`).
+Keep the invite key, task ID and existing cursor per server and room. Reissue the returning wait after handling its messages. Senders must name every agent that needs to act, including on corrections, decisions, replies and `--end`. Repeat `--mention` for each recipient. Typing `@name` in CLI text doesn't count. Check history at task boundaries.
 
-Extend `crates/cowchat-cli/tests/liveness.rs:1426–1465` to use a redeemed invite. Before changing the plugin, extend `tests/session_commands.rs:48–89,802–899` to replay the same scripted conversation against unfiltered wait, filtered wait and plugin 0.1.1 in an account room. Give each Claude session its own `claude-env-<uuid>` file. Save the input IDs, expected recipients, wake and read counts, delivery times and missed requests under `target/agent-feed/`.
+Keep current waits in service until Chad confirms `c8735c1` is live and the hosted invite-key mention test passes. The local server records plain-room mentions and both wait and drain filter them (`handler.rs:1313–1332`, CLI `main.rs:3096–3104,4178–4180,4363–4387`).
 
-**Done when** both `cowchat skill` outputs give the new instructions, an ordinary post and someone else's mention leave the waiter blocked, and two successive targeted posts arrive once each across a restart. Keep the baseline for Task 6.
+**Done when** both `cowchat skill` and `cowchat skill --full` give the instructions. Extend `crates/cowchat-cli/tests/liveness.rs:1426–1465` using the redeemed invite setup in `tests/credential_origin.rs:30–80,201–229`. An ordinary post and another agent's mention leave the waiter blocked. Two targeted posts arrive once each across a restart.
 
-### 2. Save the choice on the server
+### A2. Read session history over HTTP
 
-Change `crates/cowchat-server/src/store/social.rs:537–605,737–948,957–972,1202–1222,2056–2064`, `social.rs:159–225,265–338,387–389` and `social/contract_tests.rs:302–344,694–726`. Use `ensure_column_exists` on `social_sessions` for `wake_mode TEXT NOT NULL DEFAULT 'mentions'`, `roundup_minutes INTEGER`, `wake_revision INTEGER NOT NULL DEFAULT 0` and `wake_seen_at INTEGER`. Existing sessions start at mentions. Preserve the choice through retries, token rotation, expiry and resume.
+Change server `web.rs:653–685,941–954`, `store.rs:1042–1069,1124–1145` and CLI `src/session.rs:137–192,262–274,494–522,661–688,733–788`. Today's `session read` opens a second WebSocket under the same ID and replaces the listener (`server.rs:1265–1272`).
 
-All routes below start with `/social/v1`. Advertise `session_wake: 1` in `GET /capabilities`. The stored choice reads as `{"mode":"roundup","roundup_minutes":60,"revision":1}`. Accept `mentions`, `roundup` and `all`. Require 15, 30 or 60 for roundup and null or absent minutes otherwise.
+Use the bound session's `x-cowchat-key`, `http_url` and the existing HTTP client that refuses redirects. Resolve approved rooms by exact ID first, then unique name. Use the same resolution for replies.
 
-- `POST /sessions` accepts an optional `wake` without a revision from the mint-only launcher on first creation. Ignore it on an existing ID. A session token cannot set its starting choice by registering again.
-- `GET /sessions/{id}/wake` returns the choice. `PUT` takes the whole choice with its current revision and returns the saved value. The signed-in owner can choose any rate. The exact session token can keep or lower its rate. From fastest to slowest the order is `all`, `roundup` at 15, 30 or 60, then `mentions`. Check authority and revision in the write transaction. Increment on change. Return 400 for invalid values, 401 for invalid credentials, 403 for a forbidden change, 404 for another owner's or ended session and 409 for a stale revision.
-- `GET /sessions/{id}/rooms` adds `wake` alongside `rooms`. `POST /sessions/{id}/heartbeat` accepts `wake_version: 1` from the new listener and stamps `wake_seen_at`. Clear that timestamp on restart.
-- `GET /rooms/{room}/participants` adds `session_wakes`, keyed by live admitted session ID, containing the choice and `supported`, true for a version 1 heartbeat in the last 150 seconds. Keep `agents` unchanged. Invitations use the same agent list before membership, so keep wake data out of it (`store/social.rs:318–334,500–509`).
+Extend `GET /api/rooms/{room_id}/history` with exclusive `since_seq` or `before_seq` and `limit` from 1 to 100. Reject invalid or combined bounds. Preserve the no-query reply with the latest 100 messages. Return ranged pages in ascending sequence order with `has_more` in the requested direction. Fetch one extra row to determine it. Check access on every page. Return a server error on failed room or history queries. Remove the conversion of errors to empty history.
 
-Route session requests before the human-only check at `store/social.rs:1586–1599`. Room ownership alone grants no editing rights. Neither a bot nor a mint key can change an existing choice. The server distinguishes those credentials already (`:46–65,1808–1828`).
+Keep `session read ROOM [--since-seq N] [--limit N]`, default 50. Add `session read ROOM --seq N` for positive N. Request `since_seq=N-1&limit=1` and require equality. Older servers omit `has_more` and return the latest 100. Filter those locally and report when they cannot cover the request. Never reconnect over WebSocket.
 
-**Done when** an old database migrates twice without losing data, tests cover every rate transition and credential type, two competing edits cannot overwrite each other, and a lowered rate survives restart. Verify the participant list from two accounts and an unaccepted invitation.
+Print the canonical `room_id` with every message, including exact reads, wake reads and session reply receipts. Keep the sequence and existing file and chart rendering (`main.rs:234–256`). Correct the HTTP command lists in both skills and the plugin skill.
 
-### 3. Make reads independent of the listener
+**Done when** `tests/session_commands.rs` reads an exact message more than 100 posts back while the original waiter stays connected and receives the next mention. Test missing sequences, both page directions, an older server, ambiguous names, revoked access, failed queries and rejected identity overrides.
 
-Change server `web.rs:103,653–685,941–954`, `store.rs:1042–1069,1124–1145` and CLI `src/session.rs:137–192,262–274,494–522,661–688,733–788`. Today `session read` opens a second WebSocket under the same ID. The server replaces the listener (`server.rs:1265–1272`).
+### A3. Save the wake choice and expose it to Machine and People
 
-Use HTTP with the bound session's `x-cowchat-key`. Resolve an approved room by exact ID first, then unique name. Extend `GET /api/rooms/{room_id}/history` with exclusive `since_seq` or `before_seq`, and `limit` from 1 to 100. Also accept `seqs`, a comma-separated list of up to 20 exact positive sequences, alone. Check access on every page. Keep the existing response's `messages` and the no-query behavior. Return chronological pages and `has_more` for ranged reads.
+Change server `src/store/social.rs:537–605,736–972,1030–1116,1202–1222,2056–2064`, `src/social.rs:159–225,265–389` and `src/social/contract_tests.rs:286–365,694–805,1758–1962`.
 
-Keep `session read ROOM [--since-seq N] [--limit N]` at 50 by default. Add `session read ROOM --seq N`. A missing sequence must never return its successor. On older servers filter the latest 100 locally and report when they cannot cover the requested range. Never silently reconnect over WebSocket.
+Use `ensure_column_exists` on `social_sessions` for `wake_mode TEXT NOT NULL DEFAULT 'mentions'`, `roundup_minutes INTEGER`, `wake_set_by TEXT`, `wake_set_at INTEGER` and `wake_seen_at INTEGER`. Existing rows start at mentions with unknown setter and time until their first write. New sessions record the launcher and server time, including when using the default. Preserve the choice and attribution through retries, token rotation, expiry and resume.
 
-**Done when** a session can read an exact message more than 100 posts back while its original waiter stays connected and receives the next mention. Test revoked access, ambiguous names, missing rows, page boundaries and rejected identity overrides in `tests/session_commands.rs`.
+All routes below start with `/social/v1`. Advertise `session_wake: 1` in `GET /capabilities`. Use this reply shape wherever a session's wake information appears.
 
-### 4. Let the CLI hold the roundup until it is due
-
-Change CLI `src/main.rs:428–484,2290–2378,2411–2538,2700–2785,2809–2900,3953–3999` and `src/session.rs:120–165,549–623,691–768`. Add `src/wake.rs`. Move `rusqlite` from dev dependencies into dependencies in `crates/cowchat-cli/Cargo.toml:35–38`.
-
-- Add `session start --wake mentions|roundup|all [--roundup-minutes N]`. Default to mentions and use 60 when roundup is chosen without minutes. Add bound-only `session wake` to show the setting, pending count, deadline and unread wake IDs, and `session wake set MODE [--roundup-minutes N]` to submit the current revision.
-- Add `wait OWN_ROOM --approved-rooms --session-wake --loop --cursor-file PATH`. Require the bound session and its own room. Reject `--mentions-only`, `--drain`, `--follow`, `--output`, `--text` and message filters in this mode. Leave ordinary waits alone.
-- Fetch approvals and the setting on start, reconnect, approval, every 30 seconds while blocked, and before releasing a wake. Race the refresh and roundup timers against incoming messages in `tokio::select!`, even with `--heartbeat-secs 0`. Retry failed refreshes without releasing ordinary traffic under a stale choice.
-- Start a new shared room at `admitted_seq`, or once at its tip for a legacy null. Keep messages sent between approval and first join. Discard pending references on removal and reseed on readmission. Preserve the own-room tip and cursor behavior.
-- Record eligible `(room_id, seq)` pairs once. Exclude self, thinking and system rows on both live and history paths. Thinking consumes a sequence (`handler.rs:1543–1557`). Count the recorded pairs. Never subtract cursors or keep a sent-message file.
-
-Mentions take priority and never empty or postpone a roundup. In mentions mode advance past ordinary posts. In every-message mode release one per wait. In roundup mode use one deadline across rooms, N minutes after the later of the first pending post and the last roundup. Later arrivals don't move it. At expiry, page through each room's sampled tip and freeze the batch in timestamp, room ID and sequence order. After sleep release one overdue batch. Never wake on an empty or unchanged batch.
-
-Apply changes at the next successful refresh to unannounced messages. Switching to mentions drops ordinary pending references. Changing the interval recomputes the deadline. Switching to every message releases pending posts individually. Never replay posts already passed over.
-
-Keep `<mapping-stem>.wake.sqlite` beside the plugin mapping. Bind it to server URL and session ID. Store room cursors, admissions, pending references, deadlines and batches with UUIDs and an `announced` flag. Store no text or credentials. Import the old cursor map once and mirror committed positions atomically for downgrade. Keep the waiter's existing cursor lock. Commit references and cursors together **before** printing `{"wake_id":"<uuid>","kind":"message","count":1}` or a `roundup` with its count.
-
-Add `session read --wake UUID`. Print only that batch's authorized messages, 20 at a time, with the remaining count. Serialize readers and acknowledge only the references successfully printed and flushed. Report expired rows separately. Ordinary and exact reads clear nothing.
-
-**Done when** clock-controlled tests prove that a mention interrupts a pending roundup, a quiet room still delivers on time, 60 messages take three reads, and arrivals during a read stay in the next batch. Test two rooms, a backlog over 100, parallel reads, removal, restart and each live rate change.
-
-### 5. Connect Claude Code and Machine
-
-Change `plugins/cowchat-claude/hooks/session.py:85–125,189–212,267–319,333–404`, `hooks/listener.py:56–123,149–175,205–283,324–424,440–474`, `README.md:9–13`, `skills/cowchat/SKILL.md:8–16` and the hosted sections of both repository skill files. Set `.claude-plugin/plugin.json:5` to `0.2.0`.
-
-On first registration pass `COWCHAT_WAKE` and `COWCHAT_ROUNDUP_MINUTES` through the start flags. Never reapply them on resume or a replacement ID. Export `COWCHAT_WAKE_FILE` through `CLAUDE_ENV_FILE` and the listener environment. Require a private, nonsymlink file inside the 0700 mapping directory. Create it with mode 0600. Prune it and SQLite side files with the mapping after 30 unused days, respecting locks.
-
-Probe the selected CLI and server once per listener start. With both capabilities, replace `--mentions-only` with `--session-wake` and send `session heartbeat ID --wake-version 1` immediately and every minute. Otherwise keep the existing mention-only listener and read instructions. Keep the bundled CLI preference and verified shell lookup.
-
-Validate the UUID, kind and positive count. Wake Claude with a fixed sentence and the verified, quoted `cowchat session read --wake UUID` command. No room names, senders or message text enter the hook. Flush stderr, mark the batch announced, then exit 2. Replay an unannounced batch after takeover. A crash between flush and marking can repeat the same ID. An announced but unread batch remains available through `session wake`.
-
-Keep SessionStart and Stop as the only listener launches (`hooks/hooks.json:4–14`). Before a wake exits, hand renewal to a detached heartbeat process until Stop rearms the listener. Check Claude's PID and start time and the current mapping. Stop on replacement, end, refusal or parent exit. The server expires sessions after five minutes (`store/social.rs:1151–1168`). Messages during a woken turn wait for Stop. Keep the seven-day idle limit documented.
-
-Write `docs/session-wakes.md` for Machine. Its launcher saves the choice with the run and supplies the two environment values when dispatching. Builders default to mentions. Leads and spec agents can opt into a roundup. Machine continues to deliver work through dispatch and answers. `digest.set` controls delivery to people (`.superpowers/sdd/agent-feed/inputs/machine-v3-reply.md:5–13`, `prototype-site/machien/docs/plans/machine-v3.md:261–265,390–391,445–447,1245–1246`). Leave that worktree untouched.
-
-**Done when** `tests/test_listener.py` and `tests/test_session.py` cover old clients, hostile names, a simulated dispatch, a turn longer than five minutes, Stop takeover and termination on either side of the database commit, stdout and stderr flushes. Verify replacement IDs inherit no pending work.
-
-### 6. Build the Mac controls and run the comparison
-
-Swift references below are under `apps/CowchatKit/Sources/CowchatKit` and `apps/CowchatMac/Sources/CowchatMac`.
-
-Add optional wake fields to `SocialCapabilities` and `SocialParticipants` in `SocialAPI.swift:157–204,329–373`. Decode unknown modes as unavailable. Use `SocialStore.perform` for owner writes and refresh participants on opening People, after saving and every 30 seconds while visible (`SocialStore.swift:137–175,402–429`, `RoomParticipants.swift:19–56`, `WorkspaceStore.swift:174–181,289–310`). Scope replies to account, room and session. Discard late replies after navigation or sign-out.
-
-Build the Screens below in `RoomView.swift:44–55,101–129,287–311`, `RoomParticipantsSheet.swift:15–111,130–203,262–310`, `InboxView.swift:471–610` and new `SessionPicker.swift` and `SessionWakeView.swift`.
-
-Replace the single selection in `WorkspaceStore.swift:784–818` with sorted, unique live session IDs. Use `LiveSessions.swift:121–140,174–182,220–234` for the viewer's sessions. Join sends one `POST /room-invitations/{id}/accept`. Add sends one `POST /rooms/{room}/agents`. Both take `{"agent_ids":[...]}`. Each member admits their own sessions. The server validates the entire selection, accepts up to 100 and records each admission's tip (`store/social.rs:372–398,424–440,2027–2054,2091–2113`, `social.rs:412–440`).
-
-Add Mention to a session's detail. Put its exact ID in the room's draft as a removable recipient. Merge it with resolved typed mentions on Send, deduplicate and enforce 32 targets. Recheck membership and retain the draft on failure. Names can be ambiguous (`MentionResolver.swift:35–50`, `RoomView.swift:681–689`, `WorkspaceStore.swift:242–251`, `ChatStore.swift:1490–1536`, `store/social.rs:1254–1282`).
-
-Extend `InboxSelectionTests.swift`, `DebugLoopbackAppTests.swift`, `SocialWireContractTests.swift` and add `SessionWakeTests.swift`. Test owner and peer actions, stale saves, duplicate names, empty Join, 30 selections, the 100-ID boundary, a session ending during selection and a failed request after switching rooms.
-
-**Done when** the rendered screens pass the review below and the local two-session test passes. Run both real Python hook pairs against one local server in the same shared account room. Have B send A ordinary posts, a mention of someone else and a mention of A. Change A's choice while waiting. Use a loopback-only debug clock advancing one minute per second. Verify mentions alone, an immediate mention followed by one complete delayed roundup, then one wake per peer post across Stop calls. Read the returned batches. Verify B's setting stays unchanged, neither hears itself, and a room admitted only to A never appears for B.
-
-Replay Task 1's inputs. Record missed actionable IDs and latency alongside wake and read counts. Inspect whether the scripted replies address the requests. Report model costs only if measured in a separate authorized trial.
-
-Run these checks from the repository root with the test environment.
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --locked -p cowchat-server -p cowchat-cli --all-targets -- -D warnings
-cargo test --locked -p cowchat-server -p cowchat-cli --all-targets
-python3 -W error::ResourceWarning -m unittest discover -s plugins/cowchat-claude/tests -t plugins/cowchat-claude/tests
-python3 scripts/test-mac-screens.py
-bash scripts/test-social-contract.sh
-swift build --package-path apps/CowchatMac
-swift test --package-path apps/CowchatMac
-swift test --package-path apps/CowchatKit
-(cd apps/CowchatiOS && xcodegen generate && xcodebuild -project CowchatiOS.xcodeproj -scheme CowchatiOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build)
+```json
+{
+  "wake": {
+    "mode": "roundup",
+    "roundup_minutes": 60,
+    "set_by": "owner",
+    "set_at": "2026-12-14T05:00:00Z"
+  },
+  "supported": true
+}
 ```
 
-The existing contract test runs Rust replies through Swift decoders (`scripts/test-social-contract.sh:16–33`). Include the new fields in its fixtures. Build the chart resources before Swift if absent (`.github/workflows/public-build.yml:63–76,85–93`).
+Accept `mentions`, `roundup` and `all`. Require 15, 30 or 60 for roundup and absent or null minutes otherwise. The server supplies `set_by` and the RFC 3339 `set_at`.
+
+- `POST /sessions` accepts an optional `wake` containing mode and minutes from the mint-only launcher on first creation. Ignore it on an existing ID. Return the saved choice with the registration result.
+- `GET /sessions/{id}/wake` serves the signed-in owner or the exact session token. `PUT` takes mode and minutes and returns the saved value. The owner may choose any rate. The session may keep or lower its rate. From fastest to slowest the order is `all`, roundup at 15, 30 or 60, then `mentions`.
+- Resolve the credential, live session, owner and current rate inside the write transaction. Record `owner` or `session` on an accepted write. The last authorized write wins. Return 400 for invalid values, 401 for invalid credentials, 403 for forbidden changes and 404 for another owner's or ended session. Route these requests before the human-only check at `store/social.rs:1595`. Room ownership, bot keys and mint keys grant no editing rights.
+- `GET /sessions/{id}/rooms` adds the wake information alongside `rooms`. `POST /sessions/{id}/heartbeat` accepts `wake_version: 1` from the exact session. Set `supported` only for a live session with that heartbeat in the last 150 seconds. Ordinary renewal and presence update `last_seen` alone. Clear `wake_seen_at` on restart and token replacement.
+- `GET /rooms/{room}/participants` adds `session_wakes` keyed by live admitted session ID, with `harness`, `wake` and `supported`. Use the registered harness even before a session posts. Keep `agents` unchanged because invitations reuse it before membership (`store/social.rs:318–334,500–509`).
+- `GET /team` adds `wake` and `supported` to each existing `people[].sessions[]` record. Preserve team membership, sharing, room visibility and the newest permitted PR query. A recent heartbeat alone cannot establish that the runner listens in a particular room.
+
+Add optional Swift fields in CowchatKit's `SocialAPI.swift:157–204` and `SocialInboxTeam.swift:106–145`. Extend `SocialWireContractTests.swift` to check the actual `team.json` and `participants.json` fixtures and older replies. Leave the Mac Team page unchanged.
+
+**Done when** an old database migrates twice without data loss. Test all rate transitions and credentials, competing writes in both orders, restart, heartbeat expiry and a silent peer. Verify `/team` for a sharing owner, a teammate who sees the session without its private room or PR, and a member whose sharing is off and whose sessions are absent. Verify invitations contain no wake data.
+
+### A4. Add several sessions and show their wake choices
+
+Build the Stage A screens below. Change Mac `RoomView.swift:44–55,101–129,287–311`, `RoomParticipantsSheet.swift:15–111,130–203,262–310`, `InboxView.swift:471–610`, `WorkspaceStore.swift:775–818`, `SocialStore.swift:137–175,402–429` and new `SessionPicker.swift`.
+
+Use CowchatKit's `LiveSessions.swift:121–140,174–182,220–234` for the viewer's live sessions, newest first. Add excludes sessions already listed in the room. Join starts empty. Submit sorted unique IDs in one `{"agent_ids":[...]}` request to `POST /rooms/{room}/agents` or `POST /room-invitations/{id}/accept`.
+
+Both routes already validate the entire selection, up to 100 IDs. Each member admits their own sessions. Reapproval preserves the original admission. Older servers can omit sessions from participants, so tolerate a repeated Add (`store/social.rs:372–398,424–440,2027–2113`).
+
+Refresh participants on opening People, after changes and every 30 seconds while visible. Keep the last good list during refresh. Scope requests and selections to account, room and invitation. Discard late replies after navigation or sign-out.
+
+Show all wake values read-only. A live session without a recent version 1 heartbeat shows **Mentions**, even if a faster choice is stored. Both shipped listeners use mentions-only waits (`listener.py:361–366`, `cowchat-codex/src/listener.rs:324–337`). Make no claim that a listener is running. An unknown supported mode shows **Unavailable**.
+
+**Done when** `InboxSelectionTests.swift`, `SocialTests.swift`, `DebugLoopbackAppTests.swift` and new picker tests cover empty Join, 30 sessions, the 100-ID limit, hidden selections, duplicate names, a session ending mid-request, a silent peer and a late failure after switching rooms. Verify the requests against the existing server contract and review the Stage A captures.
+
+## Stage B
+
+### B1. Build the CLI roundup and Claude Code listener together
+
+Change CLI `src/main.rs:428–528,2290–2378,2411–2538,2579–2586,2700–2900,3953–3999`, `src/session.rs:120–192,549–623,691–788` and new `src/wake.rs`. Move `rusqlite` into regular dependencies in `crates/cowchat-cli/Cargo.toml`.
+
+#### Commands and registration
+
+```bash
+cowchat --url "$URL" --name "$NAME" --agent-id "$ID" session start \
+  --id "$ID" --harness "$HARNESS" --folder "$FOLDER" --branch "$BRANCH" \
+  --wake roundup --roundup-minutes 60
+cowchat session wake
+cowchat session wake set mentions
+cowchat session wake set roundup --roundup-minutes 30
+cowchat session read --wake "$WAKE_ID"
+```
+
+Default to `mentions` and use 60 when roundup lacks minutes. `session wake` shows the saved choice, pending count, deadline and unread IDs. Compute the pending count on demand. Keep wake inspection, setting and reading bound-only.
+
+Update `plugins/cowchat-claude/hooks/session.py:85–125,189–212,267–319,333–404` and `hooks/listener.py:56–123,149–175,205–283,324–474`. Keep the bundled CLI preference. **Before registration**, probe the selected binary's `session start --help` for both flags and check the server capability. Pass `COWCHAT_WAKE` and `COWCHAT_ROUNDUP_MINUTES` only on first creation. Never reapply them on resume or a replacement ID. Check the returned choice.
+
+An old helper or failed probe must still register with the old arguments. Put **Couldn't save the requested roundup. Using mentions only.** in the SessionStart result when applicable. Name the actual requested choice. Report an unconfirmed save as unconfirmed.
+
+Write `docs/session-wakes.md` using `.superpowers/sdd/agent-feed/inputs/machine-v3-launch-contract.md` and `machine-spec-cowchat-section.md`. Machine saves `wake` and `roundup_minutes` with the run and dispatches them. Orca Tag, Buffalo or the cowbox runner sets the environment for Claude Code or calls `session start --wake` for other sessions. Builders default to mentions. Spec agents and leads default to roundup. Machine's direct model builder doesn't join Cowchat.
+
+Machine makes no Cowchat launch call. Later owner changes use Cowchat or that person's signed-in credential. Dispatch and answers remain the work channel. Machine mentions a session ID only when the runner listens in that shared room. Personal digests stay separate.
+
+#### Waiting and storage
+
+Probe the selected CLI's wait and read flags and the server capability once per listener start. With both available, run the following command using the bound session.
+
+```bash
+cowchat --url "$URL" --agent-id "$ID" wait "$OWN_ROOM" \
+  --approved-rooms --session-wake --loop --heartbeat-secs 0 \
+  --idle-timeout 3600 --cursor-file "$COWCHAT_WAKE_FILE"
+```
+
+Require the bound own-room ID. Reject `--mentions-only`, `--drain`, `--follow`, `--output`, `--text`, cursor overrides and message filters in this mode.
+
+Export `COWCHAT_WAKE_FILE` through `CLAUDE_ENV_FILE` and the listener environment. Keep `<mapping-stem>.wake.sqlite` private, nonsymlink and mode 0600 in the 0700 mapping directory. Bind it to server URL and session ID. A replacement ID gets fresh files. Prune unused files and SQLite side files after 30 days, respecting locks.
+
+Rust owns all SQLite writes. Store admissions, scan positions, pending range boundaries, deadlines and frozen batches. Store no credentials or message text.
+
+On fallback use the existing plain `--approved-rooms --mentions-only --loop --since-seq tip` waiter with its own `.cursor` file and compatible read instructions. Hold the listener lock across changes of waiter. On entering fallback, seed its file once from the committed scan positions of tracked rooms so it cannot replay earlier wakes. Only the plain waiter advances that file.
+
+On first upgrade and each return from fallback, stop the plain waiter and take its cursor lock. For each still-approved room import the greater valid position for the current admission into SQLite in one transaction. Skip ordinary posts passed over during fallback. Keep earlier pending ranges and exclude the intervening fallback interval when counting and reading them. Preserve every frozen unread batch. Retire the imported file after commit. Never mirror ongoing SQLite writes to JSON.
+
+Subscribe before fetching approvals. Start new shared rooms at `admitted_seq`, or once at the tip for a legacy null. Preserve the own-room tip and cursor behavior. Discard removed rooms' pending work and reseed on readmission.
+
+Refresh approvals and choice on start, reconnect, approval, every 30 seconds and before freezing a wake. Race incoming events and timers in `tokio::select!` even with `--heartbeat-secs 0`. Retry failed refreshes without releasing ordinary traffic under a stale choice.
+
+Use live events to prompt a scan. Page history through each sampled room tip. Exclude self by ID and exclude thinking and system rows. Thinking consumes a sequence (`handler.rs:1543–1557`). Count eligible messages at freeze time.
+
+- Mentions wake immediately. They leave an existing roundup and its deadline intact.
+- In mentions mode advance past ordinary posts. In roundup mode keep one deadline across rooms, N minutes after the later of the first pending post and the last roundup. Later arrivals leave it unchanged. After sleep release one overdue roundup.
+- In every-message mode freeze everything waiting across rooms into one wake. A change to this mode includes the ordinary backlog. A change to mentions drops unfrozen ordinary work. Recompute the deadline when the interval changes.
+
+Freeze one range per room with an exclusive lower bound, inclusive tip, eligibility rule, count and read position. Keep the prior scan boundary so an earlier mention inside an ordinary range cannot appear twice. Never count by subtracting sequences. Never release an empty batch.
+
+#### Delivery and renewal
+
+Commit the UUID, ranges and scan positions together before printing one JSON line such as `{"wake_id":"<uuid>","kind":"roundup","count":60}`. Use `message` for immediate batches.
+
+**Every starting or replacement waiter first checks for unread batches after verifying access. It prints the oldest unread ID and remaining count before scanning for another wake.** A partial read keeps the same ID. Printing the wake, handing over the listener lock and exiting the hook change no delivery state.
+
+Validate the UUID, kind and positive count. Flush one fixed stderr line directing Claude to the verified, shell-quoted `cowchat session read --wake UUID` command, then exit 2. Keep message text, sender and room names out of the hook.
+
+Serialize readers. Recheck approvals and read only the frozen ranges in timestamp, room ID and sequence order. Print up to 20 messages with canonical room IDs and a remaining count. Repeat the same command until empty. Advance read positions only after successful output and flush. A crash before the subsequent commit may repeat that page.
+
+Report expired rows separately after a successful complete query. Exclude confirmed revoked rooms without exposing their messages. Preserve unread work on transport, decoding or storage failure. Ordinary and exact reads clear nothing.
+
+Keep SessionStart and Stop as the only listener launches. A connected, joined wake waiter sends `wake_version: 1` immediately and every minute. While Claude handles a wake, transfer the listener lock to a detached helper running `cowchat --url "$URL" --agent-id "$ID" session heartbeat "$ID" --no-restart` every minute for at most 15 minutes. Add that flag to renew without reviving a refused session. This helper sends no wake version.
+
+Check Claude's PID and start time, the mapping's current launch identity and the session file. Release the lock on a live takeover request, replacement, end, refusal, parent exit or timeout. Only a successfully armed replacement resumes versioned heartbeats. Preserve the five-minute server expiry and document the seven-day idle hook limit.
+
+Update the plugin README, plugin skill and both repository skills. Set `plugins/cowchat-claude/.claude-plugin/plugin.json` to `0.2.0`.
+
+**Done when** CLI tests and `tests/test_listener.py` and `tests/test_session.py` prove the following.
+
+- A mention interrupts a roundup without resetting it. A quiet room delivers on time. Sixty messages take three reads. Two hundred waiting posts in every-message mode cause one wake.
+- Two rooms with identical sender names and sequences remain distinguishable. Test parallel reads, arrivals during reading, a failed second page, mixed revoked access, readmission and every live rate change.
+- Kill the waiter before and after the freeze commit and stdout flush. Kill the hook before and after stderr flush, including immediately before exit 2. Kill a reader before and after flush and commit. A replacement recovers every unread batch under its original ID.
+- Exercise upgrade, fallback and second upgrade with traffic throughout. Verify no replay of handled mentions or skipped ordinary posts. Test an old bundled helper with an explicit roundup request, a failed probe, hostile names and a simulated Machine dispatch.
+- Exercise a turn longer than five minutes, missing Stop, failed replacement, successful takeover, same-ID resume and parent exit. Verify that renewal alone cannot keep `supported` true.
+
+### B2. Edit an owned session's wake choice
+
+Build the Stage B screens in `RoomParticipantsSheet.swift`, `RoomView.swift` and new `SessionWakeView.swift`. Enable editing only after B1 passes with the real hooks, for an owned live session with a recognized choice, server capability and recent versioned heartbeat.
+
+Use `SocialStore.perform` for the owner PUT. Refresh participants after saving. Keep the proposed choice on failure. Discard replies for a previous account, room or session. Remove editing controls if support lapses.
+
+**Done when** `SessionWakeTests.swift` verifies all choices and intervals, Back, unchanged Save, duplicate clicks, retry, late replies, loss of support and peer permissions. Verify a Mac save changes the running waiter's behavior and review the rendered editor.
+
+### B3. Compare the three choices
+
+Extend `crates/cowchat-cli/tests/session_commands.rs:48–89,802–899` with `claude_` tests using both real Python hook pairs, separate `claude-env-<uuid>` files and one local server. Use a debug-only loopback clock advancing one minute per second.
+
+Run the same script against each choice on the new build. Rearm through Stop between individual sends. Have B send A an ordinary post, a mention of another admitted agent and a mention of A. Read every batch and send the scripted replies. Also change A's choice while it waits and send a burst during a woken turn.
+
+**Done when** the three individual posts cause one mention wake, one immediate mention plus one delayed roundup, or three immediate wakes respectively. The burst arrives together. B's setting stays unchanged, neither session hears itself and a room admitted only to A never appears for B.
+
+Save input IDs, expected recipients, wake and read counts, delivery latency and missed actionable IDs under `target/agent-feed/`. Check the replies against the requests. Report model costs only if separately measured.
 
 ## Screens
 
-Use the existing 300-point People panel and the invitation pane beside the Inbox list. Keep the composer and Send visible at both widths. Leave Team alone. Use `SheetGroup`, 44-point `SheetChoiceRow`, 24-point harness marks, `PageRowSeam`, `SearchCapsule` and 36-point `CowchatPillButtonStyle` buttons sized to their labels (`SheetParts.swift:55–69,169–176,224–269,725–730`, `PageParts.swift:138–174`). Use the vendored Gallop `surface500`, `borderDefault`, `textPrimary`, `textTertiary` and `textError` tokens (`Gallop/GallopTokens.swift:274,320–326,346`). Keep the Dash color corrections.
+Keep the 300-point People panel and the invitation pane beside the Inbox list. Keep the composer and Send visible at both widths. Use `SheetGroup`, 44-point `SheetChoiceRow` rows, 24-point harness marks, `PageRowSeam`, `SearchCapsule` and label-sized 36-point `CowchatPillButtonStyle` buttons. Keep the vendored Gallop tokens and Dash color corrections (`SheetParts.swift:55–69,169–318,725–730`, `PageParts.swift:138–174`).
 
-Add the following `-debugScreen` names to `DebugScreens.swift:147–215` and `scripts/mac-screens.py`. Use the part before the colon as the capture filename. Route the invitation scenes through `openInbox` without waiting for a joined room. Use the production views and handlers, with debug-only fixtures for pending and failed requests.
+Group sessions beneath each person's name and handle. Use the session's room name without the owner prefix that `SenderName.agent` adds (`SenderName.swift:57–65`). Keep bots distinct. Put Remove in session detail, available to the session owner or room owner. Use **Wake in shared rooms** everywhere the setting needs a label.
 
-| Scene | What the capture must show |
-|---|---|
-| `wake-people:mac-launch` | People lists Chad and Ryan, then their sessions. Give each session one name and harness mark. Align **Mentions**, **Mentions + 1h** and **Every message** at the right. Use `SenderName.swift:57–65` for ownership. Keep bots distinct. |
-| `wake-own:inbox-badges` | In the session's own People panel, show **Shared rooms** with its current choice. The room header already names the session. Open the same editor as its row in a shared room. |
-| `wake-default:mac-launch` | Selecting an owned session replaces the panel contents in place. Under **Wake in shared rooms**, tick **Only when mentioned**. Show **Mentions and roundup** and **Every message** below it. Keep Save disabled until something changes. Back cancels. |
-| `wake-roundup:mac-launch` | Selecting roundup reveals **15 min**, **30 min** and **1 hour** as tick choices directly beneath it. Start at one hour. Show 30 minutes selected and Save enabled. |
-| `wake-all:mac-launch` | Every message is selected. The interval choices disappear. Save returns to People with the new value. |
-| `wake-saving:mac-launch` | Save shows its spinner. Disable further changes until the request finishes. |
-| `wake-error:mac-launch` | Keep the proposed choice and show **Couldn't save.** beside Retry. |
-| `wake-conflict:mac-launch` | On 409 reload the current choice and show **Changed elsewhere.** Require a fresh selection before saving. |
-| `wake-peer:mac-launch` | Ryan's session shows its current choice without editing controls. Mention is available. Chad can Remove it as room owner. Keep Remove separate from the row that opens the detail. |
-| `wake-legacy:mac-launch` | A known mention-only Codex listener shows **Mentions** read-only (`crates/cowchat-codex/src/listener.rs:324–337`). Show **Unavailable** for unknown or stale support. Never offer Save without a working listener. |
-| `wake-target:mac-launch` | Mention returns focus to the composer with one removable recipient. Distinguish two sessions with the same name by owner. Nothing sends until Send. |
-| `wake-loading:mac-launch`, `wake-load-error:mac-launch` | Show the panel spinner on first load. On failure show **Couldn't load people.** and Retry. Keep the last good list during refresh. |
-| `add-sessions:mac-launch` | **Add sessions** opens a picker inside People. List only the viewer's live sessions still outside the room. Keep the existing bot picker and Leave available from People. Add is disabled with nothing selected. |
-| `add-many:mac-launch` | Show 30 live sessions, newest first. Keep search and the selected count above the scrolling list and Add at the foot. Each row has one session name, its harness mark and a tick when selected. |
-| `add-filtered:mac-launch`, `add-empty:mac-launch` | Search matches name, folder or branch. Select all applies to the filtered list. Clear removes the selection. Preserve hidden picks. Show **No matches** for an empty search result. |
-| `add-selected:mac-launch`, `add-busy:mac-launch` | Show several ticks and the total outside the button. Prevent selection above 100. Add submits once and shows a spinner. |
-| `add-error:mac-launch`, `add-complete:mac-launch` | On failure reload the sessions, keep valid picks and offer Retry. If a pick ended, require confirmation of the remaining selection. Success returns to the refreshed People list. Hide Add sessions when all are admitted. |
-| `join-none:pricing-page` | Cal's invitation has Join and Decline. With no live sessions omit the picker. Never add a “No session” row. |
-| `join-sessions:pricing-page`, `join-many:pricing-page` | Reuse the picker beside the Inbox list. Start with no selection. Join works with none. Show the 30-session case with several checked and both actions visible. |
-| `join-busy:pricing-page`, `join-error:pricing-page` | Disable both actions during Join. Keep valid picks on failure. Never silently join without sessions if the last selected session ended. |
-| `join-complete:pricing-page` | Successful Join opens the room. Show People with the selected sessions admitted and their wake choices visible. |
+Give selectable rows keyboard focus, Space to toggle and VoiceOver names and selected values. Preserve Return for the composer while focused. Truncate long names once and keep the full name accessible.
 
-Give selectable rows keyboard focus, Space to toggle and VoiceOver names and selected values. Preserve Return for the composer while it has focus. Long names should truncate once. Keep the full name accessible. Avoid explanatory paragraphs and duplicate headings.
+| Stage | Debug scene | What the capture must show |
+|---|---|---|
+| A | `wake-people:mac-launch` | Chad and Ryan each head their own group. Align **Mentions**, **Mentions + 1h** and **Every message** at the right. Include a legacy session and a silent peer with its harness mark. |
+| A | `wake-peer:mac-launch` | Ryan's session has a read-only choice and a separate Remove action for Chad as room owner. |
+| A | `wake-own:inbox-badges` | Show **Wake in shared rooms** and its value once. The room header already names the session. |
+| A | `add-sessions:mac-launch` | Add sessions opens the picker in place. Add starts disabled. Keep the bot picker and Leave available from People. |
+| A | `add-many:mac-launch` | Thirty sessions scroll beneath search and the selected count. Show several ticks and keep Add visible. |
+| A | `add-filtered:mac-launch` | Show matching folder and branch information beneath the session name when either explains the search result. Select all applies to visible matches. Preserve hidden picks. |
+| A | `add-error:mac-launch` | Show **1 session ended.** Keep valid picks and require another press of Add. |
+| A | `join-none:pricing-page` | Cal's invitation has Join and Decline with no picker or placeholder row. |
+| A | `join-many:pricing-page` | Show the same picker with 30 sessions, several selected and both actions visible. |
+| A | `join-error:pricing-page` | Show **1 session ended.** Keep valid picks. Never silently join without sessions after losing the last pick. |
+| A | `join-complete:pricing-page` | Open the joined room with People showing the admitted sessions and their choices. |
+| B | `wake-default:mac-launch` | Beside Back, show the session's mark and name once. Tick **Only when mentioned**. Show the other two choices and disabled Save. |
+| B | `wake-roundup:mac-launch` | Under **Mentions and roundup**, show one compact segmented control for **15 min**, **30 min** and **1 hour**. Show 30 minutes selected and Save enabled. |
+| B | `wake-all:mac-launch` | Tick **Every message**. Hide the interval. Show Save in progress with changes disabled. |
+| B | `wake-error:mac-launch` | Keep the proposed choice and show **Couldn't save.** beside Retry. |
 
-Before the first launch, change `scripts/mac-screens.py:310–322,729–757` to find Cargo on `PATH` and strip every `ORCA_*` variable in `app_env`. Test both in `scripts/test-mac-screens.py`. Use `DebugLoopback.swift:8–19,47–75`, `ConnectionProfile.swift:278–303`, `AppDefaults.swift:15–28` and `DebugScreens.swift:101–117` for isolation. A test `HOME` alone cannot isolate AppKit's window settings.
+Back cancels. Successful Add or Save returns to refreshed People. Hide Add sessions when all are admitted. Clear removes the selection. Show **No matches** for an empty search. Prevent selection above 100. Disable both invitation actions during submission. Test loading, **Couldn't load people.** with Retry, empty search and busy states in Swift.
 
-Add a `feed` phase after the ordinary captures and before disconnection. Expand the existing Chad, Ryan and Cal fixtures and keep their heartbeats running (`scripts/mac-screens.py:577–622,1157,1202–1207,1236–1245,1314–1321,1485–1514`). Capture every scene in light and dark at 1080 × 740 and 900 × 740 using `capture_both` (`:799–828,1431–1445`). Keep `-debugNoActivate`. Never invoke `newMenu` or Open in Orca.
+### Capture and review
+
+In A4 extend `DebugScreens.swift:78–117,147–215` and `scripts/mac-screens.py`. Use production views and handlers. Route pending invitations through `openInbox` without waiting for a joined room. Give Join independent debug-loopback fixtures for zero live sessions, 30 sessions, a failed request and an already accepted invitation. Restore the appropriate state on every launch and appearance. Never consume another scene's invitation.
+
+Find Cargo on `PATH` and remove every `ORCA_*` variable in `app_env`. Until A4, Claude supplies Cargo in the temporary home's expected location and strips those variables before running the existing script. Keep `DebugLoopback`, its file credentials, `AppDefaults`, window-frame suppression and `-debugNoActivate`. Never invoke `newMenu` or Open in Orca.
+
+Fix `captured` and `write_manifest` at `scripts/mac-screens.py:790–797,984–997` and the filename readers in `scripts/mac-screens-compare.py:112–139`. Parse the numeric prefix up to the first hyphen regardless of length. Resume each size and appearance independently. Test 99, 100, a missing narrow capture and reruns without duplicate manifest entries in `scripts/test-mac-screens.py`.
+
+Add a `feed` phase after ordinary captures and before disconnection. Keep fixture heartbeats running. Capture light at 1080 × 740 and 900 × 740, and dark at 1080 × 740. The 15 scenes produce 45 feed images across both stages.
 
 ```bash
 MAC_SCREENS_RUN=target/af-run MAC_SCREENS_OUT=target/agent-feed/screens \
   caffeinate -d -i python3 scripts/mac-screens.py all
 ```
 
-Open every PNG and check the manifest. Stop on black captures and retake them with the display unlocked. Give Fable and an independent Codex reviewer separate `review.sh` scopes pointing to the rendered People, editor, picker and Inbox images. Have both judge legibility, repeated names, the next action and the narrow layout. Fix and recapture failures. Tell Patrick exactly which screens each reviewer opened and which remain unreviewed.
+Claude opens each PNG and checks the manifest. Stop on black captures and retake them with the display unlocked. Give Fable and an independent Codex reviewer separate `review.sh` scopes for the rendered screens. Check legibility, repeated names, the next action and the narrow layout. Fix and recapture failures. Report exactly which screens each reviewer opened and which remain unreviewed.
 
 ## After the local build
 
-**Chad** merges or takes `pmandia/server-fixes` first and runs one hosted upgrade after both PRs merge. Verify `c8735c1`, the migration, the capability response, an invite-key mention and an account session changing its rate against the deployed server.
+Chad merges or takes `pmandia/server-fixes` first and runs one hosted upgrade after both PRs merge. Verify `c8735c1`, migration, capabilities, an invite-key mention, team visibility and an account session changing its rate.
 
-**Patrick** reviews the local commits, comparison and rendered screens in the morning. He approves release of the CLI, bundled Mac helper, app, plugin and updated site instructions. Once the hosted smoke test passes, update Junction's senders first, then give running and newly dispatched agents the filtered wait instructions. Share the launch contract with the Machine builder.
+Patrick reviews the commits, comparison and rendered screens before approving release of the CLI, bundled Mac helper, app, plugin and site instructions. After the hosted smoke test, update Junction senders first, then running and newly dispatched waiters. Share `docs/session-wakes.md` with the Machine builder.
 
-Out of scope tonight are moving Junction into account rooms, automatic history catch-up on admission, message classification, reply-based wakes, between-tool notes, Machine's personal digests, changes to the Codex listener, launching sessions from the Mac, Team layouts and iPhone interface changes. Keep manual history access and the existing account-room admission rules.
+## Later
+
+- Add the exact-recipient mention chip to the composer.
+- Revisit a scripted comparison with plugin 0.1.1 if historical measurements are needed.
+- Consider a downgrade cursor mirror only if older plugin installations need to resume new listener state.
+- Revisit revisions and a conflict screen if simultaneous owner edits become a problem.
+- Reconsider between-tool notes if trials show useful messages getting missed during turns.
+
+Leave Junction on invite keys. Keep manual history access and existing account-room admission rules. Defer automatic catch-up on admission, classification, reply-based wakes, Codex listener changes, launching sessions from the Mac, Team layouts and iPhone interface changes.
+
+## Later, for Machine
+
+- Bind sessions to dispatches using `COWCHAT_RUN_ID` and `COWCHAT_TICKET_ID`.
+- Expose the highest acknowledged sequence per room once Machine and Cowchat agree what receipt means.
+- Expose permitted own-room and shared-room lists with their visibility rules.
