@@ -757,9 +757,10 @@ def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wai
            appearance: str = "light") -> int:
     quit_app(state)
     front_before = tool("frontmost")
-    # The app is drawn light, or dark for the dark captures, whatever the system's appearance is at the time.
+    # The app is drawn light, or dark for the dark captures, whatever the system's appearance is at the time. Its
+    # scroll bars stay hidden until a list scrolls, whether or not a mouse is connected, so two runs draw the same.
     args = [APP, "-debugNoActivate", "-debugWindowSize", size, "-debugAppearance", appearance,
-            "-ApplePersistenceIgnoreState", "YES", "-NSAppSleepDisabled", "YES"]
+            "-ApplePersistenceIgnoreState", "YES", "-NSAppSleepDisabled", "YES", "-AppleShowScrollBars", "WhenScrolling"]
     if screen:
         args += ["-debugScreen", screen]
     logfile = private_log("app.log")
