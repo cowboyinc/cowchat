@@ -233,6 +233,75 @@ class BatchListenerTest(unittest.TestCase):
         self.assertIn(self.saved["cursor"], wait["args"])
         self.assertNotIn("--session-wake", wait["args"])
 
+    def test_idle_restart_upgrades_a_plain_waiter_without_stop(self):
+        self.fixture.waits.write_text(json.dumps([{"code": 2}, {"stdout": self.output}, {"code": 4}]))
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=[False, True]), \
+                patch.object(session, "help_text", wraps=session.help_text) as help_text, \
+                patch.object(listener.Listener, "transfer") as transfer:
+            self.assertEqual(self.fixture.main(WAIT_IDLE=0),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+            transfer.assert_called_once()
+        first, second = self.fixture.waits_run()
+        self.assertIn("--mentions-only", first["args"])
+        self.assertIn("--session-wake", second["args"])
+        for args in [("session", "read"), ("wait",)]:
+            self.assertEqual(sum(call.args[1:] == args for call in help_text.call_args_list), 2)
+
+    def test_quick_resume_registers_the_same_id_during_probes(self):
+        replacement = self.fixture.home / "resumed-token.json"
+        replacement.touch(mode=0o600)
+
+        def register(url):
+            self.fixture.write_mapping(launch_id="resumed", session_file=str(replacement))
+            return True
+
+        def hand_over(seconds):
+            request = session.takeover_request(self.fixture.mapping)
+            self.assertTrue(listener.live_request(request.read_text()))
+            fcntl.flock(previous, fcntl.LOCK_UN)
+
+        with session.listener_lock(self.fixture.mapping).open("w") as previous, \
+                patch.object(listener, "time", wraps=time) as clock, \
+                patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=register), \
+                patch.object(listener.Listener, "transfer"):
+            fcntl.flock(previous, fcntl.LOCK_EX)
+            clock.sleep.side_effect = hand_over
+            self.assertEqual(self.fixture.main(event="SessionStart"),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+            clock.sleep.assert_called_once()
+        wait, = self.fixture.waits_run()
+        self.assertIn(self.saved["id"], wait["args"])
+        self.assertEqual(wait["file"], str(replacement))
+        self.assertFalse(session.takeover_request(self.fixture.mapping).exists())
+
+    def test_stale_stop_does_not_request_takeover_after_registration(self):
+        def register(url):
+            self.fixture.write_mapping(launch_id="resumed")
+            return True
+
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=register), \
+                patch.object(listener, "hold_lock", return_value=None) as takeover:
+            self.assertEqual(self.fixture.main(), (0, ""))
+            takeover.assert_not_called()
+
+    def test_replacement_retries_a_busy_fallback_cursor(self):
+        busy = {"code": 1, "stderr": "Error: another cowchat wait is using this cursor; file is locked"}
+        self.fixture.waits.write_text(json.dumps([busy, {"stdout": message()}]))
+        self.assertEqual(self.run_listener(False), (2, listener.wake_line(ROOM, 42, self.fixture.cli)))
+        self.assertEqual(len(self.fixture.waits_run()), 2)
+
+    def test_plain_mention_with_unicode_separators_is_one_json_record(self):
+        output = json.dumps({"room_id": ROOM, "seq": 42, "content": "a\u2028b\u0085c",
+                             "metadata": {"mentions": [self.saved["id"]]}}, ensure_ascii=False)
+        self.fixture.waits.write_text(json.dumps([{"stdout": output + "\n"}, {"code": 4}]))
+        self.assertEqual(self.run_listener(False), (2, listener.wake_line(ROOM, 42, self.fixture.cli)))
+
     def test_kill_hook_at_stderr_boundaries_then_reissue_the_same_reference(self):
         # The CLI fixture has one unread ID until a reader consumes it.
         # Kill the actual hook process, including after main returns 2.

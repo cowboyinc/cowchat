@@ -35,6 +35,8 @@ FAKE_CLI = (
     "  out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'cli':sys.argv[0],"
     "'wake_env':os.getenv('COWCHAT_WAKE'),'orca':any(k.startswith('ORCA_') for k in os.environ)})+'\\n')\n"
     "error = os.getenv('START_ERROR')\n"
+    "if '--wake' in sys.argv and os.getenv('REFUSE_WAKE'):\n"
+    "  print('Error: session creation failed: 403 Forbidden',file=sys.stderr); sys.exit(1)\n"
     "if 'start' in sys.argv and error and not os.getenv('COWCHAT_SESSION_FILE'):\n"
     "  print(error, file=sys.stderr); sys.exit(1)\n"
     "if 'start' in sys.argv and os.getenv('COWCHAT_SESSION_FILE') and os.getenv('FAIL_RESUME'):\n"
@@ -139,6 +141,42 @@ class WakeLaunchTest(unittest.TestCase):
         context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertNotIn("hostile room", context)
         return context
+
+    def test_no_launch_request_leaves_the_default_to_the_server(self):
+        del self.home.env["COWCHAT_WAKE"]
+        self.assertNotIn("Couldn't", self.start())
+        call, = self.home.invocations()
+        self.assertNotIn("--wake", call["args"])
+        self.assertNotIn("--roundup-minutes", call["args"])
+
+    def test_forbidden_choice_retries_the_same_id_without_flags(self):
+        self.home.env.update(REFUSE_WAKE="1", COWCHAT_ROUNDUP_MINUTES="30")
+        self.assertIn("Couldn't save the requested roundup. Using mentions only.", self.start())
+        first, second = self.home.invocations()
+        self.assertEqual(first["args"][-4:], ["--wake", "roundup", "--roundup-minutes", "30"])
+        self.assertEqual(first["args"][:-4], second["args"])
+        self.assertEqual(self.home.mapping()[1]["id"], started_id(first))
+
+    def test_help_retries_one_timeout(self):
+        ready = subprocess.CompletedProcess([], 0, "--session-wake", "")
+        timeout = subprocess.TimeoutExpired("cowchat", 2)
+        with patch.object(subprocess, "run", side_effect=[timeout, ready]) as probe:
+            self.assertEqual(hook.help_text("cowchat", "wait"), ready.stdout)
+            self.assertEqual(probe.call_count, 2)
+        with patch.object(subprocess, "run", side_effect=timeout) as probe:
+            self.assertIsNone(hook.help_text("cowchat", "wait"))
+            self.assertEqual(probe.call_count, 2)
+
+    def test_capability_retries_one_timeout(self):
+        url = f"ws://127.0.0.1:{self.server.server_port}/ws"
+        connection = hook.http.client.HTTPConnection
+        with patch.object(hook.http.client, "HTTPConnection",
+                          side_effect=[TimeoutError(), connection("127.0.0.1", self.server.server_port)]) as probe:
+            self.assertTrue(hook.server_wakes(url))
+            self.assertEqual(probe.call_count, 2)
+        with patch.object(hook.http.client, "HTTPConnection", side_effect=TimeoutError) as probe:
+            self.assertFalse(hook.server_wakes(url))
+            self.assertEqual(probe.call_count, 2)
 
     def test_machine_dispatch_only_applies_to_first_creation(self):
         home = self.home

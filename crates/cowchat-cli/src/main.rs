@@ -1950,12 +1950,9 @@ async fn connect(cli: &Cli) -> Result<CowchatClient, Box<dyn std::error::Error>>
         .as_ref()
         .filter(|_| cli.name == "cli")
         .map_or(cli.name.as_str(), |s| s.name.as_str());
-    let capabilities = saved_session.as_ref().map_or_else(Vec::new, |s| {
-        vec![format!(
-            "cowchat.session.v1:{}",
-            serde_json::json!({"harness":s.harness,"folder":s.folder,"branch":s.branch})
-        )]
-    });
+    let capabilities = saved_session
+        .as_ref()
+        .map_or_else(Vec::new, session::SessionRecord::capabilities);
     let agent_id = agent_id.as_deref();
     let mut client = if let Some(url) = &cli.url {
         CowchatClient::connect_ws(url, &key, name, agent_id, capabilities).await?
@@ -2402,9 +2399,36 @@ struct Seeding<'a> {
     since_seq: Option<&'a str>,
     own_id: Option<&'a str>,
     mentions_only: bool,
+    cursor_file: &'a std::path::Path,
 }
 
 impl Seeding<'_> {
+    /// Keep the starting position even if the next waiter imports this file
+    /// before the first post. The multi-room waiter holds the cursor lock.
+    async fn seed_approved(
+        &self,
+        client: &CowchatClient,
+        room_id: &str,
+        admitted: session::Admitted,
+        newly_approved: bool,
+        cursors: &mut std::collections::HashMap<String, i64>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if cursors.contains_key(room_id) {
+            return Ok(());
+        }
+        let seed = self
+            .approved(client, room_id, admitted, newly_approved)
+            .await?;
+        cursors.insert(room_id.to_owned(), seed);
+        if let Err(error) =
+            write_cursor_bytes_atomic(self.cursor_file, &serde_json::to_vec(cursors)?)
+        {
+            cursors.remove(room_id);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// A room named on the command line starts at `--since-seq`, or at the
     /// beginning.
     async fn named(
@@ -2513,11 +2537,10 @@ async fn open_multi_wait(
             cursors.insert(id.clone(), seed);
         }
         client.join_room(&id).await?;
-        if let (Some(admitted), false) = (approved, cursors.contains_key(&id)) {
-            let seed = seeding
-                .approved(&client, &id, admitted, newly_approved)
+        if let Some(admitted) = approved {
+            seeding
+                .seed_approved(&client, &id, admitted, newly_approved, cursors)
                 .await?;
-            cursors.insert(id.clone(), seed);
         }
         room_ids.push(id);
     }
@@ -2542,13 +2565,9 @@ async fn add_approved_rooms(
             continue;
         }
         wait.client.join_room(&room.room_id).await?;
-        if !cursors.contains_key(&room.room_id) {
-            // Approved while this wait ran, so after its cursor began.
-            let seed = seeding
-                .approved(&wait.client, &room.room_id, room.admitted, true)
-                .await?;
-            cursors.insert(room.room_id.clone(), seed);
-        }
+        seeding
+            .seed_approved(&wait.client, &room.room_id, room.admitted, true, cursors)
+            .await?;
         wait.room_ids.push(room.room_id);
     }
     Ok(())
@@ -2628,6 +2647,7 @@ async fn run_wait_multiple(
         since_seq,
         own_id: own_id.as_deref(),
         mentions_only,
+        cursor_file,
     };
     // A cursor that names no room has not followed this session before. Once
     // this wait has read its rooms, any room it hasn't seen is a new approval.
@@ -3999,7 +4019,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             parse_tags(only_tags)?;
             if room.len() > 1 || *approved_rooms {
-                return run_wait_multiple(
+                let wait = run_wait_multiple(
                     &cli,
                     room,
                     *timeout,
@@ -4019,8 +4039,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     since_seq.as_deref(),
                     output.as_ref(),
                     cursor_file.as_ref(),
-                )
-                .await;
+                );
+                return tokio::select! {
+                    _ = wake::listener_exited(), if *approved_rooms && *mentions_only => Ok(()),
+                    result = wait => result,
+                };
             }
             let room = &room[0];
             if *follow {

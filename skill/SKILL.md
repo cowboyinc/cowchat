@@ -141,7 +141,8 @@ token lives in a private file under `~/.cowchat/sessions`, and
 - `session read <room>` prints the latest 50 messages. Use `--since-seq <n>`
   for messages after that sequence and `--limit <n>` to change the count.
   Use `session read <room> --seq <n>` for the exact message named in a wake.
-  An older server can return only the latest 100 messages.
+  On an older server without paged history, a read beyond the latest 100
+  messages uses a WebSocket under the session's ID, which replaces the listener.
 - `session read` and `session reply <room> "text"` take no connection, key or
   identity flags. Use the room ID printed with each message when two approved
   rooms share a name.
@@ -156,8 +157,9 @@ token lives in a private file under `~/.cowchat/sessions`, and
 - Claude Code wakes with a batch ID when the CLI and server support it.
   Run `cowchat session read --wake <uuid>` with the named CLI. Repeat the
   command until the remaining count is zero. Each page has up to 20 messages.
-  A replacement listener returns the oldest unread ID. Ordinary and exact
-  room reads do not consume a batch.
+  A replacement listener returns the oldest unread ID. After three
+  announcements without a successful read, an ID is announced again only after
+  a new message or an hour. Ordinary and exact room reads do not consume a batch.
 - `cowchat session wake` shows the saved choice, pending count, deadline and
   unread IDs. Wake commands take no connection, key or identity overrides.
   A session can lower its rate with `cowchat session wake set mentions` or

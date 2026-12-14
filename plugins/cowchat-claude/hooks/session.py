@@ -30,6 +30,7 @@ LISTENER = True
 
 # `session start` prints this with the server's status when it fails.
 START_FAILED = re.compile(r"session creation failed: (\d{3})")
+WAKE_LABELS = {"roundup": "roundup", "all": "every-message setting", "mentions": "mentions setting"}
 # A saved token the server no longer accepts.
 TOKEN_GONE = ("session heartbeat failed: 401", "session heartbeat failed: 404")
 # Mappings, cursors and locks of sessions unused this long are removed.
@@ -59,7 +60,7 @@ def child_env():
     """Keep terminal handles and launch-only parameters out of child processes."""
     return {k: v for k, v in os.environ.items() if not k.startswith("ORCA_") and k not in (
         "COWCHAT_WAKE", "COWCHAT_ROUNDUP_MINUTES", "COWCHAT_SESSION_FILE",
-        "COWCHAT_WAKE_FILE", "COWCHAT_FALLBACK_CURSOR", "CODEX_SESSION_ID")}
+        "COWCHAT_WAKE_FILE", "COWCHAT_FALLBACK_CURSOR", "COWCHAT_LISTENER_PID", "CODEX_SESSION_ID")}
 
 
 def run(args, session_file=None):
@@ -124,11 +125,13 @@ def terminal():
 
 
 def help_text(cli_binary, *args):
-    try:
-        return subprocess.run([cli_binary, *args, "--help"], env=child_env(), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=2, check=True).stdout
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+    for _ in range(2):
+        try:
+            return subprocess.run([cli_binary, *args, "--help"], env=child_env(), stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=2, check=True).stdout
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return None
 
 
 def session_commands(cli_binary):
@@ -136,6 +139,10 @@ def session_commands(cli_binary):
 
 
 def server_wakes(url):
+    return probe_server_wakes(url) or probe_server_wakes(url)
+
+
+def probe_server_wakes(url):
     """Probe only the configured origin, without credentials or redirects."""
     connection = None
     try:
@@ -163,9 +170,15 @@ def server_wakes(url):
             connection.close()
 
 
+def unsaved_choice(mode):
+    return f"Couldn't save the requested {WAKE_LABELS[mode]}. Using mentions only."
+
+
 def launch_choice(cli, url):
-    mode = os.getenv("COWCHAT_WAKE", "mentions")
+    mode = os.getenv("COWCHAT_WAKE")
     minutes = os.getenv("COWCHAT_ROUNDUP_MINUTES")
+    if mode is None and minutes is None:
+        return [], ""
     if mode == "roundup" and minutes is None:
         minutes = "60"
     if ((mode == "roundup" and minutes not in ("15", "30", "60"))
@@ -175,8 +188,7 @@ def launch_choice(cli, url):
     if "--wake" not in flags or "--roundup-minutes" not in flags or not server_wakes(url):
         if mode == "mentions":
             return [], ""
-        label = "roundup" if mode == "roundup" else "every-message setting"
-        return [], f"Couldn't save the requested {label}. Using mentions only."
+        return [], unsaved_choice(mode)
     args = ["--wake", mode]
     if minutes is not None:
         args.extend(["--roundup-minutes", minutes])
@@ -187,12 +199,12 @@ def check_choice(args, result):
     saved = result.get("wake")
     mode = args[1]
     minutes = int(args[3]) if mode == "roundup" else None
-    label = {"roundup": "roundup", "all": "every-message setting", "mentions": "mentions setting"}[mode]
+    label = WAKE_LABELS[mode]
     if not isinstance(saved, dict) or saved.get("mode") not in ("mentions", "roundup", "all"):
         return f"Couldn't confirm whether the requested {label} was saved."
     if (saved["mode"], saved.get("roundup_minutes")) != (mode, minutes):
         if saved["mode"] == "mentions":
-            return f"Couldn't save the requested {label}. Using mentions only."
+            return unsaved_choice(mode)
         return f"Couldn't confirm the requested {label}. Check the saved choice with cowchat session wake."
     return ""
 
@@ -480,9 +492,15 @@ def hook_main(event, payload):
             try:
                 result = start(agent_id)
             except subprocess.CalledProcessError as error:
-                if not saved or not restart_refused(error.stderr, saved.get("ended")):
+                status = START_FAILED.search(error.stderr or "")
+                if wake_args and status and status[1] == "403":
+                    # Older launcher credentials can register without setting a rate.
+                    notice = unsaved_choice(wake_args[1])
+                    wake_args = []
+                elif saved and restart_refused(error.stderr, saved.get("ended")):
+                    agent_id = f"session:{uuid.uuid4()}"
+                else:
                     raise
-                agent_id = f"session:{uuid.uuid4()}"
                 result = start(agent_id)
         session_file = result["session_file"]
         if wake_args:

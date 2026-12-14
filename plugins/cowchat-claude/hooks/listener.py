@@ -42,8 +42,7 @@ TAKEOVER_WAIT = 30
 # `cowchat wait` and `session heartbeat` exit 4 once the session is over: the
 # server refused to restart it, or its session file is gone.
 OVER_EXIT = 4
-# A waiter that can't run here at all.
-OVER_MESSAGES = ("session must be bound by its hook", "another cowchat wait is using this cursor")
+CURSOR_BUSY = "another cowchat wait is using this cursor"
 # The 0.9.16 CLI's words for a refused session token. That CLI can't restart a
 # session in place, so the listener restarts it as session.py start does.
 TOKEN_REFUSED = ("session heartbeat failed: 401", "session heartbeat failed: 404",
@@ -128,7 +127,7 @@ def first_reference(output):
 
     Only these two values leave the listener, and only after validation.
     """
-    for line in output.splitlines():
+    for line in output.split("\n"):
         try:
             message = json.loads(line)
             room = message["room_id"]
@@ -142,7 +141,7 @@ def first_reference(output):
 
 
 def over(code, text):
-    return code == OVER_EXIT or any(marker in text for marker in OVER_MESSAGES)
+    return code == OVER_EXIT or "session must be bound by its hook" in text
 
 
 def token_refused(text):
@@ -166,7 +165,7 @@ def live_request(text):
         return False
 
 
-def hold_lock(mapping):
+def hold_lock(mapping, ready=None):
     """Takes this session's listener lock and returns its descriptor, or None.
 
     When a listener already holds it, this one asks it to hand over and waits
@@ -182,7 +181,7 @@ def hold_lock(mapping):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return lock
             except OSError:
-                if time.time() >= deadline:
+                if time.time() >= deadline or (ready is not None and not ready()):
                     os.close(lock)
                     return None
             # Written each time, so the request is newer than whichever
@@ -235,6 +234,8 @@ class Listener:
         self.session_file = saved["session_file"]
         self.batches = batches
         self.renew_during_turn = batches
+        self.inherit_lock = batches
+        self.starting_at = None
         self.lock = lock
         # Claude Code, which started this hook, as (pid, start time). The
         # heartbeat restarts a session the server ended, so it must stop once
@@ -277,16 +278,42 @@ class Listener:
             pass
         return False
 
-    def current(self):
-        """The live mapping while this listener should keep serving it, else None."""
-        if self.replaced() or not self.claude_running():
+    def binding(self):
+        """Check the launch before asking the incumbent to hand over, and while serving it."""
+        if not self.claude_running():
             return None
         saved = current(self.mapping, self.agent_id)
-        if (not saved or saved.get("launch_id", saved.get("started_at")) != self.launch
-                or saved["session_file"] != self.session_file or saved.get("url", self.url) != self.url
-                or not session.private_file(Path(self.session_file))):
+        if (not saved or saved.get("url", self.url) != self.url or saved.get("room_id") != self.room_id
+                or saved.get("cursor") != self.cursor or not session.private_file(Path(saved["session_file"]))):
+            return None
+        launch = saved.get("launch_id", saved.get("started_at"))
+        if launch != self.launch:
+            # A quick SessionStart can see the last launch before registration
+            # finishes. Only that starting hook may follow the new registration.
+            if (self.starting_at is None
+                    or not self.starting_at <= saved.get("started_at", 0) <= self.starting_at + MAPPING_WAIT):
+                return None
+            self.launch = launch
+            self.session_file = saved["session_file"]
+            self.starting_at = None
+        if saved["session_file"] != self.session_file:
             return None
         return saved
+
+    def current(self):
+        """The live mapping while this listener should keep serving it, else None."""
+        return None if self.replaced() else self.binding()
+
+    def probe(self):
+        read_help = session.help_text(self.cli, "session", "read")
+        wait_help = session.help_text(self.cli, "wait") or ""
+        self.read = "session read" if read_help is not None else "history"
+        # Old helpers cannot detect a dead hook and must not inherit its lock.
+        self.inherit_lock = "--session-wake" in wait_help.split()
+        self.batches = (self.inherit_lock and "--wake" in (read_help or "").split()
+                        and session.server_wakes(self.url))
+        self.renew_during_turn = self.batches or "--no-restart" in (
+            session.help_text(self.cli, "session", "heartbeat") or "").split()
 
     def env(self, saved):
         env = session.child_env()
@@ -430,12 +457,11 @@ class Listener:
             command.extend(["--since-seq", "tip"])
         started = time.time()
         env = self.env(saved)
-        if self.batches:
-            env["COWCHAT_LISTENER_PID"] = str(os.getpid())
-        # A SIGKILL can't run stop(). The wake waiter notices its parent is
-        # gone and holds this lock until it has released the cursor.
+        env["COWCHAT_LISTENER_PID"] = str(os.getpid())
+        # A SIGKILL can't run stop(). The waiter notices its parent is gone
+        # and holds this lock until it has released the cursor.
         self.child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                                      pass_fds=(self.lock,) if self.batches else (),
+                                      pass_fds=(self.lock,) if self.inherit_lock else (),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             while True:
@@ -514,7 +540,7 @@ class Listener:
             time.sleep(max(0, min(POLL, min(deadline, due) - time.monotonic())))
 
     def run(self):
-        backoff = 5
+        backoff = 1
         while True:
             saved = self.current()
             if saved is None or (not self.batches and not self.heartbeat(saved)):
@@ -546,13 +572,17 @@ class Listener:
                 continue
             if code == 2 and ran >= WAIT_IDLE:
                 # `wait`'s own exit 2 is its idle timeout, never a wake.
-                backoff = 5
+                backoff = 1
+                self.probe()
                 continue
             if over(code, err):
                 return 0
             if not self.batches and token_refused(err) and not self.revive(saved):
                 return 0
-            # Any other failure, such as a usage error's fast exit 2, backs off.
+            # A killed hook's child checks its parent once a second. Other
+            # errors, including a fast usage exit 2, wait at least five.
+            if CURSOR_BUSY not in err:
+                backoff = max(5, backoff)
             if not self.pause(backoff):
                 return 0
             backoff = min(backoff * 2, 60)
@@ -592,23 +622,18 @@ def main(payload):
     saved = await_mapping(mapping, fresh_since)
     if saved is None or not saved.get("cursor"):
         return 0
-    read_help = session.help_text(cli_binary, "session", "read")
-    wait_help = session.help_text(cli_binary, "wait") or ""
-    batches = ("--session-wake" in wait_help.split() and "--wake" in (read_help or "").split()
-               and session.server_wakes(hosted["url"]))
-    # A new helper can still renew safely if only the server probe failed.
-    renew = batches or "--no-restart" in (session.help_text(cli_binary, "session", "heartbeat") or "").split()
-    lock = hold_lock(mapping)
+    listener = Listener(cli_binary, hosted["url"], mapping, saved, parent, "session read")
+    if fresh_since is not None and saved["started_at"] < fresh_since:
+        listener.starting_at = fresh_since
+    listener.probe()
+    if not listener.binding():
+        return 0
+    lock = hold_lock(mapping, listener.binding)
     if lock is None:
         # The running listener didn't hand over; it keeps serving the session.
         return 0
-    latest = current(mapping, saved["id"])
-    if not latest or latest.get("launch_id") != saved.get("launch_id"):
-        os.close(lock)
-        return 0
-    read = "session read" if read_help is not None else "history"
-    listener = Listener(cli_binary, hosted["url"], mapping, latest, parent, read, batches, lock)
-    listener.renew_during_turn = renew
+    listener.lock = lock
+    listener.locked_at = time.time()
 
     def stop(_signum, _frame):
         listener.stop()

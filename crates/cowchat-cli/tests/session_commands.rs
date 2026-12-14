@@ -733,7 +733,7 @@ async fn reads_and_replies_prefer_approved_ids_and_require_unique_names() {
 }
 
 #[tokio::test]
-async fn an_older_server_only_covers_its_latest_hundred_messages() {
+async fn an_older_servers_latest_hundred_messages_are_read_over_http() {
     use axum::{
         http::{HeaderMap, Uri},
         routing::get,
@@ -797,15 +797,42 @@ async fn an_older_server_only_covers_its_latest_hundred_messages() {
             );
         }
     }
-    for flags in [["--seq", "5"], ["--since-seq", "4"], ["--limit", "101"]] {
+    server.abort();
+}
+
+#[tokio::test]
+async fn uncovered_legacy_reads_use_the_bound_sessions_websocket() {
+    let mut social = social().await;
+    let _older = without_admitted_seq(&mut social).await;
+    let session = social.start("legacy").await;
+    social.seed_history(&session.room, 105);
+    for (flags, expected) in [
+        (["--seq", "5"], 5..=5),
+        (["--since-seq", "4"], 5..=54),
+        (["--limit", "101"], 5..=105),
+    ] {
         let read = social
             .session_command(&session, &["read", "legacy", flags[0], flags[1]])
             .await;
-        assert!(!read.status.success());
-        assert!(read.stdout.is_empty());
-        assert!(stderr(&read).contains("older server"), "{}", stderr(&read));
+        assert!(read.status.success(), "{}", stderr(&read));
+        let text = String::from_utf8(read.stdout).unwrap();
+        assert_eq!(text.lines().count(), expected.clone().count());
+        for (line, seq) in text.lines().zip(expected) {
+            assert!(
+                line.contains(&session.room) && line.ends_with(&format!("post {seq}")),
+                "{line}"
+            );
+        }
     }
-    server.abort();
+    let db = rusqlite::Connection::open(social.dir.path().join("server.db")).unwrap();
+    let connections: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM agent_sessions WHERE agent_id=?1",
+            [&session.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(connections, 3);
 }
 
 #[tokio::test]
@@ -1546,8 +1573,8 @@ async fn an_approved_room_starts_where_the_session_was_admitted() {
 
 /// Stands in for a 0.9.16 server, which never sent `admitted_seq`: it relays
 /// every connection to `social`'s server, except that the reply listing a
-/// session's approved rooms loses that field. `social`'s commands and its
-/// human go through it from then on.
+/// session's approved rooms loses that field and HTTP history ignores
+/// sequence bounds and limits. WebSocket reads still reach the real server.
 struct WithoutAdmittedSeq(tokio::task::JoinHandle<()>);
 
 impl Drop for WithoutAdmittedSeq {
@@ -1586,8 +1613,10 @@ async fn relay_without_admitted_seq(mut inbound: tokio::net::TcpStream, upstream
     let text = String::from_utf8_lossy(&head).into_owned();
     let mut request = text.split_whitespace();
     let (method, path) = (request.next(), request.next().unwrap_or_default());
-    if method == Some("GET") && path.starts_with("/social/v1/sessions/") && path.ends_with("/rooms")
-    {
+    let route = path.split('?').next().unwrap();
+    let rooms = route.starts_with("/social/v1/sessions/") && route.ends_with("/rooms");
+    let history = route.starts_with("/api/rooms/") && route.ends_with("/history");
+    if method == Some("GET") && (rooms || history) {
         let key = text
             .lines()
             .filter_map(|line| line.split_once(':'))
@@ -1595,7 +1624,7 @@ async fn relay_without_admitted_seq(mut inbound: tokio::net::TcpStream, upstream
             .map(|(_, value)| value.trim().to_owned())
             .unwrap_or_default();
         let reply = reqwest::Client::new()
-            .get(format!("http://{upstream}{path}"))
+            .get(format!("http://{upstream}{route}"))
             .header("x-cowchat-key", key)
             .send()
             .await
@@ -2498,6 +2527,104 @@ mod session_wakes {
     }
 
     #[tokio::test]
+    async fn failed_wake_reads_stop_repeating_until_a_new_message() {
+        let f = Feed::new(&["--wake", "all"]).await;
+        let room = f.room("failure").await;
+        f.post(&room, "unreadable", json!({}));
+        let batch = notice(f.wait()).await;
+        let id = batch["wake_id"].as_str().unwrap();
+        let db = rusqlite::Connection::open(f.social.dir.path().join("server.db")).unwrap();
+        db.execute(
+            "UPDATE messages SET content=x'ff' WHERE room_id=?1 AND seq=1",
+            [&room],
+        )
+        .unwrap();
+        for attempt in 1..=3 {
+            if attempt > 1 {
+                assert_eq!(notice(f.wait()).await, batch);
+            }
+            let failed = f.command(&["read", "--wake", id]).await;
+            assert!(!failed.status.success() && failed.stdout.is_empty());
+            assert!(stderr(&failed).contains("500"));
+        }
+        let human = f.social.human().await;
+        human.join_room(&room).await.unwrap();
+        let mut waiting = f.wait();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(700), waiting.wait())
+                .await
+                .is_err(),
+            "the fourth waiter immediately repeated the failed batch"
+        );
+        assert_eq!(f.status().await["unread_ids"], json!([id]));
+        human
+            .send_message(&room, "new message", None, vec![])
+            .await
+            .unwrap();
+        assert_eq!(notice(waiting).await, batch);
+        assert!(!f.command(&["read", "--wake", id]).await.status.success());
+        let next = notice(f.wait()).await;
+        assert_ne!(next["wake_id"], id);
+        assert!(f.read(&next).await.contains("new message"));
+        assert_eq!(f.status().await["unread_ids"], json!([id]));
+    }
+
+    #[tokio::test]
+    async fn new_messages_allow_one_retry_per_suppressed_id() {
+        let f = Feed::new(&["--wake", "all"]).await;
+        let room = f.room("retry").await;
+        f.post(&room, "first", json!({}));
+        let first = notice(f.wait()).await;
+        assert_eq!(notice(f.wait()).await, first);
+        assert_eq!(notice(f.wait()).await, first);
+        f.post(&room, "second", json!({}));
+        assert_eq!(notice(f.wait()).await, first);
+        let second = notice(f.wait()).await;
+        assert_ne!(first, second);
+        assert_eq!(notice(f.wait()).await, second);
+        assert_eq!(notice(f.wait()).await, second);
+        f.post(&room, "third", json!({}));
+        assert_eq!(notice(f.wait()).await, first);
+        assert_eq!(notice(f.wait()).await, second);
+        let third = notice(f.wait()).await;
+        assert!(f.read(&third).await.contains("third"));
+        assert!(f.read(&second).await.contains("second"));
+        assert!(f.read(&first).await.contains("first"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn an_unread_wake_retries_after_an_hour_and_partial_reads_reset_attempts() {
+        let f = Feed::new(&["--wake", "all"]).await;
+        let room = f.room("quiet").await;
+        f.social.seed_history(&room, 21);
+        let wait = || {
+            f.wake()
+                .env("COWCHAT_TEST_MINUTE_MS", "100")
+                .spawn()
+                .unwrap()
+        };
+        let batch = notice(wait()).await;
+        assert_eq!(notice(wait()).await, batch);
+        assert_eq!(notice(wait()).await, batch);
+        assert!(f.read(&batch).await.ends_with("Remaining: 1\n"));
+        let started = std::time::Instant::now();
+        let partial = notice(wait()).await;
+        assert_eq!(partial["wake_id"], batch["wake_id"]);
+        assert_eq!(partial["count"], 1);
+        assert_eq!(notice(wait()).await, partial);
+        assert_eq!(notice(wait()).await, partial);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let quiet = std::time::Instant::now();
+        assert_eq!(notice(wait()).await, partial);
+        assert!(
+            quiet.elapsed() >= Duration::from_secs(5),
+            "expected one simulated hour"
+        );
+        assert!(f.read(&partial).await.ends_with("Remaining: 0\n"));
+    }
+
+    #[tokio::test]
     async fn two_hundred_waiting_posts_survive_failure_expiry_and_unrelated_reads() {
         let f = Feed::new(&["--wake", "all"]).await;
         let room = f.room("burst").await;
@@ -2596,6 +2723,49 @@ mod session_wakes {
             .await
             .status
             .success());
+    }
+
+    #[tokio::test]
+    async fn fallback_saves_approvals_before_an_upgrade_without_traffic() {
+        let f = Feed::new(&[]).await;
+        let initial = f.room("initial").await;
+        let human = f.social.human().await;
+        // The plugin already seeded its own room. Discovery must extend that file.
+        std::fs::write(&f.cursor, json!({&f.session.room:0}).to_string()).unwrap();
+        let mut plain = f.social.waiter(
+            &f.session,
+            &f.cursor,
+            &["--since-seq", "tip", "--heartbeat-secs", "0"],
+        );
+        until_listening(&human, &initial, &f.session.id, true).await;
+        let live = f.room("live").await;
+        until_listening(&human, &live, &f.session.id, true).await;
+        for _ in 0..50 {
+            let positions: Value =
+                serde_json::from_slice(&std::fs::read(&f.cursor).unwrap()).unwrap();
+            if positions[&live].is_number() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        plain.kill().await.unwrap();
+        let positions: Value = serde_json::from_slice(&std::fs::read(&f.cursor).unwrap()).unwrap();
+        assert_eq!(positions[&live], 0);
+        assert_eq!(positions[&initial], 0);
+        // A server upgrade represents admissions from before it recorded sequences as null.
+        let db = rusqlite::Connection::open(f.social.dir.path().join("server.db")).unwrap();
+        db.execute(
+            "UPDATE social_admissions SET admitted_seq=NULL WHERE room_id IN (?1,?2)",
+            [&live, &initial],
+        )
+        .unwrap();
+        for room in [&live, &initial] {
+            f.post(room, "during upgrade", json!({"mentions":[f.session.id]}));
+        }
+        let batch = notice(f.wait()).await;
+        assert_eq!(batch["count"], 2);
+        assert_eq!(f.read(&batch).await.matches("during upgrade").count(), 2);
+        assert!(!f.cursor.exists());
     }
 
     #[tokio::test]
@@ -2957,6 +3127,62 @@ listener.seed_cursor(saved)
             .await;
         assert!(waiter.try_wait().unwrap().is_none());
         waiter.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn killing_a_fallback_hook_releases_the_plain_cursor() {
+        let f = Feed::new(&[]).await;
+        // Run the real listener and CLI. Only process discovery (ps) and the
+        // capability response are stubbed. Bound the orphan's life even on failure.
+        let mut hook = tokio::process::Command::new("python3")
+            .args([
+                "-B",
+                "-c",
+                r#"
+import os, sys, uuid
+sys.path.insert(0, sys.argv[1])
+import listener, session
+_, _, cli, url, agent, room, token, cursor = sys.argv
+session.cowchat_binary = lambda: cli
+session.parent_process = lambda: (os.getppid(), "then")
+session.process_started = lambda pid: "then"
+session.server_wakes = lambda url: False
+listener.WAIT_IDLE = 6
+identifier = str(uuid.uuid4())
+records = session.records_dir()
+mapping = session.private_mapping(records, identifier)
+session.save(records, mapping, dict(id=agent, room_id=room, session_file=token,
+                                     cursor=cursor, url=url, launch_id="first"))
+sys.exit(listener.main(dict(session_id=identifier, hook_event_name="Stop")))
+"#,
+            ])
+            .arg(Claude::script("listener.py").parent().unwrap())
+            .args([
+                env!("CARGO_BIN_EXE_cowchat"),
+                &f.social.url,
+                &f.session.id,
+                &f.session.room,
+                &f.session.file,
+            ])
+            .arg(&f.cursor)
+            .env("HOME", &f.social.home)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let human = f.social.human().await;
+        until_listening(&human, &f.session.room, &f.session.id, true).await;
+        hook.kill().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            until_listening(&human, &f.session.room, &f.session.id, false),
+        )
+        .await
+        .expect("orphan still listening");
+        f.post(&f.session.room, "after hook died", json!({}));
+        let next = f
+            .social
+            .waiter(&f.session, &f.cursor, &["--heartbeat-secs", "0"]);
+        assert!(stdout(finished(next, 5).await).contains("after hook died"));
     }
 
     #[tokio::test]

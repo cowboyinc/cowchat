@@ -173,6 +173,9 @@ struct Batch {
     id: Uuid,
     kind: Kind,
     ranges: BTreeMap<String, Range>,
+    #[serde(default)]
+    announcements: u64,
+    retry_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -301,6 +304,14 @@ impl Room {
 }
 
 impl State {
+    fn next_announcement(&self) -> Option<Uuid> {
+        let now = now_ms();
+        self.unread
+            .iter()
+            .find(|batch| batch.retry_at_ms.is_none_or(|due| now >= due))
+            .map(|batch| batch.id)
+    }
+
     fn reconcile(&mut self, access: &Access, minute: i64) {
         self.rooms
             .retain(|id, room| access.rooms.get(id) == Some(&room.admitted));
@@ -567,6 +578,10 @@ pub(crate) async fn read(record: &SessionRecord, id: Uuid) -> Result<()> {
         }
         batch.ranges.retain(|_, range| range.count != 0);
         remaining = batch.ranges.values().map(|range| range.count).sum();
+        // A successful page gives the remaining work a fresh set of attempts.
+        // A failed flush or commit rolls this back with the read positions.
+        batch.announcements = 0;
+        batch.retry_at_ms = None;
     }
     state.unread.retain(|batch| !batch.ranges.is_empty());
     if expired > 0 {
@@ -623,7 +638,7 @@ async fn seed(
     record: &SessionRecord,
     approvals: &Access,
     cursor: &Path,
-) -> Result<Option<Value>> {
+) -> Result<()> {
     let _lock = crate::lock_cursor(cursor)?;
     let positions = fallback_positions(cursor)?;
     let (tx, mut state) = db.begin()?;
@@ -659,7 +674,7 @@ async fn seed(
     if positions.is_some() {
         fs::remove_file(cursor)?;
     }
-    Ok(state.unread.front().map(Batch::notice))
+    Ok(())
 }
 
 async fn scan(
@@ -667,17 +682,18 @@ async fn scan(
     client: &CowchatClient,
     record: &SessionRecord,
     approvals: &Access,
-) -> Result<(Option<Value>, Option<i64>)> {
+) -> Result<(Option<Uuid>, Option<i64>)> {
     let (tx, mut state) = db.begin()?;
     let minute = minute_ms(record);
     state.reconcile(approvals, minute);
-    if let Some(batch) = state.unread.front() {
-        return Ok((Some(batch.notice()), None));
+    if let Some(id) = state.next_announcement() {
+        return Ok((Some(id), None));
     }
     let choice = approvals.choice;
     let mut ranges = BTreeMap::new();
     let mut tips = BTreeMap::new();
     let mut advanced = false;
+    let mut new_message = false;
     for id in state.rooms.keys() {
         tips.insert(id.clone(), client.room_tip(id).await?);
     }
@@ -700,12 +716,14 @@ async fn scan(
             let mut count = 0;
             range
                 .visit(record, id, |message| {
-                    if range.eligible(record, &message) {
+                    let eligible = range.eligible(record, &message);
+                    let other = !eligible && ordinary.eligible(record, &message);
+                    if message.seq > room.scanned && (eligible || other) {
+                        new_message = true;
+                    }
+                    if eligible {
                         count += 1;
-                    } else if choice.mode == Mode::Roundup
-                        && room.pending.is_none()
-                        && ordinary.eligible(record, &message)
-                    {
+                    } else if choice.mode == Mode::Roundup && room.pending.is_none() && other {
                         room.pending = Some(Pending {
                             first_ms: message.timestamp.timestamp_millis(),
                             after: message.seq - 1,
@@ -757,27 +775,43 @@ async fn scan(
             return Ok((None, Some(now_ms())));
         }
     }
-    if !ranges.is_empty() {
+    // Each blocked ID gets one retry. Advancing the scan in this transaction
+    // keeps subsequent starts from reusing the same arrival.
+    if new_message {
+        for batch in &mut state.unread {
+            batch.retry_at_ms = None;
+        }
+    }
+    let frozen = !ranges.is_empty();
+    if frozen {
         state.unread.push_back(Batch {
             id: Uuid::new_v4(),
             kind,
             ranges,
+            announcements: 0,
+            retry_at_ms: None,
         });
         test_pause(record, "before-freeze-commit");
     }
     commit(tx, &state)?;
-    if !state.unread.is_empty() {
+    if frozen {
         test_pause(record, "after-freeze-commit");
     }
-    Ok((state.unread.front().map(Batch::notice), state.deadline_ms))
+    let deadline = state
+        .unread
+        .iter()
+        .filter_map(|b| b.retry_at_ms)
+        .chain(state.deadline_ms)
+        .min();
+    Ok((state.next_announcement(), deadline))
 }
 
-async fn listen(db: &mut Database, cli: &Cli, cursor: &Path) -> Result<Value> {
+async fn listen(db: &mut Database, cli: &Cli, cursor: &Path) -> Result<Uuid> {
     let record = session::bound_session()?;
     let client = crate::connect(cli).await?;
     let mut events = client.subscribe();
     let mut approvals = access(&record).await?;
-    let unread = seed(db, &client, &record, &approvals, cursor).await?;
+    seed(db, &client, &record, &approvals, cursor).await?;
     for id in approvals.rooms.keys() {
         client.join_room(id).await?;
     }
@@ -791,13 +825,10 @@ async fn listen(db: &mut Database, cli: &Cli, cursor: &Path) -> Result<Value> {
         }
     };
     let receive = async {
-        if let Some(notice) = unread {
-            return Ok(notice);
-        }
         loop {
-            let (notice, deadline) = scan(db, &client, &record, &approvals).await?;
-            if let Some(notice) = notice {
-                return Ok(notice);
+            let (id, deadline) = scan(db, &client, &record, &approvals).await?;
+            if let Some(id) = id {
+                return Ok(id);
             }
             let refresh = minute / 2;
             let delay = deadline.map_or(refresh, |ms| {
@@ -850,7 +881,7 @@ async fn listen(db: &mut Database, cli: &Cli, cursor: &Path) -> Result<Value> {
 
 /// A hook terminated by SIGKILL cannot stop its child. Don't leave that
 /// waiter renewing the session or preventing a new listener from taking over.
-async fn listener_exited() {
+pub(crate) async fn listener_exited() {
     #[cfg(unix)]
     if let Some(parent) =
         crate::env_non_empty("COWCHAT_LISTENER_PID").and_then(|pid| pid.parse::<libc::pid_t>().ok())
@@ -896,11 +927,21 @@ pub(crate) async fn wait(
         let mut delay = 1;
         loop {
             match listen(&mut db, cli, &fallback).await {
-                Ok(notice) => {
+                Ok(id) => {
+                    // Serialize the announcement with readers. A concurrent
+                    // read may have reduced the count or finished the batch.
+                    let (tx, mut state) = db.begin()?;
+                    let Some(batch) = state.unread.iter_mut().find(|b| b.id == id) else {
+                        continue;
+                    };
                     test_pause(&record, "before-wait-flush");
-                    print_line(&mut io::stdout().lock(), &notice.to_string())?;
+                    print_line(&mut io::stdout().lock(), &batch.notice().to_string())?;
                     test_pause(&record, "after-wait-flush");
-                    return Ok(());
+                    batch.announcements += 1;
+                    if batch.announcements >= 3 {
+                        batch.retry_at_ms = Some(now_ms() + 60 * minute_ms(&record));
+                    }
+                    return commit(tx, &state);
                 }
                 Err(error) if !loop_ => return Err(error),
                 Err(error) => {

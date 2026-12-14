@@ -675,11 +675,6 @@ async fn api_room_history(
         .get(API_KEY_HEADER)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    if key.starts_with(crate::store::social::PREFIX)
-        && authenticated_key(&state, &headers).is_none()
-    {
-        return json_error(StatusCode::UNAUTHORIZED, "Invalid credential");
-    }
     let limit = params.limit.unwrap_or(100);
     if !(1..=100).contains(&limit) {
         return json_error(StatusCode::BAD_REQUEST, "limit must be between 1 and 100");
@@ -696,6 +691,13 @@ async fn api_room_history(
             )
         }
     };
+    // A public preview is anonymous. Walking the full history needs a key.
+    let bounded = matches!(range, HistoryRange::Since(_) | HistoryRange::Before(_));
+    if (bounded || key.starts_with(crate::store::social::PREFIX))
+        && authenticated_key(&state, &headers).is_none()
+    {
+        return json_error(StatusCode::UNAUTHORIZED, "Invalid credential");
+    }
     let legacy = matches!(range, HistoryRange::LatestByTime);
     let fetch = if legacy { limit } else { limit + 1 };
     let mut messages = match state.store.room_history(&room_id, key, range, fetch) {
@@ -1203,6 +1205,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_history_requires_a_valid_key_for_sequence_bounds() {
+        let state = test_state();
+        state.store.create_api_key("reader", None).unwrap();
+        let (server, addr) = start_test_web_server(state).await;
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/api/rooms/lobby/history");
+        let original: serde_json::Value = http
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(original["messages"].is_array());
+        assert!(original.get("has_more").is_none());
+        for query in ["?since_seq=0", "?before_seq=3&limit=1"] {
+            for (key, status) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some("unknown"), StatusCode::UNAUTHORIZED),
+                (Some("reader"), StatusCode::OK),
+                (Some("master"), StatusCode::OK),
+            ] {
+                let mut request = http.get(format!("{url}{query}"));
+                if let Some(key) = key {
+                    request = request.header(API_KEY_HEADER, key);
+                }
+                assert_eq!(
+                    request.send().await.unwrap().status(),
+                    status,
+                    "{query} {key:?}"
+                );
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn history_pages_use_exclusive_sequence_bounds_in_both_directions() {
         use serde_json::{json, Value};
 
@@ -1230,6 +1272,7 @@ mod tests {
         let http = reqwest::Client::new();
         let get = |query: &str| {
             http.get(format!("http://{addr}/api/rooms/lobby/history{query}"))
+                .header(API_KEY_HEADER, "master")
                 .send()
         };
         let sequences = |body: &Value| {
@@ -1296,10 +1339,12 @@ mod tests {
                 .execute_batch_for_test(&format!("ALTER TABLE {table} RENAME TO unavailable"));
             let (server, addr) = start_test_web_server(state).await;
             for query in ["", "?limit=1", "?before_seq=3", "?since_seq=0"] {
-                let response =
-                    reqwest::get(format!("http://{addr}/api/rooms/lobby/history{query}"))
-                        .await
-                        .unwrap();
+                let response = reqwest::Client::new()
+                    .get(format!("http://{addr}/api/rooms/lobby/history{query}"))
+                    .header(API_KEY_HEADER, "master")
+                    .send()
+                    .await
+                    .unwrap();
                 assert_eq!(
                     response.status(),
                     StatusCode::INTERNAL_SERVER_ERROR,

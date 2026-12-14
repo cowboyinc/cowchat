@@ -231,6 +231,15 @@ pub(crate) struct SessionRecord {
     pub session_token: String,
 }
 
+impl SessionRecord {
+    pub(crate) fn capabilities(&self) -> Vec<String> {
+        vec![format!(
+            "cowchat.session.v1:{}",
+            serde_json::json!({"harness":self.harness,"folder":self.folder,"branch":self.branch})
+        )]
+    }
+}
+
 fn validate_id(id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let suffix = id.strip_prefix("session:").ok_or("invalid session ID")?;
     uuid::Uuid::parse_str(suffix)?;
@@ -736,7 +745,7 @@ fn filter_legacy_history(
     mut messages: Vec<ChatMessage>,
     since: Option<i64>,
     limit: usize,
-) -> Result<Vec<ChatMessage>, Box<dyn std::error::Error>> {
+) -> Option<Vec<ChatMessage>> {
     messages.sort_by_key(|message| message.seq);
     if messages.len() == HISTORY_PAGE_SIZE {
         let first = messages[0].seq;
@@ -745,9 +754,7 @@ fn filter_legacy_history(
             None => limit > messages.len() && first > 1,
         };
         if uncovered {
-            return Err(format!(
-                "older server returned only the latest 100 messages starting at #{first} and cannot cover this read"
-            ).into());
+            return None;
         }
     }
     if let Some(seq) = since {
@@ -756,11 +763,11 @@ fn filter_legacy_history(
     } else {
         messages.drain(..messages.len().saturating_sub(limit));
     }
-    Ok(messages)
+    Some(messages)
 }
 
-/// Fetch each page over HTTP so a read never takes over the session's waiter.
-/// A bounded scan can count a large backlog without retaining its contents.
+/// Page over HTTP without replacing the session's waiter. Only an ordinary
+/// read outside a legacy HTTP window needs the old WebSocket connection.
 pub(crate) async fn visit_history(
     record: &SessionRecord,
     room_id: &str,
@@ -812,7 +819,22 @@ pub(crate) async fn visit_history(
             if seen != 0 {
                 return Err("server stopped supporting history pages during read".into());
             }
-            let mut legacy = filter_legacy_history(page.messages, since, limit)?;
+            let mut legacy = match filter_legacy_history(page.messages, since, limit) {
+                Some(messages) => messages,
+                None => {
+                    let client = cowchat_client::CowchatClient::connect_ws(
+                        &record.url,
+                        &record.session_token,
+                        &record.name,
+                        Some(&record.id),
+                        record.capabilities(),
+                    )
+                    .await?;
+                    client
+                        .get_history_filtered(room_id, limit.try_into()?, None, None, since)
+                        .await?
+                }
+            };
             if !forward {
                 legacy.reverse();
             }
