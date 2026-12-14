@@ -386,7 +386,9 @@ struct SessionWakeHeaderControl: View {
     var body: some View {
         HStack(spacing: 10) {
             if let failure {
+                // Whole, so the room's title gives way first.
                 SessionWakeFailureLine(failure: failure, retry: retry)
+                    .fixedSize()
             }
             SheetMenuField(title: shown?.title ?? SessionWakeWords.setting, isPlaceholder: shown == nil,
                            help: SessionWakeWords.setting, accessibilityLabel: SessionWakeWords.setting, height: 36,

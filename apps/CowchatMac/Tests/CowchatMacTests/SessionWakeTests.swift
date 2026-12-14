@@ -522,6 +522,9 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertEqual(failed.labels.filter { $0 == "Retry" }.count, 1, "One Retry, over the repo line")
         try failed.press("Retry")
         XCTAssertEqual(retries, 1)
+        try failed.perform("Retry: Changed 2 of 3.", on: label)
+        XCTAssertEqual(retries, 2, "A screen reader reaches Retry through the row")
+        retries = 1
         XCTAssertEqual(NSHostingView(rootView: TeamRow(branch: branch, opens: true, wakeFailure: failure) {}
             .frame(width: TeamPage.columnWidth)).fittingSize.height, TeamRow.height, accuracy: 1)
 

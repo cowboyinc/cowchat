@@ -1781,7 +1781,8 @@ def phase_feed(state: dict, prefix: str = "") -> None:
             prefs = feed_home(target) / ".cowchat" / "debug-settings"
             run(["defaults", "write", prefs, "CowchatMac.completedOnboardingVersion", "-int", "1"])
             run(["defaults", "write", prefs, "CowchatMac.appearance", "-string", appearance])
-            launch(state, target, size=size, appearance=appearance, wait=7)
+            # A choice scene picks a few seconds after its room opens, and its capture waits for the answer.
+            launch(state, target, size=size, appearance=appearance, wait=12 if target in WAKE_CHOICES else 7)
             for stream in streams:
                 feed_request(stream, "ping", {})
             capture(state, slug, f"{target.partition(':')[0]}, {appearance}, {size.replace('x', ' × ')}.",

@@ -216,6 +216,28 @@ extension DebugScreens {
     }
 
     @MainActor private static var savingStopped = false
+
+    /// A capture run's app stays behind the person's windows even when it shows an alert, which AppKit otherwise brings
+    /// forward with its app, taking the keyboard from whatever the person is typing in. Activation becomes a no-op.
+    @MainActor static func stayInBackground() {
+        guard keepsInBackground, !stayingInBackground else { return }
+        let swaps = [("activateIgnoringOtherApps:", #selector(NSApplication.cowchatDebugActivate(ignoringOtherApps:))),
+                     ("activate", #selector(NSApplication.cowchatDebugActivateNow))]
+        for (name, replacement) in swaps {
+            guard let original = class_getInstanceMethod(NSApplication.self, NSSelectorFromString(name)),
+                  let replacement = class_getInstanceMethod(NSApplication.self, replacement) else { continue }
+            method_exchangeImplementations(original, replacement)
+        }
+        stayingInBackground = true
+    }
+
+    @MainActor private static var stayingInBackground = false
+}
+
+extension NSApplication {
+    /// Stands in for activation once `DebugScreens.stayInBackground` runs: the app stays where it is.
+    @objc fileprivate func cowchatDebugActivate(ignoringOtherApps flag: Bool) {}
+    @objc fileprivate func cowchatDebugActivateNow() {}
 }
 
 extension NSWindow {
@@ -329,6 +351,8 @@ struct DebugScreenOpener: ViewModifier {
                 if let (branch, editable) = found {
                     ids = editable
                     origin = .team(branch.id)
+                    // The row may be past the person's first five, so the search shows it.
+                    workspace.team.query = branch.name
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(250))
@@ -347,7 +371,10 @@ struct DebugScreenOpener: ViewModifier {
         guard let choice = scene.wakeChoice, !ids.isEmpty else { return }
         // Let People and the session's reading load first, so the confirmed choice goes into both.
         try? await Task.sleep(for: .seconds(1))
-        workspace.chooseWake(choice, for: ids, from: origin)
+        await workspace.sessionWakes.choose(choice, for: SessionWakes.editable(ids, live: workspace.liveSessions.sessions),
+                                            from: origin, social: workspace.social, participants: workspace.participants)
+        NSLog("Cowchat -debugScreen %@: picked for %ld sessions, failure %@", scene.rawValue, ids.count,
+              String(describing: workspace.sessionWakes.failure(at: origin)))
     }
 
     private func split(_ screen: String) -> (String, String?) {

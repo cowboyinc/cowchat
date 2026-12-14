@@ -211,6 +211,8 @@ struct TeamRow: View {
         // copy:
         (branch.gitHubURL.map { url in [MacNamedAction(name: "Open on GitHub") { MessageLinks.open(url) }] } ?? [])
             + SessionWakeMenuItems.namedActions(wakeMenu, choose: chooseWake)
+            // copy:
+            + (wakeFailure.map { [MacNamedAction(name: "Retry: \($0.words)", action: retryWake)] } ?? [])
     }
 
     private var label: some View {
