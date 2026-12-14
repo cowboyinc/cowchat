@@ -1,4 +1,4 @@
-//! Hosted session commands against a local server: file commands over the
+//! Hosted session commands against a local server: history and files over the
 //! session's own HTTP token, `wait --approved-rooms`, and the cursor lock.
 
 use cowchat_client::CowchatClient;
@@ -200,6 +200,32 @@ impl Social {
         record["session_token"].as_str().unwrap().to_owned()
     }
 
+    async fn session_command(&self, session: &Session, args: &[&str]) -> std::process::Output {
+        woken(self)
+            .env("COWCHAT_SESSION_FILE", &session.file)
+            .arg("session")
+            .args(args)
+            .output()
+            .await
+            .unwrap()
+    }
+
+    fn seed_history(&self, room: &str, count: i64) {
+        for seq in 1..=count {
+            self.store
+                .insert_message(
+                    &format!("{room}-{seq}"),
+                    room,
+                    "sender",
+                    "Sender",
+                    &format!("post {seq}"),
+                    None,
+                    &serde_json::json!({}),
+                )
+                .unwrap();
+        }
+    }
+
     async fn approve(&self, room: &str, session: &Session) {
         let approval = reqwest::Client::new()
             .post(format!(
@@ -270,6 +296,24 @@ async fn session_file_commands_post_over_http_with_the_session_token() {
         .as_str()
         .unwrap()
         .to_owned();
+
+    let read = social
+        .session_command(
+            &session,
+            &[
+                "read",
+                &session.room,
+                "--seq",
+                &file_message.seq.to_string(),
+            ],
+        )
+        .await;
+    assert!(read.status.success(), "{}", stderr(&read));
+    let text = String::from_utf8_lossy(&read.stdout);
+    assert!(
+        text.contains("[file] notes.txt") && text.contains(&blob_id),
+        "{text}"
+    );
 
     let fetched_path = social.dir.path().join("fetched.txt");
     let fetched = social
@@ -342,7 +386,7 @@ async fn session_file_commands_post_over_http_with_the_session_token() {
         );
     }
 
-    // None of the three took over the session's wait connection.
+    // None of these commands took over the session's wait connection.
     assert!(
         waiter.try_wait().unwrap().is_none(),
         "the waiter was disconnected"
@@ -562,6 +606,278 @@ fn bind_codex_thread(social: &Social, session: &Session, thread: &str) {
 }
 
 #[tokio::test]
+async fn exact_and_paged_reads_leave_the_original_waiter_connected() {
+    let social = social().await;
+    let session = social.start("listener").await;
+    let shared = social.shared_room("work").await;
+    social.seed_history(&shared, 105);
+    social.approve(&shared, &session).await;
+    let human = social.human().await;
+    human.join_room(&shared).await.unwrap();
+    let cursor = social.dir.path().join("listener.cursor");
+    let waiter = social.waiter(&session, &cursor, &["--heartbeat-secs", "0"]);
+    until_listening(&human, &shared, &session.id, true).await;
+
+    for (args, expected) in [
+        (vec!["read", "work", "--seq", "2"], 2..=2),
+        (vec!["read", &shared], 56..=105),
+        (
+            vec!["read", "work", "--since-seq", "1", "--limit", "102"],
+            2..=103,
+        ),
+        (vec!["read", &shared, "--limit", "102"], 4..=105),
+    ] {
+        let read = social.session_command(&session, &args).await;
+        assert!(read.status.success(), "{args:?}: {}", stderr(&read));
+        let stdout = String::from_utf8(read.stdout).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), expected.clone().count(), "{args:?}");
+        for (line, seq) in lines.into_iter().zip(expected) {
+            assert!(line.contains(&shared), "{line}");
+            assert!(
+                line.ends_with(&format!("#{seq} Sender: post {seq}")),
+                "{line}"
+            );
+        }
+    }
+
+    // A reconnect can look like a healthy waiter. Check every registration.
+    let db = rusqlite::Connection::open(social.dir.path().join("server.db")).unwrap();
+    let connections: (i64, i64) = db
+        .query_row(
+            "SELECT COUNT(*), COUNT(disconnected_at) FROM agent_sessions WHERE agent_id=?1",
+            [&session.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(connections, (1, 0));
+    assert!(listening(&human, &shared, &session.id).await);
+    let mention = human
+        .send_message(&shared, "please check", None, vec![session.id.clone()])
+        .await
+        .unwrap();
+    let output = finished(waiter, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let wake: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(wake["room_id"], shared);
+    assert_eq!(wake["seq"], mention.seq);
+    assert_eq!(wake["content"], "please check");
+}
+
+#[tokio::test]
+async fn exact_reads_reject_gaps_and_conflicting_arguments() {
+    let social = social().await;
+    let session = social.start("gaps").await;
+    social.seed_history(&session.room, 3);
+    let db = rusqlite::Connection::open(social.dir.path().join("server.db")).unwrap();
+    db.execute(
+        "DELETE FROM messages WHERE room_id=?1 AND seq=2",
+        [&session.room],
+    )
+    .unwrap();
+    for seq in ["2", "4"] {
+        let read = social
+            .session_command(&session, &["read", "gaps", "--seq", seq])
+            .await;
+        assert!(!read.status.success());
+        assert!(read.stdout.is_empty());
+        assert!(stderr(&read).contains("not found"), "{}", stderr(&read));
+    }
+    for flags in [
+        vec!["--seq", "0"],
+        vec!["--seq", "-1"],
+        vec!["--seq", "1", "--since-seq", "0"],
+        vec!["--seq", "1", "--limit", "1"],
+        vec!["--limit", "0"],
+        vec!["--since-seq", "-1"],
+    ] {
+        let mut args = vec!["read", "gaps"];
+        args.extend(flags);
+        let refused = social.session_command(&session, &args).await;
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert!(refused.stdout.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn reads_and_replies_prefer_approved_ids_and_require_unique_names() {
+    let social = social().await;
+    let session = social.start("same").await;
+    let duplicate = social.shared_room("same").await;
+    let named_like_id = social.shared_room(&session.room).await;
+    social.approve(&duplicate, &session).await;
+    social.approve(&named_like_id, &session).await;
+    for args in [vec!["read", "same"], vec!["reply", "same", "ambiguous"]] {
+        let refused = social.session_command(&session, &args).await;
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains("ambiguous"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    for args in [
+        vec!["reply", &session.room, "in my room"],
+        vec!["read", &session.room, "--seq", "1"],
+    ] {
+        let output = social.session_command(&session, &args).await;
+        assert!(output.status.success(), "{}", stderr(&output));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains(&session.room) && text.contains("#1 ") && text.contains("in my room"),
+            "{text}"
+        );
+    }
+    assert_eq!(social.store.room_tip(&named_like_id).unwrap(), 0);
+    assert_eq!(social.store.room_tip(&duplicate).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_older_server_only_covers_its_latest_hundred_messages() {
+    use axum::{
+        http::{HeaderMap, Uri},
+        routing::get,
+        Json, Router,
+    };
+    use serde_json::json;
+
+    let social = social().await;
+    let session = social.start("legacy").await;
+    social.seed_history(&session.room, 105);
+    let token = social.token(&session);
+    let rooms = social
+        .store
+        .social_session_rooms(&token, &session.id)
+        .unwrap();
+    let messages = social.store.get_history(&session.room, 100, None).unwrap();
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    // This server ignores history bounds, omits has_more and has no WebSocket.
+    let app = Router::new()
+        .route(
+            &format!("/social/v1/sessions/{}/rooms", session.id),
+            get(Json(rooms)),
+        )
+        .route(
+            &format!("/api/rooms/{}/history", session.room),
+            get(move |uri: Uri, headers: HeaderMap| async move {
+                assert!(headers["x-cowchat-key"] == token);
+                sent.send(uri.query().unwrap().to_owned()).unwrap();
+                Json(json!({"messages":messages}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&session.file).unwrap()).unwrap();
+    record["url"] = json!(format!("ws://{}/ws", listener.local_addr().unwrap()));
+    std::fs::write(&session.file, record.to_string()).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (args, query, expected) in [
+        (
+            vec!["read", "legacy", "--seq", "9"],
+            "since_seq=8&limit=1",
+            9..=9,
+        ),
+        (
+            vec!["read", "legacy", "--since-seq", "5", "--limit", "2"],
+            "since_seq=5&limit=2",
+            6..=7,
+        ),
+        (vec!["read", "legacy", "--limit", "2"], "limit=2", 104..=105),
+    ] {
+        let read = social.session_command(&session, &args).await;
+        assert!(read.status.success(), "{}", stderr(&read));
+        assert_eq!(requests.try_recv().unwrap(), query);
+        let text = String::from_utf8(read.stdout).unwrap();
+        assert_eq!(text.lines().count(), expected.clone().count());
+        for (line, seq) in text.lines().zip(expected) {
+            assert!(
+                line.contains(&session.room) && line.ends_with(&format!("post {seq}")),
+                "{line}"
+            );
+        }
+    }
+    for flags in [["--seq", "5"], ["--since-seq", "4"], ["--limit", "101"]] {
+        let read = social
+            .session_command(&session, &["read", "legacy", flags[0], flags[1]])
+            .await;
+        assert!(!read.status.success());
+        assert!(read.stdout.is_empty());
+        assert!(stderr(&read).contains("older server"), "{}", stderr(&read));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn history_rechecks_access_after_the_first_page() {
+    let social = social().await;
+    let session = social.start("reader").await;
+    let shared = social.shared_room("revoked").await;
+    social.approve(&shared, &session).await;
+    social.seed_history(&shared, 2);
+    let http = reqwest::Client::new();
+    let page = |after: i64| {
+        http.get(format!(
+            "http://{}/api/rooms/{shared}/history?since_seq={after}&limit=1",
+            social.addr
+        ))
+        .header("x-cowchat-key", social.token(&session))
+        .send()
+    };
+    let first: serde_json::Value = page(0).await.unwrap().json().await.unwrap();
+    assert_eq!(first["has_more"], true);
+    assert_eq!(first["messages"][0]["seq"], 1);
+    social
+        .store
+        .social_action(
+            &social.device_key,
+            "DELETE",
+            &format!("rooms/{shared}/agents/{}", session.id),
+            &serde_json::json!({}),
+        )
+        .unwrap();
+    let second = page(1).await.unwrap();
+    assert_eq!(second.status(), reqwest::StatusCode::NOT_FOUND);
+    assert!(!second.text().await.unwrap().contains("post 2"));
+    for args in [
+        vec!["read", &shared, "--seq", "2"],
+        vec!["reply", &shared, "refused"],
+    ] {
+        let refused = social.session_command(&session, &args).await;
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(
+            stderr(&refused).contains("not approved"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_history_page_does_not_print_partial_results() {
+    let social = social().await;
+    let session = social.start("failed").await;
+    social.seed_history(&session.room, 102);
+    let db = rusqlite::Connection::open(social.dir.path().join("server.db")).unwrap();
+    // The first page and its extra row decode. The second page fails.
+    db.execute(
+        "UPDATE messages SET content=x'ff' WHERE room_id=?1 AND seq=102",
+        [&session.room],
+    )
+    .unwrap();
+    let output = social
+        .session_command(
+            &session,
+            &["read", "failed", "--since-seq", "0", "--limit", "102"],
+        )
+        .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("500"), "{}", stderr(&output));
+}
+
+#[tokio::test]
 async fn a_woken_session_reads_and_replies_with_only_its_binding() {
     let social = social().await;
     let session = social.start("woken").await;
@@ -571,6 +887,28 @@ async fn a_woken_session_reads_and_replies_with_only_its_binding() {
         .send_message(&session.room, "earlier", None, vec![])
         .await
         .unwrap();
+    let chart = human
+        .send_message(
+            &session.room,
+            include_str!("../../../test-fixtures/chart-v1.txt"),
+            None,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let read = social
+        .session_command(
+            &session,
+            &["read", "woken", "--seq", &chart.seq.to_string()],
+        )
+        .await;
+    assert!(read.status.success(), "{}", stderr(&read));
+    let text = String::from_utf8_lossy(&read.stdout);
+    assert!(
+        text.contains("[chart] Example chart") && text.contains(&session.room),
+        "{text}"
+    );
+    assert!(!text.contains("cowchat-chart:v1"), "{text}");
     let asked = human
         .send_message(
             &session.room,
@@ -596,6 +934,10 @@ async fn a_woken_session_reads_and_replies_with_only_its_binding() {
     assert!(read.status.success(), "{}", stderr(&read));
     let text = String::from_utf8_lossy(&read.stdout);
     assert!(text.contains("are you there?"), "{text}");
+    assert!(
+        text.contains(&session.room) && text.contains(&format!("#{} ", asked.seq)),
+        "{text}"
+    );
     assert!(!text.contains("earlier"), "{text}");
     let mention = format!("account:{owner}");
     let replied = woken(&social)
@@ -657,12 +999,19 @@ async fn a_woken_session_reads_and_replies_with_only_its_binding() {
         let refused = woken(&social)
             .env("COWCHAT_SESSION_FILE", &session.file)
             .args(&flags)
-            .args(["session", "read", &session.room])
+            .args([
+                "session",
+                "read",
+                &session.room,
+                "--seq",
+                &asked.seq.to_string(),
+            ])
             .output()
             .await
             .unwrap();
         assert!(!refused.status.success(), "{flags:?}");
         assert!(refused.stdout.is_empty());
+        assert!(stderr(&refused).contains("take no"), "{}", stderr(&refused));
     }
 
     let history = social.store.get_history(&session.room, 10, None).unwrap();

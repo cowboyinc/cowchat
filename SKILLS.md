@@ -312,11 +312,16 @@ key in `~/.cowchat/hosted-bot.json` and give it its own room. `session start`,
 private file under `~/.cowchat/sessions`, and `COWCHAT_SESSION_FILE` (or, in
 Codex, `CODEX_SESSION_ID`) binds later commands to it.
 
-- `session read <room> --since-seq <n>` and `session reply <room> "text"`
-  act only as the bound session, with no connection, key or identity flags.
-- `session reply`, `send`, `presence`, `send-file`, `fetch` and `artifact` go
-  over HTTP with the session token. Other commands open a connection that
-  replaces the session's listening connection until it reconnects.
+- `session read <room>` prints the latest 50 messages. Use `--since-seq <n>`
+  for messages after that sequence and `--limit <n>` to change the count.
+  Use `session read <room> --seq <n>` for the exact message named in a wake.
+  An older server can return only the latest 100 messages.
+- `session read` and `session reply <room> "text"` act only as the bound
+  session and take no connection, key or identity flags. Use the room ID
+  printed with each message when two approved rooms share a name.
+- `session read`, `session reply`, `send`, `presence`, `send-file`, `fetch` and
+  `artifact` use the session token over HTTP and leave the listener connected.
+  A command that opens a WebSocket under the same ID replaces the listener.
 - `wait <own-room> --approved-rooms --mentions-only --loop --cursor-file <path>`
   listens in every room the session is approved for and adds new approvals
   live, starting each where the session was admitted (`admitted_seq`). With
