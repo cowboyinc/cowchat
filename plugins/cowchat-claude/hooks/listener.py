@@ -205,20 +205,44 @@ def current(mapping, agent_id):
     return saved
 
 
+def registration_finished(mapping, deadline):
+    """Wait only while a live SessionStart holds the publication lock."""
+    while session.locked(session.registration_lock(mapping)):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
+def fresh_launch(saved, since):
+    return since - FRESH <= saved.get("started_at", 0) <= since + MAPPING_WAIT
+
+
 def await_mapping(mapping, fresh_since):
     """Wait for a live mapping; on SessionStart, one written by this start."""
-    deadline = time.time() + MAPPING_WAIT
+    deadline = time.monotonic() + MAPPING_WAIT
     while True:
+        # Check before reading. If registration starts after this check,
+        # it will publish a newer launch that binding() can follow.
+        if fresh_since is not None and not registration_finished(mapping, deadline):
+            return None
         try:
             saved = session.load(mapping)
         except (OSError, ValueError):
             saved = None
         if session.live(saved) and saved.get("room_id") and (
-                fresh_since is None or saved.get("started_at", 0) >= fresh_since - FRESH):
+                fresh_since is None or fresh_launch(saved, fresh_since)):
             return saved
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return None
         time.sleep(0.25)
+
+
+def token_version(saved):
+    """Registration can change the path. Renewal replaces the file in place."""
+    path = saved["session_file"]
+    info = os.stat(path, follow_symlinks=False)
+    return path, info.st_dev, info.st_ino, info.st_mtime_ns
 
 
 class Listener:
@@ -234,7 +258,7 @@ class Listener:
         self.session_file = saved["session_file"]
         self.batches = batches
         self.renew_during_turn = batches
-        self.inherit_lock = batches
+        self.wait_supports_wakes = batches
         self.starting_at = None
         self.lock = lock
         # Claude Code, which started this hook, as (pid, start time). The
@@ -288,10 +312,11 @@ class Listener:
             return None
         launch = saved.get("launch_id", saved.get("started_at"))
         if launch != self.launch:
-            # A quick SessionStart can see the last launch before registration
-            # finishes. Only that starting hook may follow the new registration.
-            if (self.starting_at is None
-                    or not self.starting_at <= saved.get("started_at", 0) <= self.starting_at + MAPPING_WAIT):
+            # A new mapping alone cannot take over. The lock holder keeps
+            # serving the same session until replaced() verifies a requester.
+            # A pending Stop and a detached renewal stay on their own launch.
+            if self.lock is None and (
+                    self.starting_at is None or not fresh_launch(saved, self.starting_at)):
                 return None
             self.launch = launch
             self.session_file = saved["session_file"]
@@ -308,9 +333,8 @@ class Listener:
         read_help = session.help_text(self.cli, "session", "read")
         wait_help = session.help_text(self.cli, "wait") or ""
         self.read = "session read" if read_help is not None else "history"
-        # Old helpers cannot detect a dead hook and must not inherit its lock.
-        self.inherit_lock = "--session-wake" in wait_help.split()
-        self.batches = (self.inherit_lock and "--wake" in (read_help or "").split()
+        self.wait_supports_wakes = "--session-wake" in wait_help.split()
+        self.batches = (self.wait_supports_wakes and "--wake" in (read_help or "").split()
                         and session.server_wakes(self.url))
         self.renew_during_turn = self.batches or "--no-restart" in (
             session.help_text(self.cli, "session", "heartbeat") or "").split()
@@ -400,15 +424,18 @@ class Listener:
             db.close()
 
     def seed_cursor(self, saved):
-        """Write the cursor at the room's tip before the first `wait`. A
-        listener that takes over then resumes from it, so a mention sent
-        between the two still wakes the session, with the 0.9.16 CLI too."""
+        """Restore committed positions for fallback. Older helpers also
+        need the own-room tip saved before their first wait for takeover."""
         cursor = Path(self.cursor)
         if cursor.is_symlink() or cursor.parent != self.mapping.parent:
             raise ValueError("invalid fallback cursor")
         if cursor.exists():
             return
         positions = self.committed_positions()
+        if not positions and self.wait_supports_wakes:
+            # The current CLI seeds the entire approval list atomically. An
+            # own-room-only file would make every legacy approval look new.
+            return
         if self.room_id not in positions:
             tip = self.own_tip(saved)
             if tip is not None:
@@ -459,9 +486,10 @@ class Listener:
         env = self.env(saved)
         env["COWCHAT_LISTENER_PID"] = str(os.getpid())
         # A SIGKILL can't run stop(). The waiter notices its parent is gone
-        # and holds this lock until it has released the cursor.
+        # and holds this lock until it has released the cursor. Older helpers
+        # cannot detect a dead hook and must not inherit its lock.
         self.child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                                      pass_fds=(self.lock,) if self.inherit_lock else (),
+                                      pass_fds=(self.lock,) if self.wait_supports_wakes else (),
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             while True:
@@ -547,6 +575,7 @@ class Listener:
                 return 0
             if not self.batches:
                 self.seed_cursor(saved)
+            spawned_with = token_version(saved)
             result = self.wait(saved)
             if result is None:
                 return 0
@@ -576,6 +605,14 @@ class Listener:
                 self.probe()
                 continue
             if over(code, err):
+                # Polls may already have adopted the new launch. Compare
+                # against the file the child actually received at spawn.
+                if not registration_finished(self.mapping, time.monotonic() + MAPPING_WAIT):
+                    return 0
+                latest = self.current()
+                if latest and token_version(latest) != spawned_with:
+                    backoff = 1
+                    continue
                 return 0
             if not self.batches and token_refused(err) and not self.revive(saved):
                 return 0

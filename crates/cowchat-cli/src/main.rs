@@ -2403,8 +2403,14 @@ struct Seeding<'a> {
 }
 
 impl Seeding<'_> {
-    /// Keep the starting position even if the next waiter imports this file
-    /// before the first post. The multi-room waiter holds the cursor lock.
+    fn save(
+        &self,
+        cursors: &std::collections::HashMap<String, i64>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        write_cursor_bytes_atomic(self.cursor_file, &serde_json::to_vec(cursors)?)?;
+        Ok(())
+    }
+
     async fn seed_approved(
         &self,
         client: &CowchatClient,
@@ -2420,12 +2426,6 @@ impl Seeding<'_> {
             .approved(client, room_id, admitted, newly_approved)
             .await?;
         cursors.insert(room_id.to_owned(), seed);
-        if let Err(error) =
-            write_cursor_bytes_atomic(self.cursor_file, &serde_json::to_vec(cursors)?)
-        {
-            cursors.remove(room_id);
-            return Err(error.into());
-        }
         Ok(())
     }
 
@@ -2544,6 +2544,10 @@ async fn open_multi_wait(
         }
         room_ids.push(id);
     }
+    // A partial first cursor makes the next waiter mistake unseeded legacy
+    // rooms for new approvals and replay their old mentions. Keep sampled
+    // tips across retries, but publish all of them together before listening.
+    seeding.save(cursors)?;
     let _ = client.set_presence("waiting", None, None).await;
     Ok(MultiWait {
         client,
@@ -2560,6 +2564,7 @@ async fn add_approved_rooms(
     seeding: &Seeding<'_>,
     cursors: &mut std::collections::HashMap<String, i64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let previous = cursors.len();
     for room in approved {
         if wait.room_ids.contains(&room.room_id) {
             continue;
@@ -2569,6 +2574,10 @@ async fn add_approved_rooms(
             .seed_approved(&wait.client, &room.room_id, room.admitted, true, cursors)
             .await?;
         wait.room_ids.push(room.room_id);
+    }
+    // An upgrade can import these positions before any message arrives.
+    if cursors.len() != previous {
+        seeding.save(cursors)?;
     }
     Ok(())
 }
@@ -2697,12 +2706,6 @@ async fn run_wait_multiple(
         {
             Ok(wait) => {
                 newly_approved = true;
-                // A new cursor file starts with the positions this wait read,
-                // so a waiter that replaces this one before any message
-                // arrives resumes from them instead of from the tip.
-                if !cursor_file.exists() {
-                    write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
-                }
                 wait
             }
             Err(error) => {

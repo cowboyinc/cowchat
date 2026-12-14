@@ -1426,13 +1426,32 @@ fn wake_reference(output: &std::process::Output, kind: &str, count: usize) -> St
 }
 
 fn wake_state(file: &Path) -> serde_json::Value {
+    wake_state_if_ready(file).expect("missing wake state")
+}
+
+fn wake_state_if_ready(file: &Path) -> Option<serde_json::Value> {
+    use rusqlite::OptionalExtension;
+
     let db =
         rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
-    let state: String = db
-        .query_row("SELECT state FROM delivery", [], |row| row.get(0))
+    // Database::open creates the table and inserts its first row in separate
+    // statements. A nonempty file alone does not mean that row is visible.
+    let created: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery')",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
-    serde_json::from_str(&state).unwrap()
+    if !created {
+        return None;
+    }
+    let state: Option<String> = db
+        .query_row("SELECT state FROM delivery", [], |row| row.get(0))
+        .optional()
+        .unwrap();
+    state.map(|text| serde_json::from_str(&text).unwrap())
 }
 
 #[cfg(debug_assertions)]
@@ -1781,6 +1800,78 @@ async fn without_admitted_seq_a_lost_cursor_does_not_wake_a_session_again() {
     until_listening(&human, &shared, &session.id, true).await;
     human
         .send_message(&shared, "new work", None, vec![session.id.clone()])
+        .await
+        .unwrap();
+    let output = finished(second, 10).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("new work"), "{stdout}");
+    assert!(!stdout.contains("already handled"), "{stdout}");
+}
+
+#[tokio::test]
+async fn without_admitted_seq_an_interrupted_first_wait_leaves_no_partial_cursor() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut social = social().await;
+    let _older = without_admitted_seq(&mut social).await;
+    let session = social.start("interrupted").await;
+    let human = social.human().await;
+    let mut rooms = Vec::new();
+    for name in ["one", "two", "three"] {
+        let room = social.shared_room(name).await;
+        human.join_room(&room).await.unwrap();
+        social.approve(&room, &session).await;
+        human
+            .send_message(&room, "already handled", None, vec![session.id.clone()])
+            .await
+            .unwrap();
+        rooms.push(room);
+    }
+
+    // The server records each join. Interrupt the next one after the named
+    // room and the first shared room, while the other two still have no tip.
+    let db = rusqlite::Connection::open(social.dir.path().join("server.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_join BEFORE INSERT ON room_voting_members
+         WHEN (SELECT COUNT(*) FROM room_voting_members WHERE agent_id=NEW.agent_id) = 2
+         BEGIN SELECT RAISE(ABORT, 'interrupted second shared join'); END;",
+    )
+    .unwrap();
+    let cursor = social.dir.path().join("interrupted.cursor");
+    let launch = || {
+        social.waiter(
+            &session,
+            &cursor,
+            &["--heartbeat-secs", "0", "--since-seq", "tip"],
+        )
+    };
+    let mut first = launch();
+    let mut errors = BufReader::new(first.stderr.take().unwrap()).lines();
+    let error = tokio::time::timeout(Duration::from_secs(5), errors.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(error.contains("interrupted second shared join"), "{error}");
+    first.kill().await.unwrap();
+    db.execute_batch("DROP TRIGGER interrupt_join").unwrap();
+    assert!(
+        !cursor.exists(),
+        "partial cursor: {:?}",
+        std::fs::read_to_string(&cursor)
+    );
+
+    let second = launch();
+    until_listening(&human, &rooms[2], &session.id, true).await;
+    let positions: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cursor).unwrap()).unwrap();
+    assert!(positions[&session.room].is_number());
+    for room in &rooms {
+        assert_eq!(positions[room], 1);
+    }
+    human
+        .send_message(&rooms[2], "new work", None, vec![session.id.clone()])
         .await
         .unwrap();
     let output = finished(second, 10).await;
@@ -2427,9 +2518,8 @@ mod session_wakes {
         async fn until(&self, predicate: impl Fn(&Value) -> bool) -> Value {
             for _ in 0..150 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                if self.file.exists() && self.file.metadata().unwrap().len() > 0 {
-                    let state = self.state();
-                    if predicate(&state) {
+                if self.file.exists() {
+                    if let Some(state) = wake_state_if_ready(&self.file).filter(&predicate) {
                         return state;
                     }
                 }

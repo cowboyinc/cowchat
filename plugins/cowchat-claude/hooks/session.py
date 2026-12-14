@@ -337,6 +337,10 @@ def delivery_paths(mapping, identifier, saved, agent_id):
             Path(saved.get("wake_file") or mapping.with_suffix(".wake.sqlite")))
 
 
+def registration_lock(mapping):
+    return mapping.with_suffix(".start.lock")
+
+
 def listener_lock(mapping):
     return mapping.with_suffix(".listener.lock")
 
@@ -380,10 +384,11 @@ def prune(records, keep):
         cursor = Path(saved.get("cursor") or mapping.with_suffix(".cursor"))
         files = [p for p in (wake, cursor) if p.parent == records and p.name.endswith((".wake.sqlite", ".cursor"))]
         if (mapping == keep or mapping.stat().st_mtime > cutoff or locked(listener_lock(mapping))
+                or locked(registration_lock(mapping))
                 or any(locked(Path(f"{p}.lock")) or locked(Path(f"{p}.use.lock")) for p in files)):
             retained.update(files)
             continue
-        for path in (mapping, listener_lock(mapping), takeover_request(mapping)):
+        for path in (mapping, registration_lock(mapping), listener_lock(mapping), takeover_request(mapping)):
             path.unlink(missing_ok=True)
         for path in files:
             remove_delivery(path)
@@ -391,6 +396,13 @@ def prune(records, keep):
     # may leave just its lock, and SQLite may leave a side file after a crash.
     abandoned = set()
     for path in records.iterdir():
+        # A failed first registration can leave a lock without a mapping.
+        if path.name.endswith(".start.lock"):
+            mapping = path.with_suffix("").with_suffix(".json")
+            if (not mapping.exists() and not path.is_symlink() and path.is_file()
+                    and path.stat().st_mtime <= cutoff and not locked(path)):
+                path.unlink(missing_ok=True)
+            continue
         base = re.fullmatch(r"(.+\.(?:cursor|wake\.sqlite))(?:\.lock|\.use\.lock|-journal|-wal|-shm)?", path.name)
         if base:
             abandoned.add(records / base[1])
@@ -454,14 +466,10 @@ def hook_main(event, payload):
         raise ValueError("Cowchat session server must use WSS or loopback WS")
     records = records_dir()
     mapping = private_mapping(records, identifier)
-    saved = load(mapping)
-    agent_id = saved["id"] if saved else f"session:{uuid.uuid4()}"
-    common = [cli_binary, "--url", url, "--agent-id", agent_id]
 
-    if event == "start":
-        env_file = os.environ.get("CLAUDE_ENV_FILE")
-        if not env_file:
-            raise ValueError("Claude did not provide CLAUDE_ENV_FILE")
+    def register():
+        saved = load(mapping)
+        agent_id = saved["id"] if saved else f"session:{uuid.uuid4()}"
         cwd = Path(payload.get("cwd") or os.getcwd())
         folder = cwd.name or "workspace"
         branch = subprocess.run(
@@ -502,22 +510,34 @@ def hook_main(event, payload):
                 else:
                     raise
                 result = start(agent_id)
-        session_file = result["session_file"]
         if wake_args:
             notice = check_choice(wake_args, result)
         cursor, wake_file = delivery_paths(mapping, identifier, saved, agent_id)
-        save(records, mapping, {
+        record = {
             "id": agent_id, "name": name, "folder": folder, "branch": branch,
-            "session_file": session_file, "room_id": result["room_id"],
+            "session_file": result["session_file"], "room_id": result["room_id"],
             "cursor": str(cursor), "wake_file": str(wake_file), "started_at": time.time(),
             "launch_id": str(uuid.uuid4()), "url": url,
             "ended": False, "terminal": terminal(),
-        })
+        }
+        save(records, mapping, record)
+        return record, result, notice
+
+    if event == "start":
+        env_file = os.environ.get("CLAUDE_ENV_FILE")
+        if not env_file:
+            raise ValueError("Claude did not provide CLAUDE_ENV_FILE")
+        # The async hook may start after we timestamp the new launch but
+        # before save() publishes it. Hold this lock through the rename.
+        fd = os.open(registration_lock(mapping), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            record, result, notice = register()
         with open(env_file, "a", encoding="utf-8") as stream:
             for key, value in (
-                ("COWCHAT_SESSION_FILE", session_file),
-                ("COWCHAT_WAKE_FILE", str(wake_file)),
-                ("COWCHAT_AGENT_ID", agent_id),
+                ("COWCHAT_SESSION_FILE", record["session_file"]),
+                ("COWCHAT_WAKE_FILE", record["wake_file"]),
+                ("COWCHAT_AGENT_ID", record["id"]),
                 ("COWCHAT_URL", url),
             ):
                 stream.write(f"export {key}={shlex.quote(value)}\n")
@@ -526,7 +546,12 @@ def hook_main(event, payload):
             "hookEventName": "SessionStart",
             "additionalContext": (context(result, cli_binary, records, identifier) + " " + notice).strip(),
         }}))
-    elif live(saved):
+        return
+
+    saved = load(mapping)
+    if live(saved):
+        agent_id = saved["id"]
+        common = [cli_binary, "--url", url, "--agent-id", agent_id]
         session_file = saved["session_file"]
         if event == "end":
             # Keep the mapping so `claude --resume` restarts this session ID.

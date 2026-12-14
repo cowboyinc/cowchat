@@ -506,6 +506,23 @@ class SessionHookTest(unittest.TestCase):
             self.assertIn("--cursor-file", text)
             self.assertNotIn("A Cowchat hook listens", text)
 
+    def test_failed_first_registration_leaves_no_permanent_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Home(temporary)
+            home.env["START_ERROR"] = "session creation failed: 503"
+            home.event("start")
+            records = home.home / ".cowchat/claude-sessions"
+            lock = hook.registration_lock(hook.private_mapping(records, home.identifier))
+            self.assertFalse(hook.locked(lock))
+            old = time.time() - 31 * 24 * 3600
+            os.utime(lock, (old, old))
+            with lock.open() as retry:
+                fcntl.flock(retry, fcntl.LOCK_EX)
+                hook.prune(records, None)
+                self.assertTrue(lock.exists())
+            hook.prune(records, None)
+            self.assertFalse(lock.exists())
+
     def test_mappings_unused_for_thirty_days_are_removed_unless_in_use(self):
         with tempfile.TemporaryDirectory() as temporary:
             records = Path(temporary)
@@ -519,6 +536,7 @@ class SessionHookTest(unittest.TestCase):
                 cursor.write_text("{}")
                 Path(f"{cursor}.lock").write_text("")
                 hook.listener_lock(mapping).write_text("")
+                hook.registration_lock(mapping).write_text("")
                 if name != "recent":
                     os.utime(mapping, (old, old))
                 (kept if name != "idle" else removed).append(mapping)
