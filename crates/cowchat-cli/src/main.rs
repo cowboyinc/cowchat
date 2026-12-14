@@ -5,6 +5,7 @@ mod chart;
 mod http;
 mod session;
 mod telegram;
+mod wake;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use cowchat_client::{ClientError, CowchatClient};
@@ -132,7 +133,13 @@ mod binding_only_tests {
             if arg.get_action().takes_values() {
                 flag.push("value".into());
             }
-            for subcommand in [vec!["read", "ROOM"], vec!["reply", "ROOM", "text"]] {
+            for subcommand in [
+                vec!["read", "ROOM"],
+                vec!["reply", "ROOM", "text"],
+                vec!["wake"],
+                vec!["wake", "set", "mentions"],
+                vec!["read", "--wake", "00000000-0000-4000-8000-000000000001"],
+            ] {
                 let after: Vec<String> = ["cowchat", "session"]
                     .iter()
                     .map(|part| part.to_string())
@@ -482,6 +489,12 @@ enum Commands {
         /// Add every room currently approved for this hosted session and join new approvals live.
         #[arg(long)]
         approved_rooms: bool,
+        /// Wait in the bound session's own room and return one durable wake ID.
+        #[arg(long, requires_all = ["approved_rooms", "cursor_file"],
+            conflicts_with_all = ["mentions_only", "drain", "follow", "output", "text",
+                "since_seq", "only_from", "not_from", "only_kind", "not_kind", "only_tags",
+                "show_thinking", "key", "key_file", "room_key", "tcp", "socket"])]
+        session_wake: bool,
         /// Skip messages from this `--name` (in addition to your own).
         #[arg(long)]
         not_from: Option<String>,
@@ -2299,7 +2312,7 @@ fn lock_cursor(path: &std::path::Path) -> Result<std::fs::File, Box<dyn std::err
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(&lock_path)?;
     #[cfg(unix)]
@@ -3963,6 +3976,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             only_from,
             mentions_only,
             approved_rooms,
+            session_wake,
             not_from,
             only_kind,
             not_kind,
@@ -3972,6 +3986,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             drain,
             cursor_file,
         } => {
+            if *session_wake {
+                return wake::wait(
+                    &cli,
+                    room,
+                    cursor_file.as_deref().expect("required by clap"),
+                    *loop_,
+                    *timeout,
+                    *idle_timeout,
+                )
+                .await;
+            }
             parse_tags(only_tags)?;
             if room.len() > 1 || *approved_rooms {
                 return run_wait_multiple(
