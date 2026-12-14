@@ -107,7 +107,10 @@ struct Session {
 impl Social {
     fn cli(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cowchat"));
-        command.args(["--url", &self.url]).env("HOME", &self.home);
+        command
+            .args(["--url", &self.url])
+            .env("HOME", &self.home)
+            .env_remove("COWCHAT_HOME");
         command
     }
 
@@ -579,6 +582,7 @@ fn woken(social: &Social) -> tokio::process::Command {
             "COWCHAT_AGENT_ID",
             format!("session:{}", uuid::Uuid::new_v4()),
         )
+        .env_remove("COWCHAT_HOME")
         .env_remove("COWCHAT_SESSION_FILE")
         .env_remove("CODEX_SESSION_ID");
     command

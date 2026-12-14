@@ -20,8 +20,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 # These tests run as an interactive Claude Code session would. A test run
-# started from `claude -p` would otherwise switch the listener off.
-for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID"):
+# started from `claude -p` would otherwise switch the listener off, and one
+# started from a live session's COWCHAT_HOME would use that session's files.
+for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "COWCHAT_HOME"):
     os.environ.pop(variable, None)
 LISTENER = ROOT / "hooks" / "listener.py"
 sys.path.insert(0, str(ROOT / "hooks"))

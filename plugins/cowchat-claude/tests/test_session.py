@@ -17,8 +17,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 # These tests run as an interactive Claude Code session would. A test run
-# started from `claude -p` would otherwise switch the listener off.
-for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID"):
+# started from `claude -p` would otherwise switch the listener off, and one
+# started from a live session's COWCHAT_HOME would use that session's files.
+for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "COWCHAT_HOME"):
     os.environ.pop(variable, None)
 spec = importlib.util.spec_from_file_location("cowchat_claude_hook", ROOT / "hooks/session.py")
 hook = importlib.util.module_from_spec(spec)
@@ -33,7 +34,8 @@ FAKE_CLI = (
     "if '--help' in sys.argv: print(os.getenv('HELP_FLAGS','')); sys.exit(int(os.getenv('HELP_CODE','0')))\n"
     "with open(os.environ['CALLS'], 'a') as out:\n"
     "  out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'cli':sys.argv[0],"
-    "'wake_env':os.getenv('COWCHAT_WAKE'),'orca':any(k.startswith('ORCA_') for k in os.environ)})+'\\n')\n"
+    "'wake_env':os.getenv('COWCHAT_WAKE'),'cowchat_home':os.getenv('COWCHAT_HOME'),"
+    "'orca':any(k.startswith('ORCA_') for k in os.environ)})+'\\n')\n"
     "error = os.getenv('START_ERROR')\n"
     "if '--wake' in sys.argv and os.getenv('REFUSE_WAKE'):\n"
     "  print('Error: session creation failed: 403 Forbidden',file=sys.stderr); sys.exit(1)\n"
@@ -295,6 +297,33 @@ class SessionHookTest(unittest.TestCase):
                     hook.cowchat_binary()
                 config.unlink()
                 self.assertEqual(hook.cowchat_binary(), "cowchat")
+
+    def test_cowchat_home_takes_the_place_of_the_home_folders_cowchat(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Home(temporary)
+            moved = home.home / "live" / ".cowchat"
+            moved.mkdir(parents=True)
+            (home.home / ".cowchat" / "hosted-bot.json").rename(moved / "hosted-bot.json")
+            home.env["COWCHAT_HOME"] = str(moved)
+            started = home.event("start")
+            self.assertIn("additionalContext", started.stdout)
+            (mapping,) = (moved / "claude-sessions").glob("*.json")
+            self.assertEqual(json.loads(mapping.read_text())["room_id"], "room-1")
+            self.assertEqual(list((home.home / ".cowchat").iterdir()), [])
+            # The CLI it runs reads the same folder.
+            self.assertEqual(home.invocations()[0]["cowchat_home"], str(moved))
+            cli = home.home / "Cowchat.app/Contents/Helpers/cowchat"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("#!/bin/sh\n")
+            cli.chmod(0o700)
+            (moved / "app-cli-binary").write_text(str(cli))
+            (moved / "app-cli-binary").chmod(0o600)
+            with patch.object(hook.Path, "home", return_value=home.home):
+                with patch.dict(os.environ, {"COWCHAT_HOME": str(moved)}):
+                    self.assertEqual(hook.cowchat_binary(), str(cli))
+                with patch.dict(os.environ, {"COWCHAT_HOME": ""}):
+                    self.assertEqual(hook.cowchat_home(), home.home / ".cowchat")
+                    self.assertEqual(hook.cowchat_binary(), "cowchat")
 
     def test_start_presence_end_and_resume_keep_one_session_id(self):
         with tempfile.TemporaryDirectory() as temporary:

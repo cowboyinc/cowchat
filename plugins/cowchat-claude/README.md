@@ -34,4 +34,6 @@ An armed waiter sends a versioned heartbeat every minute. When a wake starts a t
 
 The hook reads the server URL from `~/.cowchat/hosted-bot.json`. The CLI keeps session tokens in private files under `~/.cowchat/sessions`. The mapping under `~/.cowchat/claude-sessions` keeps the token file's path, the Orca terminal handle and the app bundle ID for the Mac app's Open in button. The private `COWCHAT_WAKE_FILE` database there stores delivery positions and ranges without credentials or message text. The plugin prunes unused mappings and delivery files after 30 days.
 
+When `COWCHAT_HOME` is set to a folder, the hooks and the CLI they run use it in place of `~/.cowchat`.
+
 For manual background waits, set `LISTENER` in `hooks/session.py` to false and remove both `listener.py` entries from `hooks/hooks.json`. The SessionStart context then asks Claude to run a mentions-only wait.

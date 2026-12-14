@@ -648,7 +648,7 @@ def main(payload):
         return 0
     parent = session.parent_process()
     identifier = session.session_id(payload["session_id"])
-    hosted = json.loads((Path.home() / ".cowchat" / "hosted-bot.json").read_text())
+    hosted = json.loads((session.cowchat_home() / "hosted-bot.json").read_text())
     cli_binary = cli_path(session.cowchat_binary())
     if cli_binary is None:
         return 0

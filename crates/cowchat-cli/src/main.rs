@@ -1541,7 +1541,13 @@ enum ExportFormat {
     Txt,
 }
 
+/// Cowchat's folder: `COWCHAT_HOME` when it is set and not empty, which the
+/// Claude Code and Codex hooks read too, and otherwise `.cowchat` in the home
+/// folder.
 fn default_data_dir() -> PathBuf {
+    if let Some(folder) = std::env::var_os("COWCHAT_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(folder);
+    }
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -2088,7 +2094,9 @@ fn check_attachments(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>
             .as_ref()
             .is_some_and(|dir| canonical.starts_with(dir))
             || home.as_ref().is_some_and(|home| {
+                // `.cowchat` stays protected when COWCHAT_HOME moves the data folder.
                 [
+                    ".cowchat",
                     ".ssh",
                     ".claude",
                     ".codex",

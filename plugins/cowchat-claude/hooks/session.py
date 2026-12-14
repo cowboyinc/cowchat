@@ -92,8 +92,14 @@ def run_detached(commands):
             pass
 
 
+def cowchat_home():
+    """Cowchat's folder: COWCHAT_HOME when it is set and not empty, as the CLI
+    reads it, and otherwise ~/.cowchat."""
+    return Path(os.environ.get("COWCHAT_HOME") or Path.home() / ".cowchat")
+
+
 def cowchat_binary():
-    config = Path.home() / ".cowchat/app-cli-binary"
+    config = cowchat_home() / "app-cli-binary"
     if config.exists() or config.is_symlink():
         if config.is_symlink() or not config.is_file() or config.stat().st_uid != os.getuid() or config.stat().st_mode & 0o077:
             raise ValueError("Cowchat app CLI binding must be a private file owned by this user")
@@ -290,7 +296,7 @@ def private_mapping(records, identifier):
 
 
 def records_dir():
-    records = Path.home() / ".cowchat" / "claude-sessions"
+    records = cowchat_home() / "claude-sessions"
     records.mkdir(mode=0o700, parents=True, exist_ok=True)
     if records.is_symlink() or records.stat().st_uid != os.getuid():
         raise ValueError("invalid Cowchat mapping directory")
@@ -458,8 +464,7 @@ def context(result, cli_binary, records, identifier):
 
 def hook_main(event, payload):
     identifier = session_id(payload["session_id"])
-    home = Path.home() / ".cowchat"
-    hosted = json.loads((home / "hosted-bot.json").read_text())
+    hosted = json.loads((cowchat_home() / "hosted-bot.json").read_text())
     cli_binary = cowchat_binary()
     url = hosted["url"]
     if not url.startswith("wss://") and not re.match(r"^ws://(127\.0\.0\.1|localhost|\[::1\])(?::|/)", url):
