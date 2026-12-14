@@ -154,7 +154,35 @@ public struct SocialRoomInvitation: Decodable, Identifiable {
         self.createdAt = createdAt
     }
 }
+/// The saved choice for shared rooms. Keep unfamiliar modes readable as strings.
+public struct SocialWake: Decodable, Equatable {
+    public let mode: String
+    public let roundupMinutes: Int?
+    /// Sessions created before the server recorded changes have neither field until the first edit.
+    public let setBy: String?
+    public let setAt: String?
+
+    public init(mode: String, roundupMinutes: Int? = nil, setBy: String? = nil, setAt: String? = nil) {
+        self.mode = mode
+        self.roundupMinutes = roundupMinutes
+        self.setBy = setBy
+        self.setAt = setAt
+    }
+}
 public struct SocialParticipants: Decodable {
+    public struct SessionWake: Decodable, Equatable {
+        public let harness: String
+        public let wake: SocialWake
+        /// A recent versioned heartbeat applies to the session across all rooms.
+        public let supported: Bool
+
+        public init(harness: String, wake: SocialWake, supported: Bool) {
+            self.harness = harness
+            self.wake = wake
+            self.supported = supported
+        }
+    }
+
     public let roomId: String
     public let name: String
     public let ownerId: String
@@ -164,7 +192,11 @@ public struct SocialParticipants: Decodable {
     public let members: [SocialAccount]
     public let agents: [SocialAgent]
 
-    public init(roomId: String, name: String, ownerId: String, historyPolicy: String, encrypted: Bool, slackConnected: Bool, members: [SocialAccount], agents: [SocialAgent]) {
+    /// Keyed by admitted session ID. Older servers omit the map.
+    public let sessionWakes: [String: SessionWake]?
+
+    public init(roomId: String, name: String, ownerId: String, historyPolicy: String, encrypted: Bool, slackConnected: Bool,
+                members: [SocialAccount], agents: [SocialAgent], sessionWakes: [String: SessionWake]? = nil) {
         self.roomId = roomId
         self.name = name
         self.ownerId = ownerId
@@ -173,6 +205,7 @@ public struct SocialParticipants: Decodable {
         self.slackConnected = slackConnected
         self.members = members
         self.agents = agents
+        self.sessionWakes = sessionWakes
     }
 }
 public struct SocialMe: Decodable {
@@ -194,15 +227,17 @@ public struct SocialCapabilities: Decodable {
     /// True when the server strips the `sender_account_id` and `sender_harness` a client sends with a message and
     /// stamps its own. A server from before it sends none, and may pass on what the client sent.
     public let senderStamps: Bool?
+    public let sessionWake: Int?
 
     public init(providers: [String], setupVersion: Int?, handleAvailability: Bool?, friendLinks: Bool?, setupHandle: Bool?,
-                senderStamps: Bool? = nil) {
+                senderStamps: Bool? = nil, sessionWake: Int? = nil) {
         self.providers = providers
         self.setupVersion = setupVersion
         self.handleAvailability = handleAvailability
         self.friendLinks = friendLinks
         self.setupHandle = setupHandle
         self.senderStamps = senderStamps
+        self.sessionWake = sessionWake
     }
 }
 public struct SocialHandleAvailability: Decodable { public let handle: String; public let available: Bool; public let valid: Bool; public init(handle: String, available: Bool, valid: Bool) { self.handle = handle; self.available = available; self.valid = valid } }

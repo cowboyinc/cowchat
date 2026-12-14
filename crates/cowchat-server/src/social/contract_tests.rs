@@ -68,10 +68,14 @@ async fn start(base: &str, mint_key: &str, branch: &str) -> (String, Value) {
         mint_key,
         "POST",
         "sessions",
-        json!({"id":id,"name":"worker","harness":"claude","folder":"repo","branch":branch}),
+        registration(&id, branch),
     )
     .await;
     (id, session)
+}
+
+fn registration(id: &str, branch: &str) -> Value {
+    json!({"id":id,"name":"worker","harness":"claude","folder":"repo","branch":branch})
 }
 
 fn token(session: &Value) -> &str {
@@ -282,6 +286,380 @@ async fn two_session_rooms_cannot_be_renamed_to_one_name() {
     }
 }
 
+fn assert_wake(reply: &Value, choice: &Value, setter: &str, supported: bool) {
+    let wake = &reply["wake"];
+    assert!(is_rfc3339(&wake["set_at"]), "{wake}");
+    assert_eq!(
+        wake,
+        &json!({
+            "mode":choice["mode"],"roundup_minutes":choice["roundup_minutes"],
+            "set_by":setter,"set_at":wake["set_at"]
+        })
+    );
+    assert_eq!(reply["supported"], supported);
+}
+
+#[tokio::test]
+async fn only_the_owner_can_increase_the_session_wake_rate() {
+    let (_state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7251", None).await;
+    let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    let path = format!("sessions/{session_id}/wake");
+    let rates = [
+        json!({"mode":"all","roundup_minutes":null}),
+        json!({"mode":"roundup","roundup_minutes":15}),
+        json!({"mode":"roundup","roundup_minutes":30}),
+        json!({"mode":"roundup","roundup_minutes":60}),
+        json!({"mode":"mentions"}),
+    ];
+    assert_wake(&session, &rates[4], "launcher", false);
+    let initial = call(&base, token(&session), "GET", &path, json!({})).await;
+    assert_eq!(initial["wake"], session["wake"]);
+    for (from, original) in rates.iter().enumerate() {
+        for (to, requested) in rates.iter().enumerate() {
+            for actor in ["owner", "session"] {
+                let before = call(&base, key(&owner), "PUT", &path, original.clone()).await;
+                assert_wake(&before, original, "owner", false);
+                let writer = if actor == "owner" {
+                    key(&owner)
+                } else {
+                    token(&session)
+                };
+                if actor == "session" && to < from {
+                    assert_eq!(
+                        status(&base, writer, "PUT", &path, requested.clone()).await,
+                        StatusCode::FORBIDDEN
+                    );
+                    assert_eq!(
+                        call(&base, key(&owner), "GET", &path, json!({})).await,
+                        before
+                    );
+                } else {
+                    let saved = call(&base, writer, "PUT", &path, requested.clone()).await;
+                    assert_wake(&saved, requested, actor, false);
+                    assert_eq!(
+                        call(&base, token(&session), "GET", &path, json!({})).await,
+                        saved
+                    );
+                }
+            }
+        }
+    }
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn competing_wake_writes_use_the_rate_at_the_time_of_the_write() {
+    let (_state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7257", None).await;
+    let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let (id, session) = start(&base, &mint, "main").await;
+    let path = format!("sessions/{id}/wake");
+    let all = || call(&base, key(&owner), "PUT", &path, json!({"mode":"all"}));
+    let mentions = || call(&base, key(&owner), "PUT", &path, json!({"mode":"mentions"}));
+    let roundup = || {
+        status(
+            &base,
+            token(&session),
+            "PUT",
+            &path,
+            json!({"mode":"roundup","roundup_minutes":30}),
+        )
+    };
+    let current = || call(&base, key(&owner), "GET", &path, json!({}));
+
+    all().await;
+    assert_eq!(roundup().await, StatusCode::OK);
+    let saved = mentions().await;
+    assert_eq!(current().await, saved);
+    all().await;
+    let saved = mentions().await;
+    assert_eq!(roundup().await, StatusCode::FORBIDDEN);
+    assert_eq!(current().await, saved);
+
+    // Both orders of arrival are valid, but the owner always ends up last:
+    // once mentions commits, the session's change would raise the rate.
+    all().await;
+    let (saved, result) = tokio::join!(mentions(), roundup());
+    assert!(matches!(result, StatusCode::OK | StatusCode::FORBIDDEN));
+    assert_eq!(current().await, saved);
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn invalid_wakes_are_rejected_at_launch_and_on_edit() {
+    let (_state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7252", None).await;
+    let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    let path = format!("sessions/{session_id}/wake");
+    let mut launch = registration(&format!("session:{}", uuid::Uuid::new_v4()), "other");
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"mode":"unknown"}),
+        json!({"mode":"roundup"}),
+        json!({"mode":"roundup","roundup_minutes":null}),
+        json!({"mode":"roundup","roundup_minutes":5}),
+        json!({"mode":"roundup","roundup_minutes":15.5}),
+        json!({"mode":"roundup","roundup_minutes":"30"}),
+        json!({"mode":"mentions","roundup_minutes":15}),
+        json!({"mode":"all","roundup_minutes":false}),
+        json!({"mode":"all","roundup_minutes":60}),
+    ] {
+        launch["wake"] = bad.clone();
+        assert_eq!(
+            status(&base, &mint, "POST", "sessions", launch.clone()).await,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+        for writer in [key(&owner), token(&session)] {
+            assert_eq!(
+                status(&base, writer, "PUT", &path, bad.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+    }
+    assert_eq!(
+        call(&base, key(&owner), "GET", &path, json!({})).await["wake"],
+        session["wake"]
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn session_wake_rejects_other_credentials_even_for_a_room_owner() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7253", None).await;
+    let peer = login(&base, "github", "7254", None).await;
+    befriend(&base, &owner, &peer).await;
+    let (bot, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let full = call(
+        &base,
+        key(&owner),
+        "POST",
+        &format!("agents/{bot}/credentials"),
+        json!({}),
+    )
+    .await;
+    let bot_key = full["api_key"].as_str().unwrap();
+    let (_, sibling) = start(&base, &mint, "other").await;
+    let session_id = format!("session:{}", uuid::Uuid::new_v4());
+    let mut launch = registration(&session_id, "main");
+    launch["wake"] = json!({"mode":"all","set_by":"owner","set_at":"2000-01-01T00:00:00Z"});
+    assert_eq!(
+        status(&base, bot_key, "POST", "sessions", launch.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    let session = call(&base, &mint, "POST", "sessions", launch).await;
+    assert_wake(&session, &json!({"mode":"all"}), "launcher", false);
+    assert_ne!(session["wake"]["set_at"], "2000-01-01T00:00:00Z");
+
+    let shared = call(&base, key(&peer), "POST", "rooms", json!({"name":"shared"})).await;
+    add_person(&base, &peer, room(&shared), &owner, json!([session_id])).await;
+    let path = format!("sessions/{session_id}/wake");
+    for (credential, expected) in [
+        ("csoc_invalid", StatusCode::UNAUTHORIZED),
+        ("master", StatusCode::UNAUTHORIZED),
+        (bot_key, StatusCode::FORBIDDEN),
+        (&mint, StatusCode::FORBIDDEN),
+        (token(&sibling), StatusCode::FORBIDDEN),
+        (key(&peer), StatusCode::NOT_FOUND),
+    ] {
+        for method in ["GET", "PUT"] {
+            assert_eq!(
+                status(&base, credential, method, &path, json!({"mode":"mentions"})).await,
+                expected
+            );
+        }
+    }
+    assert_eq!(
+        call(&base, key(&owner), "GET", &path, json!({})).await["wake"],
+        session["wake"]
+    );
+    state.store.social_expire_credential_for_test(key(&owner));
+    assert_eq!(
+        status(&base, key(&owner), "PUT", &path, json!({"mode":"mentions"})).await,
+        StatusCode::UNAUTHORIZED
+    );
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn wake_support_expires_even_while_ordinary_renewals_keep_the_session_live() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7255", None).await;
+    let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let (id, session) = start(&base, &mint, "main").await;
+    let (_, sibling) = start(&base, &mint, "other").await;
+    let heartbeat = format!("sessions/{id}/heartbeat");
+    let wake = format!("sessions/{id}/wake");
+    let rooms = format!("sessions/{id}/rooms");
+    let version = json!({"wake_version":1});
+    for other in [key(&owner), &mint, token(&sibling)] {
+        assert!(!status(&base, other, "POST", &heartbeat, version.clone())
+            .await
+            .is_success());
+    }
+    for body in [
+        json!({}),
+        json!({"wake_version":2}),
+        json!({"wake_version":"1"}),
+    ] {
+        call(&base, token(&session), "POST", &heartbeat, body).await;
+    }
+    assert_eq!(
+        call(&base, key(&owner), "GET", &wake, json!({})).await["supported"],
+        false
+    );
+    call(&base, token(&session), "POST", &heartbeat, version).await;
+    call(&base, token(&session), "POST", &heartbeat, json!({})).await;
+    let choice = json!({"mode":"roundup","roundup_minutes":60,"set_by":"session","set_at":"bogus"});
+    let saved = call(&base, key(&owner), "PUT", &wake, choice.clone()).await;
+    assert_wake(&saved, &choice, "owner", true);
+    let approved = call(&base, token(&session), "GET", &rooms, json!({})).await;
+    assert_eq!(approved["wake"], saved["wake"]);
+    assert_eq!(approved["supported"], true);
+
+    state.store.social_age_wake_for_test(&id);
+    state.store.social_age_session_for_test(&id);
+    call(&base, token(&session), "POST", &heartbeat, json!({})).await;
+    assert!(state.store.social_seen_within_for_test(&id, 5));
+    call(
+        &base,
+        token(&session),
+        "POST",
+        &format!("sessions/{id}/presence"),
+        json!({"status":"working","wake_version":1}),
+    )
+    .await;
+    let renewed = call(
+        &base,
+        token(&session),
+        "POST",
+        "sessions",
+        registration(&id, "main"),
+    )
+    .await;
+    assert_eq!(renewed["wake"], saved["wake"]);
+    assert_eq!(renewed["supported"], false);
+    let approved = call(&base, token(&session), "GET", &rooms, json!({})).await;
+    assert_eq!(approved["supported"], false);
+    let people = call(
+        &base,
+        key(&owner),
+        "GET",
+        &format!("rooms/{}/participants", room(&session)),
+        json!({}),
+    )
+    .await;
+    assert_eq!(people["session_wakes"][&id]["supported"], false);
+    assert_eq!(people["session_wakes"][&id]["wake"], saved["wake"]);
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn wake_choice_survives_retry_rotation_expiry_and_resume() {
+    let (state, base, tasks) = fixture().await;
+    let owner = login(&base, "github", "7256", None).await;
+    let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let mut launch = registration(&id, "main");
+    launch["wake"] = json!({"mode":"roundup","roundup_minutes":15});
+    let first = call(&base, &mint, "POST", "sessions", launch.clone()).await;
+    assert_wake(&first, &launch["wake"], "launcher", false);
+    let heartbeat = format!("sessions/{id}/heartbeat");
+    let path = format!("sessions/{id}/wake");
+    let version = json!({"wake_version":1});
+    call(&base, token(&first), "POST", &heartbeat, version.clone()).await;
+    let saved = call(
+        &base,
+        token(&first),
+        "PUT",
+        &path,
+        json!({"mode":"roundup","roundup_minutes":30}),
+    )
+    .await;
+    assert_eq!(saved["wake"]["set_by"], "session");
+    let renewed = call(&base, token(&first), "POST", "sessions", launch.clone()).await;
+    assert_eq!(renewed["wake"], saved["wake"]);
+    assert_eq!(renewed["supported"], true);
+
+    // An existing ID ignores even an invalid launch choice. The mint key
+    // replaces the token, so the old runner can no longer report support.
+    launch["wake"] = json!({"mode":"invalid"});
+    let retry = call(&base, &mint, "POST", "sessions", launch.clone()).await;
+    assert_eq!(retry["wake"], saved["wake"]);
+    assert_eq!(retry["supported"], false);
+    assert_ne!(token(&first), token(&retry));
+    assert_eq!(
+        status(&base, token(&first), "POST", &heartbeat, version.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(
+            &base,
+            token(&first),
+            "PUT",
+            &path,
+            json!({"mode":"mentions"})
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+    call(&base, token(&retry), "POST", &heartbeat, version.clone()).await;
+    state.store.social_age_session_for_test(&id);
+    assert_eq!(state.store.social_expire_sessions().unwrap(), [id.as_str()]);
+    for method in ["GET", "PUT"] {
+        assert_eq!(
+            status(&base, key(&owner), method, &path, json!({"mode":"all"})).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(
+                &base,
+                token(&retry),
+                method,
+                &path,
+                json!({"mode":"mentions"})
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let resumed = call(&base, &mint, "POST", "sessions", launch.clone()).await;
+    assert_eq!(resumed["wake"], saved["wake"]);
+    assert_eq!(resumed["supported"], false);
+    let edited = call(&base, key(&owner), "PUT", &path, json!({"mode":"all"})).await;
+    call(&base, token(&resumed), "POST", &heartbeat, version).await;
+    call(
+        &base,
+        token(&resumed),
+        "POST",
+        &format!("sessions/{id}/end"),
+        json!({}),
+    )
+    .await;
+    let restarted = call(&base, &mint, "POST", "sessions", launch).await;
+    assert_eq!(restarted["wake"], edited["wake"]);
+    assert_eq!(restarted["supported"], false);
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
     let (_state, base, tasks) = fixture().await;
@@ -291,7 +669,13 @@ async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
     let (alice_bot, alice_mint) = mint_bot(&base, key(&alice), "Alice bot").await;
     let (_, bob_mint) = mint_bot(&base, key(&bob), "Bob bot").await;
     let (alice_session, alice_room) = start(&base, &alice_mint, "feature/alpha").await;
-    let (bob_session, bob_room) = start(&base, &bob_mint, "beta").await;
+    // Bob's session has never posted. Its harness and saved choice are
+    // available even before the first versioned heartbeat.
+    let bob_session = format!("session:{}", uuid::Uuid::new_v4());
+    let mut launch = registration(&bob_session, "beta");
+    launch["harness"] = json!("codex");
+    launch["wake"] = json!({"mode":"all"});
+    let bob_room = call(&base, &bob_mint, "POST", "sessions", launch).await;
     let room_id = room(&alice_room);
 
     let invitation = call(
@@ -304,6 +688,22 @@ async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
     .await;
     assert_eq!(invitation["ok"], true);
     assert_eq!(invitation["room_name"], "alpha");
+    assert!(!invitation.to_string().contains("wake"));
+    assert!(!inbox(&base, key(&bob), "")
+        .await
+        .to_string()
+        .contains("wake"));
+    assert_eq!(
+        status(
+            &base,
+            key(&bob),
+            "GET",
+            &format!("rooms/{room_id}/participants"),
+            json!({})
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
     assert!(invitation["agents"].as_array().unwrap().contains(
         &json!({"id":alice_session,"owner_id":id(&alice),"name":"alpha","discoverable":false})
     ));
@@ -329,6 +729,22 @@ async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
         )
         .await;
         let agents = participants["agents"].as_array().unwrap();
+        let wakes = &participants["session_wakes"];
+        assert_eq!(wakes.as_object().unwrap().len(), 2);
+        assert_eq!(
+            wakes[&alice_session],
+            json!({"harness":"claude","wake":alice_room["wake"],"supported":false})
+        );
+        assert_eq!(
+            wakes[&bob_session],
+            json!({"harness":"codex","wake":bob_room["wake"],"supported":false})
+        );
+        assert_wake(
+            &wakes[&bob_session],
+            &json!({"mode":"all"}),
+            "launcher",
+            false,
+        );
         assert!(agents.contains(&json!({"id":alice_session,"owner_id":id(&alice),"name":"alpha","discoverable":false})), "{participants}");
         assert!(
             agents.contains(
@@ -780,6 +1196,8 @@ async fn approvals_record_the_room_tip_and_room_approved_carries_it() {
     };
     assert_eq!(seq(&rooms, shared_id), 3);
     assert_eq!(seq(&rooms, room(&session)), 0);
+    assert_eq!(rooms["wake"], session["wake"]);
+    assert_eq!(rooms["supported"], false);
 
     // Admitting a session while creating a room tells it too.
     let created = call(
@@ -1727,7 +2145,7 @@ async fn recorded(
 
 #[tokio::test]
 async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
-    let (_state, base, tasks) = fixture().await;
+    let (state, base, tasks) = fixture().await;
     let alice = login(&base, "github", "7901", None).await;
     let bob = login(&base, "github", "7902", None).await;
     befriend(&base, &alice, &bob).await;
@@ -1758,6 +2176,23 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
     // One live session and one that has ended.
     let (live_id, live) = start(&base, mint, "pmandia/contract").await;
     let (ended_id, ended) = start(&base, mint, "pmandia/finished").await;
+    let choice = json!({"mode":"roundup","roundup_minutes":60});
+    let saved = call(
+        &base,
+        key(&alice),
+        "PUT",
+        &format!("sessions/{live_id}/wake"),
+        choice.clone(),
+    )
+    .await;
+    call(
+        &base,
+        token(&live),
+        "POST",
+        &format!("sessions/{live_id}/heartbeat"),
+        json!({"wake_version":1}),
+    )
+    .await;
     call(
         &base,
         token(&ended),
@@ -1787,7 +2222,7 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
     .await;
 
     // A team that shares Alice's sessions, one with a pull request.
-    call(
+    let team_room = call(
         &base,
         key(&alice),
         "POST",
@@ -1795,6 +2230,9 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
         json!({"name":"Cowboy","kind":"team"}),
     )
     .await;
+    add_person(&base, &alice, room(&team_room), &bob, json!([])).await;
+    let (_, bob_mint) = mint_bot(&base, key(&bob), "Bob bot").await;
+    let (private_id, _) = start(&base, &bob_mint, "private").await;
     call(
         &base,
         key(&alice),
@@ -1861,6 +2299,11 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
         "participants.json",
     )
     .await;
+    let visible = &participants["session_wakes"][&live_id];
+    assert_eq!(visible["harness"], "claude");
+    assert_eq!(visible["wake"], saved["wake"]);
+    assert_wake(visible, &choice, "owner", true);
+    assert!(!invitation.to_string().contains("wake"));
     assert!(
         participants["agents"]
             .as_array()
@@ -1954,9 +2397,33 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
     let team = recorded(&base, key(&alice), "GET", "team", json!({}), "team.json").await;
     assert_eq!(team["people"][0]["sessions"][0]["id"], live_id, "{team}");
     assert_eq!(
+        team["people"][0]["sessions"][0]["room"]["room_id"],
+        room(&live)
+    );
+    assert_eq!(
         team["people"][0]["sessions"][0]["pull_request"]["number"],
         91
     );
+    let peer = call(&base, key(&bob), "GET", "team", json!({})).await;
+    assert_eq!(team["sharing"], true);
+    assert_eq!(peer["sharing"], false);
+    for reply in [&team, &peer] {
+        assert_eq!(reply["people"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["people"][0]["account"]["id"], id(&alice));
+        assert!(!reply.to_string().contains(&private_id));
+        let sessions = reply["people"][0]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["id"], live_id);
+        assert_eq!(sessions[0]["wake"], saved["wake"]);
+        assert_wake(&sessions[0], &choice, "owner", true);
+    }
+    let private = &peer["people"][0]["sessions"][0];
+    for field in ["room", "pull_request", "pull_request_at", "repository"] {
+        assert!(private[field].is_null(), "{field}");
+    }
+    state.store.social_age_wake_for_test(&live_id);
+    let stale = call(&base, key(&bob), "GET", "team", json!({})).await;
+    assert_wake(&stale["people"][0]["sessions"][0], &choice, "owner", false);
 
     let rooms = recorded(&base, key(&alice), "GET", "rooms", json!({}), "rooms.json").await;
     let session = |id: &str| {
