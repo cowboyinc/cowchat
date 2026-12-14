@@ -306,7 +306,7 @@ struct ChatRoomView: View {
                                sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
                                roomSessionID: workspace.roomSession(of: room.id)?.id,
                                harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
-                               reload: { await workspace.participants.refresh($0) })
+                               reload: { await workspace.participants.refresh($0, requireFresh: true) })
     }
 
     private func copyConnectPrompt() {

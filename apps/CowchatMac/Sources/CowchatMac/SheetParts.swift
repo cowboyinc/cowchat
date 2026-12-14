@@ -346,6 +346,11 @@ struct SheetChoiceRow<Mark: View>: View {
 }
 
 extension SheetChoiceRow where Mark == EmptyView {
+    init(unmarked name: String, isChosen: Bool, isEnabled: Bool, choose: @escaping () -> Void) {
+        self.init(name: name, isChosen: isChosen, isEnabled: isEnabled, choose: choose) { EmptyView() }
+        hasMarkSlot = false
+    }
+
     /// A row with no mark slot, its name 16 in, that holds Remove when `remove` is given and is only read otherwise.
     init(unmarked name: String, fact: String? = nil, remove: (() -> Void)?) {
         if let remove {

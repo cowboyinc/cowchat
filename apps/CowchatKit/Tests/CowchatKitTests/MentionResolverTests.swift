@@ -120,6 +120,9 @@ final class MentionResolverTests: XCTestCase {
         fails = true
         let kept = await cache.refresh("r")
         XCTAssertEqual(kept?.members.map(\.id), ["renzo"])
+        let fresh = await cache.refresh("r", requireFresh: true)
+        XCTAssertNil(fresh)
+        XCTAssertEqual(cache["r"]?.members.map(\.id), ["renzo"])
         let other = await cache.load("other")
         XCTAssertNil(other)
     }

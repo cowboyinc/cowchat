@@ -26,9 +26,9 @@ public final class RoomParticipants: ObservableObject {
     }
 
     /// Loads the room's participants again. A failed load keeps the list there was; of two loads, the later one asked
-    /// for wins.
+    /// for wins. A caller checking listener support needs to distinguish a fresh reply from the kept list.
     @discardableResult
-    public func refresh(_ roomID: String) async -> SocialParticipants? {
+    public func refresh(_ roomID: String, requireFresh: Bool = false) async -> SocialParticipants? {
         let ticket = generation
         let number = (issued[roomID] ?? 0) + 1
         issued[roomID] = number
@@ -38,6 +38,7 @@ public final class RoomParticipants: ObservableObject {
         let result = await task.value
         guard ticket == generation else { return nil }
         if running[roomID] == task { running[roomID] = nil }
+        if requireFresh, result == nil { return nil }
         if let result, number > (applied[roomID] ?? 0) {
             applied[roomID] = number
             byRoom[roomID] = result

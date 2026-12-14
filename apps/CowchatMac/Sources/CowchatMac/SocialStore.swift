@@ -22,6 +22,7 @@ final class SocialStore: ObservableObject {
     /// Whether the account server stamps who sent each message itself (`sender_stamps`), so a room may name a message
     /// by its `sender_account_id` and `sender_harness`.
     @Published private(set) var senderStampsSupported = false
+    @Published private(set) var sessionWakeSupported = false
     @Published private(set) var friendLinkState: SocialFriendLinkState = .idle
     var friendLink: SocialFriendLink? {
         if case .loaded(let link) = friendLinkState { return link }
@@ -109,6 +110,7 @@ final class SocialStore: ObservableObject {
         serverNeedsUpdate = false
         setupSupported = false
         senderStampsSupported = false
+        sessionWakeSupported = false
         errorMessage = nil
     }
 
@@ -174,6 +176,7 @@ final class SocialStore: ObservableObject {
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
             senderStampsSupported = capabilities.senderStamps == true
+            sessionWakeSupported = capabilities.sessionWake == 1
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             errorMessage = nil
             guard savedSession != nil else { return }
@@ -221,6 +224,7 @@ final class SocialStore: ObservableObject {
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
                 senderStampsSupported = false
+                sessionWakeSupported = false
                 providers = []
                 errorMessage = nil
                 return
@@ -376,6 +380,7 @@ final class SocialStore: ObservableObject {
         let taken = accountID.map(takeHostedCredential(accountID:))
         let botKeys = taken?.keys ?? []
         savedSession = nil
+        sessionWakeSupported = false
         account = nil
         identities = []
         friends = []; requests = []; agents = []; invitations = []; sentInvitations = []; rooms = []; issuedAgent = nil
@@ -474,6 +479,7 @@ final class SocialStore: ObservableObject {
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
             senderStampsSupported = capabilities.senderStamps == true
+            sessionWakeSupported = capabilities.sessionWake == 1
             serverNeedsUpdate = false
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             guard phase == .signedIn, setupSupported else { return }
@@ -492,6 +498,7 @@ final class SocialStore: ObservableObject {
                 serverNeedsUpdate = true
                 setupSupported = false
                 senderStampsSupported = false
+                sessionWakeSupported = false
             } else { errorMessage = error.localizedDescription }
         }
     }

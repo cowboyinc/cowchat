@@ -219,7 +219,11 @@ final class DebugLoopbackAppTests: XCTestCase {
                                session: .init(agentId: "expired", harness: "codex", folder: "cowchat",
                                               branch: "mail-drafts", startedAt: "", endedAt: "2026-12-14T04:00:00Z"))
         XCTAssertEqual(DebugScreens.FeedScene.allCases.filter(\.pending), [.joinNone, .joinMany, .joinError])
-        XCTAssertEqual(DebugScreens.FeedScene.allCases.count, 11)
+        XCTAssertEqual(DebugScreens.FeedScene.allCases.count, 15)
+        let editors = DebugScreens.FeedScene.allCases.filter(\.opensWakeEditor)
+        XCTAssertEqual(editors.map { "\($0.rawValue):\($0.room)" },
+                       ["wake-default:mac-launch", "wake-roundup:mac-launch", "wake-all:mac-launch", "wake-error:mac-launch"])
+        XCTAssertEqual(editors.map(\.wakeProposal), [nil, .roundup(.thirty), .all, .roundup(.thirty)])
         var selection = SessionSelection()
         for _ in 0..<2 {
             for scene in DebugScreens.FeedScene.allCases {

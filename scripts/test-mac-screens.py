@@ -2,6 +2,7 @@
 """Tests for the parts of scripts/mac-screens.py that guard the person's files and processes (the folders it may use
 and delete, and the processes it may signal), its stand-in for cowchat-codex, and scripts/mac-screens-compare.py.
 They need no servers and no app."""
+import base64
 import importlib.util
 import json
 import os
@@ -13,7 +14,7 @@ import tempfile
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -306,6 +307,29 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(json.loads(metadata), {"harness": "codex", "folder": "repo", "branch": "chad/fix"})
         self.assertEqual({frame["payload"]["room_id"] for frame in frames[1:3]}, {"shared", "second"})
 
+    def test_editor_starts_at_mentions_and_restores_the_own_room_choice(self):
+        saved = {"deviceKey": "test-owner", "account": {"id": "chad"}}
+        path = screens.feed_home("wake-default:mac-launch") / ".cowchat" / "debug-credentials.json"
+        screens.private_write(path, json.dumps({
+            "inc.cowboy.cowchat.credentials/cowchat-social-session-v1":
+                base64.b64encode(json.dumps(saved).encode()).decode()
+        }))
+        updates = []
+
+        def social(state, key, method, route, body=None):
+            self.assertEqual(key, "test-owner")
+            if method == "GET" and route == "rooms":
+                return {"rooms": [{"owner_id": owner, "name": "inbox-badges", "session": {"agent_id": owner + "-id"}}
+                                  for owner in ("ryan", "chad")]}
+            self.assertEqual((method, route), ("PUT", "sessions/chad-id/wake"))
+            updates.append(body)
+
+        with patch.object(screens, "social", social):
+            with ExitStack() as stack:
+                screens.prepare_wake_editor({}, stack)
+                self.assertEqual(updates, [{"mode": "mentions"}])
+            self.assertEqual(updates[-1], {"mode": "roundup", "roundup_minutes": 60})
+
     def test_feed_resumes_each_appearance_and_size_without_repeating_entries(self):
         state = {"captures": [{"file": "98-inbox.png", "shows": "inbox", "how": "test"}],
                  "account_port": 19231, "local_port": 19232, "feed": {"ready": True}}
@@ -322,11 +346,14 @@ class CaptureTests(unittest.TestCase):
 
         with patch.multiple(screens, run=lambda *args: None, quit_app=lambda state: None, launch=launch,
                             feed_heartbeats=lambda state: None, connect_feed_sessions=lambda stack: [],
+                            prepare_wake_editor=lambda state, stack: None,
                             started=lambda *args: 1, tool=window_tool,
                             log=lambda text: None):
             screens.phase_feed(state)
-            self.assertEqual(len(launches), 33)
-            self.assertEqual(len(screens.FEED), 11)
+            self.assertEqual(len(launches), 45)
+            self.assertEqual(len(screens.FEED), 15)
+            for name in ("default", "roundup", "all", "error"):
+                self.assertIn(f"wake-{name}:mac-launch", screens.FEED)
             for scene in screens.FEED:
                 self.assertEqual([t[1:] for t in launches if t[0] == scene],
                                  [("1080x740", "light"), ("900x740", "light"), ("1080x740", "dark")])
@@ -342,8 +369,8 @@ class CaptureTests(unittest.TestCase):
             screens.phase_feed(state)
             screens.phase_feed(state)
             self.assertEqual(launches, [("wake-people:mac-launch", "1080x740", "dark")])
-            self.assertEqual(len(state["captures"]), 34)
-            self.assertEqual(len(compare.captures(self.root)), 34)
+            self.assertEqual(len(state["captures"]), 46)
+            self.assertEqual(len(compare.captures(self.root)), 46)
             manifest = (self.root / "manifest.md").read_text()
             self.assertEqual(manifest.count("## 100-wake-people-narrow.png"), 1)
             self.assertEqual(manifest.count("## 101-dark-wake-people.png"), 1)

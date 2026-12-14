@@ -1485,6 +1485,13 @@ FEED = {
     "join-error:pricing-page": "The message “mail-drafts ended.” sits above Decline and Join. Valid picks remain.",
     "join-complete:pricing-page": "The joined room has People open with the admitted sessions and their choices.",
 }
+WAKE_EDITORS = {
+    "wake-default:mac-launch": "Back sits beside the mark and inbox-badges. Only when mentioned is ticked. Save is disabled.",
+    "wake-roundup:mac-launch": "Mentions and roundup is ticked. The interval is 30 min and Save is enabled.",
+    "wake-all:mac-launch": "Every message is ticked. The interval is hidden and the controls are disabled while saving.",
+    "wake-error:mac-launch": "The proposed 30 min roundup stays selected. “Couldn't save.” appears beside Retry.",
+}
+FEED.update(WAKE_EDITORS)
 EXPECTED.update({screen.partition(":")[0]: description for screen, description in FEED.items()})
 
 # Each login is a separate copy of Chad. Only the last invitation is accepted.
@@ -1661,6 +1668,20 @@ def connect_feed_sessions(stack: ExitStack) -> list:
     return list(streams.values())
 
 
+def prepare_wake_editor(state: dict, stack: ExitStack) -> None:
+    """Start the editor at mentions. Restore the hourly choice for the People and own-room captures."""
+    folder = RUN / "feed" / SIGNED_IN / ".cowchat"
+    credentials = json.loads((folder / "debug-credentials.json").read_text())
+    saved = json.loads(base64.b64decode(credentials["inc.cowboy.cowchat.credentials/cowchat-social-session-v1"]))
+    key = saved["deviceKey"]
+    rooms = social(state, key, "GET", "rooms")["rooms"]
+    session = next(room["session"] for room in rooms
+                   if room["name"] == "inbox-badges" and room["owner_id"] == saved["account"]["id"])
+    path = f"sessions/{session['agent_id']}/wake"
+    stack.callback(social, state, key, "PUT", path, {"mode": "roundup", "roundup_minutes": 60})
+    social(state, key, "PUT", path, {"mode": "mentions"})
+
+
 def phase_feed(state: dict) -> None:
     """Each file is resumable independently, including a missing narrow image between two completed images."""
     pending = []
@@ -1682,7 +1703,11 @@ def phase_feed(state: dict) -> None:
         start_heartbeats(state)
     with ExitStack() as stack:
         streams = connect_feed_sessions(stack)
+        prepared_editor = False
         for target, appearance, size, slug in pending:
+            if target in WAKE_EDITORS and not prepared_editor:
+                prepare_wake_editor(state, stack)
+                prepared_editor = True
             prefs = feed_home(target) / ".cowchat" / "debug-settings"
             run(["defaults", "write", prefs, "CowchatMac.completedOnboardingVersion", "-int", "1"])
             run(["defaults", "write", prefs, "CowchatMac.appearance", "-string", appearance])

@@ -107,12 +107,29 @@ enum DebugScreens {
         case people = "wake-people", peer = "wake-peer", own = "wake-own"
         case add = "add-sessions", many = "add-many", filtered = "add-filtered", error = "add-error"
         case joinNone = "join-none", joinMany = "join-many", joinError = "join-error", complete = "join-complete"
+        case wakeDefault = "wake-default", wakeRoundup = "wake-roundup", wakeAll = "wake-all", wakeError = "wake-error"
 
         var pending: Bool { self == .joinNone || self == .joinMany || self == .joinError }
 
         var room: String {
             if pending || self == .complete { return "pricing-page" }
             return self == .own ? "inbox-badges" : "mac-launch"
+        }
+
+        var opensWakeEditor: Bool { self == .wakeDefault || wakeProposal != nil }
+
+        var wakeProposal: SessionWakeChoice? {
+            switch self {
+            case .wakeRoundup, .wakeError: return .roundup(.thirty)
+            case .wakeAll: return .all
+            default: return nil
+            }
+        }
+
+        /// Exercise the ordinary Save handler. Delay or fail only the first attempt on the loopback fixture.
+        func beforeWakeSave() async throws {
+            if self == .wakeAll { try await Task.sleep(for: .seconds(30)) }
+            if self == .wakeError { throw URLError(.notConnectedToInternet) }
         }
 
         /// Recreate the picks on every launch. For a rejected request include a real ended fixture in the
@@ -150,6 +167,18 @@ enum DebugScreens {
         guard let screen, let scene = FeedScene.allCases.first(where: { "\($0.rawValue):\($0.room)" == screen })
         else { return nil }
         return scene
+    }
+}
+
+/// Offscreen tests supply the same scene a loopback launch selects with -debugScreen.
+private struct DebugFeedSceneKey: EnvironmentKey {
+    static var defaultValue: DebugScreens.FeedScene? { DebugScreens.feedScene }
+}
+
+extension EnvironmentValues {
+    var debugFeedScene: DebugScreens.FeedScene? {
+        get { self[DebugFeedSceneKey.self] }
+        set { self[DebugFeedSceneKey.self] = newValue }
     }
 }
 
