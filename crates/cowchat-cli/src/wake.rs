@@ -713,7 +713,8 @@ fn fallback_positions(path: &Path) -> Result<Option<BTreeMap<String, Value>>> {
     }
 }
 
-/// Persist the initial own-room tip *before* we become visible by joining.
+/// Start at admission, including in the session's own room. The server
+/// records zero there at registration, before the first waiter can connect.
 /// Only this transition imports the plain waiter's cursor. A retry after
 /// commit but before unlink is harmless because positions only increase.
 async fn seed(
@@ -738,17 +739,10 @@ async fn seed(
         }
         let tip = client.room_tip(id).await?;
         let imported = imported.filter(|&seq| seq <= tip);
-        let room = state.rooms.entry(id.clone()).or_insert_with(|| {
-            let scanned = if id == &record.room_id || admitted.is_none() {
-                imported.unwrap_or(tip)
-            } else {
-                admitted.unwrap_or_default()
-            };
-            Room {
-                admitted,
-                scanned,
-                pending: None,
-            }
+        let room = state.rooms.entry(id.clone()).or_insert(Room {
+            admitted,
+            scanned: imported.or(admitted).unwrap_or(tip),
+            pending: None,
         });
         if let Some(cursor) = imported {
             room.import(cursor);

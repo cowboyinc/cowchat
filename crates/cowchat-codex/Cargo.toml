@@ -28,9 +28,15 @@ clap = { version = "4", features = ["derive"] }
 directories = "5"
 uuid.workspace = true
 fs2 = "0.4"
+libc = "0.2"
+tempfile = "3"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rmcp = { version = "3.1", features = ["transport-io"] }
 schemars = "1"
 async-trait = "0.1"
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
+
+[dev-dependencies]
+cowchat-server.workspace = true
+base64.workspace = true

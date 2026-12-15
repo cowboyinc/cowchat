@@ -2406,6 +2406,7 @@ struct MultiWait {
 struct Seeding<'a> {
     since_seq: Option<&'a str>,
     own_id: Option<&'a str>,
+    listener_room: Option<&'a str>,
     mentions_only: bool,
     cursor_file: &'a std::path::Path,
 }
@@ -2446,7 +2447,14 @@ impl Seeding<'_> {
     ) -> Result<i64, Box<dyn std::error::Error>> {
         Ok(match self.since_seq {
             Some(s) if s.eq_ignore_ascii_case("tip") || s.eq_ignore_ascii_case("auto") => {
-                client.room_tip(room_id).await?
+                // Both hooks pass tip. The server creates the session's own
+                // room empty at registration and auto-joins it on connect.
+                // A later tip can already include messages for the listener.
+                if self.listener_room == Some(room_id) {
+                    0
+                } else {
+                    client.room_tip(room_id).await?
+                }
             }
             Some(s) => s.parse::<i64>()?,
             None => 0,
@@ -2538,8 +2546,8 @@ async fn open_multi_wait(
         if room_ids.contains(&id) {
             continue;
         }
-        // A named room's seed is read before joining, so a message sent once
-        // the waiter is visible in the room is never below it.
+        // Resolve named rooms before the explicit join. A session is already
+        // visible in its own room by the time connect returns.
         if approved.is_none() && !cursors.contains_key(&id) {
             let seed = seeding.named(&client, &id).await?;
             cursors.insert(id.clone(), seed);
@@ -2663,6 +2671,9 @@ async fn run_wait_multiple(
     let seeding = Seeding {
         since_seq,
         own_id: own_id.as_deref(),
+        listener_room: own_session_room.as_deref().filter(|_| {
+            approved_rooms && mentions_only && env_non_empty("COWCHAT_LISTENER_PID").is_some()
+        }),
         mentions_only,
         cursor_file,
     };

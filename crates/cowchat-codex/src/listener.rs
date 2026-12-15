@@ -1,11 +1,21 @@
-use cowchat_codex::app_server::{CodexAppServerClient, WakeReference};
+use cowchat_codex::app_server::{BatchNotice, CodexAppServerClient, ThreadStatus, WakeReference};
 use cowchat_codex::config::CodexConfig;
 use cowchat_core::ChatMessage;
 use fs2::FileExt;
 use serde::Deserialize;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use tokio::process::Command;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command};
+use tokio::time::{sleep, timeout};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Deserialize)]
 struct Mapping {
@@ -17,24 +27,31 @@ struct Mapping {
     session_file: Option<PathBuf>,
     #[serde(default)]
     ended: bool,
+    cursor: Option<PathBuf>,
+    wake_file: Option<PathBuf>,
     parent_pid: u32,
     parent_started: String,
 }
 
-/// How long one `cowchat wait` runs without a message before it exits 2.
-const WAIT_IDLE: Duration = Duration::from_secs(60);
-
-/// Whether a `wait` run ended as it should: a message (0), the end of a
-/// conversation (3), or its idle timeout (2). An exit 2 sooner than that is a
-/// usage error, such as a flag an older CLI lacks, and backs off instead of
-/// running `wait` again at once.
-fn finished(code: Option<i32>, ran: Duration) -> bool {
-    matches!(code, Some(0 | 3)) || (code == Some(2) && ran >= WAIT_IDLE)
+// In debug loopback tests use the same accelerated clock as the CLI.
+fn minute(_url: &str) -> Duration {
+    #[cfg(debug_assertions)]
+    if _url.starts_with("ws://127.0.0.1:") {
+        if let Some(ms) = std::env::var("COWCHAT_TEST_MINUTE_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|ms| (100..=60_000).contains(ms))
+        {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_secs(60)
 }
 
-/// How often the listener renews its session, well inside the server's
-/// five-minute expiry.
-const HEARTBEAT: Duration = Duration::from_secs(60);
+/// An early exit 2 is a usage error, not the waiter's idle timeout.
+fn finished(code: Option<i32>, ran: Duration, idle: Duration) -> bool {
+    matches!(code, Some(0 | 3)) || (code == Some(2) && ran >= idle)
+}
 
 /// Whether a failed CLI command says the session is over: ended, revoked, or
 /// its token file is gone. The CLI exits 4 for that; the stderr markers cover
@@ -155,15 +172,67 @@ fn executable(path: &Path) -> bool {
     }
 }
 
-fn parent_alive(mapping: &Mapping) -> bool {
-    std::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &mapping.parent_pid.to_string()])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| {
-            String::from_utf8_lossy(&output.stdout).trim() == mapping.parent_started
-        })
+fn command(binary: &str) -> Command {
+    let mut command = Command::new(binary);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"ORCA_") {
+            command.env_remove(key);
+        }
+    }
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    command
+}
+
+// The hook records exactly the trimmed lstart output. A failed lookup can't
+// vouch for a takeover request or establish that the parent has exited.
+async fn process_started(pid: u32) -> io::Result<Option<String>> {
+    let output = timeout(
+        Duration::from_secs(2),
+        command("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .output(),
+    )
+    .await??;
+    if output.status.success() {
+        let started = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !started.is_empty() {
+            return Ok(Some(started));
+        }
+    } else if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(None);
+    }
+    Err(io::Error::other("could not look up process start time"))
+}
+
+async fn parent_alive(mapping: &Mapping) -> bool {
+    match process_started(mapping.parent_pid).await {
+        Ok(Some(started)) => started == mapping.parent_started,
+        Ok(None) => false,
+        Err(_) => {
+            // A failed ps can still mean the process disappeared. Signal zero
+            // checks existence without sending a signal.
+            let Ok(pid) = i32::try_from(mapping.parent_pid) else {
+                return false;
+            };
+            // SAFETY: the positive PID and signal zero only query the kernel.
+            pid > 0
+                && (unsafe { libc::kill(pid, 0) } == 0
+                    || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
+        }
+    }
+}
+
+/// Neither a symlink nor a second name for an existing file may supply
+/// delivery state. Check again before each waiter, including after import.
+fn delivery_path(mapping: &Path, path: &Path, suffix: &str) -> Result<()> {
+    if path.parent() != mapping.parent() || !path.to_string_lossy().ends_with(suffix) {
+        return Err(format!("expected a {suffix} file beside the Codex mapping").into());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err("invalid Codex delivery file or link".into()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -179,39 +248,40 @@ type LiveSession = (Mapping, SessionFile, PathBuf);
 
 /// The live session, or None once it has ended: the mapping is gone or
 /// marked ended, or the token file was removed.
-fn load(mapping_path: &Path) -> Result<Option<LiveSession>, Box<dyn std::error::Error>> {
-    let meta = match std::fs::metadata(mapping_path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err("Codex session mapping permissions are too broad".into());
+fn load(mapping_path: &Path) -> Result<Option<LiveSession>> {
+    fn private(path: &Path) -> Result<Option<fs::File>> {
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.mode() & 0o077 != 0 {
+            return Err("Codex mapping and session token must be private files".into());
         }
+        Ok(Some(file))
     }
-    let mapping: Mapping = serde_json::from_slice(&std::fs::read(mapping_path)?)?;
+    let Some(file) = private(mapping_path)? else {
+        return Ok(None);
+    };
+    let mapping: Mapping = serde_json::from_reader(file)?;
     let Some(session_file) = mapping.session_file.clone().filter(|_| !mapping.ended) else {
         return Ok(None);
     };
-    let session_meta = match std::fs::metadata(&session_file) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    if let Some(cursor) = &mapping.cursor {
+        delivery_path(mapping_path, cursor, ".cursor")?;
+    }
+    if let Some(wake) = &mapping.wake_file {
+        delivery_path(mapping_path, wake, ".wake.sqlite")?;
+    }
+    let Some(token) = private(&session_file)? else {
+        return Ok(None);
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if session_meta.permissions().mode() & 0o077 != 0 {
-            return Err("Codex session token permissions are too broad".into());
-        }
-    }
-    if !session_meta.is_file() {
-        return Err("Codex session token is not a file".into());
-    }
-    let session: SessionFile = serde_json::from_slice(&std::fs::read(&session_file)?)?;
+    let session: SessionFile = serde_json::from_reader(token)?;
     if mapping.id != session.id || !session.session_token.starts_with("csoc_") {
         return Err("Codex session mapping does not match its token".into());
     }
@@ -219,201 +289,639 @@ fn load(mapping_path: &Path) -> Result<Option<LiveSession>, Box<dyn std::error::
     Ok(Some((mapping, session, session_file)))
 }
 
-/// Renew the session. False only when the session is over; any other failure
-/// is retried at the next heartbeat.
-async fn heartbeat(
-    cli_binary: &str,
-    mapping: &Mapping,
-    session: &SessionFile,
-    session_file: &Path,
-) -> bool {
-    let mut command = Command::new(cli_binary);
-    command.kill_on_drop(true);
-    let beat = tokio::time::timeout(
-        Duration::from_secs(15),
-        command
-            .args(["--url", &session.url, "--name", &mapping.name])
-            .args([
-                "--agent-id",
-                &mapping.id,
-                "session",
-                "heartbeat",
-                &mapping.id,
-            ])
-            .env("COWCHAT_SESSION_FILE", session_file)
-            .env_remove("CODEX_SESSION_ID")
-            .output(),
-    )
-    .await;
-    match beat {
-        Ok(Ok(output)) if !output.status.success() => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if session_over(output.status.code(), &stderr) {
-                return false;
-            }
-            eprintln!("Cowchat session heartbeat failed: {}", stderr.trim());
-        }
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => eprintln!("Cowchat session heartbeat failed: {error}"),
-        Err(_) => eprintln!("Cowchat session heartbeat timed out"),
-    }
-    true
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    SessionWake,
+    Mentions { seeds_approvals: bool },
 }
 
-pub async fn listen(mapping_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let lock_path = mapping_path.with_extension("lock");
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    if let Err(error) = lock.try_lock_exclusive() {
-        if error.kind() == std::io::ErrorKind::WouldBlock {
+struct Listener<'a> {
+    path: &'a Path,
+    mapping: Mapping,
+    session: SessionFile,
+    session_file: PathBuf,
+    cursor: PathBuf,
+    cli: &'a str,
+    codex: CodexAppServerClient,
+    minute: Duration,
+    waiter_renews: Cell<bool>,
+}
+
+impl Listener<'_> {
+    fn poll(&self) -> Duration {
+        (self.minute / 30).max(Duration::from_millis(50))
+    }
+
+    fn current(&self) -> Result<bool> {
+        Ok(load(self.path)?.is_some_and(|(mapping, session, file)| {
+            mapping.id == self.mapping.id
+                && mapping.thread_id == self.mapping.thread_id
+                && file == self.session_file
+                && session.url == self.session.url
+                && session.room_id == self.session.room_id
+                && mapping.cursor == self.mapping.cursor
+                && mapping.wake_file == self.mapping.wake_file
+        }))
+    }
+
+    async fn hold_lock(&self) -> Result<Option<fs::File>> {
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path.with_extension("lock"))?;
+        if !lock.metadata()?.is_file() || lock.metadata()?.nlink() != 1 {
+            return Err("invalid Codex listener lock".into());
+        }
+        let request = self.path.with_extension("listener.next");
+        let mut writer = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && self.current()? && parent_alive(&self.mapping).await {
+            match lock.try_lock_exclusive() {
+                Ok(()) => {
+                    if writer.is_some() {
+                        let _ = fs::remove_file(&request);
+                    }
+                    return Ok(Some(lock));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+            // Keep publishing until we own the lock. Two contenders can arrive
+            // before the first holder has finished stopping its waiter.
+            if writer.is_none() {
+                let pid = std::process::id();
+                let started = process_started(pid)
+                    .await?
+                    .ok_or("missing listener process")?;
+                writer = Some(format!("{pid} {started}"));
+            }
+            let mut file = tempfile::NamedTempFile::new_in(request.parent().unwrap())?;
+            file.write_all(writer.as_ref().unwrap().as_bytes())?;
+            file.persist(&request)?;
+            sleep(Duration::from_millis(200)).await;
+        }
+        Ok(None)
+    }
+
+    async fn replaced(&self, locked_at: SystemTime) -> bool {
+        let path = self.path.with_extension("listener.next");
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || !meta.modified().is_ok_and(|mtime| mtime >= locked_at)
+        {
+            return false;
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            return false;
+        };
+        let Some((pid, started)) = text.trim().split_once(' ') else {
+            return false;
+        };
+        let Ok(pid) = pid.parse::<u32>() else {
+            return false;
+        };
+        pid != std::process::id()
+            && matches!(process_started(pid).await, Ok(Some(actual)) if actual == started)
+    }
+
+    /// Keep checking even during a stalled RPC, a reconnect or a long turn.
+    async fn supervise(&self, locked_at: SystemTime) -> Result<()> {
+        loop {
+            sleep(self.poll()).await;
+            if !self.current()?
+                || self.replaced(locked_at).await
+                || !parent_alive(&self.mapping).await
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn watch_thread(&self) -> Result<()> {
+        loop {
+            match self.codex.thread_exists(&self.mapping.thread_id).await {
+                Ok(false) => return Ok(()),
+                Err(error) => eprintln!("Cowchat Codex thread probe failed: {error}"),
+                Ok(true) => {}
+            }
+            sleep(self.minute).await;
+        }
+    }
+
+    fn bound(&self) -> Command {
+        let mut cli = command(self.cli);
+        cli.env("COWCHAT_SESSION_FILE", &self.session_file)
+            .env_remove("CODEX_SESSION_ID")
+            .env_remove("COWCHAT_WAKE_FILE")
+            .env_remove("COWCHAT_FALLBACK_CURSOR")
+            .env_remove("COWCHAT_LISTENER_PID");
+        if let Some(path) = &self.mapping.wake_file {
+            cli.env("COWCHAT_WAKE_FILE", path)
+                .env("COWCHAT_FALLBACK_CURSOR", &self.cursor);
+        }
+        cli
+    }
+
+    fn identified(&self) -> Command {
+        let mut cli = self.bound();
+        cli.args([
+            "--url",
+            &self.session.url,
+            "--name",
+            &self.mapping.name,
+            "--agent-id",
+            &self.mapping.id,
+        ]);
+        cli
+    }
+
+    async fn heartbeat(&self) -> bool {
+        match output(
+            self.identified()
+                .args(["session", "heartbeat", &self.mapping.id]),
+        )
+        .await
+        {
+            Ok(beat) if beat.status.success() => {}
+            Ok(beat) => {
+                let stderr = String::from_utf8_lossy(&beat.stderr);
+                if session_over(beat.status.code(), &stderr) {
+                    return false;
+                }
+                eprintln!("Cowchat session heartbeat failed: {}", stderr.trim());
+            }
+            Err(error) => eprintln!("Cowchat session heartbeat failed: {error}"),
+        }
+        true
+    }
+
+    async fn renew(&self) -> Result<()> {
+        loop {
+            sleep(self.minute).await;
+            if !self.waiter_renews.get() && !self.heartbeat().await {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn inspect(&self) -> io::Result<Output> {
+        // Session wake refuses global flags, including --url and --agent-id.
+        output(self.bound().args(["session", "wake"])).await
+    }
+
+    /// None is inconclusive. A failed probe must never downgrade a session.
+    async fn probe(&self) -> Option<Mode> {
+        if self.mapping.cursor.is_none() || self.mapping.wake_file.is_none() {
+            return Some(Mode::Mentions {
+                seeds_approvals: false,
+            });
+        }
+        let help = output(self.bound().args(["wait", "--help"])).await.ok()?;
+        if !help.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&help.stdout).ok()?;
+        if !text.split_whitespace().any(|word| word == "--session-wake") {
+            return Some(Mode::Mentions {
+                seeds_approvals: false,
+            });
+        }
+        match self.inspect().await.ok()?.status.code() {
+            Some(0) => Some(Mode::SessionWake),
+            Some(5) => Some(Mode::Mentions {
+                seeds_approvals: true,
+            }),
+            _ => None,
+        }
+    }
+
+    fn committed_positions(&self) -> Result<BTreeMap<String, i64>> {
+        use rusqlite::{Connection, OpenFlags};
+        #[derive(Deserialize)]
+        struct State {
+            rooms: BTreeMap<String, Room>,
+        }
+        #[derive(Deserialize)]
+        struct Room {
+            scanned: i64,
+        }
+
+        let Some(path) = &self.mapping.wake_file else {
+            return Ok(BTreeMap::new());
+        };
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o077 == 0 => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            _ => return Err("invalid or non-private Codex wake file".into()),
+        }
+        let real = path
+            .parent()
+            .unwrap()
+            .canonicalize()?
+            .join(path.file_name().unwrap());
+        let db = Connection::open_with_flags(
+            real,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::ZERO)?;
+        let json: String = db.query_row(
+            "SELECT state FROM delivery WHERE singleton=1 AND server=?1 AND session_id=?2",
+            [&self.session.url, &self.mapping.id],
+            |row| row.get(0),
+        )?;
+        let state: State = serde_json::from_str(&json)?;
+        Ok(state
+            .rooms
+            .into_iter()
+            .map(|(id, room)| (id, room.scanned))
+            .collect())
+    }
+
+    fn seed_cursor(&self, seeds_approvals: bool) -> Result<()> {
+        // The plain cursor stays authoritative until the wake waiter has
+        // committed its import and removed it.
+        if self.cursor.try_exists()? {
             return Ok(());
         }
-        return Err(error.into());
+        let mut positions = self.committed_positions()?;
+        if positions.is_empty() && seeds_approvals {
+            // The current CLI saves all starting positions together.
+            // An own-room-only cursor makes old approvals look newly granted.
+            return Ok(());
+        }
+        // Older CLIs need an explicit cursor. Registration creates an empty
+        // room, so sampling its tip now could skip the first message.
+        positions.entry(self.session.room_id.clone()).or_insert(0);
+        self.save_seed(&positions)
     }
-    let home = directories::BaseDirs::new()
-        .ok_or("cannot locate home")?
-        .home_dir()
-        .to_path_buf();
+
+    fn save_seed(&self, positions: &BTreeMap<String, i64>) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(self.cursor.parent().unwrap())?;
+        serde_json::to_writer(&mut file, positions)?;
+        file.persist_noclobber(&self.cursor)?;
+        Ok(())
+    }
+
+    // A plain waiter advances its JSON cursor as soon as it prints, before
+    // Codex accepts the reference. Keep that write private until acceptance
+    // (or an idle exit) so an overlapping resume can still deliver the mention.
+    fn wait_cursor(&self, mode: Mode) -> Result<WaitCursor> {
+        let Mode::Mentions { seeds_approvals } = mode else {
+            return Ok(WaitCursor::Wake(self.mapping.wake_file.clone().unwrap()));
+        };
+        if self.mapping.cursor.is_none() {
+            delivery_path(self.path, &self.cursor, ".cursor.json")?;
+        }
+        self.seed_cursor(seeds_approvals)?;
+        let dir = tempfile::tempdir_in(self.cursor.parent().unwrap())?;
+        let path = dir.path().join(self.cursor.file_name().unwrap());
+        if self.cursor.try_exists()? {
+            let mut source = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&self.cursor)?;
+            let meta = source.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err("invalid fallback cursor".into());
+            }
+            let mut copy = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            io::copy(&mut source, &mut copy)?;
+        }
+        Ok(WaitCursor::Plain { path, _dir: dir })
+    }
+
+    fn waiter(&self, cursor: &WaitCursor, idle: Duration) -> io::Result<Child> {
+        let mut cli = self.identified();
+        cli.args(["wait", &self.session.room_id, "--approved-rooms"]);
+        let path = match cursor {
+            WaitCursor::Wake(path) => {
+                cli.arg("--session-wake");
+                path
+            }
+            WaitCursor::Plain { path, .. } => {
+                cli.args(["--mentions-only", "--since-seq", "tip"]);
+                path
+            }
+        };
+        cli.args([
+            "--loop",
+            "--heartbeat-secs",
+            "0",
+            "--idle-timeout",
+            &idle.as_secs().to_string(),
+            "--cursor-file",
+        ])
+        .arg(path)
+        .env("COWCHAT_LISTENER_PID", std::process::id().to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    }
+
+    async fn unread(&self, notice: BatchNotice) -> Option<bool> {
+        #[derive(Deserialize)]
+        struct Inbox {
+            unread_ids: Vec<uuid::Uuid>,
+        }
+        let status = self.inspect().await.ok()?;
+        if !status.status.success() {
+            return None;
+        }
+        let inbox: Inbox = serde_json::from_slice(&status.stdout).ok()?;
+        Some(inbox.unread_ids.contains(&notice.id()))
+    }
+
+    /// Printing counts as an announcement even if the queue reply is lost.
+    /// Keep the original reference across all retries, without another wait.
+    async fn queue(&self, delivery: &Delivery) -> Result<Option<String>> {
+        let thread = &self.mapping.thread_id;
+        let mut backoff = self.retry_delay();
+        let mut retry = false;
+        loop {
+            if retry {
+                match self.codex.thread_status(thread).await {
+                    Ok(ThreadStatus::Deleted) => return Err("Codex thread no longer exists".into()),
+                    Ok(ThreadStatus::Idle) => {}
+                    Ok(ThreadStatus::Active) | Err(_) => {
+                        sleep(self.poll()).await;
+                        continue;
+                    }
+                }
+                if let Delivery::Batch(notice) = delivery {
+                    match self.unread(*notice).await {
+                        Some(true) => {}
+                        Some(false) => return Ok(None),
+                        None => {
+                            sleep(backoff).await;
+                            backoff = (backoff * 2).min(self.minute);
+                            continue;
+                        }
+                    }
+                }
+            }
+            let result = match delivery {
+                Delivery::Batch(notice) => self.codex.queue_batch(thread, *notice, self.cli).await,
+                Delivery::Room(reference) => {
+                    self.codex
+                        .queue_session_reference(thread, reference, self.cli)
+                        .await
+                }
+            };
+            match result {
+                Ok(id) => return Ok(Some(id)),
+                Err(error) => eprintln!("Cowchat Codex wake failed: {error}"),
+            }
+            retry = true;
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(self.minute);
+        }
+    }
+
+    // Only a turn observed after this submission was taken can release the
+    // pause. A --no-daemon TUI can take it without showing a turn here.
+    async fn pause(&self, submission: &str) -> Result<()> {
+        let thread = &self.mapping.thread_id;
+        let mut left_at = None;
+        let mut active = false;
+        loop {
+            if left_at.is_none()
+                && matches!(
+                    self.codex.submission_pending(thread, submission).await,
+                    Ok(false)
+                )
+            {
+                left_at = Some(Instant::now());
+            }
+            if let Some(left) = left_at {
+                match self.codex.thread_status(thread).await {
+                    Ok(ThreadStatus::Deleted) => return Err("Codex thread no longer exists".into()),
+                    Ok(ThreadStatus::Active) => active = true,
+                    Ok(ThreadStatus::Idle) if active || left.elapsed() >= self.minute / 2 => {
+                        return Ok(())
+                    }
+                    Ok(ThreadStatus::Idle) | Err(_) => {}
+                }
+            }
+            sleep(self.poll()).await;
+        }
+    }
+
+    fn retry_delay(&self) -> Duration {
+        (self.minute / 12).max(Duration::from_millis(100))
+    }
+
+    async fn run(&self, child: &mut Option<Child>) -> Result<()> {
+        // Renew first in case the server has expired this session.
+        if !self.heartbeat().await {
+            return Ok(());
+        }
+        let mut mode = loop {
+            if let Some(mode) = self.probe().await {
+                break mode;
+            }
+            sleep(self.minute * 10).await;
+        };
+        let mut last_probe = Instant::now();
+        let mut backoff = self.retry_delay();
+        let idle = Duration::from_secs((self.minute * 60).as_secs());
+        loop {
+            if !self.current()? {
+                return Ok(());
+            }
+            let cursor = match self.wait_cursor(mode) {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    eprintln!("Cowchat cursor seed failed: {error}");
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(self.minute);
+                    continue;
+                }
+            };
+            let started = Instant::now();
+            *child = Some(self.waiter(&cursor, idle)?);
+            self.waiter_renews.set(mode == Mode::SessionWake);
+            let output = waiter_output(child.as_mut().unwrap()).await?;
+            *child = None;
+            self.waiter_renews.set(false);
+            let code = output.status.code();
+            if !finished(code, started.elapsed(), idle) {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if session_over(code, &stderr) {
+                    return Ok(());
+                }
+                eprintln!("Cowchat wait failed: {}", stderr.trim());
+            } else if code == Some(2) {
+                cursor.commit(&self.cursor)?;
+                if last_probe.elapsed() >= self.minute * 10 {
+                    mode = self.probe().await.unwrap_or(mode);
+                    last_probe = Instant::now();
+                }
+                backoff = self.retry_delay();
+                continue;
+            } else if let Some(delivery) = Delivery::parse(mode, &output.stdout) {
+                if !self.current()? {
+                    return Ok(());
+                }
+                if let (WaitCursor::Plain { path, .. }, Delivery::Room(reference)) =
+                    (&cursor, &delivery)
+                {
+                    // On its first run a current CLI seeded all approvals. Save
+                    // that first snapshot up to, but excluding, this mention.
+                    if !self.cursor.try_exists()? {
+                        let mut positions: BTreeMap<String, i64> =
+                            serde_json::from_slice(&fs::read(path)?)?;
+                        positions.insert(reference.room.clone(), reference.after_seq);
+                        self.save_seed(&positions)?;
+                    }
+                }
+                if let Some(id) = self.queue(&delivery).await? {
+                    cursor.commit(&self.cursor)?;
+                    if let Ok(result) = timeout(self.minute * 15, self.pause(&id)).await {
+                        result?;
+                    }
+                }
+                backoff = self.retry_delay();
+                continue;
+            } else {
+                eprintln!("Cowchat wait returned an invalid delivery reference");
+            }
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(self.minute);
+        }
+    }
+}
+
+enum WaitCursor {
+    Wake(PathBuf),
+    Plain {
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    },
+}
+
+impl WaitCursor {
+    fn commit(self, destination: &Path) -> io::Result<()> {
+        if let Self::Plain { ref path, .. } = self {
+            fs::rename(path, destination)?;
+        }
+        Ok(())
+    }
+}
+
+enum Delivery {
+    Batch(BatchNotice),
+    Room(WakeReference),
+}
+
+impl Delivery {
+    fn parse(mode: Mode, bytes: &[u8]) -> Option<Self> {
+        match mode {
+            Mode::SessionWake => BatchNotice::parse(bytes).map(Self::Batch),
+            Mode::Mentions { .. } => {
+                let message: ChatMessage = serde_json::from_slice(bytes).ok()?;
+                let room = uuid::Uuid::parse_str(&message.room_id).ok()?;
+                if message.seq <= 0 || room.to_string() != message.room_id {
+                    return None;
+                }
+                Some(Self::Room(WakeReference {
+                    target: "codex-session".into(),
+                    room: message.room_id,
+                    after_seq: message.seq - 1,
+                    observed_seq: message.seq,
+                    source: "cowchat".into(),
+                    event_id: message.message_id,
+                    event_type: "cowchat.message".into(),
+                }))
+            }
+        }
+    }
+}
+
+async fn output(command: &mut Command) -> io::Result<Output> {
+    timeout(Duration::from_secs(15), command.output()).await?
+}
+
+// Drain both pipes while the waiter runs. Keep the child handle outside the
+// cancelled future so handover can reap it before releasing the lock.
+async fn waiter_output(child: &mut Child) -> io::Result<Output> {
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let (status, _, _) = tokio::try_join!(
+        child.wait(),
+        out.read_to_end(&mut stdout),
+        err.read_to_end(&mut stderr)
+    )?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub async fn listen(mapping_path: &Path) -> Result<()> {
+    let Some((mapping, session, session_file)) = load(mapping_path)? else {
+        return Ok(());
+    };
+    if !fs::symlink_metadata(mapping_path.parent().ok_or("missing mapping directory")?)?.is_dir() {
+        return Err("Codex mapping directory must not be a link".into());
+    }
+    let home = directories::BaseDirs::new().ok_or("cannot locate home")?;
     let mut config = CodexConfig::default();
     config.app_server_endpoint = config
         .app_server_endpoint
-        .replace("~/", &format!("{}/", home.display()));
-    let codex = CodexAppServerClient::new(config);
+        .replace("~/", &format!("{}/", home.home_dir().display()));
     let configured = std::env::var("COWCHAT_CLI_BINARY").unwrap_or_else(|_| "cowchat".into());
-    let cli_binary = cli_path(&configured, std::env::var_os("PATH").as_deref())
+    let cli = cli_path(&configured, std::env::var_os("PATH").as_deref())
         .ok_or_else(|| format!("the Cowchat CLI `{configured}` was not found"))?;
-    let cli_binary = cli_binary
-        .to_str()
-        .ok_or("the Cowchat CLI path is not UTF-8")?
-        .to_owned();
-    let cursor = mapping_path.with_extension("cursor.json");
-    let mut backoff = Duration::from_secs(5);
-    let mut last_heartbeat: Option<Instant> = None;
-    loop {
-        let Some((mapping, session, session_file)) = load(mapping_path)? else {
-            return Ok(());
-        };
-        if !parent_alive(&mapping) {
-            return Err("Codex parent process exited".into());
-        }
-        // Renew before asking Codex anything, so the session stays alive
-        // while the app server is down.
-        if last_heartbeat.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
-            if !heartbeat(&cli_binary, &mapping, &session, &session_file).await {
-                return Ok(());
-            }
-            last_heartbeat = Some(Instant::now());
-        }
-        match codex.thread_exists(&mapping.thread_id).await {
-            Ok(false) => return Err("Codex thread no longer exists".into()),
-            Err(error) => {
-                eprintln!("Cowchat Codex thread probe failed: {error}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-            Ok(true) => {}
-        }
-        let temporary = mapping_path.with_extension(format!("{}.cursor.tmp", uuid::Uuid::new_v4()));
-        if cursor.exists() {
-            std::fs::copy(&cursor, &temporary)?;
-        }
-        let started = Instant::now();
-        let mut wait = Command::new(&cli_binary);
-        wait.kill_on_drop(true);
-        let output = wait
-            .args([
-                "--url",
-                &session.url,
-                "--name",
-                &mapping.name,
-                "--agent-id",
-                &mapping.id,
-                "wait",
-                &session.room_id,
-                "--approved-rooms",
-                "--mentions-only",
-                "--loop",
-                "--heartbeat-secs",
-                "0",
-                "--cursor-file",
-            ])
-            .arg(&temporary)
-            .args(["--idle-timeout", &WAIT_IDLE.as_secs().to_string()])
-            .env("COWCHAT_SESSION_FILE", &session_file)
-            .env_remove("CODEX_SESSION_ID")
-            .output();
-        let output = tokio::time::timeout(Duration::from_secs(360), output).await;
-        // `wait` locks `<cursor>.lock` beside the cursor it was given, which
-        // here is a copy made for this one run.
-        let mut wait_lock = temporary.clone().into_os_string();
-        wait_lock.push(".lock");
-        let _ = std::fs::remove_file(wait_lock);
-        let output = match output {
-            Ok(result) => result?,
-            Err(_) => {
-                let _ = std::fs::remove_file(&temporary);
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-        let finished = finished(output.status.code(), started.elapsed());
-        if !finished
-            && session_over(
-                output.status.code(),
-                &String::from_utf8_lossy(&output.stderr),
-            )
-        {
-            let _ = std::fs::remove_file(&temporary);
-            return Ok(());
-        }
-        let mut delivered = true;
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let message: ChatMessage = match serde_json::from_str(line) {
-                Ok(message) => message,
-                Err(_) => continue,
-            };
-            let reference = WakeReference {
-                target: "codex-session".into(),
-                room: message.room_id.clone(),
-                after_seq: message.seq.saturating_sub(1),
-                observed_seq: message.seq,
-                source: "cowchat".into(),
-                event_id: message.message_id.clone(),
-                event_type: "cowchat.message".into(),
-            };
-            if let Err(error) = codex
-                .queue_session_reference(&mapping.thread_id, &reference, &cli_binary)
-                .await
-            {
-                eprintln!("Cowchat Codex wake failed: {error}");
-                delivered = false;
-                break;
-            }
-        }
-        if delivered && finished {
-            backoff = Duration::from_secs(5);
-            if temporary.exists() {
-                std::fs::rename(&temporary, &cursor)?;
-            }
-        } else {
-            // A failed wait or wake keeps the old cursor, so the same messages
-            // come back on the next run.
-            let _ = std::fs::remove_file(&temporary);
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(60));
-        }
+    let listener = Listener {
+        path: mapping_path,
+        cursor: mapping
+            .cursor
+            .clone()
+            .unwrap_or_else(|| mapping_path.with_extension("cursor.json")),
+        minute: minute(&session.url),
+        mapping,
+        session,
+        session_file,
+        cli: cli.to_str().ok_or("the Cowchat CLI path is not UTF-8")?,
+        codex: CodexAppServerClient::new(config),
+        waiter_renews: Cell::new(false),
+    };
+    let Some(_lock) = listener.hold_lock().await? else {
+        return Ok(());
+    };
+    let mut child = None;
+    let result = tokio::select! {
+        result = listener.supervise(SystemTime::now()) => result,
+        result = listener.watch_thread() => result,
+        result = listener.renew() => result,
+        result = listener.run(&mut child) => result,
+    };
+    if let Some(mut child) = child {
+        let _ = child.start_kill();
+        child.wait().await?;
     }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn stopped_parent_cannot_keep_session_alive() {
+    #[tokio::test]
+    async fn stopped_parent_cannot_keep_session_alive() {
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -429,13 +937,15 @@ mod tests {
             name: String::new(),
             session_file: None,
             ended: false,
+            cursor: None,
+            wake_file: None,
             parent_pid: pid,
             parent_started: String::from_utf8_lossy(&started.stdout).trim().to_string(),
         };
-        assert!(parent_alive(&mapping));
+        assert!(parent_alive(&mapping).await);
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(!parent_alive(&mapping));
+        assert!(!parent_alive(&mapping).await);
     }
 
     fn private(path: &Path, text: &str) {
@@ -474,6 +984,31 @@ mod tests {
         std::fs::remove_file(&mapping).unwrap();
         assert!(load(&mapping).unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mapped_delivery_files_must_be_unlinked_files_in_the_mapping_directory() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let mapping = dir.path().join("session.json");
+        for suffix in [".wake.sqlite", ".cursor"] {
+            let path = dir.path().join(format!("session{suffix}"));
+            delivery_path(&mapping, &path, suffix).unwrap();
+            assert!(delivery_path(&mapping, &mapping, suffix).is_err());
+            assert!(delivery_path(
+                &mapping,
+                &dir.path().join(format!("../bad{suffix}")),
+                suffix
+            )
+            .is_err());
+            let other = dir.path().join(format!("other{suffix}"));
+            symlink(&other, &path).unwrap();
+            assert!(delivery_path(&mapping, &path, suffix).is_err());
+            fs::remove_file(&path).unwrap();
+            private(&other, "state");
+            fs::hard_link(&other, &path).unwrap();
+            assert!(delivery_path(&mapping, &path, suffix).is_err());
+        }
     }
 
     #[test]
@@ -589,13 +1124,14 @@ mod tests {
 
     #[test]
     fn a_fast_exit_2_is_not_an_idle_timeout() {
-        assert!(finished(Some(0), Duration::ZERO));
-        assert!(finished(Some(3), Duration::ZERO));
-        assert!(finished(Some(2), WAIT_IDLE));
+        let idle = Duration::from_secs(3600);
+        assert!(finished(Some(0), Duration::ZERO, idle));
+        assert!(finished(Some(3), Duration::ZERO, idle));
+        assert!(finished(Some(2), idle, idle));
         // A usage error exits 2 at once; it backs off instead of spinning.
-        assert!(!finished(Some(2), Duration::from_millis(30)));
-        assert!(!finished(Some(1), WAIT_IDLE));
-        assert!(!finished(None, WAIT_IDLE));
+        assert!(!finished(Some(2), Duration::from_millis(30), idle));
+        assert!(!finished(Some(1), idle, idle));
+        assert!(!finished(None, idle, idle));
     }
 
     #[test]

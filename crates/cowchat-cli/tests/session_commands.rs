@@ -3178,11 +3178,47 @@ listener.seed_cursor(saved)
     }
 
     #[tokio::test]
+    async fn only_a_listener_catches_up_from_registration_with_since_seq_tip() {
+        let f = Feed::new(&[]).await;
+        let room = &f.session.room;
+        let human = f.social.human().await;
+        human.join_room(room).await.unwrap();
+        f.post(room, "after registration", json!({}));
+        let wait = |cursor: &Path| {
+            let mut cmd = f.social.bound(&f.session);
+            cmd.args(["wait", room, "--approved-rooms", "--mentions-only"])
+                .args(["--since-seq", "tip", "--cursor-file"])
+                .arg(cursor)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            cmd
+        };
+        // A manual wait still asks for future messages only.
+        let manual = wait(&f.cursor.with_extension("manual")).spawn().unwrap();
+        until_listening(&human, room, &f.session.id, true).await;
+        human
+            .send_message(room, "later", None, vec![])
+            .await
+            .unwrap();
+        assert!(stdout(finished(manual, 5).await).contains("later"));
+
+        let listener = wait(&f.cursor)
+            .env("COWCHAT_LISTENER_PID", std::process::id().to_string())
+            .spawn()
+            .unwrap();
+        assert!(stdout(finished(listener, 5).await).contains("after registration"));
+    }
+
+    #[tokio::test]
     async fn own_room_and_another_sessions_room_follow_different_rules() {
         let f = Feed::new(&["--wake", "all"]).await;
         let other = f.social.start("different").await;
         f.social.approve(&f.session.room, &other).await;
-        f.post(&f.session.room, "before tip", json!({}));
+        f.post(&f.session.room, "after registration", json!({}));
+        let first = notice(f.wait()).await;
+        assert_eq!(first["count"], 1);
+        assert!(f.read(&first).await.contains("after registration"));
         let human = f.social.human().await;
         let waiter = f.wait();
         joined(&human, &f.session.room, &f.session.id).await;
