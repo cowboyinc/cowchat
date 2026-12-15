@@ -253,8 +253,13 @@ def check_run_files() -> None:
         # Codex manages its own runtime links (including its control socket)
         # and macOS manages Library. Only walk the folders this script uses.
         if path == CODEX_HOME:
-            for name in ("auth.json", "config.toml", "hooks.json", "rules", DAEMON_PID.parent):
+            for name in ("auth.json", "config.toml", "hooks.json", "rules"):
                 check(path / name)
+            # The daemon folder holds Codex's own socket links, such as daemon-updater.sock. Only its PID is read.
+            daemon = path / DAEMON_PID.parent
+            if daemon.is_symlink():
+                raise SystemExit(f"Refusing to use a symbolic link at {daemon}")
+            check(path / DAEMON_PID)
         elif path == APP_HOME:
             for name in (".cowchat", ".claude", ".local"):
                 check(path / name)

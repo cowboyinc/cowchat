@@ -159,6 +159,18 @@ class CodexTests(unittest.TestCase):
                         path.unlink()
         self.assertEqual(outside.read_text(), "private")
 
+    def test_codex_socket_links_in_the_daemon_folder_are_allowed_but_the_folder_itself_is_not_a_link(self):
+        folder = live.CODEX_HOME / live.DAEMON_PID.parent
+        folder.mkdir()
+        # Codex 0.177 links daemon-updater.sock to a socket under /private/tmp.
+        (folder / "daemon-updater.sock").symlink_to(self.personal_home / "socket")
+        live.check_codex_homes()
+        (folder / "daemon-updater.sock").unlink()
+        folder.rmdir()
+        folder.symlink_to(self.personal_home / ".codex" / live.DAEMON_PID.parent)
+        with self.assertRaisesRegex(SystemExit, "link"):
+            live.check_codex_homes()
+
     def test_first_login_cannot_claim_the_run_with_a_hard_link(self):
         marker = live.RUN / live.screens.MARKER
         marker.unlink()
