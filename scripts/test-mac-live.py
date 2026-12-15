@@ -25,7 +25,8 @@ class CodexTests(unittest.TestCase):
         self.personal_home = root / "person"
         self.personal_pid = self.personal_home / ".codex" / live.DAEMON_PID
         self.personal_pid.parent.mkdir(parents=True)
-        self.personal_pid.write_text("101\n")
+        # Codex 0.177 writes its daemon record as JSON.
+        self.personal_pid.write_text('{"pid":101,"processStartTime":"Sun Dec 13 10:06:54 2026"}')
         self.test_pid = run / "codex" / live.DAEMON_PID
         self.processes = {101: "first", 202: "second"}
         for context in (

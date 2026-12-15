@@ -219,12 +219,14 @@ def running_daemon(home: Path) -> dict | None:
     """Read a daemon's PID and check when the process started, as screens.started does for the servers."""
     path = home / DAEMON_PID
     try:
-        pid = int(path.read_text().strip())
-        if pid <= 1:
+        text = path.read_text().strip()
+        # Codex 0.177 writes a JSON record such as {"pid":1892,"processStartTime":...}; older ones a bare number.
+        pid = json.loads(text)["pid"] if text.startswith("{") else int(text)
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
             raise ValueError
     except FileNotFoundError:
         return None
-    except (ValueError, OSError) as error:
+    except (ValueError, KeyError, TypeError, OSError) as error:
         raise SystemExit(f"Cannot verify the daemon PID in {path}") from error
     started = screens.start_time(pid)
     return {"pid": pid, "started": started} if started else None
