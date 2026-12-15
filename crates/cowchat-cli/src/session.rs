@@ -5,11 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
 
 #[derive(Deserialize)]
-struct CodexMapping {
-    id: String,
-    /// None once the session has ended; the hook keeps the mapping so a
-    /// resumed thread restarts the same session ID.
-    session_file: Option<PathBuf>,
+pub(crate) struct CodexMapping {
+    pub id: String,
+    // Ended mappings with a null session file cannot bind a command.
+    pub session_file: PathBuf,
+    pub wake_file: Option<PathBuf>,
+    pub cursor: Option<PathBuf>,
     #[serde(default)]
     ended: bool,
 }
@@ -35,6 +36,9 @@ pub(crate) fn is_gone(error: &(dyn std::error::Error + 'static)) -> bool {
 /// the server refused to restart it, or its session file is gone. A listener
 /// stops on it instead of reading the error text.
 pub(crate) const OVER_EXIT_CODE: i32 = 4;
+
+/// Only `session wake` exits 5 when the server lists rooms without a wake setting.
+pub(crate) const NO_WAKE_EXIT_CODE: i32 = 5;
 
 /// The session is over, so a waiter or heartbeat stops for good.
 #[derive(Debug)]
@@ -72,14 +76,17 @@ fn checked(
     }
 }
 
-pub(crate) fn codex_binding() -> Option<(String, PathBuf)> {
-    let thread = std::env::var("CODEX_SESSION_ID").ok()?;
-    let thread = uuid::Uuid::parse_str(&thread).ok()?.to_string();
-    let directory = default_data_dir().join("codex-sessions");
-    codex_binding_in(&directory, &thread)
+pub(crate) fn codex_directory() -> PathBuf {
+    default_data_dir().join("codex-sessions")
 }
 
-fn codex_binding_in(directory: &std::path::Path, thread: &str) -> Option<(String, PathBuf)> {
+pub(crate) fn codex_binding() -> Option<CodexMapping> {
+    let thread = std::env::var("CODEX_SESSION_ID").ok()?;
+    let thread = uuid::Uuid::parse_str(&thread).ok()?.to_string();
+    codex_binding_in(&codex_directory(), &thread)
+}
+
+fn codex_binding_in(directory: &std::path::Path, thread: &str) -> Option<CodexMapping> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let secret_path = directory.join(".index-key");
@@ -98,7 +105,7 @@ fn codex_binding_in(directory: &std::path::Path, thread: &str) -> Option<(String
     if record.ended {
         return None;
     }
-    Some((record.id, record.session_file?))
+    Some(record)
 }
 
 fn private_file(path: &std::path::Path) -> bool {
@@ -147,6 +154,8 @@ pub(crate) enum SessionAction {
         no_restart: bool,
     },
     /// Inspect the bound session's wake choice and unread batches, or lower its rate.
+    ///
+    /// Inspection exits 5 if the server returns no wake setting.
     Wake {
         #[command(subcommand)]
         action: Option<wake::Action>,
@@ -258,14 +267,9 @@ pub(crate) fn load_bound(
     Ok((record, path))
 }
 
-/// The session file this process is bound to, and the Codex thread's session
-/// ID when that binding is the Codex one: `COWCHAT_SESSION_FILE`, or the
-/// mapping `CODEX_SESSION_ID` names. When both are set they must name the
-/// same session, and a `CODEX_SESSION_ID` with no live mapping binds nothing,
-/// so a Codex task that inherited another session's file can't act as that
-/// session.
-/// A session file, and the Codex session ID when the binding is Codex's.
-type Binding = (PathBuf, Option<String>);
+/// Keep the paths from the same mapping that supplied the session ID.
+/// A replacement session can have different wake and cursor files.
+type Binding = (PathBuf, Option<CodexMapping>);
 
 fn binding() -> Result<Option<Binding>, Box<dyn std::error::Error>> {
     let codex = codex_binding();
@@ -278,12 +282,12 @@ fn binding() -> Result<Option<Binding>, Box<dyn std::error::Error>> {
         );
     }
     let Some(file) = std::env::var_os("COWCHAT_SESSION_FILE") else {
-        return Ok(codex.map(|(id, path)| (path, Some(id))));
+        return Ok(codex.map(|mapping| (mapping.session_file.clone(), Some(mapping))));
     };
     let path = PathBuf::from(file);
-    if let Some((codex_id, codex_path)) = &codex {
-        let same = *codex_path == path
-            || read_session_file(&path).is_ok_and(|record| record.id == *codex_id);
+    if let Some(mapping) = &codex {
+        let same = mapping.session_file == path
+            || read_session_file(&path).is_ok_and(|record| record.id == mapping.id);
         if !same {
             return Err(
                 "COWCHAT_SESSION_FILE and CODEX_SESSION_ID name different sessions; \
@@ -292,21 +296,30 @@ fn binding() -> Result<Option<Binding>, Box<dyn std::error::Error>> {
             );
         }
     }
-    Ok(Some((path, codex.map(|(id, _)| id))))
+    Ok(Some((path, codex)))
+}
+
+pub(crate) struct BoundSession {
+    pub record: SessionRecord,
+    pub codex: Option<CodexMapping>,
 }
 
 /// The session its hook bound this process to, from `COWCHAT_SESSION_FILE` or
 /// the Codex thread's mapping alone. Flags and other environment variables
 /// play no part.
-pub(crate) fn bound_session() -> Result<SessionRecord, Box<dyn std::error::Error>> {
-    let (path, codex_id) = binding()?.ok_or("no Cowchat session is bound here")?;
+pub(crate) fn bound_session() -> Result<BoundSession, Box<dyn std::error::Error>> {
+    let (path, codex) = binding()?.ok_or("no Cowchat session is bound here")?;
     let record = read_session_file(&path)?;
     validate_id(&record.id)?;
     http_url(&record.url, "/social/v1/sessions")?;
-    if codex_id.is_some_and(|id| id != record.id) || !record.session_token.starts_with("csoc_") {
+    if codex
+        .as_ref()
+        .is_some_and(|mapping| mapping.id != record.id)
+        || !record.session_token.starts_with("csoc_")
+    {
         return Err("session token does not match its binding".into());
     }
-    Ok(record)
+    Ok(BoundSession { record, codex })
 }
 
 fn read_session_file(path: &std::path::Path) -> Result<SessionRecord, Box<dyn std::error::Error>> {
@@ -588,7 +601,7 @@ pub(crate) async fn run(
             text,
             mentions,
         } => {
-            let record = bound_session()?;
+            let record = bound_session()?.record;
             let metadata = serde_json::json!({"display_external": false});
             let message = post(&record, room, text, None, mentions, metadata).await?;
             println!("{}", format_session_message(&message));
@@ -875,7 +888,7 @@ async fn read(
     since_seq: Option<i64>,
     limit: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let record = bound_session()?;
+    let record = bound_session()?.record;
     let room_id = room_id(&record.id, &record.url, &record.session_token, room).await?;
     let mut messages = Vec::new();
     let since = seq.map(|n| n - 1).or(since_seq);
@@ -1153,7 +1166,9 @@ mod codex_binding_tests {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
         }
-        assert_eq!(codex_binding_in(&root, &thread), Some((id.clone(), file)));
+        let binding = codex_binding_in(&root, &thread).unwrap();
+        assert_eq!(binding.id, id);
+        assert_eq!(binding.session_file, file);
         assert!(codex_binding_in(&root, &uuid::Uuid::new_v4().to_string()).is_none());
         // A hook keeps an ended session's mapping so a resume reuses its ID.
         std::fs::write(

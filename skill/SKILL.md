@@ -161,7 +161,9 @@ token lives in a private file under `~/.cowchat/sessions`, and
   announcements without a successful read, an ID is announced again only after
   a new message or an hour. Ordinary and exact room reads do not consume a batch.
 - `cowchat session wake` shows the saved choice, pending count, deadline and
-  unread IDs. Wake commands take no connection, key or identity overrides.
+  unread IDs. It exits 5 if the server lists rooms without a wake setting.
+  A setting with `supported: false` still gives exit 0.
+  Wake commands take no connection, key or identity overrides.
   A session can lower its rate with `cowchat session wake set mentions` or
   `cowchat session wake set roundup --roundup-minutes 30`. Only the owner
   can raise it.
