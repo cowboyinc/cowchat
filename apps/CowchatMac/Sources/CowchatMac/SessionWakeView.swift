@@ -1,7 +1,8 @@
 import SwiftUI
 import CowchatKit
 
-/// The choices this version can both display and send. Attribution belongs to the server.
+/// Claude Code and Codex use the same choices for shared rooms. Codex queues the batch ID for the thread.
+/// In the session's own room both listeners start at registration unless they have a saved position.
 enum SessionWakeChoice: Hashable {
     enum Interval: Int, CaseIterable {
         case fifteen = 15, thirty = 30, hour = 60
@@ -59,8 +60,9 @@ enum SessionWakeChoice: Hashable {
         return reply
     }
 
-    /// People and the room header show what the session gets now. During a long turn or with an older listener,
-    /// the server may go 150 seconds without a wake-aware heartbeat. The saved choice stays ticked in the menu.
+    /// During a long turn or with an older listener, the server may go 150 seconds without a version 1 heartbeat.
+    /// People and the header then show “Mentions only for now” for a saved roundup or Every message.
+    /// The menu keeps the saved choice ticked.
     static func shown(_ choice: SessionWakeChoice?, supported: Bool) -> SessionWakeShown? {
         guard let choice else { return nil }
         return supported || choice == .mentions ? .choice(choice) : .mentionsForNow
@@ -165,7 +167,9 @@ final class SessionWakes: ObservableObject {
                     isEnabled: ids.allSatisfy { saving[$0] == nil }, count: ids.count, differs: Set(known).count > 1)
     }
 
-    /// LiveSessions already limits this list to the signed-in person's live sessions.
+    /// LiveSessions already limits this list to the signed-in person's live sessions. A runner can set
+    /// COWCHAT_WAKE with `codex --no-daemon`. The hook ignores it under a shared app-server because one
+    /// process supplies the environment for many sessions. The owner can still choose here for each session.
     static func editable(_ ids: [String], live: [LiveSession]) -> [String] {
         let liveIDs = Set(live.map(\.id))
         return ids.filter(liveIDs.contains)
