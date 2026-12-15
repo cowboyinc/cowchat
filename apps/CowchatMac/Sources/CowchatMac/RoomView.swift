@@ -323,19 +323,12 @@ struct ChatRoomView: View {
         .frame(height: 58)
     }
 
-    /// The header's controls at its right, in one row 12 apart, each 36 tall: what the room's session gets from shared
-    /// rooms, for one of the person's own live Claude Code sessions, Open in Orca or the session's app, for one of their
-    /// own live sessions, then People, where the room offers it. Each control after the first keeps its own 12 before
-    /// it, so Open in Orca takes no gap while it isn't shown.
+    /// For the person's own live sessions, the wake pop-up and Open in Orca or the session's app come before People.
+    /// Controls are 36 points tall with 12 points between them.
     private var headerControls: some View {
         HStack(spacing: 0) {
-            if isAccountRoom, let session = sessions.session(inRoom: room.id),
-               let menu = workspace.wakeMenu(for: [session.id]) {
-                let origin = SessionWakes.Origin.room(session.id)
-                SessionWakeHeaderControl(menu: menu, shown: workspace.sessionWakes.shown(session.id),
-                                         failure: workspace.sessionWakes.failure(at: origin),
-                                         choose: { workspace.chooseWake($0, for: [session.id], from: origin) },
-                                         retry: { workspace.retryWake(at: origin) })
+            if isAccountRoom, let session = sessions.session(inRoom: room.id) {
+                SessionWakeHeaderControl(session: session, workspace: workspace)
             }
             SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil, leadingGap: 12)
             if offersPeople {

@@ -66,7 +66,7 @@ struct TeamPage: View {
                         TeamGroupHead(person: group.person)
                         ForEach(Array(team.rows(of: group).enumerated()), id: \.element.id) { index, branch in
                             if index > 0 { PageRowSeam() }
-                            // Only the person's own rows take a wake choice, for their live Claude Code sessions.
+                            // Only the person's own rows take a wake choice, for their live sessions.
                             let wakeIDs = group.isViewer ? branch.sessionIDs : []
                             let origin = SessionWakes.Origin.team(branch.id)
                             TeamRow(branch: branch,
@@ -146,7 +146,7 @@ struct TeamGroupHead: View {
 /// chevron. Another row has neither, and keeps the chevron's place empty so every state starts on one edge. The name
 /// links to GitHub when the branch has somewhere to go there, and a press on the rest of the row still opens the room.
 ///
-/// The person's own row whose branch has a live Claude Code session takes the wake choice in its right-click menu, as
+/// The person's own row whose branch has a live session takes the wake choice in its right-click menu, as
 /// the session's cell in the sidebar does (`SessionWakeMenuItems`), titled with the count of sessions when there is
 /// more than one. When a pick made here doesn't save, its words and Retry take the place of the repo and pull request
 /// line until a retry succeeds or another pick is made. Retry, like the name's link, lies over the row outside its

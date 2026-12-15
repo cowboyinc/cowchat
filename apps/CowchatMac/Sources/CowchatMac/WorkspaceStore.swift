@@ -274,8 +274,7 @@ final class WorkspaceStore: ObservableObject {
         return wakes
     }()
 
-    /// The menu for the person's own sessions among `ids`: their live Claude Code sessions, on a server that keeps wake
-    /// choices. Nil when none can take a choice.
+    /// The menu for the person's own live sessions among `ids`, on a server that keeps wake choices.
     func wakeMenu(for ids: [String]) -> SessionWakes.Menu? {
         sessionWakes.menu(for: SessionWakes.editable(ids, live: liveSessions.sessions), social: social)
     }
@@ -294,7 +293,7 @@ final class WorkspaceStore: ObservableObject {
     /// Reads one of the person's sessions' choice again when the last reading is old, as its cell comes under the
     /// pointer or its room opens, so its menu ticks what is saved.
     func refreshWake(of session: LiveSession) {
-        guard session.harness == .claudeCode, social.sessionWakeSupported else { return }
+        guard social.sessionWakeSupported else { return }
         Task { await sessionWakes.refresh(session.id, social: social) }
     }
 

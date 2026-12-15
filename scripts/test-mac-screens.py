@@ -273,7 +273,7 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("sidebar-search", admitted)
         self.assertEqual([name for name in admitted if len(name) >= 30], ["sidebar-search-keyboard-shortcuts"])
 
-    def test_feed_seeds_a_team_and_a_claude_session_whose_listener_is_not_wake_aware(self):
+    def test_feed_seeds_a_team_and_own_sessions_with_unsupported_wake_choices(self):
         state = {"sessions": {}, "rooms": {"mac-launch": "launch", "pricing-page": "pricing"}}
         calls = []
         created = {}
@@ -299,18 +299,21 @@ class CaptureTests(unittest.TestCase):
                       calls)
         self.assertIn(("ryan", "POST", "room-invitations/invitation/accept", {"agent_ids": []}), calls)
         self.assertEqual([key for key, method, path, body in calls if path == "team/sharing"], ["chad", "ryan"])
-        self.assertEqual((created["changelog"]["harness"], created["changelog"]["wake"]), ("claude", {"mode": "all"}))
         admitted = next(body["agent_ids"] for key, method, path, body in calls
                         if key == "chad" and path == "rooms/launch/agents")
-        self.assertIn(created["changelog"]["id"], admitted)
         tokens = json.loads((self.root / "feed" / "heartbeats.json").read_text())
-        self.assertEqual(tokens[created["changelog"]["id"]], ["changelog-token", False],
-                         "changelog's heartbeats never say its listener is wake-aware")
+        for name, harness in (("changelog", "claude"), ("fix-reconnect", "codex")):
+            session = created[name]
+            self.assertIn(("chad", "POST", "sessions", session), calls)
+            self.assertEqual((session["harness"], session["wake"]), (harness, {"mode": "all"}))
+            self.assertIn(session["id"], admitted)
+            self.assertEqual(tokens[session["id"]], [name + "-token", False])
         self.assertEqual(tokens[created["inbox-badges"]["id"]], ["inbox-badges-token", True])
         train = [created[name] for name in ("release-train", "release-train-docs", "release-train-tests")]
         self.assertEqual({body["branch"] for body in train}, {"chad/release-train"}, "One Team row")
         self.assertEqual([(body["harness"], body["wake"]["mode"]) for body in train],
                          [("claude", "all"), ("claude", "mentions"), ("codex", "mentions")])
+        self.assertTrue(all(tokens[body["id"]][1] for body in train))
         # tokens-sync's record names an Orca terminal in the home the feed's captures run in, so its room's header
         # shows Open in Orca beside the pop-up.
         records = list((self.root / "feed" / "chad" / ".cowchat" / "claude-sessions").glob("*.json"))
@@ -370,7 +373,7 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(json.loads(metadata), {"harness": "codex", "folder": "repo", "branch": "chad/fix"})
         self.assertEqual({frame["payload"]["room_id"] for frame in frames[1:3]}, {"shared", "second"})
 
-    def test_wake_scenes_put_back_the_hourly_choice_when_the_run_ends(self):
+    def test_wake_scenes_restore_the_owners_choices_including_codex_on_team(self):
         saved = {"deviceKey": "test-owner", "account": {"id": "chad"}}
         path = screens.feed_home("wake-mentions:inbox-badges") / ".cowchat" / "debug-credentials.json"
         screens.private_write(path, json.dumps({
@@ -384,7 +387,8 @@ class CaptureTests(unittest.TestCase):
             if method == "GET" and route == "rooms":
                 return {"rooms": [{"owner_id": owner, "name": name, "room_id": owner + name,
                                    "session": {"agent_id": owner + "-" + name}}
-                                  for owner in ("ryan", "chad") for name in ("inbox-badges", "changelog")]}
+                                  for owner in ("ryan", "chad")
+                                  for name in ("inbox-badges", "changelog", "release-train-tests")]}
             self.assertEqual(method, "PUT")
             updates.append((route, body))
 
@@ -394,7 +398,8 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(updates, [], "The scenes pick their own choices through the app")
             self.assertEqual(sorted(updates, key=lambda update: update[0]),
                              [("sessions/chad-changelog/wake", {"mode": "all"}),
-                              ("sessions/chad-inbox-badges/wake", {"mode": "roundup", "roundup_minutes": 60})])
+                              ("sessions/chad-inbox-badges/wake", {"mode": "roundup", "roundup_minutes": 60}),
+                              ("sessions/chad-release-train-tests/wake", {"mode": "mentions"})])
 
     def test_the_wake_scenes_put_inbox_badges_first_in_the_sidebar(self):
         saved = {"deviceKey": "test-owner", "account": {"id": "chad"}}
