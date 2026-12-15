@@ -18,6 +18,7 @@ struct Home {
     user: PathBuf,
     cowchat: PathBuf,
     codex: PathBuf,
+    empty_override: bool,
 }
 
 impl Home {
@@ -28,6 +29,7 @@ impl Home {
             cowchat: user.join("chat's files"),
             codex: user.join("codex"),
             user,
+            empty_override: false,
         }
     }
 
@@ -38,7 +40,14 @@ impl Home {
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &self.user)
             .env("CODEX_HOME", &self.codex)
-            .env("COWCHAT_HOME", &self.cowchat)
+            .env(
+                "COWCHAT_HOME",
+                if self.empty_override {
+                    std::path::Path::new("")
+                } else {
+                    &self.cowchat
+                },
+            )
             .current_dir(&self.user);
         command
     }
@@ -88,7 +97,18 @@ async fn relative_homes_are_refused_before_install_or_trust() {
 
 #[tokio::test]
 async fn install_and_trust_share_the_override_and_the_hook_runs_from_another_directory() {
-    let home = Home::new();
+    check_install_and_trust(Home::new()).await;
+}
+
+#[tokio::test]
+async fn install_and_trust_treat_an_empty_override_as_unset() {
+    let mut home = Home::new();
+    home.cowchat = home.user.join(".cowchat");
+    home.empty_override = true;
+    check_install_and_trust(home).await;
+}
+
+async fn check_install_and_trust(home: Home) {
     let cli = home
         .user
         .join("Applications/Cowchat.app/Contents/Helpers/cowchat");
@@ -177,7 +197,7 @@ async fn install_and_trust_share_the_override_and_the_hook_runs_from_another_dir
         serde_json::from_slice(&fs::read(folder.join("trusted.json")).unwrap()).unwrap();
     assert_eq!(trusted["hooks_path"], json!(path));
     assert_eq!(trusted["hooks"].as_array().unwrap().len(), EVENTS.len());
-    assert!(!home.user.join(".cowchat").exists());
+    assert_eq!(home.user.join(".cowchat").exists(), home.empty_override);
     assert!(!home.user.join(".codex").exists());
 }
 

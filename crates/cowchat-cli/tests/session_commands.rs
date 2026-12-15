@@ -2490,6 +2490,97 @@ mod session_wakes {
     }
 
     #[tokio::test]
+    async fn codex_plain_wait_reads_the_later_legacy_cursor_too() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let thread = uuid::Uuid::new_v4().to_string();
+        let mapping = bind_codex_thread(&social, &session, &thread);
+        let cursor = mapping.with_extension("cursor");
+        social.seed_history(&session.room, 3);
+        let tip = social.store.room_tip(&session.room).unwrap();
+        std::fs::write(&cursor, json!({&session.room:tip - 2}).to_string()).unwrap();
+        std::fs::write(
+            mapping.with_extension("cursor.json"),
+            json!({&session.room:tip - 1}).to_string(),
+        )
+        .unwrap();
+        let result = stdout(finished(social.waiter(&session, &cursor, &[]), 6).await);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["seq"], tip);
+    }
+
+    #[tokio::test]
+    async fn a_codex_wait_using_the_legacy_name_keeps_newer_plain_positions() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let mapping = bind_codex_thread(&social, &session, &uuid::Uuid::new_v4().to_string());
+        let old = mapping.with_extension("cursor.json");
+        social.seed_history(&session.room, 3);
+        let tip = social.store.room_tip(&session.room).unwrap();
+        std::fs::write(&old, json!({&session.room:tip - 2}).to_string()).unwrap();
+        std::fs::write(
+            mapping.with_extension("cursor"),
+            json!({&session.room:tip - 1}).to_string(),
+        )
+        .unwrap();
+        let result = stdout(finished(social.waiter(&session, &old, &[]), 6).await);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["seq"], tip);
+    }
+
+    #[tokio::test]
+    async fn codex_imports_legacy_advances_even_after_the_first_cursor_has_been_removed() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let thread = uuid::Uuid::new_v4().to_string();
+        let mapping = bind_codex_thread(&social, &session, &thread);
+        let file = mapping.with_extension("wake.sqlite");
+        let cursor = mapping.with_extension("cursor");
+        let legacy = mapping.with_extension("cursor.json");
+        map_delivery(&mapping, &file, &cursor);
+        social.seed_history(&session.room, 4);
+        let tip = social.store.room_tip(&session.room).unwrap();
+        std::fs::write(&cursor, json!({&session.room:tip - 3}).to_string()).unwrap();
+        for round in 0..2 {
+            if round > 0 {
+                for seq in 5..=6 {
+                    social
+                        .store
+                        .insert_message(
+                            &format!("later-{seq}"),
+                            &session.room,
+                            "sender",
+                            "Sender",
+                            &format!("post {seq}"),
+                            None,
+                            &json!({}),
+                        )
+                        .unwrap();
+                }
+            }
+            let advance = tip - 1 + round * 2;
+            std::fs::write(&legacy, json!({&session.room:advance}).to_string()).unwrap();
+            let output = codex_wait(&social, &thread, &session, &file)
+                .output()
+                .await
+                .unwrap();
+            let batch: Value = serde_json::from_str(&stdout(output)).unwrap();
+            assert_eq!(batch["count"], 1);
+            assert!(!cursor.exists());
+            assert!(legacy.is_file());
+            let read = codex_cli(&social, &thread)
+                .args([
+                    "session",
+                    "read",
+                    "--wake",
+                    batch["wake_id"].as_str().unwrap(),
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(stdout(read).contains(if round == 0 { "post 4" } else { "post 6" }));
+        }
+    }
+
+    #[tokio::test]
     async fn codex_refuses_a_conflicting_wake_file_before_opening_either_file() {
         let social = social().await;
         let session = social.start("codex").await;

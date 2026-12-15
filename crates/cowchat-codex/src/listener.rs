@@ -1,8 +1,10 @@
-use cowchat_codex::app_server::{BatchNotice, CodexAppServerClient, ThreadStatus, WakeReference};
+use cowchat_codex::app_server::{
+    AppServerError, BatchNotice, CodexAppServerClient, ThreadStatus, WakeReference,
+};
 use cowchat_codex::config::CodexConfig;
 use cowchat_core::ChatMessage;
 use fs2::FileExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,6 +15,7 @@ use std::process::{Output, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
+use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -235,6 +238,36 @@ fn delivery_path(mapping: &Path, path: &Path, suffix: &str) -> Result<()> {
     }
 }
 
+fn open_regular(path: &Path) -> Result<Option<fs::File>> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err("expected a regular file".into());
+    }
+    Ok(Some(file))
+}
+
+fn merge_positions(positions: &mut BTreeMap<String, i64>, path: &Path) -> Result<()> {
+    let Some(file) = open_regular(path)? else {
+        return Ok(());
+    };
+    if file.metadata()?.nlink() != 1 {
+        return Err("invalid fallback cursor".into());
+    }
+    for (room, seq) in serde_json::from_reader::<_, BTreeMap<String, i64>>(file)? {
+        let position = positions.entry(room).or_default();
+        *position = (*position).max(seq);
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct SessionFile {
     id: String,
@@ -246,25 +279,19 @@ struct SessionFile {
 /// A live session: its mapping, its token file's contents, and that file.
 type LiveSession = (Mapping, SessionFile, PathBuf);
 
+fn private(path: &Path) -> Result<Option<fs::File>> {
+    let file = open_regular(path)?;
+    if let Some(file) = &file {
+        if file.metadata()?.mode() & 0o077 != 0 {
+            return Err("Codex session files must be private".into());
+        }
+    }
+    Ok(file)
+}
+
 /// The live session, or None once it has ended: the mapping is gone or
 /// marked ended, or the token file was removed.
 fn load(mapping_path: &Path) -> Result<Option<LiveSession>> {
-    fn private(path: &Path) -> Result<Option<fs::File>> {
-        let file = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.mode() & 0o077 != 0 {
-            return Err("Codex mapping and session token must be private files".into());
-        }
-        Ok(Some(file))
-    }
     let Some(file) = private(mapping_path)? else {
         return Ok(None);
     };
@@ -295,6 +322,34 @@ enum Mode {
     Mentions { seeds_approvals: bool },
 }
 
+// The lock serializes replacements. Keep only references and times in this
+// private file, so a replacement need not ask the waiter to announce again.
+#[derive(Serialize, Deserialize)]
+enum Pending {
+    Retry(BatchNotice),
+    Paused(Pause),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pause {
+    submission: String,
+    started: SystemTime,
+    left_at: Option<SystemTime>,
+    active: bool,
+}
+
+enum QueueOutcome {
+    Accepted(String),
+    AlreadyRead,
+    Recheck,
+}
+
+enum Inbox {
+    Unread,
+    Read,
+    Unsupported,
+}
+
 struct Listener<'a> {
     path: &'a Path,
     mapping: Mapping,
@@ -305,6 +360,9 @@ struct Listener<'a> {
     codex: CodexAppServerClient,
     minute: Duration,
     waiter_renews: Cell<bool>,
+    started: Instant,
+    thread_seen: Cell<bool>,
+    daemon_warning: Cell<bool>,
 }
 
 impl Listener<'_> {
@@ -403,12 +461,39 @@ impl Listener<'_> {
         }
     }
 
+    fn report_error(&self, action: &str, error: &AppServerError) {
+        if error.is_unreachable() {
+            if !self.daemon_warning.replace(true) {
+                eprintln!("Cowchat cannot queue messages until the Codex daemon is running and reachable.");
+            }
+        } else {
+            eprintln!("Cowchat Codex {action} failed: {error}");
+        }
+    }
+
+    // A --no-daemon TUI can start its hook before storing the thread.
+    // Apply the same grace to the watchdog, queue retries and pauses.
+    async fn thread_status(&self) -> Option<ThreadStatus> {
+        let status = match self.codex.thread_status(&self.mapping.thread_id).await {
+            Ok(status) => status,
+            Err(error) => {
+                self.report_error("thread probe", &error);
+                return None;
+            }
+        };
+        self.daemon_warning.set(false);
+        if status != ThreadStatus::Deleted {
+            self.thread_seen.set(true);
+        } else if !self.thread_seen.get() && self.started.elapsed() < self.minute * 5 {
+            return None;
+        }
+        Some(status)
+    }
+
     async fn watch_thread(&self) -> Result<()> {
         loop {
-            match self.codex.thread_exists(&self.mapping.thread_id).await {
-                Ok(false) => return Ok(()),
-                Err(error) => eprintln!("Cowchat Codex thread probe failed: {error}"),
-                Ok(true) => {}
+            if self.thread_status().await == Some(ThreadStatus::Deleted) {
+                return Ok(());
             }
             sleep(self.minute).await;
         }
@@ -501,6 +586,31 @@ impl Listener<'_> {
         }
     }
 
+    // Probe independently of traffic, long-running waiters and pauses. A
+    // failed check leaves the last definite answer in place. Publish each
+    // attempt so a waiter that requested an immediate check can resume.
+    async fn modes(&self, modes: watch::Sender<Option<Mode>>, recheck: &Notify) -> Result<()> {
+        let mut backoff = self.minute / 4;
+        loop {
+            let started = Instant::now();
+            let next = self.probe().await;
+            let previous = *modes.borrow();
+            modes.send_replace(next.or(previous));
+            let delay = if next.is_some() {
+                backoff = self.minute / 4;
+                (self.minute * 10).saturating_sub(started.elapsed())
+            } else {
+                let delay = backoff;
+                backoff = (backoff * 2).min(self.minute * 10);
+                delay
+            };
+            tokio::select! {
+                _ = sleep(delay) => {}
+                _ = recheck.notified() => {}
+            }
+        }
+    }
+
     fn committed_positions(&self) -> Result<BTreeMap<String, i64>> {
         use rusqlite::{Connection, OpenFlags};
         #[derive(Deserialize)]
@@ -543,28 +653,56 @@ impl Listener<'_> {
             .collect())
     }
 
-    fn seed_cursor(&self, seeds_approvals: bool) -> Result<()> {
-        // The plain cursor stays authoritative until the wake waiter has
-        // committed its import and removed it.
-        if self.cursor.try_exists()? {
-            return Ok(());
+    fn merge_saved(&self, positions: &mut BTreeMap<String, i64>) -> Result<()> {
+        // An older bridge ignores takeover and can advance .cursor.json
+        // after the hook copies it. Only combine files with the same stem.
+        if self.mapping.cursor.is_some() {
+            merge_positions(positions, &self.cursor.with_extension("cursor.json"))?;
+        } else {
+            merge_positions(positions, &self.path.with_extension("cursor"))?;
         }
+        merge_positions(positions, &self.cursor)
+    }
+
+    fn seed_cursor(&self, seeds_approvals: bool) -> Result<BTreeMap<String, i64>> {
         let mut positions = self.committed_positions()?;
+        self.merge_saved(&mut positions)?;
         if positions.is_empty() && seeds_approvals {
             // The current CLI saves all starting positions together.
             // An own-room-only cursor makes old approvals look newly granted.
-            return Ok(());
+            return Ok(positions);
         }
-        // Older CLIs need an explicit cursor. Registration creates an empty
-        // room, so sampling its tip now could skip the first message.
+        // Registration creates an empty room. Sampling its tip now could
+        // skip the first message with a CLI that predates session wakes.
         positions.entry(self.session.room_id.clone()).or_insert(0);
-        self.save_seed(&positions)
+        self.save_positions(&positions)?;
+        Ok(positions)
     }
 
-    fn save_seed(&self, positions: &BTreeMap<String, i64>) -> Result<()> {
+    fn save_waiter_positions(
+        &self,
+        cursor: &WaitCursor,
+        pending: Option<&WakeReference>,
+    ) -> Result<()> {
+        let WaitCursor::Plain { path, .. } = cursor else {
+            return Ok(());
+        };
+        let mut positions = BTreeMap::new();
+        merge_positions(&mut positions, path)?;
+        if let Some(reference) = pending {
+            // Keep discoveries from an older CLI's working copy, but stop
+            // just before the mention until Codex accepts it.
+            positions.insert(reference.room.clone(), reference.after_seq);
+        }
+        // Another listener may have advanced a room during a queue retry.
+        self.merge_saved(&mut positions)?;
+        self.save_positions(&positions)
+    }
+
+    fn save_positions(&self, positions: &BTreeMap<String, i64>) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(self.cursor.parent().unwrap())?;
         serde_json::to_writer(&mut file, positions)?;
-        file.persist_noclobber(&self.cursor)?;
+        file.persist(&self.cursor)?;
         Ok(())
     }
 
@@ -578,24 +716,16 @@ impl Listener<'_> {
         if self.mapping.cursor.is_none() {
             delivery_path(self.path, &self.cursor, ".cursor.json")?;
         }
-        self.seed_cursor(seeds_approvals)?;
+        let positions = self.seed_cursor(seeds_approvals)?;
         let dir = tempfile::tempdir_in(self.cursor.parent().unwrap())?;
         let path = dir.path().join(self.cursor.file_name().unwrap());
-        if self.cursor.try_exists()? {
-            let mut source = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&self.cursor)?;
-            let meta = source.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err("invalid fallback cursor".into());
-            }
-            let mut copy = fs::OpenOptions::new()
+        if !positions.is_empty() {
+            let copy = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .mode(0o600)
                 .open(&path)?;
-            io::copy(&mut source, &mut copy)?;
+            serde_json::to_writer(copy, &positions)?;
         }
         Ok(WaitCursor::Plain { path, _dir: dir })
     }
@@ -609,7 +739,8 @@ impl Listener<'_> {
                 path
             }
             WaitCursor::Plain { path, .. } => {
-                cli.args(["--mentions-only", "--since-seq", "tip"]);
+                cli.args(["--mentions-only", "--since-seq", "tip"])
+                    .env("COWCHAT_FALLBACK_CURSOR", &self.cursor);
                 path
             }
         };
@@ -628,39 +759,69 @@ impl Listener<'_> {
         .spawn()
     }
 
-    async fn unread(&self, notice: BatchNotice) -> Option<bool> {
+    // The CLI can change while the waiter is running. Check at queue time,
+    // including on a retry, before committing a read that Codex cannot run.
+    async fn session_commands(&self) -> Option<bool> {
+        let help = output(self.bound().args(["session", "--help"]))
+            .await
+            .ok()?;
+        if !help.status.success() {
+            return None;
+        }
+        let text = std::str::from_utf8(&help.stdout).ok()?;
+        let has = |command| {
+            text.lines()
+                .any(|line| line.split_whitespace().next() == Some(command))
+        };
+        has("start").then(|| has("read") && has("reply"))
+    }
+
+    async fn unread(&self, notice: BatchNotice) -> Option<Inbox> {
         #[derive(Deserialize)]
-        struct Inbox {
+        struct Status {
             unread_ids: Vec<uuid::Uuid>,
         }
         let status = self.inspect().await.ok()?;
-        if !status.status.success() {
-            return None;
+        match status.status.code() {
+            Some(0) => {
+                let inbox: Status = serde_json::from_slice(&status.stdout).ok()?;
+                Some(if inbox.unread_ids.contains(&notice.id()) {
+                    Inbox::Unread
+                } else {
+                    Inbox::Read
+                })
+            }
+            Some(2 | 5) => Some(Inbox::Unsupported),
+            _ => None,
         }
-        let inbox: Inbox = serde_json::from_slice(&status.stdout).ok()?;
-        Some(inbox.unread_ids.contains(&notice.id()))
     }
 
     /// Printing counts as an announcement even if the queue reply is lost.
     /// Keep the original reference across all retries, without another wait.
-    async fn queue(&self, delivery: &Delivery) -> Result<Option<String>> {
+    async fn queue(
+        &self,
+        delivery: &Delivery,
+        modes: &watch::Receiver<Option<Mode>>,
+        mut retry: bool,
+    ) -> Result<QueueOutcome> {
         let thread = &self.mapping.thread_id;
         let mut backoff = self.retry_delay();
-        let mut retry = false;
         loop {
             if retry {
-                match self.codex.thread_status(thread).await {
-                    Ok(ThreadStatus::Deleted) => return Err("Codex thread no longer exists".into()),
-                    Ok(ThreadStatus::Idle) => {}
-                    Ok(ThreadStatus::Active) | Err(_) => {
-                        sleep(self.poll()).await;
-                        continue;
-                    }
+                if matches!(delivery, Delivery::Batch(_))
+                    && *modes.borrow() != Some(Mode::SessionWake)
+                {
+                    return Ok(QueueOutcome::Recheck);
+                }
+                if self.thread_status().await != Some(ThreadStatus::Idle) {
+                    sleep(self.poll()).await;
+                    continue;
                 }
                 if let Delivery::Batch(notice) = delivery {
                     match self.unread(*notice).await {
-                        Some(true) => {}
-                        Some(false) => return Ok(None),
+                        Some(Inbox::Unread) => {}
+                        Some(Inbox::Read) => return Ok(QueueOutcome::AlreadyRead),
+                        Some(Inbox::Unsupported) => return Ok(QueueOutcome::Recheck),
                         None => {
                             sleep(backoff).await;
                             backoff = (backoff * 2).min(self.minute);
@@ -671,15 +832,27 @@ impl Listener<'_> {
             }
             let result = match delivery {
                 Delivery::Batch(notice) => self.codex.queue_batch(thread, *notice, self.cli).await,
-                Delivery::Room(reference) => {
-                    self.codex
-                        .queue_session_reference(thread, reference, self.cli)
-                        .await
-                }
+                Delivery::Room(reference) => match self.session_commands().await {
+                    Some(true) => {
+                        self.codex
+                            .queue_session_reference(thread, reference, self.cli)
+                            .await
+                    }
+                    Some(false) => {
+                        self.codex
+                            .queue_legacy_reference(thread, reference, self.cli)
+                            .await
+                    }
+                    None => {
+                        sleep(backoff).await;
+                        backoff = (backoff * 2).min(self.minute);
+                        continue;
+                    }
+                },
             };
             match result {
-                Ok(id) => return Ok(Some(id)),
-                Err(error) => eprintln!("Cowchat Codex wake failed: {error}"),
+                Ok(id) => return Ok(QueueOutcome::Accepted(id)),
+                Err(error) => self.report_error("wake", &error),
             }
             retry = true;
             sleep(backoff).await;
@@ -687,33 +860,113 @@ impl Listener<'_> {
         }
     }
 
+    fn save_pending(&self, pending: &Pending) -> Result<()> {
+        let path = self.path.with_extension("pause");
+        delivery_path(self.path, &path, ".pause")?;
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        serde_json::to_writer(
+            &mut file,
+            &(&self.mapping.id, &self.mapping.thread_id, pending),
+        )?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    fn restore_pending(&self) -> Result<Option<Pending>> {
+        let path = self.path.with_extension("pause");
+        delivery_path(self.path, &path, ".pause")?;
+        let Some(file) = private(&path)? else {
+            return Ok(None);
+        };
+        let (session, thread, pending): (String, String, Pending) = serde_json::from_reader(file)?;
+        if session != self.mapping.id || thread != self.mapping.thread_id {
+            fs::remove_file(path)?;
+            return Ok(None);
+        }
+        Ok(Some(pending))
+    }
+
+    async fn pause(&self, mut pause: Pause) -> Result<()> {
+        let remaining =
+            (self.minute * 15).saturating_sub(pause.started.elapsed().unwrap_or_default());
+        if let Ok(result) = timeout(remaining, self.wait_for_turn(&mut pause)).await {
+            result?;
+        }
+        fs::remove_file(self.path.with_extension("pause"))?;
+        Ok(())
+    }
+
     // Only a turn observed after this submission was taken can release the
     // pause. A --no-daemon TUI can take it without showing a turn here.
-    async fn pause(&self, submission: &str) -> Result<()> {
+    async fn wait_for_turn(&self, pause: &mut Pause) -> Result<()> {
         let thread = &self.mapping.thread_id;
-        let mut left_at = None;
-        let mut active = false;
         loop {
-            if left_at.is_none()
+            if pause.left_at.is_none()
                 && matches!(
-                    self.codex.submission_pending(thread, submission).await,
+                    self.codex
+                        .submission_pending(thread, &pause.submission)
+                        .await,
                     Ok(false)
                 )
             {
-                left_at = Some(Instant::now());
+                pause.left_at = Some(SystemTime::now());
+                self.save_pending(&Pending::Paused(pause.clone()))?;
             }
-            if let Some(left) = left_at {
-                match self.codex.thread_status(thread).await {
-                    Ok(ThreadStatus::Deleted) => return Err("Codex thread no longer exists".into()),
-                    Ok(ThreadStatus::Active) => active = true,
-                    Ok(ThreadStatus::Idle) if active || left.elapsed() >= self.minute / 2 => {
+            if let Some(left) = pause.left_at {
+                match self.thread_status().await {
+                    Some(ThreadStatus::Active) if !pause.active => {
+                        pause.active = true;
+                        self.save_pending(&Pending::Paused(pause.clone()))?;
+                    }
+                    Some(ThreadStatus::Idle)
+                        if pause.active
+                            || left.elapsed().unwrap_or_default() >= self.minute / 2 =>
+                    {
                         return Ok(())
                     }
-                    Ok(ThreadStatus::Idle) | Err(_) => {}
+                    _ => {}
                 }
             }
             sleep(self.poll()).await;
         }
+    }
+
+    async fn submit(
+        &self,
+        delivery: Delivery,
+        cursor: Option<WaitCursor>,
+        modes: &mut watch::Receiver<Option<Mode>>,
+        recheck: &Notify,
+    ) -> Result<()> {
+        let retry = cursor.is_none();
+        if let Delivery::Batch(notice) = &delivery {
+            // A takeover can interrupt even the first call after acceptance
+            // but before its reply. The retry checks the queue and unread IDs.
+            self.save_pending(&Pending::Retry(*notice))?;
+        }
+        match self.queue(&delivery, modes, retry).await? {
+            QueueOutcome::Accepted(submission) => {
+                if let Some(cursor) = cursor {
+                    self.save_waiter_positions(&cursor, None)?;
+                }
+                let pause = Pause {
+                    submission,
+                    started: SystemTime::now(),
+                    left_at: None,
+                    active: false,
+                };
+                self.save_pending(&Pending::Paused(pause.clone()))?;
+                self.pause(pause).await?;
+            }
+            QueueOutcome::AlreadyRead => fs::remove_file(self.path.with_extension("pause"))?,
+            QueueOutcome::Recheck => {
+                fs::remove_file(self.path.with_extension("pause"))?;
+                modes.borrow_and_update();
+                recheck.notify_one();
+                modes.changed().await?;
+            }
+        }
+        Ok(())
     }
 
     fn retry_delay(&self) -> Duration {
@@ -725,19 +978,36 @@ impl Listener<'_> {
         if !self.heartbeat().await {
             return Ok(());
         }
-        let mut mode = loop {
-            if let Some(mode) = self.probe().await {
-                break mode;
-            }
-            sleep(self.minute * 10).await;
-        };
-        let mut last_probe = Instant::now();
+        let (tx, rx) = watch::channel(None);
+        let recheck = Notify::new();
+        tokio::select! {
+            result = self.modes(tx, &recheck) => result,
+            result = self.deliver(child, rx, &recheck) => result,
+        }
+    }
+
+    async fn deliver(
+        &self,
+        child: &mut Option<Child>,
+        mut modes: watch::Receiver<Option<Mode>>,
+        recheck: &Notify,
+    ) -> Result<()> {
         let mut backoff = self.retry_delay();
         let idle = Duration::from_secs((self.minute * 60).as_secs());
+        match self.restore_pending()? {
+            Some(Pending::Paused(pause)) => self.pause(pause).await?,
+            Some(Pending::Retry(notice)) => {
+                modes.wait_for(Option::is_some).await?;
+                self.submit(Delivery::Batch(notice), None, &mut modes, recheck)
+                    .await?;
+            }
+            None => {}
+        }
         loop {
             if !self.current()? {
                 return Ok(());
             }
+            let mode = modes.wait_for(Option::is_some).await?.unwrap();
             let cursor = match self.wait_cursor(mode) {
                 Ok(cursor) => cursor,
                 Err(error) => {
@@ -750,46 +1020,46 @@ impl Listener<'_> {
             let started = Instant::now();
             *child = Some(self.waiter(&cursor, idle)?);
             self.waiter_renews.set(mode == Mode::SessionWake);
-            let output = waiter_output(child.as_mut().unwrap()).await?;
-            *child = None;
+            let output = tokio::select! {
+                biased;
+                output = waiter_output(child.as_mut().unwrap()) => Some(output?),
+                _ = modes.wait_for(|next| *next != Some(mode)) => None,
+            };
             self.waiter_renews.set(false);
+            let Some(output) = output else {
+                // A definite change has superseded the running waiter.
+                // Reap it before the other mode opens either cursor.
+                let obsolete = child.as_mut().unwrap();
+                let _ = obsolete.start_kill();
+                obsolete.wait().await?;
+                *child = None;
+                continue;
+            };
+            *child = None;
             let code = output.status.code();
             if !finished(code, started.elapsed(), idle) {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if session_over(code, &stderr) {
                     return Ok(());
                 }
+                if code == Some(2) && mode == Mode::SessionWake {
+                    recheck.notify_one();
+                    modes.changed().await?;
+                }
                 eprintln!("Cowchat wait failed: {}", stderr.trim());
             } else if code == Some(2) {
-                cursor.commit(&self.cursor)?;
-                if last_probe.elapsed() >= self.minute * 10 {
-                    mode = self.probe().await.unwrap_or(mode);
-                    last_probe = Instant::now();
-                }
+                self.save_waiter_positions(&cursor, None)?;
                 backoff = self.retry_delay();
                 continue;
             } else if let Some(delivery) = Delivery::parse(mode, &output.stdout) {
                 if !self.current()? {
                     return Ok(());
                 }
-                if let (WaitCursor::Plain { path, .. }, Delivery::Room(reference)) =
-                    (&cursor, &delivery)
-                {
-                    // On its first run a current CLI seeded all approvals. Save
-                    // that first snapshot up to, but excluding, this mention.
-                    if !self.cursor.try_exists()? {
-                        let mut positions: BTreeMap<String, i64> =
-                            serde_json::from_slice(&fs::read(path)?)?;
-                        positions.insert(reference.room.clone(), reference.after_seq);
-                        self.save_seed(&positions)?;
-                    }
+                if let Delivery::Room(reference) = &delivery {
+                    self.save_waiter_positions(&cursor, Some(reference))?;
                 }
-                if let Some(id) = self.queue(&delivery).await? {
-                    cursor.commit(&self.cursor)?;
-                    if let Ok(result) = timeout(self.minute * 15, self.pause(&id)).await {
-                        result?;
-                    }
-                }
+                self.submit(delivery, Some(cursor), &mut modes, recheck)
+                    .await?;
                 backoff = self.retry_delay();
                 continue;
             } else {
@@ -807,15 +1077,6 @@ enum WaitCursor {
         path: PathBuf,
         _dir: tempfile::TempDir,
     },
-}
-
-impl WaitCursor {
-    fn commit(self, destination: &Path) -> io::Result<()> {
-        if let Self::Plain { ref path, .. } = self {
-            fs::rename(path, destination)?;
-        }
-        Ok(())
-    }
 }
 
 enum Delivery {
@@ -898,6 +1159,9 @@ pub async fn listen(mapping_path: &Path) -> Result<()> {
         cli: cli.to_str().ok_or("the Cowchat CLI path is not UTF-8")?,
         codex: CodexAppServerClient::new(config),
         waiter_renews: Cell::new(false),
+        started: Instant::now(),
+        thread_seen: Cell::new(false),
+        daemon_warning: Cell::new(false),
     };
     let Some(_lock) = listener.hold_lock().await? else {
         return Ok(());

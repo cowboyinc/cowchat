@@ -31,7 +31,8 @@ for variable in ("COWCHAT_HOME", "COWCHAT_WAKE", "COWCHAT_ROUNDUP_MINUTES"):
 def installed_hook(home):
     with patch.dict(os.environ, {"HOME": str(home)}), \
             patch.object(hook, "__file__", str(home / ".cowchat/codex-hook/session.py")), \
-            patch.object(hook, "parent_process", return_value=(1, "now")):
+            patch.object(hook, "parent_process", return_value=(1, "now")), \
+            patch.object(hook, "help_text", return_value="start\nread\nreply"):
         yield
 
 
@@ -71,6 +72,7 @@ class WakeLaunchTests(unittest.TestCase):
             "url": f"ws://127.0.0.1:{server.server_port}/ws", "api_key": "mint-secret"}))
         self.parent = "/bin/codex --no-daemon"
         self.flags = "--wake --roundup-minutes"
+        self.commands = "start\nheartbeat\nend\nread\nreply"
         self.wake = {"mode": "mentions"}
         self.errors = []
         self.starts = []
@@ -97,6 +99,8 @@ class WakeLaunchTests(unittest.TestCase):
                 self.assertIn("command=", args)
                 self.assertEqual(pid, "21")
                 output = self.parent
+        elif args == ["cowchat", "session", "--help"]:
+            output = self.commands
         elif args == ["cowchat", "session", "start", "--help"]:
             self.help_calls += 1
             output = self.flags
@@ -196,6 +200,12 @@ class WakeLaunchTests(unittest.TestCase):
         self.assertNotIn("--wake", self.starts[0][0])
         self.assertEqual(len(self.requests), 2)
 
+    def test_old_cli_session_start_does_not_suggest_missing_commands(self):
+        self.commands = "start\nheartbeat\nend"
+        context = self.start()
+        self.assertNotIn("session read", context)
+        self.assertNotIn("session reply", context)
+
     def test_an_old_cli_gets_no_wake_flags(self):
         self.flags = "--wake"
         self.assertIn("Couldn't save the requested roundup. Using mentions only.", self.start(COWCHAT_WAKE="roundup"))
@@ -232,6 +242,12 @@ class WakeLaunchTests(unittest.TestCase):
         legacy = self.mapping.with_suffix(".cursor.json")
         legacy.write_text('{"room-1": 17}\n')
         return legacy, self.mapping.with_suffix(".cursor")
+
+    def test_a_locked_legacy_listener_prompts_a_restart(self):
+        self.old_mapping()
+        with self.mapping.with_suffix(".lock").open("w") as incumbent:
+            fcntl.flock(incumbent, fcntl.LOCK_EX)
+            self.assertIn("Restart Codex to let the new Cowchat listener take over.", self.start())
 
     def test_the_legacy_cursor_is_copied_once_even_if_the_waiter_then_imports_it(self):
         legacy, cursor = self.old_mapping()
@@ -275,7 +291,7 @@ class WakeLaunchTests(unittest.TestCase):
         os.utime(self.mapping, (old, old))
         paths = [Path(record["wake_file"] + suffix) for suffix in
                  ("", ".lock", ".use.lock", "-journal", "-wal", "-shm")]
-        paths.extend([Path(record["cursor"]), Path(record["cursor"] + ".lock")])
+        paths.extend([Path(record["cursor"]), Path(record["cursor"] + ".lock"), self.mapping.with_suffix(".pause")])
         for path in paths:
             path.touch(mode=0o600)
         abandoned = self.mapping.with_suffix(".wake.sqlite-journal")
@@ -311,6 +327,44 @@ class HookTests(unittest.TestCase):
                 alias.symlink_to(moved)
                 with patch.dict(os.environ, {"COWCHAT_HOME": str(alias)}):
                     self.assertEqual(hook.installed_home(), alias)
+
+    def test_custom_home_checks_the_clis_socket_before_any_session_command(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            moved = home / "custom home"
+            moved.mkdir()
+            (moved / "hosted-bot.json").write_text('{"url":"ws://127.0.0.1:1/ws"}')
+            cli = home / "cowchat"
+            cli.write_text("""#!/bin/sh
+if [ "$1 $2" = "session --help" ]; then
+    folder="$HOME/.cowchat"
+    if [ -e "$HOME/current" ]; then folder="$COWCHAT_HOME"; fi
+    printf '  --socket <SOCKET>  Unix socket path [default: "%s/cowchat.sock"]\\n' "$folder"
+    exit 0
+fi
+echo "$*" >> "$HOME/used"
+echo '{"room_id":"r","room_name":"room","session_file":"test"}'
+""")
+            cli.chmod(0o700)
+            payload = {"session_id": str(uuid.uuid4()), "cwd": root}
+            with patch.dict(os.environ, {"HOME": root, "COWCHAT_HOME": str(moved),
+                                         "PATH": f"{root}:{os.environ['PATH']}"}), \
+                    patch.object(hook, "__file__", str(moved / "codex-hook/session.py")), \
+                    patch.object(hook, "parent_process", return_value=(1, "now")), \
+                    patch.object(hook, "start_listener") as listener, patch("sys.stdout", new_callable=io.StringIO):
+                with self.assertRaisesRegex(ValueError, "COWCHAT_HOME"):
+                    hook.hook_main("start", payload)
+                self.assertFalse((home / "used").exists())
+                listener.assert_not_called()
+                (home / "current").touch()
+                hook.hook_main("start", payload)
+                self.assertIn("session start", (home / "used").read_text())
+                listener.assert_called_once()
+                (home / "current").unlink()
+                (home / "used").unlink()
+                with self.assertRaisesRegex(ValueError, "COWCHAT_HOME"):
+                    hook.run_detached([["cowchat", "session", "heartbeat", "fake"]])
+                self.assertFalse((home / "used").exists())
 
     def test_installed_app_cli_is_used_before_path(self):
         with tempfile.TemporaryDirectory() as root:

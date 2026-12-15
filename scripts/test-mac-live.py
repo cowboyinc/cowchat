@@ -9,6 +9,7 @@ from pathlib import Path
 import shlex
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("mac_live", Path(__file__).with_name("mac-live.py"))
@@ -36,7 +37,7 @@ class CodexTests(unittest.TestCase):
                            CODEX_HOME=run / "codex", CLI_FOLDER=run / "cli", SESSIONS=run / "sessions",
                            BRIDGE=root / "cowchat-codex"),
             patch.multiple(live.screens, RUN=run, STATE=run / "state.json", CLI=root / "cowchat",
-                           start_time=self.processes.get),
+                           SECRET=run / "acct/.cowchat/debug-oauth-secret", start_time=self.processes.get),
             patch.object(live, "log"),
         ):
             context.start()
@@ -120,7 +121,7 @@ class CodexTests(unittest.TestCase):
         self.assertTrue((live.RUN / live.screens.MARKER).is_file())
         self.assertEqual(login.read_text(), "test login")
 
-    def test_original_daemon_and_clean_cowchat_home_are_required(self):
+    def test_setup_checks_an_existing_daemon_and_requires_a_clean_cowchat_home(self):
         for name in ("codex-hook", "codex-sessions"):
             folder = self.personal_home / ".cowchat" / name
             folder.mkdir(parents=True)
@@ -131,8 +132,80 @@ class CodexTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             live.check_codex_homes(self.personal)
         self.processes.clear()
-        with self.assertRaises(SystemExit):
-            live.check_codex_homes()
+        self.assertIsNone(live.check_codex_homes())
+
+    def test_every_test_home_file_must_have_a_single_name_and_no_links(self):
+        outside = self.personal_home / "outside"
+        outside.write_text("private")
+        for relative in ("app/.cowchat/device.key", "app/.cowchat/debug-credentials.json",
+                         "app/.cowchat/codex-hook/trusted.json", "app/.cowchat/app-cli-binary",
+                         "app/.claude/plugins/installed_plugins.json", "app/.local/bin/claude",
+                         "chad/.cowchat/device.key", "acct/.cowchat/debug-oauth-secret",
+                         "codex/auth.json", "codex/config.toml", "codex/hooks.json",
+                         "codex/rules/cowchat-live.rules", "codex/app-server-daemon/daemon.pid",
+                         "state.json", "state.tmp", "logs/app.log", "sessions/codex/.git/config"):
+            path = live.RUN / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for kind in ("symlink", "hardlink"):
+                with self.subTest(path=relative, kind=kind):
+                    if kind == "symlink":
+                        path.symlink_to(outside)
+                    else:
+                        os.link(outside, path)
+                    try:
+                        with self.assertRaisesRegex(SystemExit, "link"):
+                            live.check_codex_homes()
+                    finally:
+                        path.unlink()
+        self.assertEqual(outside.read_text(), "private")
+
+    def test_first_login_cannot_claim_the_run_with_a_hard_link(self):
+        marker = live.RUN / live.screens.MARKER
+        marker.unlink()
+        login = self.personal_home / ".codex/auth.json"
+        login.write_text("only a fixture")
+        os.link(login, live.CODEX_HOME / "auth.json")
+        with self.assertRaisesRegex(SystemExit, "link"):
+            live.prepare_codex_home()
+        self.assertFalse(marker.exists())
+
+    def test_stop_checks_state_before_trusting_process_records(self):
+        state = self.personal_home / "state"
+        state.write_text("{}")
+        live.screens.STATE.symlink_to(state)
+        with self.assertRaisesRegex(SystemExit, "link"):
+            live.stop(None)
+
+    def test_stop_reports_a_restarted_personal_daemon_and_stops_only_the_test_processes(self):
+        with patch.object(live.screens, "run", side_effect=self.fake_run), \
+                patch.object(live.screens, "stop_process") as stop:
+            live.start_codex(self.state, self.personal)
+            self.personal_pid.write_text("303")
+            self.processes[303] = "restarted"
+            live.stop(None)
+            self.assertEqual(self.calls[-1], ["codex", "app-server", "daemon", "stop"])
+            self.assertEqual([c.args[1] for c in stop.call_args_list], ["app", "heartbeat", "account", "local"])
+        self.assertTrue(any("changed" in c.args[0] for c in live.log.call_args_list))
+        self.assertEqual(self.personal_pid.read_text(), "303")
+        self.assertNotIn("codex", live.screens.load_state())
+
+    def test_start_records_an_absent_personal_daemon_and_still_starts_the_test_daemon(self):
+        self.personal_pid.unlink()
+        self.state["sessions"] = {}
+        self.state["procs"] = {name: {"pid": 300 + i} for i, name in enumerate(("account", "local"))}
+        live.screens.save_state(self.state)
+        for binary in (live.BRIDGE, live.screens.CLI):
+            binary.touch()
+        with patch.multiple(live.screens, APP=live.BRIDGE, SERVER=live.BRIDGE), \
+                patch.object(live.screens, "started", return_value=True), \
+                patch.object(live, "prepare_sessions"), patch.object(live, "print_commands"), \
+                patch.object(live.screens, "run", side_effect=self.fake_run):
+            live.start(SimpleNamespace(build=False, app=False, codex=True))
+            state = live.screens.load_state()
+            self.assertIsNone(state["codex"]["personal"])
+            self.assertEqual(state["codex"]["test"]["pid"], 202)
+            live.stop_codex(state)
+        self.assertEqual(self.calls[-1], ["codex", "app-server", "daemon", "stop"])
 
     def test_a_link_to_the_persons_codex_is_refused(self):
         live.CODEX_HOME.rmdir()

@@ -30,6 +30,7 @@ import secrets
 import shlex
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -232,28 +233,53 @@ def running_daemon(home: Path) -> dict | None:
     return {"pid": pid, "started": started} if started else None
 
 
-def check_codex_homes(expected: dict | None = None) -> dict:
-    """Check the original daemon and keep the test files and stop command inside this run."""
-    for path in (RUN, APP_HOME, COWCHAT_HOME, COWCHAT_HOME / "hosted-bot.json", COWCHAT_HOME / "codex-hook",
-                 COWCHAT_HOME / "codex-hook/session.py", COWCHAT_HOME / "codex-hook/binary",
-                 COWCHAT_HOME / "codex-sessions", CODEX_HOME, CODEX_HOME / DAEMON_PID.parent, CODEX_HOME / DAEMON_PID,
-                 CODEX_HOME / "auth.json", CODEX_HOME / "config.toml", CODEX_HOME / "hooks.json",
-                 CODEX_HOME / "rules", CODEX_HOME / "rules/cowchat-live.rules", CLI_FOLDER, SESSIONS,
-                 SESSIONS / "codex", SESSIONS / "codex/.git"):
-        if path.is_symlink():
-            raise SystemExit(f"Refusing to use a link at {path}")
+def check_run_files() -> None:
+    """Check each directory before descending, including paths used by mac-screens
+    for state, logs, builds, sign-in and session credentials."""
+    def check(path: Path) -> None:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            # prepare_sessions creates this one link outside the test homes.
+            if path == CLI_FOLDER / "cowchat" and path.readlink() == screens.CLI:
+                return
+            raise SystemExit(f"Refusing to use a symbolic link at {path}")
+        if not stat.S_ISDIR(info.st_mode):
+            if info.st_nlink > 1:
+                raise SystemExit(f"Refusing to use a hard link at {path}")
+            return
+        # Codex manages its own runtime links (including its control socket)
+        # and macOS manages Library. Only walk the folders this script uses.
+        if path == CODEX_HOME:
+            for name in ("auth.json", "config.toml", "hooks.json", "rules", DAEMON_PID.parent):
+                check(path / name)
+        elif path == APP_HOME:
+            for name in (".cowchat", ".claude", ".local"):
+                check(path / name)
+        else:
+            for child in path.iterdir():
+                check(child)
+
+    check(RUN)
+
+
+def check_codex_homes(expected: dict | None = None) -> dict | None:
+    """Keep the test files and stop command inside this run."""
+    check_run_files()
     home = Path.home()
     for name in ("codex-sessions", "codex-hook"):
         path = home / ".cowchat" / name
         if path.exists() or path.is_symlink():
             raise SystemExit(f"Unexpected {path}. Check the main Cowchat home before continuing.")
     personal = running_daemon(home / ".codex")
-    if not personal or (expected and personal != expected):
+    if expected is not None and personal != expected:
         raise SystemExit("Patrick's original Codex daemon is no longer running at the expected PID.")
     return personal
 
 
-def prepare_codex_home() -> dict:
+def prepare_codex_home() -> dict | None:
     personal = check_codex_homes()
     # A first login may have created the two test homes before screens.own_folder marks the run.
     if (CODEX_HOME / "auth.json").is_file() and set(RUN.iterdir()) <= {APP_HOME, CODEX_HOME}:
@@ -263,8 +289,9 @@ def prepare_codex_home() -> dict:
     return personal
 
 
-def start_codex(state: dict, personal: dict) -> None:
-    check_codex_homes(personal)
+def start_codex(state: dict, personal: dict | None) -> None:
+    if check_codex_homes() != personal:
+        raise SystemExit("Patrick's Codex daemon changed during setup.")
     saved = state.get("codex")
     if saved and saved["personal"] != personal:
         raise SystemExit("Patrick's Codex daemon changed since this run started.")
@@ -294,7 +321,9 @@ def start_codex(state: dict, personal: dict) -> None:
 
 def stop_codex(state: dict) -> None:
     saved = state["codex"]
-    personal = check_codex_homes(saved["personal"])
+    personal = check_codex_homes()
+    if personal != saved["personal"]:
+        log("Patrick's Codex daemon changed since setup. Only the recorded test processes will be stopped.")
     current = running_daemon(CODEX_HOME)
     if current:
         if current == personal or current != saved["test"]:
@@ -302,7 +331,8 @@ def stop_codex(state: dict) -> None:
         try:
             screens.run(["codex", "app-server", "daemon", "stop"], env=codex_env())
         finally:
-            check_codex_homes(personal)
+            if check_codex_homes() != personal:
+                log("Patrick's Codex daemon changed during cleanup.")
         if running_daemon(CODEX_HOME):
             raise SystemExit(f"The test Codex daemon in {CODEX_HOME} is still running.")
         log(f"stopped the test Codex daemon (pid {current['pid']})")
@@ -370,6 +400,7 @@ def prepare_sessions(codex: bool = False) -> None:
 
 
 def start(args) -> None:
+    check_run_files()
     personal = prepare_codex_home() if args.codex else None
     if args.build:
         screens.phase_build({})
@@ -396,9 +427,10 @@ def start(args) -> None:
     ensure_server(state, "account", screens.start_account_server)
     ensure_server(state, "local", screens.start_local_server)
     if not state.get("seeded"):
+        check_run_files()
         seed(state)
     prepare_sessions(args.codex)
-    if personal:
+    if args.codex:
         try:
             start_codex(state, personal)
         finally:
@@ -415,6 +447,7 @@ def start(args) -> None:
 
 
 def stop(_args) -> None:
+    check_run_files()
     state = screens.load_state()
     if not state:
         log(f"nothing to stop: {RUN} has no run")
@@ -439,6 +472,7 @@ def say(args) -> None:
 
 
 def main() -> None:
+    check_run_files()
     if sys.argv[1:] == ["heartbeat"]:
         screens.heartbeat_forever(screens.load_state())
         return

@@ -690,7 +690,7 @@ fn fallback_path(path: &Path, bound: &BoundSession) -> Result<PathBuf> {
     Ok(cursor)
 }
 
-fn fallback_positions(path: &Path) -> Result<Option<BTreeMap<String, Value>>> {
+pub(crate) fn fallback_positions(path: &Path) -> Result<Option<BTreeMap<String, Value>>> {
     // The cursor may have been replaced since the waiter started.
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -713,6 +713,23 @@ fn fallback_positions(path: &Path) -> Result<Option<BTreeMap<String, Value>>> {
     }
 }
 
+/// The previous Codex listener can keep updating its own file after the
+/// hook copies it. Keep reading that file even after importing and removing
+/// the copy. A replacement ID has its own stem and cannot inherit the old ID.
+pub(crate) fn other_codex_cursor(cursor: &Path) -> Option<PathBuf> {
+    if cursor.parent() != Some(session::codex_directory().as_path()) {
+        return None;
+    }
+    let name = cursor.file_name()?.to_str()?;
+    if name.ends_with(".cursor") {
+        Some(cursor.with_extension("cursor.json"))
+    } else if name.ends_with(".cursor.json") {
+        Some(cursor.with_extension(""))
+    } else {
+        None
+    }
+}
+
 /// Start at admission, including in the session's own room. The server
 /// records zero there at registration, before the first waiter can connect.
 /// Only this transition imports the plain waiter's cursor. A retry after
@@ -726,15 +743,25 @@ async fn seed(
 ) -> Result<()> {
     let _lock = crate::lock_cursor(cursor)?;
     let positions = fallback_positions(cursor)?;
+    let legacy = other_codex_cursor(cursor)
+        .as_deref()
+        .map(fallback_positions)
+        .transpose()?
+        .flatten();
     let (tx, mut state) = db.begin()?;
     state.reconcile(approvals, minute_ms(record));
     for (id, &admitted) in &approvals.rooms {
         let imported = positions
-            .as_ref()
-            .and_then(|p| p.get(id))
-            .and_then(Value::as_i64)
-            .filter(|&seq| seq >= admitted.unwrap_or(0));
-        if state.rooms.contains_key(id) && imported.is_none() {
+            .iter()
+            .chain(&legacy)
+            .filter_map(|saved| saved.get(id)?.as_i64())
+            .filter(|&seq| seq >= admitted.unwrap_or(0))
+            .max();
+        if state
+            .rooms
+            .get(id)
+            .is_some_and(|room| imported.is_none_or(|seq| seq <= room.scanned))
+        {
             continue;
         }
         let tip = client.room_tip(id).await?;

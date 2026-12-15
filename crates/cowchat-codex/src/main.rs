@@ -112,6 +112,7 @@ fn hook_homes() -> Result<HookHomes, &'static str> {
         .home_dir()
         .to_path_buf();
     let cowchat = std::env::var_os("COWCHAT_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| user.join(".cowchat"));
     // Codex runs the installed command from the session's working directory.
