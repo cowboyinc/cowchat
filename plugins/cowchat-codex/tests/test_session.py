@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import fcntl
+import http.server
 import importlib.util
 import io
 import json
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -20,8 +22,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / "hooks" / "session.py"
 spec = importlib.util.spec_from_file_location("cowchat_codex_hook", SCRIPT)
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
-# A test run started from a live session's COWCHAT_HOME would use its files.
-os.environ.pop("COWCHAT_HOME", None)
+# A live session's home and launch choices must not affect the fixtures.
+for variable in ("COWCHAT_HOME", "COWCHAT_WAKE", "COWCHAT_ROUNDUP_MINUTES"):
+    os.environ.pop(variable, None)
 
 
 @contextmanager
@@ -30,6 +33,265 @@ def installed_hook(home):
             patch.object(hook, "__file__", str(home / ".cowchat/codex-hook/session.py")), \
             patch.object(hook, "parent_process", return_value=(1, "now")):
         yield
+
+
+class WakeLaunchTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.payload = {"session_id": str(uuid.uuid4()), "cwd": str(self.home)}
+        directory = self.home / ".cowchat/codex-sessions"
+        directory.mkdir(parents=True)
+        self.mapping = hook.private_mapping(directory, self.payload["session_id"])
+        self.token = self.home / "session.json"
+        self.token.touch(mode=0o600)
+        self.requests = []
+        requests = self.requests
+
+        class Capabilities(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("x-cowchat-key")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.server.body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Capabilities)
+        server.body = b'{"session_wake":1}'
+        self.server = server
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        (self.home / ".cowchat/hosted-bot.json").write_text(json.dumps({
+            "url": f"ws://127.0.0.1:{server.server_port}/ws", "api_key": "mint-secret"}))
+        self.parent = "/bin/codex --no-daemon"
+        self.flags = "--wake --roundup-minutes"
+        self.wake = {"mode": "mentions"}
+        self.errors = []
+        self.starts = []
+        self.help_calls = 0
+
+    def assert_clean_env(self, env):
+        self.assertFalse(any(key.startswith("ORCA_") for key in env))
+        for key in ("CODEX_SESSION_ID", "COWCHAT_WAKE", "COWCHAT_ROUNDUP_MINUTES",
+                    "COWCHAT_WAKE_FILE", "COWCHAT_FALLBACK_CURSOR", "COWCHAT_LISTENER_PID"):
+            self.assertNotIn(key, env)
+
+    def command(self, args, *, env, **kwargs):
+        self.assert_clean_env(env)
+        if args[0] == "git":
+            output = "main"
+        elif args[0] == "ps":
+            # The hook runs under a short-lived shell under Codex.
+            pid = args[-1]
+            if "ppid=,comm=" in args:
+                output = {"42": "21 /bin/zsh", "21": "1 /bin/codex"}[pid]
+            elif "lstart=" in args:
+                output = f"started {pid}"
+            else:
+                self.assertIn("command=", args)
+                self.assertEqual(pid, "21")
+                output = self.parent
+        elif args == ["cowchat", "session", "start", "--help"]:
+            self.help_calls += 1
+            output = self.flags
+        else:
+            self.assertIn("start", args)
+            self.starts.append((args, env.get("COWCHAT_SESSION_FILE")))
+            if self.errors:
+                raise subprocess.CalledProcessError(1, args, "", self.errors.pop(0))
+            output = json.dumps({"session_file": str(self.token), "room_id": "room-1",
+                                 "room_name": "room", "wake": self.wake})
+        return subprocess.CompletedProcess(args, 0, output, "")
+
+    def start(self, **variables):
+        with patch.dict(os.environ, {"HOME": str(self.home), **variables}), \
+                patch.object(hook, "__file__", str(self.home / ".cowchat/codex-hook/session.py")), \
+                patch.object(os, "getppid", return_value=42), \
+                patch.object(subprocess, "run", side_effect=self.command), \
+                patch.object(subprocess, "Popen") as listener, \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            hook.hook_main("start", self.payload)
+        listener.assert_called_once()
+        self.assert_clean_env(listener.call_args.kwargs["env"])
+        self.assertNotIn("COWCHAT_SESSION_FILE", listener.call_args.kwargs["env"])
+        result = json.loads(output.getvalue())["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "SessionStart")
+        return result["additionalContext"]
+
+    def test_choice_is_applied_only_on_creation_and_children_get_no_launch_variables(self):
+        self.wake = {"mode": "roundup", "roundup_minutes": 30}
+        context = self.start(COWCHAT_WAKE="roundup", COWCHAT_ROUNDUP_MINUTES="30",
+                             COWCHAT_WAKE_FILE="other.sqlite", COWCHAT_FALLBACK_CURSOR="other.cursor",
+                             COWCHAT_LISTENER_PID="123", COWCHAT_SESSION_FILE="other.json",
+                             CODEX_SESSION_ID="other", ORCA_TERMINAL_HANDLE="term_test")
+        self.assertNotIn("Couldn't", context)
+        first, session = self.starts[0]
+        self.assertIsNone(session)
+        self.assertEqual(first[-4:], ["--wake", "roundup", "--roundup-minutes", "30"])
+        record = json.loads(self.mapping.read_text())
+        self.assertEqual(record["parent_pid"], 21)
+        self.assertEqual(record["parent_started"], "started 21")
+        self.assertEqual(record["cursor"], str(self.mapping.with_suffix(".cursor")))
+        self.assertEqual(record["wake_file"], str(self.mapping.with_suffix(".wake.sqlite")))
+        self.assertNotIn(str(self.mapping.parent), context)
+        self.assertNotIn("Couldn't", self.start(COWCHAT_WAKE="all"))
+        self.assertEqual(self.starts[1], (first[:-4], str(self.token)))
+        self.assertEqual(self.help_calls, 1)
+        self.assertEqual(self.requests, [("/social/v1/capabilities", None)])
+
+    def test_a_faster_choice_refused_by_the_server_is_reported(self):
+        context = self.start(COWCHAT_WAKE="all")
+        self.assertEqual(self.starts[0][0][-2:], ["--wake", "all"])
+        self.assertIn("Couldn't save the requested every-message setting. Using mentions only.", context)
+
+    def test_forbidden_choice_retries_the_same_id_without_flags(self):
+        self.errors.append("session creation failed: 403 Forbidden")
+        context = self.start(COWCHAT_WAKE="roundup")
+        self.assertIn("Couldn't save the requested roundup. Using mentions only.", context)
+        (first, _), second = self.starts
+        self.assertEqual(first[-4:], ["--wake", "roundup", "--roundup-minutes", "60"])
+        self.assertEqual(second, (first[:-4], None))
+        self.assertEqual(json.loads(self.mapping.read_text())["id"], first[first.index("--id") + 1])
+
+    def test_shared_app_server_ignores_both_variables_before_any_probe(self):
+        self.parent = "/home/Test User/codex app-server --listen unix://example"
+        context = self.start(COWCHAT_WAKE="roundup", COWCHAT_ROUNDUP_MINUTES="15")
+        self.assertTrue(context.endswith("Cowchat didn't apply the wake setting because the Codex app-server "
+                                         "shares its environment across sessions."))
+        self.assertNotIn("--wake", self.starts[0][0])
+        self.assertNotIn("--roundup-minutes", self.starts[0][0])
+        self.assertEqual(self.help_calls, 0)
+        self.assertEqual(self.requests, [])
+
+    def test_unknown_parent_arguments_leave_the_default_alone(self):
+        self.parent = ""
+        self.assertIn("couldn't identify the Codex process", self.start(COWCHAT_WAKE="all"))
+        self.assertNotIn("--wake", self.starts[0][0])
+        self.assertEqual(self.help_calls, 0)
+
+    def test_detached_commands_keep_only_the_supplied_session_binding(self):
+        with patch.dict(os.environ, {"COWCHAT_WAKE": "roundup", "COWCHAT_ROUNDUP_MINUTES": "15",
+                                     "COWCHAT_WAKE_FILE": "stale", "COWCHAT_FALLBACK_CURSOR": "old",
+                                     "COWCHAT_LISTENER_PID": "123", "ORCA_TERMINAL_HANDLE": "term_test"}), \
+                patch.object(subprocess, "Popen") as child, patch.object(subprocess, "run") as cli:
+            commands = [["cowchat", "session", "heartbeat", "example"]]
+            hook.detach(commands, str(self.token))
+            env = child.call_args.kwargs["env"]
+            self.assert_clean_env(env)
+            self.assertEqual(env["COWCHAT_SESSION_FILE"], str(self.token))
+            with patch.dict(os.environ, env, clear=True):
+                hook.run_detached(commands)
+            self.assert_clean_env(cli.call_args.kwargs["env"])
+            self.assertEqual(cli.call_args.kwargs["env"]["COWCHAT_SESSION_FILE"], str(self.token))
+
+    def test_an_old_server_gets_no_wake_flags(self):
+        self.server.body = b'{}'
+        self.assertIn("Couldn't save the requested roundup. Using mentions only.", self.start(COWCHAT_WAKE="roundup"))
+        self.assertNotIn("--wake", self.starts[0][0])
+        self.assertEqual(len(self.requests), 2)
+
+    def test_an_old_cli_gets_no_wake_flags(self):
+        self.flags = "--wake"
+        self.assertIn("Couldn't save the requested roundup. Using mentions only.", self.start(COWCHAT_WAKE="roundup"))
+        self.assertNotIn("--wake", self.starts[0][0])
+        self.assertEqual(self.requests, [])
+
+    def test_a_replacement_id_gets_its_own_files_and_keeps_them_on_resume(self):
+        self.start()
+        original = json.loads(self.mapping.read_text())
+        legacy = self.mapping.with_suffix(".cursor.json")
+        legacy.write_text('{"old": 20}')
+        self.errors.extend(["session heartbeat failed: 401 Unauthorized", "session creation failed: 409 Conflict"])
+        self.start(COWCHAT_WAKE="all")
+        replacement = json.loads(self.mapping.read_text())
+        self.assertNotEqual(replacement["id"], original["id"])
+        stem = f"{self.mapping.stem}.{replacement['id'].split(':')[1]}"
+        for key, suffix in (("cursor", ".cursor"), ("wake_file", ".wake.sqlite")):
+            self.assertNotEqual(replacement[key], original[key])
+            self.assertEqual(Path(replacement[key]), self.mapping.parent / (stem + suffix))
+        self.assertFalse(Path(replacement["cursor"]).exists())
+        self.start(COWCHAT_WAKE="all")
+        resumed = json.loads(self.mapping.read_text())
+        for key in ("id", "cursor", "wake_file"):
+            self.assertEqual(resumed[key], replacement[key])
+        self.assertEqual(self.help_calls, 0)
+        for args, _ in self.starts:
+            self.assertNotIn("--wake", args)
+
+    def old_mapping(self):
+        self.start()
+        record = json.loads(self.mapping.read_text())
+        del record["cursor"], record["wake_file"]
+        self.mapping.write_text(json.dumps(record))
+        legacy = self.mapping.with_suffix(".cursor.json")
+        legacy.write_text('{"room-1": 17}\n')
+        return legacy, self.mapping.with_suffix(".cursor")
+
+    def test_the_legacy_cursor_is_copied_once_even_if_the_waiter_then_imports_it(self):
+        legacy, cursor = self.old_mapping()
+        self.start()
+        record = json.loads(self.mapping.read_text())
+        self.assertEqual(record["cursor"], str(cursor))
+        self.assertEqual(record["wake_file"], str(self.mapping.with_suffix(".wake.sqlite")))
+        self.assertEqual(cursor.read_bytes(), legacy.read_bytes())
+        self.assertFalse(cursor.samefile(legacy))
+        self.assertEqual(cursor.stat().st_mode & 0o777, 0o600)
+        cursor.unlink()
+        self.start()
+        self.assertFalse(cursor.exists())
+
+    def test_an_old_listener_can_write_its_first_cursor_after_registration(self):
+        self.start()
+        legacy = self.mapping.with_suffix(".cursor.json")
+        legacy.write_text('{"room-1": 21}')
+        self.start()
+        self.assertEqual(self.mapping.with_suffix(".cursor").read_bytes(), legacy.read_bytes())
+
+    def test_migration_preserves_an_existing_cursor(self):
+        _, cursor = self.old_mapping()
+        cursor.write_text('{"room-1": 19}')
+        self.start()
+        self.assertEqual(json.loads(cursor.read_text()), {"room-1": 19})
+
+    def test_migration_never_follows_a_link(self):
+        legacy, cursor = self.old_mapping()
+        legacy.unlink()
+        legacy.symlink_to(self.token)
+        self.start()
+        self.assertFalse(cursor.exists())
+
+    def test_prune_respects_readers_and_waiters_and_cleans_up_replacement_files(self):
+        self.start()
+        self.errors.extend(["session heartbeat failed: 404 Not Found", "session creation failed: 409 Conflict"])
+        self.start()
+        record = json.loads(self.mapping.read_text())
+        old = time.time() - hook.UNUSED_SECONDS - 1
+        os.utime(self.mapping, (old, old))
+        paths = [Path(record["wake_file"] + suffix) for suffix in
+                 ("", ".lock", ".use.lock", "-journal", "-wal", "-shm")]
+        paths.extend([Path(record["cursor"]), Path(record["cursor"] + ".lock")])
+        for path in paths:
+            path.touch(mode=0o600)
+        abandoned = self.mapping.with_suffix(".wake.sqlite-journal")
+        abandoned.touch()
+        os.utime(abandoned, (old, old))
+        for path in paths:
+            if path.suffix == ".lock":
+                with path.open() as holder:
+                    fcntl.flock(holder, fcntl.LOCK_SH)
+                    hook.prune(self.mapping.parent, None)
+                    self.assertTrue(self.mapping.exists())
+                    self.assertTrue(all(p.exists() for p in paths))
+        self.assertFalse(abandoned.exists())
+        hook.prune(self.mapping.parent, None)
+        self.assertFalse(self.mapping.exists())
+        self.assertFalse(any(p.exists() for p in paths))
 
 
 class HookTests(unittest.TestCase):
