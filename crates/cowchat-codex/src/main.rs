@@ -6,7 +6,7 @@ use cowchat_codex::service::{CowchatBackend, WakeService};
 use cowchat_codex::store::WakeStore;
 use cowchat_codex::trust::{self, InstalledHooks};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod listener;
@@ -100,39 +100,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn home_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    Ok(directories::BaseDirs::new()
-        .ok_or("Couldn't find your home folder. Set HOME and try again.")?
-        .home_dir()
-        .to_path_buf())
+struct HookHomes {
+    user: PathBuf,
+    cowchat: PathBuf,
+    codex: PathBuf,
 }
 
-/// The Codex home: `CODEX_HOME` when it is set, as Codex reads it, and otherwise `~/.codex`.
-fn codex_home(home: &std::path::Path) -> PathBuf {
-    config::codex_home(home, std::env::var_os("CODEX_HOME").as_deref())
+fn hook_homes() -> Result<HookHomes, &'static str> {
+    let user = directories::BaseDirs::new()
+        .ok_or("Couldn't find your home folder. Set HOME and try again.")?
+        .home_dir()
+        .to_path_buf();
+    let cowchat = std::env::var_os("COWCHAT_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user.join(".cowchat"));
+    // Codex runs the installed command from the session's working directory.
+    if !cowchat.is_absolute() {
+        return Err("COWCHAT_HOME must be an absolute path.");
+    }
+    let codex = config::codex_home(&user, std::env::var_os("CODEX_HOME").as_deref());
+    Ok(HookHomes {
+        user,
+        cowchat,
+        codex,
+    })
 }
 
 /// `cowchat-codex trust`, returning the exit status: 0 when Codex trusts all five of Cowchat's hooks, and 1 when it
 /// doesn't or trusting them failed. `--check` returns `trust::check_status`.
 async fn trust_hooks(check: bool) -> i32 {
-    let home = match home_dir() {
-        Ok(home) => home,
+    let homes = match hook_homes() {
+        Ok(homes) => homes,
         Err(error) => {
             eprintln!("{error}");
             // Not Codex's answer, so a check mustn't say the hooks aren't trusted.
             return if check { 3 } else { 1 };
         }
     };
-    let installed = InstalledHooks::new(&home, &codex_home(&home));
+    let installed = InstalledHooks::new(&homes.cowchat, &homes.codex);
     let mut codex = CodexConfig::default();
     codex.app_server_endpoint = codex
         .app_server_endpoint
-        .replace("~/", &format!("{}/", home.display()));
+        .replace("~/", &format!("{}/", homes.user.display()));
     // A check runs each time the app shows the agents, so a daemon that doesn't answer is given up on sooner.
     codex.request_timeout_seconds = if check { 5 } else { 15 };
     let client = CodexAppServerClient::new(codex);
     if check {
-        let checked = trust::check_codex(&client, &installed, &home).await;
+        let checked = trust::check_codex(&client, &installed, &homes.user).await;
         let status = trust::check_status(&checked);
         match checked {
             Ok(Ok(())) => println!("{}", json!({"trusted": true})),
@@ -146,8 +160,9 @@ async fn trust_hooks(check: bool) -> i32 {
     }
     // Codex's daemon may still be opening its socket just after `codex app-server daemon start`.
     let mut attempts = 0;
+    let record = trust::record_path(&homes.cowchat);
     let result = loop {
-        let result = trust::trust(&client, &installed, &home, &trust::record_path(&home)).await;
+        let result = trust::trust(&client, &installed, &homes.user, &record).await;
         match &result {
             Err(trust::TrustError::AppServer(AppServerError::UnixConnect(_))) if attempts < 20 => {
                 attempts += 1;
@@ -187,9 +202,9 @@ fn check_failure(error: &AppServerError) -> String {
 }
 
 fn install_hooks(start_daemon: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let home = home_dir()?;
-    let homebrew = listener::HOMEBREW_PREFIXES.map(std::path::Path::new);
-    install_hooks_at(&home, &codex_home(&home), &homebrew)?;
+    let homes = hook_homes()?;
+    let homebrew = listener::HOMEBREW_PREFIXES.map(Path::new);
+    install_hooks_at(&homes, &homebrew)?;
     if start_daemon {
         match std::process::Command::new("codex")
             .args(["app-server", "daemon", "start"])
@@ -205,11 +220,10 @@ fn install_hooks(start_daemon: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn install_hooks_at(
-    home: &std::path::Path,
-    codex_home: &std::path::Path,
-    homebrew_prefixes: &[&std::path::Path],
+    homes: &HookHomes,
+    homebrew_prefixes: &[&Path],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let script = trust::hook_script_path(home);
+    let script = trust::hook_script_path(&homes.cowchat);
     let script_dir = script.parent().ok_or("invalid hook script path")?;
     std::fs::create_dir_all(script_dir)?;
     std::fs::write(&script, trust::HOOK_SCRIPT)?;
@@ -223,7 +237,7 @@ fn install_hooks_at(
         script_dir.join("binary"),
         std::env::current_exe()?.to_string_lossy().as_bytes(),
     )?;
-    let configured_path = codex_home.join("hooks.json");
+    let configured_path = homes.codex.join("hooks.json");
     let hooks_path = if std::fs::symlink_metadata(&configured_path).is_ok() {
         std::fs::canonicalize(&configured_path)?
     } else {
@@ -237,7 +251,7 @@ fn install_hooks_at(
     } else {
         json!({"hooks":{}})
     };
-    trust::add_install_groups(&mut config, &trust::hook_command(home))?;
+    trust::add_install_groups(&mut config, &trust::hook_command(&homes.cowchat))?;
     std::fs::create_dir_all(hooks_path.parent().ok_or("invalid hooks path")?)?;
     let temporary = hooks_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&temporary, serde_json::to_vec_pretty(&config)?)?;
@@ -245,7 +259,7 @@ fn install_hooks_at(
         std::fs::set_permissions(&temporary, permissions)?;
     }
     std::fs::rename(temporary, hooks_path)?;
-    install_rules_at(home, codex_home, homebrew_prefixes)?;
+    install_rules_at(homes, homebrew_prefixes)?;
     println!("Cowchat Codex hooks installed");
     Ok(())
 }
@@ -310,11 +324,11 @@ fn cowchat_rules(clis: &[PathBuf]) -> String {
 
 /// The path Cowchat.app recorded for its bundled CLI, read only from a
 /// private file the user owns, not a link, as the Codex hook reads it.
-fn app_record(home: &std::path::Path) -> Option<PathBuf> {
+fn app_record(homes: &HookHomes) -> Option<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let record = home.join(".cowchat/app-cli-binary");
+    let record = homes.cowchat.join("app-cli-binary");
     let meta = std::fs::symlink_metadata(&record).ok()?;
-    let owner = std::fs::metadata(home).ok()?.uid();
+    let owner = std::fs::metadata(&homes.user).ok()?.uid();
     let private =
         meta.file_type().is_file() && meta.uid() == owner && meta.permissions().mode() & 0o077 == 0;
     private
@@ -326,12 +340,15 @@ fn app_record(home: &std::path::Path) -> Option<PathBuf> {
 /// Writes `rules/cowchat.rules` in the Codex home, which Codex loads with
 /// every other `.rules` file there.
 fn install_rules_at(
-    home: &std::path::Path,
-    codex_home: &std::path::Path,
-    homebrew_prefixes: &[&std::path::Path],
+    homes: &HookHomes,
+    homebrew_prefixes: &[&Path],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let clis = listener::trusted_clis(app_record(home).as_deref(), Some(home), homebrew_prefixes);
-    let directory = codex_home.join("rules");
+    let clis = listener::trusted_clis(
+        app_record(homes).as_deref(),
+        Some(&homes.user),
+        homebrew_prefixes,
+    );
+    let directory = homes.codex.join("rules");
     std::fs::create_dir_all(&directory)?;
     let temporary = directory.join(format!(".cowchat-{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&temporary, cowchat_rules(&clis))?;
@@ -387,6 +404,14 @@ mod check_failure_tests {
 mod install_tests {
     use super::*;
 
+    fn homes(user: &Path) -> HookHomes {
+        HookHomes {
+            user: user.to_path_buf(),
+            cowchat: user.join(".cowchat"),
+            codex: user.join(".codex"),
+        }
+    }
+
     #[test]
     fn install_preserves_existing_hooks_and_is_idempotent() {
         let home =
@@ -395,8 +420,8 @@ mod install_tests {
         std::fs::create_dir_all(&codex).unwrap();
         let path = codex.join("hooks.json");
         std::fs::write(&path, r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"existing-hook"}]}]}}"#).unwrap();
-        install_hooks_at(&home, &home.join(".codex"), &[]).unwrap();
-        install_hooks_at(&home, &home.join(".codex"), &[]).unwrap();
+        install_hooks_at(&homes(&home), &[]).unwrap();
+        install_hooks_at(&homes(&home), &[]).unwrap();
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(config["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
@@ -417,13 +442,15 @@ mod install_tests {
         let home =
             std::env::temp_dir().join(format!("cowchat-codex-home-{}", uuid::Uuid::new_v4()));
         let codex_home = home.join("elsewhere/codex");
-        install_hooks_at(&home, &codex_home, &[]).unwrap();
+        let mut homes = homes(&home);
+        homes.codex = codex_home.clone();
+        install_hooks_at(&homes, &[]).unwrap();
         assert!(!home.join(".codex").exists(), "nothing goes to ~/.codex");
         assert!(codex_home.join("rules/cowchat.rules").exists());
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(codex_home.join("hooks.json")).unwrap()).unwrap();
         // List the file as Codex 0.174 does, and trust finds install's five hooks in it.
-        let installed = InstalledHooks::new(&home, &codex_home);
+        let installed = InstalledHooks::new(&homes.cowchat, &codex_home);
         let source = codex_home.join("hooks.json").display().to_string();
         let mut hooks = Vec::new();
         for event in trust::EVENTS {
@@ -474,7 +501,7 @@ mod install_tests {
             build.to_string_lossy().as_bytes(),
         )
         .unwrap();
-        install_hooks_at(&home, &home.join(".codex"), &[brew.as_path()]).unwrap();
+        install_hooks_at(&homes(&home), &[brew.as_path()]).unwrap();
         let rules = std::fs::read_to_string(home.join(".codex/rules/cowchat.rules")).unwrap();
         let linked = serde_json::json!(brew.join("bin/cowchat").to_string_lossy()).to_string();
         assert!(
@@ -531,18 +558,18 @@ mod install_tests {
         .unwrap();
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
-            app_record(&home),
+            app_record(&homes(&home)),
             Some(PathBuf::from(
                 "/Applications/Cowchat.app/Contents/Helpers/cowchat"
             ))
         );
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(app_record(&home), None);
+        assert_eq!(app_record(&homes(&home)), None);
         let elsewhere = home.join("elsewhere");
         std::fs::rename(&record, &elsewhere).unwrap();
         std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&elsewhere, &record).unwrap();
-        assert_eq!(app_record(&home), None);
+        assert_eq!(app_record(&homes(&home)), None);
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -559,7 +586,7 @@ mod install_tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = codex.join("hooks.json");
         symlink(&target, &link).unwrap();
-        install_hooks_at(&home, &home.join(".codex"), &[]).unwrap();
+        install_hooks_at(&homes(&home), &[]).unwrap();
         assert!(std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()

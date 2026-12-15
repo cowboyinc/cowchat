@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import fcntl
 import importlib.util
 import io
@@ -5,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,32 @@ spec.loader.exec_module(hook)
 os.environ.pop("COWCHAT_HOME", None)
 
 
+@contextmanager
+def installed_hook(home):
+    with patch.dict(os.environ, {"HOME": str(home)}), \
+            patch.object(hook, "__file__", str(home / ".cowchat/codex-hook/session.py")), \
+            patch.object(hook, "parent_process", return_value=(1, "now")):
+        yield
+
+
 class HookTests(unittest.TestCase):
+    def test_hook_refuses_a_dropped_or_different_home_before_reading_credentials(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            moved = home / "live"
+            moved.mkdir()
+            payload = {"session_id": str(uuid.uuid4())}
+            with patch.dict(os.environ, {"HOME": root}), \
+                    patch.object(hook, "__file__", str(moved / "codex-hook/session.py")):
+                for values in ({}, {"COWCHAT_HOME": str(home / "other")}, {"COWCHAT_HOME": "live"}):
+                    with self.subTest(values=values), patch.dict(os.environ, values), \
+                            self.assertRaisesRegex(ValueError, "COWCHAT_HOME"):
+                        hook.hook_main("start", payload)
+                alias = home / "alias"
+                alias.symlink_to(moved)
+                with patch.dict(os.environ, {"COWCHAT_HOME": str(alias)}):
+                    self.assertEqual(hook.installed_home(), alias)
+
     def test_installed_app_cli_is_used_before_path(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)
@@ -93,7 +120,8 @@ class HookTests(unittest.TestCase):
                     "session_file": str(home / ".cowchat/sessions/private.json"),
                 }), "")
 
-            with patch.object(hook.Path, "home", return_value=home), patch.object(hook, "run", side_effect=fake_run), patch.object(hook, "start_listener"), patch("sys.stdout", new_callable=io.StringIO) as output:
+            with installed_hook(home), patch.object(hook, "run", side_effect=fake_run), \
+                    patch.object(hook, "start_listener"), patch("sys.stdout", new_callable=io.StringIO) as output:
                 hook.hook_main("start", payload)
                 context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
             mapping_dir = home / ".cowchat/codex-sessions"
@@ -110,12 +138,13 @@ class HookTests(unittest.TestCase):
             Path(record["session_file"]).parent.mkdir()
             Path(record["session_file"]).write_text("private")
             os.chmod(record["session_file"], 0o600)
-            with patch.object(hook.Path, "home", return_value=home), patch.object(hook, "run", side_effect=fake_run), patch.object(hook, "start_listener"), patch("sys.stdout", new_callable=io.StringIO):
+            with installed_hook(home), patch.object(hook, "run", side_effect=fake_run), \
+                    patch.object(hook, "start_listener"), patch("sys.stdout", new_callable=io.StringIO):
                 hook.hook_main("start", payload)
             self.assertEqual(calls[1][1], record["session_file"])
             self.assertEqual(calls[1][0][calls[1][0].index("--id") + 1], record["id"])
             detached = []
-            with patch.object(hook.Path, "home", return_value=home), \
+            with installed_hook(home), \
                     patch.object(hook, "run", side_effect=fake_run), \
                     patch.object(hook, "detach", side_effect=lambda commands, file: detached.append((commands, file))):
                 for event in ("working", "prompt", "idle", "end"):
@@ -137,7 +166,8 @@ class HookTests(unittest.TestCase):
             self.assertEqual(ended["id"], record["id"])
             self.assertEqual(os.stat(mappings[0]).st_mode & 0o077, 0)
             # Resuming restarts the same ID without the old token file.
-            with patch.object(hook.Path, "home", return_value=home), patch.object(hook, "run", side_effect=fake_run), patch.object(hook, "start_listener"), patch("sys.stdout", new_callable=io.StringIO):
+            with installed_hook(home), patch.object(hook, "run", side_effect=fake_run), \
+                    patch.object(hook, "start_listener"), patch("sys.stdout", new_callable=io.StringIO):
                 hook.hook_main("start", payload)
             self.assertIsNone(calls[2][1])
             self.assertEqual(calls[2][0][calls[2][0].index("--id") + 1], record["id"])
@@ -154,8 +184,9 @@ class HookTests(unittest.TestCase):
 
         environment = {name: value for name, value in os.environ.items()
                        if name not in ("ORCA_TERMINAL_HANDLE", "__CFBundleIdentifier")}
+        branch = subprocess.CompletedProcess(["git"], 0, "main", "")
         with patch.dict(os.environ, {**environment, **variables}, clear=True), \
-                patch.object(hook.Path, "home", return_value=home), \
+                installed_hook(home), patch.object(subprocess, "run", return_value=branch), \
                 patch.object(hook, "run", side_effect=fake_run), patch.object(hook, "start_listener"), \
                 patch("sys.stdout", new_callable=io.StringIO) as output:
             hook.hook_main("start", payload)
@@ -200,7 +231,7 @@ class HookTests(unittest.TestCase):
             Path(record["session_file"]).parent.mkdir()
             Path(record["session_file"]).write_text("private")
             os.chmod(record["session_file"], 0o600)
-            with patch.object(hook.Path, "home", return_value=home), patch.object(hook, "detach"):
+            with installed_hook(home), patch.object(hook, "detach"):
                 hook.hook_main("working", payload)
                 hook.hook_main("end", payload)
             ended = json.loads(mapping.read_text())
@@ -229,11 +260,10 @@ class HookTests(unittest.TestCase):
                 }), "")
 
             def event(name):
-                with patch.object(hook.Path, "home", return_value=home), \
+                with installed_hook(home), \
                         patch.object(hook, "run", side_effect=fake_run), \
                         patch.object(hook, "detach"), \
                         patch.object(hook, "start_listener"), \
-                        patch.object(hook, "parent_process", return_value=(1, "now")), \
                         patch("sys.stdout", new_callable=io.StringIO):
                     hook.hook_main(name, payload)
 
@@ -293,8 +323,11 @@ class HookTests(unittest.TestCase):
                                                 "name": "Codex · repo", "folder": "repo", "branch": "main",
                                                 "session_file": str(token), "ended": False})
             env = {**os.environ, "HOME": str(home), "PATH": f"{home}:{os.environ['PATH']}", "CALLS": str(calls)}
+            script = home / ".cowchat/codex-hook/session.py"
+            script.parent.mkdir()
+            shutil.copyfile(SCRIPT, script)
             began = time.time()
-            subprocess.run([sys.executable, str(SCRIPT)], text=True, env=env, check=True, capture_output=True,
+            subprocess.run([sys.executable, str(script)], text=True, env=env, check=True, capture_output=True,
                            input=json.dumps({"session_id": identifier, "hook_event_name": "Stop"}))
             self.assertLess(time.time() - began, 1.5)
             deadline = time.time() + 10
@@ -370,10 +403,9 @@ class HookTests(unittest.TestCase):
                 }), "")
 
             def start():
-                with patch.object(hook.Path, "home", return_value=home), \
+                with installed_hook(home), \
                         patch.object(hook, "run", side_effect=fake_run), \
                         patch.object(hook, "start_listener"), \
-                        patch.object(hook, "parent_process", return_value=(1, "now")), \
                         patch("sys.stdout", new_callable=io.StringIO):
                     hook.hook_main("start", payload)
 
@@ -419,10 +451,9 @@ class HookTests(unittest.TestCase):
                 }), "")
 
             def start():
-                with patch.object(hook.Path, "home", return_value=home), \
+                with installed_hook(home), \
                         patch.object(hook, "run", side_effect=fake_run), \
                         patch.object(hook, "start_listener"), \
-                        patch.object(hook, "parent_process", return_value=(1, "now")), \
                         patch("sys.stdout", new_callable=io.StringIO):
                     hook.hook_main("start", payload)
 

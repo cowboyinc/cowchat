@@ -160,6 +160,28 @@ final class SystemAgentHookInstallerTests: XCTestCase {
     }
 
     @MainActor
+    func testCodexBridgeUsesTheAppsCowchatFolderEvenWithAnOverride() async throws {
+        let codex = try CodexHome()
+        defer { codex.remove() }
+        let bridge = codex.home.appendingPathComponent(".local/bin/cowchat-codex")
+        let script = """
+        #!/bin/sh
+        [ -z "${COWCHAT_HOME+x}" ] && [ "$CODEX_HOME" = "$HOME/custom-codex" ] || exit 1
+        printf 'bridge %s\\n' "$*" >> '\(codex.log.path)'
+        """
+        try script.write(to: bridge, atomically: false, encoding: .utf8)
+        let installer = SystemAgentHookInstaller(home: codex.home, systemSearchDirectories: [], environment: [
+            "HOME": codex.home.path, "CODEX_HOME": codex.home.path + "/custom-codex",
+            "COWCHAT_HOME": codex.home.path + "/elsewhere",
+        ])
+        _ = try await installer.connect(.codex)
+        let state = await installer.state(of: .codex)
+        XCTAssertEqual(state, .connected)
+        XCTAssertEqual(try codex.calls(), ["bridge install", "codex app-server daemon start", "bridge trust",
+                                           "bridge trust --check"])
+    }
+
+    @MainActor
     func testCodexConnectInstallsStartsTheServiceAndTrustsInThatOrderWithNoDialog() async throws {
         let codex = try CodexHome()
         defer { codex.remove() }

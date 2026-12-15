@@ -167,6 +167,15 @@ def cowchat_home():
     return Path(os.environ.get("COWCHAT_HOME") or Path.home() / ".cowchat")
 
 
+def installed_home():
+    """A daemon that lost COWCHAT_HOME must never use another installation's credentials."""
+    home = cowchat_home()
+    directory = Path(__file__).resolve().parent
+    if not home.is_absolute() or directory.name != "codex-hook" or directory.parent != home.resolve():
+        raise ValueError("COWCHAT_HOME does not match this Codex hook's installation")
+    return home
+
+
 def cowchat_binary():
     config = cowchat_home() / "app-cli-binary"
     if config.exists() or config.is_symlink():
@@ -230,7 +239,7 @@ def parent_process():
 
 def hook_main(event, payload):
     identifier = str(uuid.UUID(payload["session_id"]))
-    home = cowchat_home()
+    home = installed_home()
     hosted = json.loads((home / "hosted-bot.json").read_text())
     url = hosted["url"]
     if not url.startswith("wss://") and not re.match(r"^ws://(127\.0\.0\.1|localhost|\[::1\])(?::|/)", url):
@@ -316,10 +325,11 @@ def hook_main(event, payload):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["detached"]:
-        run_detached(json.loads(sys.argv[2]))
-        sys.exit(0)
     try:
+        if sys.argv[1:2] == ["detached"]:
+            installed_home()
+            run_detached(json.loads(sys.argv[2]))
+            sys.exit(0)
         events = {"SessionStart": "start", "UserPromptSubmit": "working",
                   "PermissionRequest": "prompt", "Stop": "idle", "SessionEnd": "end"}
         payload = json.load(sys.stdin)
