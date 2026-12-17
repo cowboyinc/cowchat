@@ -222,7 +222,25 @@ def parent_process():
     raise ValueError("Codex parent process not found")
 
 
+def non_interactive(payload):
+    """Whether this thread is a `codex exec` run, or a subagent one started.
+    Nobody waits at it for a message, so it gets no Cowchat session. Codex
+    writes how the thread started in the first line of its transcript before
+    SessionStart: `codex exec` as originator `codex_exec` and source `exec`.
+    A transcript that can't be read counts as interactive."""
+    try:
+        with open(payload["transcript_path"], "rb") as stream:
+            first = json.loads(stream.readline(1 << 20))
+        meta = first["payload"] if first.get("type") == "session_meta" else {}
+    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+        return False
+    return isinstance(meta, dict) and (meta.get("originator") == "codex_exec"
+                                       or meta.get("source") == "exec")
+
+
 def hook_main(event, payload):
+    if non_interactive(payload):
+        return
     identifier = str(uuid.UUID(payload["session_id"]))
     home = Path.home() / ".cowchat"
     hosted = json.loads((home / "hosted-bot.json").read_text())

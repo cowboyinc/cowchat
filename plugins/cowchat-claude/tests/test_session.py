@@ -317,11 +317,34 @@ class SessionHookTest(unittest.TestCase):
     def test_an_older_cli_is_named_by_its_own_commands(self):
         with tempfile.TemporaryDirectory() as temporary:
             records = Path(temporary)
-            with patch.object(hook, "session_commands", return_value=False):
+            with patch.object(hook, "read_help", return_value=None):
                 text = hook.context({"room_name": "work", "room_id": "room-1"}, "cowchat", records,
                                     str(uuid.uuid4()))
             self.assertIn("send, history and presence commands", text)
             self.assertNotIn("session read", text)
+
+    def test_the_owner_mark_is_explained_only_for_a_cli_that_prints_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            records = Path(temporary)
+            for help_text, explained in (("Read a room.", False),
+                                         (f"Each line starts with {hook.OWNER_MARK} ...", True)):
+                with patch.object(hook, "read_help", return_value=help_text):
+                    text = hook.context({"room_name": "work", "room_id": "room-1"}, "cowchat",
+                                        records, str(uuid.uuid4()))
+                self.assertIn("session read", text)
+                self.assertEqual(hook.OWNER_MARK in text, explained, help_text)
+
+    def test_a_claude_p_run_gets_no_session(self):
+        # Nobody waits at a `claude -p` run for a message.
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Home(temporary)
+            home.env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+            for event in ("start", "working", "idle", "prompt", "end"):
+                self.assertEqual(home.event(event).stdout, "", event)
+            self.assertEqual(home.invocations(), [])
+            self.assertFalse((home.home / ".cowchat" / "claude-sessions").exists())
+            del home.env["CLAUDE_CODE_ENTRYPOINT"]
+            self.assertIn("hookSpecificOutput", home.event("start").stdout)
 
     def test_listener_switch_restores_the_background_wait_instruction(self):
         with tempfile.TemporaryDirectory() as temporary:

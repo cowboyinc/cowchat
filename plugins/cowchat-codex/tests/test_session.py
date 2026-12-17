@@ -21,6 +21,44 @@ spec.loader.exec_module(hook)
 
 
 class HookTests(unittest.TestCase):
+    def test_a_codex_exec_run_gets_no_session(self):
+        # Nobody waits at a `codex exec` run for a message. Codex names how a
+        # thread started in its transcript's first line.
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            (home / ".cowchat").mkdir()
+            (home / ".cowchat/hosted-bot.json").write_text(json.dumps({"url": "wss://chat.example/ws"}))
+            transcript = home / "rollout.jsonl"
+            payload = {"session_id": str(uuid.uuid4()), "cwd": root, "transcript_path": str(transcript)}
+
+            def started(meta):
+                transcript.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n"
+                                      + json.dumps({"type": "event_msg"}) + "\n")
+                calls = []
+
+                def fake_run(args, session_file=None):
+                    calls.append(args)
+                    return subprocess.CompletedProcess(args, 0, json.dumps({
+                        "room_id": "room-1", "room_name": "test-room",
+                        "session_file": str(home / ".cowchat/sessions/private.json")}), "")
+
+                with patch.object(hook.Path, "home", return_value=home), \
+                        patch.object(hook, "run", side_effect=fake_run), \
+                        patch.object(hook, "start_listener"), \
+                        patch("sys.stdout", new_callable=io.StringIO):
+                    hook.hook_main("start", payload)
+                return bool(calls)
+
+            self.assertFalse(started({"originator": "codex_exec", "source": "exec"}))
+            subagent = {"subagent": {"thread_spawn": {"parent_thread_id": "x", "depth": 1}}}
+            self.assertFalse(started({"originator": "codex_exec", "source": subagent}))
+            self.assertFalse((home / ".cowchat/codex-sessions").exists())
+            self.assertTrue(started({"originator": "codex-tui", "source": "cli"}))
+            self.assertTrue(hook.non_interactive({**payload, "transcript_path": str(transcript)}) is False)
+            for unreadable in ({}, {"transcript_path": str(home / "missing.jsonl")},
+                               {"transcript_path": str(home / ".cowchat/hosted-bot.json")}):
+                self.assertFalse(hook.non_interactive(unreadable), unreadable)
+
     def test_installed_app_cli_is_used_before_path(self):
         with tempfile.TemporaryDirectory() as root:
             home = Path(root)

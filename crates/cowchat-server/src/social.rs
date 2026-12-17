@@ -326,7 +326,11 @@ async fn action(
                         if let Ok(event) = state.store.social_session_state_by_id(id) {
                             broadcast_session_state(&state.broker, &state.store, &event);
                         }
-                        json!({"session_id":id,"room_id":room.room_id,"room_name":room.room_name,"session_token":room.session_token})
+                        // The account that owns the session. Its messages carry
+                        // this server's `sender_account_id` stamp, so `session
+                        // read` can tell the owner's own messages from others'.
+                        let account_id = state.store.social_principal(&key).map(|p| p.account_id);
+                        json!({"session_id":id,"room_id":room.room_id,"room_name":room.room_name,"session_token":room.session_token,"account_id":account_id})
                     }),
                 _ => Err(anyhow::anyhow!("invalid session fields")),
             }
