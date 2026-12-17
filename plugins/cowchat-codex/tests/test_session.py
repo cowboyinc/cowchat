@@ -80,6 +80,8 @@ class HookTests(unittest.TestCase):
             self.assertEqual(len(mappings), 1)
             record = json.loads(mappings[0].read_text())
             self.assertEqual(record["id"], calls[0][0][calls[0][0].index("--id") + 1])
+            # The room is kept beside the agent ID, as Claude's records keep it, for an app that posts to the session.
+            self.assertEqual(record["room_id"], "room-1")
             self.assertNotIn(record["id"], context)
             self.assertNotIn(record["session_file"], context)
             self.assertIn("`cowchat session reply <room> \"...\"`", context)

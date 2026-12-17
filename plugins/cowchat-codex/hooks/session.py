@@ -275,7 +275,8 @@ def hook_main(event, payload):
                 result = start(agent_id)
         save(directory, mapping, {
             "thread_id": identifier, "id": agent_id, "name": name, "folder": folder,
-            "branch": branch, "session_file": result["session_file"], "parent_pid": parent_pid,
+            "branch": branch, "session_file": result["session_file"], "room_id": result["room_id"],
+            "parent_pid": parent_pid,
             "parent_started": parent_started, "started_at": time.time(), "ended": False,
             "terminal": terminal(),
         })
