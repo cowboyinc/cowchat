@@ -64,6 +64,35 @@ final class SocialSignInTests: XCTestCase {
         XCTAssertFalse(SignInStub.requests.contains { $0.path == "/auth/social/exchange" })
     }
 
+    func testCancellingTheTaskEndsTheWaitForTheBrowser() async throws {
+        let api = try api()
+        let opened = expectation(description: "page opened")
+        let signIn = Task { @MainActor in
+            try await SocialSignIn.run(api: api, provider: "github", callback: SocialOAuthCallback()) { _ in
+                opened.fulfill()
+                return true
+            }
+        }
+        await fulfillment(of: [opened], timeout: 5)
+        let cancelled = Date()
+        signIn.cancel()
+        do {
+            _ = try await signIn.value
+            XCTFail("The sign-in finished")
+        } catch {}
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 2, "The wait ended at once, not when the sign-in expired")
+        XCTAssertFalse(SignInStub.requests.contains { $0.path == "/auth/social/exchange" })
+    }
+
+    func testALinkWithNoKeyIsRefusedBeforeTheServerIsAsked() async throws {
+        do {
+            _ = try await SocialSignIn.run(api: api(), provider: "google", callback: SocialOAuthCallback(),
+                                           authenticated: true) { _ in true }
+            XCTFail("The link went on without a key")
+        } catch {}
+        XCTAssertTrue(SignInStub.requests.isEmpty)
+    }
+
     func testTheSignInIsKeptUnderItsOwnService() throws {
         let store = MemoryStore()
         let session = SocialSession(endpoint: try XCTUnwrap(URL(string: "wss://chat.example/ws")), deviceKey: "csoc_key",
@@ -72,6 +101,8 @@ final class SocialSignInTests: XCTestCase {
         try session.save(to: store)
         XCTAssertEqual(try SocialSession.load(from: store), session)
         XCTAssertEqual(Array(store.values.keys), [SocialSession.credentialAccount])
+        store.values[SocialSession.credentialAccount] = "not base64 %%"
+        XCTAssertNil(try SocialSession.load(from: store), "As the Mac app did, an unreadable value counts as none saved")
         store.values[SocialSession.credentialAccount] = Data(#"{"endpoint":"wss://chat.example/ws","deviceKey":"master","account":{"id":"a","handle":"h","displayName":"d"},"scopeId":"x"}"#.utf8).base64EncodedString()
         XCTAssertThrowsError(try SocialSession.load(from: store), "Only a device key is a sign-in")
     }

@@ -30,7 +30,22 @@ public enum SocialSignIn {
     @MainActor
     public static func run(api: SocialAPI, provider: String, callback: SocialOAuthCallback, authenticated: Bool = false,
                            allowsPage: ((URL) -> Bool)? = nil, open: (URL) -> Bool) async throws -> Result {
+        // Without the key the server would take a link as a new sign-in, and could sign in to another account.
+        guard !authenticated || api.key != nil else {
+            throw CowchatConnectionError.transport("Sign in before linking another account.")
+        }
         defer { callback.cancel() }
+        return try await withTaskCancellationHandler {
+            try await steps(api: api, provider: provider, callback: callback, authenticated: authenticated,
+                            allowsPage: allowsPage, open: open)
+        } onCancel: {
+            Task { @MainActor in callback.cancel() }
+        }
+    }
+
+    @MainActor
+    private static func steps(api: SocialAPI, provider: String, callback: SocialOAuthCallback, authenticated: Bool,
+                              allowsPage: ((URL) -> Bool)?, open: (URL) -> Bool) async throws -> Result {
         let port = try await callback.start()
         let verifier = try SocialAPI.verifier()
         let start: SocialOAuthStart = try await api.request(
@@ -67,11 +82,11 @@ extension SocialSession {
     /// sign-in in its own Keychain service, as `KeychainCowchatCredentialStore(service:)` allows.
     public static let credentialAccount = "cowchat-social-session-v1"
 
-    /// The saved sign-in, or nil when none is saved. It throws when the saved one can't be read or isn't a sign-in.
+    /// The saved sign-in, or nil when none is saved or the saved value isn't base64. It throws when the store can't be
+    /// read, or the saved value isn't a sign-in.
     public static func load(from store: any CowchatCredentialStore,
                             account: String = credentialAccount) throws -> SocialSession? {
-        guard let encoded = try store.credential(for: account) else { return nil }
-        guard let data = Data(base64Encoded: encoded) else { throw CowchatCredentialStoreError.invalidCredentialData }
+        guard let encoded = try store.credential(for: account), let data = Data(base64Encoded: encoded) else { return nil }
         let saved = try JSONDecoder().decode(SocialSession.self, from: data)
         _ = try SocialAPI(endpoint: saved.endpoint, key: saved.deviceKey)
         guard saved.deviceKey.hasPrefix("csoc_"), UUID(uuidString: saved.scopeId) != nil else {

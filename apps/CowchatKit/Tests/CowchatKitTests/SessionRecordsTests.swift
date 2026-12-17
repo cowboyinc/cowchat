@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import XCTest
 @testable import CowchatKit
@@ -124,6 +125,20 @@ final class SessionRecordsTests: XCTestCase {
         XCTAssertEqual(RoomsStub.lastKey, "csoc_test")
     }
 
+    func testAnEndedSessionsRoomIsNotGiven() async throws {
+        // A 0.9.16 Codex record has no ended flag, so a Codex that was killed leaves it looking live.
+        try write(.codex, ["thread_id": sessionID, "id": "session:aaaaaaaa-2222-3333-4444-555555555555"])
+        RoomsStub.body = """
+        {"rooms":[{"room_id":"room-codex","name":"codex","owner_id":"acct","kind":"session","session":{"agent_id":"session:aaaaaaaa-2222-3333-4444-555555555555","name":"Codex · codex","harness":"codex","folder":"codex","branch":"main","started_at":1797483250,"last_seen":1797483260,"ended_at":1797483560}}]}
+        """
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RoomsStub.self]
+        let api = try SocialAPI(endpoint: XCTUnwrap(URL(string: "wss://chat.example/ws")), key: "csoc_test",
+                                session: URLSession(configuration: configuration))
+        let record = try await records.sessionRoom(harness: .codex, sessionID: sessionID, api: api)
+        XCTAssertNil(record)
+    }
+
     func testARecordWithARoomNeedsNoLookup() async throws {
         try write(.claude, claudeRecord())
         RoomsStub.lastPath = nil
@@ -158,3 +173,4 @@ final class RoomsStub: URLProtocol {
 
     override func stopLoading() {}
 }
+#endif

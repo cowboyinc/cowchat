@@ -1,3 +1,4 @@
+#if os(macOS)
 import CryptoKit
 import Darwin
 import Foundation
@@ -88,13 +89,15 @@ public struct CowchatSessionRecords {
     }
 
     /// The live record for a session with its room filled in. A record with no room, as an older Codex hook writes,
-    /// takes the room from the account's room list: the session room whose session is the record's agent.
+    /// takes the room from the account's room list: the session room whose session is the record's agent. Nil when
+    /// that session has ended, as one whose Codex was killed before its hook could mark the record does.
     public func sessionRoom(harness: CowchatSessionRecord.Harness, sessionID: String,
                             api: SocialAPI) async throws -> CowchatSessionRecord? {
         guard let record = record(harness: harness, sessionID: sessionID) else { return nil }
         if record.roomID != nil { return record }
         let list: SocialRooms = try await api.social(["rooms"])
-        guard let room = list.rooms.first(where: { $0.session?.agentId == record.agentID }) else { return nil }
+        guard let room = list.rooms.first(where: { $0.session?.agentId == record.agentID }),
+              room.session?.endedAt == nil else { return nil }
         return CowchatSessionRecord(harness: record.harness, agentID: record.agentID, roomID: room.roomId,
                                     orcaHandle: record.orcaHandle, app: record.app, startedAt: record.startedAt)
     }
@@ -158,3 +161,4 @@ public struct CowchatSessionRecords {
         let terminal: Terminal?
     }
 }
+#endif
