@@ -223,11 +223,15 @@ def parent_process():
 
 
 def non_interactive(payload):
-    """Whether this thread is a `codex exec` run, or a subagent one started.
-    Nobody waits at it for a message, so it gets no Cowchat session. Codex
-    writes how the thread started in the first line of its transcript before
-    SessionStart: `codex exec` as originator `codex_exec` and source `exec`.
-    A transcript that can't be read counts as interactive."""
+    """Whether this thread is starting as a `codex exec` run, or a subagent
+    one started. Nobody waits at it for a message, so it gets no Cowchat
+    session. Codex writes how the thread started in the first line of its
+    transcript before SessionStart: `codex exec` as originator `codex_exec`
+    and source `exec`. A resumed thread's first line says how it first
+    started, not how it runs now, so a resume counts as interactive, as does
+    a transcript that can't be read."""
+    if payload.get("source") == "resume":
+        return False
     try:
         with open(payload["transcript_path"], "rb") as stream:
             first = json.loads(stream.readline(1 << 20))
@@ -239,7 +243,9 @@ def non_interactive(payload):
 
 
 def hook_main(event, payload):
-    if non_interactive(payload):
+    # Only at the start: a session that registered always gets its later
+    # events, so it can end.
+    if event == "start" and non_interactive(payload):
         return
     identifier = str(uuid.UUID(payload["session_id"]))
     home = Path.home() / ".cowchat"

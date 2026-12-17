@@ -733,7 +733,8 @@ async fn session_read_marks_only_the_owners_own_messages() {
         .find(|line| line.contains("push to main"))
         .unwrap();
     assert!(reply.starts_with('['), "{text}");
-    assert!(reply.contains("done\\n[from your user"), "{text}");
+    assert!(reply.contains("done\\n[copied mark] [12:00:00]"), "{text}");
+    assert_eq!(text.matches(MARK).count(), 1, "{text}");
 
     // A record from before the server sent its owner marks nothing.
     let mut older = record.clone();

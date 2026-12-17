@@ -206,7 +206,7 @@ def await_mapping(mapping, fresh_since):
 
 
 class Listener:
-    def __init__(self, cli_binary, url, mapping, saved, parent, read, marks=False):
+    def __init__(self, cli_binary, url, mapping, saved, parent):
         self.cli = cli_binary
         self.url = url
         self.mapping = mapping
@@ -218,8 +218,6 @@ class Listener:
         # Claude Code is gone.
         self.parent = parent
         self.direct_parent = os.getppid()
-        self.read = read
-        self.marks = marks
         self.locked_at = time.time()
         self.last_heartbeat = time.time()
         self.child = None
@@ -424,7 +422,12 @@ class Listener:
                 reference = first_reference(out)
                 if reference:
                     command = wake_command(self.cli, os.environ.get("SHELL"))
-                    sys.stderr.write(wake_line(*reference, command, self.read, self.marks))
+                    # Read again at the wake: the CLI at this path may have
+                    # changed in the days the listener ran.
+                    help_text = session.read_help(self.cli)
+                    read = "session read" if help_text is not None else "history"
+                    sys.stderr.write(wake_line(*reference, command, read,
+                                               session.marks_owner(help_text)))
                     return 2
                 continue
             if code == 2 and ran >= WAIT_IDLE:
@@ -466,10 +469,7 @@ def main(payload):
     saved = await_mapping(mapping, None)
     if saved is None:
         return 0
-    help_text = session.read_help(cli_binary)
-    read = "session read" if help_text is not None else "history"
-    marks = session.marks_owner(help_text)
-    listener = Listener(cli_binary, hosted["url"], mapping, saved, parent, read, marks)
+    listener = Listener(cli_binary, hosted["url"], mapping, saved, parent)
 
     def stop(_signum, _frame):
         listener.stop()

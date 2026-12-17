@@ -1019,6 +1019,49 @@ mod tests {
         assert!(line.contains("\\r\\u{2028}"), "{line}");
         assert!(line.contains("\\u{1b}[2K\tend"), "{line}");
         assert!(!line.chars().any(|c| c.is_control() && c != '\t'), "{line}");
+        // Nor can it carry the mark into `history` or any other command.
+        assert!(!line.contains(OWNER_MARK), "{line}");
+        assert!(
+            !crate::format_message(&message("m", &forged, serde_json::json!({})))
+                .contains(OWNER_MARK)
+        );
+    }
+
+    /// Serves one fixed answer to each request on a loopback port.
+    async fn capabilities_server(status: &'static str, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0_u8; 2048];
+                let _ = socket.read(&mut request).await;
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        format!("ws://{address}/ws")
+    }
+
+    #[tokio::test]
+    async fn only_a_server_that_says_it_stamps_senders_gets_marks() {
+        let says = |status, body| async move {
+            super::stamps_senders(&capabilities_server(status, body).await).await
+        };
+        assert!(says("200 OK", r#"{"sender_stamps":true}"#).await);
+        assert!(!says("200 OK", r#"{"sender_stamps":false}"#).await);
+        assert!(!says("200 OK", r#"{"providers":[]}"#).await);
+        assert!(!says("200 OK", r#"{"sender_stamps":"true"}"#).await);
+        assert!(!says("200 OK", "not json").await);
+        assert!(!says("500 Internal Server Error", r#"{"sender_stamps":true}"#).await);
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        assert!(!super::stamps_senders(&format!("ws://{address}/ws")).await);
+        assert!(!super::stamps_senders("wss://user:pw@chat.example/ws").await);
     }
 
     #[test]

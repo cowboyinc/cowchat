@@ -368,7 +368,7 @@ class ListenerTest(unittest.TestCase):
             saved = session.load(fixture.mapping)
             waiter = listener.Listener.__new__(listener.Listener)
             waiter.__init__(fixture.cli, "wss://chat.example/ws", fixture.mapping, saved,
-                            (os.getppid(), "now"), "session read")
+                            (os.getppid(), "now"))
             # Claude Code quit: SessionEnd marked the mapping ended.
             fixture.write_mapping(ended=True, session_file=None)
             with patch.dict(os.environ, fixture.env):

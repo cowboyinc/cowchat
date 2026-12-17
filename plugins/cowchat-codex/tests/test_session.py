@@ -54,7 +54,11 @@ class HookTests(unittest.TestCase):
             self.assertFalse(started({"originator": "codex_exec", "source": subagent}))
             self.assertFalse((home / ".cowchat/codex-sessions").exists())
             self.assertTrue(started({"originator": "codex-tui", "source": "cli"}))
-            self.assertTrue(hook.non_interactive({**payload, "transcript_path": str(transcript)}) is False)
+            # A resumed exec thread may have a person at it now.
+            payload["source"] = "resume"
+            self.assertTrue(started({"originator": "codex_exec", "source": "exec"}))
+            del payload["source"]
+            self.assertTrue(hook.non_interactive(payload))
             for unreadable in ({}, {"transcript_path": str(home / "missing.jsonl")},
                                {"transcript_path": str(home / ".cowchat/hosted-bot.json")}):
                 self.assertFalse(hook.non_interactive(unreadable), unreadable)

@@ -343,8 +343,24 @@ class SessionHookTest(unittest.TestCase):
                 self.assertEqual(home.event(event).stdout, "", event)
             self.assertEqual(home.invocations(), [])
             self.assertFalse((home.home / ".cowchat" / "claude-sessions").exists())
-            del home.env["CLAUDE_CODE_ENTRYPOINT"]
-            self.assertIn("hookSpecificOutput", home.event("start").stdout)
+            # An interactive session keeps its session whatever its prompt
+            # says, even ` -p ` on its command line.
+            claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                       "mkdir", "-p", "out"])
+            try:
+                home.env.update(CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_PID=str(claude.pid))
+                self.assertIn("hookSpecificOutput", home.event("start").stdout)
+            finally:
+                claude.kill()
+                claude.wait()
+            # A `claude -p --resume` of that session leaves it alone, so its
+            # end doesn't end the interactive session.
+            home.env.update(CLAUDE_CODE_ENTRYPOINT="sdk-cli")
+            del home.env["CLAUDE_PID"]
+            before = home.mapping()[1]
+            home.event("end")
+            self.assertEqual(home.mapping()[1], before)
+            self.assertFalse(before["ended"])
 
     def test_listener_switch_restores_the_background_wait_instruction(self):
         with tempfile.TemporaryDirectory() as temporary:

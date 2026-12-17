@@ -231,7 +231,14 @@ fn file_message_tag(msg: &ChatMessage) -> Option<String> {
     Some(tag)
 }
 
+/// The text of a message line, with any copy of `session read`'s owner mark
+/// in a name or a message changed, so no command prints the mark that a
+/// message wrote itself.
 fn format_message(msg: &ChatMessage) -> String {
+    format_message_raw(msg).replace(session::OWNER_MARK, "[copied mark]")
+}
+
+fn format_message_raw(msg: &ChatMessage) -> String {
     let ts = msg.timestamp.format("%H:%M:%S");
     let is_system = msg.metadata.get("type").and_then(|v| v.as_str()) == Some("system");
     if is_system {
