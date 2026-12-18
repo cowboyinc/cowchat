@@ -207,6 +207,11 @@ final class TeamStore: ObservableObject {
     /// The team the page shows, from a server with Workspace teams, whose ID a conversation with one of its sessions
     /// names.
     @Published private(set) var team: TeamReply.Team?
+    /// Every member of the team with their role, for an admin (Google teams plan, T2). Nil for an ordinary member, who
+    /// gets no Members list, and on a server without teams.
+    @Published private(set) var members: [TeamReply.Member]?
+    /// Why the last Remove or Make admin failed, under the Members list's head, until the next one.
+    @Published private(set) var memberFailure: String?
     @Published var query = ""
     /// The people whose more row is open. It is not kept across launches.
     @Published var expanded: Set<String> = []
@@ -242,6 +247,8 @@ final class TeamStore: ObservableObject {
         isLoaded = false
         sharing = nil
         team = nil
+        members = nil
+        memberFailure = nil
         expanded = []
     }
 
@@ -266,7 +273,40 @@ final class TeamStore: ObservableObject {
         if fresh != groups { groups = fresh }
         if sharing != reply.sharing { sharing = reply.sharing }
         if team != reply.team { team = reply.team }
+        if members != reply.members { members = reply.members }
         isLoaded = true
+    }
+
+    /// What an admin does to a member from the Members list.
+    enum MemberAction {
+        /// `DELETE /social/v1/teams/{id}/members/{account}`, which keeps them out until an admin lets them back.
+        case remove
+        /// `POST /social/v1/teams/{id}/members/{account}/admin`.
+        case makeAdmin
+    }
+
+    /// Removes a member or makes them an admin, then reads the page again for the roster and roles the server now
+    /// holds. A refusal, such as one for a person who is no longer an admin, says why under the list's head.
+    func perform(_ action: MemberAction, on member: TeamReply.Member, social: SocialStore) async {
+        guard let teamID = team?.id else { return }
+        memberFailure = nil
+        var failure: String?
+        let done = await social.perform(onFailure: { failure = $0 }) { api in
+            switch action {
+            case .remove:
+                let _: SocialAcknowledgement = try await api.social(["teams", teamID, "members", member.id],
+                                                                    method: "DELETE", body: [:])
+            case .makeAdmin:
+                let _: SocialAcknowledgement = try await api.social(["teams", teamID, "members", member.id, "admin"],
+                                                                    method: "POST", body: [:])
+            }
+        }
+        // copy:
+        if !done, let failure {
+            let verb = action == .remove ? "remove" : "make an admin of"
+            memberFailure = "Couldn't \(verb) \(member.account.displayName). \(failure)"
+        }
+        await refresh(social: social)
     }
 
     /// Turns the person's own work on or off on Team, then asks again.
@@ -285,6 +325,16 @@ final class TeamStore: ObservableObject {
 
     /// The people the page shows: everyone, or while searching, those with a matching row.
     var shownGroups: [TeamGroup] { TeamList.filtered(groups, query: query) }
+
+    /// The Members list an admin sees: every member, or while searching, those whose name or handle matches. Nil for
+    /// anyone else.
+    var shownMembers: [TeamReply.Member]? {
+        guard isSearching else { return members }
+        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return members?.filter {
+            $0.account.displayName.lowercased().contains(typed) || $0.account.handle.lowercased().contains(typed)
+        }
+    }
 
     var countLine: String {
         TeamList.count(shown: shownGroups.reduce(0) { $0 + $1.sessions.count }, total: total, narrowed: isSearching)

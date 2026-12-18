@@ -3,7 +3,8 @@ import CowchatKit
 
 /// The Team page: the header with the count under the title and the team field and the search at its end, then one
 /// group per person who shares their work, 32 apart, each with a head, up to five rows with the Inbox's seams between
-/// them and a row for the rest, in one column of 600.
+/// them and a row for the rest, in one column of 600. An admin also sees the team's Members last, with Remove and Make
+/// admin (Google teams plan, T3).
 struct TeamPage: View {
     /// The column's width: narrower than the message column's 760, so a row's state sits near its session's name.
     static let columnWidth: CGFloat = 600
@@ -15,6 +16,8 @@ struct TeamPage: View {
     @FocusState private var isSearchFocused: Bool
     /// The rows' width with their insets, which the header takes.
     @State private var rowsWidth: CGFloat?
+    /// The widest end of the Members list's rows, which every row takes so the handles line up.
+    @State private var memberEndWidth: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -29,10 +32,10 @@ struct TeamPage: View {
                 }
             }
             if team.isLoaded {
-                if team.groups.isEmpty {
+                if team.groups.isEmpty && team.members == nil {
                     // copy:
                     emptyLine("No one on your team is sharing live sessions.")
-                } else if team.shownGroups.isEmpty {
+                } else if team.shownGroups.isEmpty && (team.shownMembers ?? []).isEmpty {
                     // copy:
                     emptyLine("Nothing matches.")
                 } else {
@@ -43,11 +46,13 @@ struct TeamPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onPreferenceChange(PageRowsWidthKey.self) { rowsWidth = $0 }
+        .onPreferenceChange(FriendsEndWidthKey.self) { memberEndWidth = $0 }
     }
 
-    /// The count once the server has answered and someone shares their work; an empty page says so in its line.
+    /// The count once the server has answered and someone shares their work, or the person is an admin, whose page
+    /// lists the members; an empty page says so in its line.
     private var caption: String? {
-        team.isLoaded && !team.groups.isEmpty ? team.countLine : nil
+        team.isLoaded && (!team.groups.isEmpty || team.members != nil) ? team.countLine : nil
     }
 
     private func emptyLine(_ text: String) -> some View {
@@ -89,6 +94,9 @@ struct TeamPage: View {
                         }
                     }
                 }
+                if let members = team.shownMembers, !members.isEmpty || team.memberFailure != nil {
+                    membersList(members)
+                }
             }
             .frame(maxWidth: Self.columnWidth, alignment: .leading)
             // The list starts with a head, as Friends' does, and the header with its count ends a little under it.
@@ -100,6 +108,96 @@ struct TeamPage: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.automatic)
+    }
+
+    /// An admin's Members list: its head, the line saying why the last Remove or Make admin failed, and each member as
+    /// a Friends row, with Admin at its end for an admin and the ⋯ for what the person may do to them.
+    private func membersList(_ members: [TeamReply.Member]) -> some View {
+        let social = workspace.social
+        return VStack(alignment: .leading, spacing: 0) {
+            // copy:
+            TeamGroupHead(title: "Members")
+            if let failure = team.memberFailure {
+                Text(failure)
+                    .gallopText(.bodyS, color: SemanticColor.textError)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+            ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
+                if index > 0 { PageRowSeam() }
+                TeamMemberRow(member: member, isViewer: member.id == social.account?.id, endWidth: memberEndWidth,
+                              isEnabled: social.canPerform) { action in
+                    Task { await team.perform(action, on: member, social: social) }
+                }
+            }
+        }
+    }
+}
+
+/// One member in an admin's Members list, as a friend's row is drawn (`FriendRow`): not a button and with no hover fill,
+/// "Admin" at its end for an admin, and the 24 ⋯ while the pointer is over the row, with Make admin for a member and
+/// Remove for anyone but the person, the same items in its right-click menu. Its accessible element reads the name,
+/// handle and role, with the items as its actions.
+struct TeamMemberRow: View {
+    let member: TeamReply.Member
+    let isViewer: Bool
+    let endWidth: CGFloat
+    let isEnabled: Bool
+    let act: (TeamStore.MemberAction) -> Void
+    @State private var isHovering = false
+
+    private var actions: [TeamStore.MemberAction] {
+        (member.isAdmin ? [] : [.makeAdmin]) + (isViewer ? [] : [.remove])
+    }
+
+    var body: some View {
+        FriendRow(person: member.account, endWidth: endWidth) {
+            HStack(spacing: 8) {
+                if member.isAdmin {
+                    // copy:
+                    Text("Admin").gallopText(.bodyS, color: SemanticColor.textTertiary).lineLimit(1)
+                }
+                // Every row keeps the ⋯'s place, so the roles line up.
+                ZStack {
+                    if !actions.isEmpty {
+                        // copy:
+                        PageRowMoreMenu(isVisible: isHovering,
+                                        accessibilityLabel: "Actions for \(member.account.displayName)") { items }
+                    }
+                }
+                .frame(width: 24, height: 24)
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu { if !actions.isEmpty { items } }
+        .onHover { isHovering = $0 }
+        // The row does nothing when pressed, so its element's press does nothing either.
+        .macAccessibleAction(label: Self.label(for: member),
+                             namedActions: isEnabled ? actions.map { action in
+                                 MacNamedAction(name: Self.title(of: action)) { act(action) }
+                             } : []) {}
+    }
+
+    @ViewBuilder private var items: some View {
+        ForEach(actions, id: \.self) { action in
+            Button(Self.title(of: action), role: action == .remove ? .destructive : nil) { act(action) }
+                .disabled(!isEnabled)
+        }
+    }
+
+    // copy:
+    static func title(of action: TeamStore.MemberAction) -> String {
+        switch action {
+        case .makeAdmin: return "Make admin"
+        case .remove: return "Remove"
+        }
+    }
+
+    // copy:
+    /// "Nico Park, @nico", with ", admin" for an admin.
+    static func label(for member: TeamReply.Member) -> String {
+        "\(member.account.displayName), @\(member.account.handle)" + (member.isAdmin ? ", admin" : "")
     }
 }
 
