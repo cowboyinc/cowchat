@@ -99,6 +99,9 @@ final class ChatStore: ObservableObject {
     /// The message the selected room's feed opens at in place of its newest, as an Inbox item asks (`MessageFocus`).
     @Published private(set) var focus: MessageFocus?
     private var focusTickets = 0
+    /// The lowest sequence the selected room's loaded history reaches, counting the thinking pulses the feed leaves out,
+    /// so a search for an older message asks for the page below it.
+    private var historyFloorSeq: Int?
     /// Called with each `session_state` frame, which says one of the person's sessions registered, changed state or
     /// ended (navigation note, section 4.1).
     var onSessionState: ((SessionStateEvent) -> Void)?
@@ -978,6 +981,7 @@ final class ChatStore: ObservableObject {
         rooms = []
         selectedRoomID = nil
         messages = []
+        historyFloorSeq = nil
         focus = nil
         roomMembers = []
         draft = ""
@@ -1183,10 +1187,11 @@ final class ChatStore: ObservableObject {
         markSelectedRoomRead()
         draft = draftsByRoomID[room.roomID] ?? ""
         messages = []
+        historyFloorSeq = nil
         roomMembers = []
         guard connectionStatus.isConnected else {
             isLoadingMessages = false
-            settleFocus(in: room.roomID, as: .missing)
+            settleFocus(in: room.roomID, as: .failed)
             return
         }
         isLoadingMessages = true
@@ -1249,6 +1254,7 @@ final class ChatStore: ObservableObject {
                 lastSeenSeqByRoomID[room.roomID] = max(lastSeenSeqByRoomID[room.roomID] ?? 0, maxSeq)
                 let history = Self.visibleMessages(in: rawHistory)
                 messages = Self.merging(history: history, live: messages)
+                historyFloorSeq = rawHistory.map(\.seq).min()
                 if let latest = messages.last(where: showsInFeed) { updateRoomPreview(from: latest) }
                 await findFocus(in: room.roomID)
                 guard generation == roomSelectionGeneration, selectedRoomID == room.roomID else { return }
@@ -1259,7 +1265,7 @@ final class ChatStore: ObservableObject {
                       expectedProfileGeneration == profileGeneration,
                       generation == roomSelectionGeneration,
                       selectedRoomID == room.roomID else { return }
-                settleFocus(in: room.roomID, as: .missing)
+                settleFocus(in: room.roomID, as: .failed)
                 present(error)
             }
             if !Task.isCancelled,
@@ -1282,8 +1288,10 @@ final class ChatStore: ObservableObject {
             /// The room's history is loading, or earlier pages are read until the message turns up.
             case searching
             case found
-            /// The history couldn't load, or holds no such message.
+            /// The pages read hold no such message: the room's start came first, or `focusPageLimit` pages did.
             case missing
+            /// The room's history, or a page of it, couldn't load.
+            case failed
         }
 
         let roomID: String
@@ -1294,7 +1302,7 @@ final class ChatStore: ObservableObject {
     }
 
     /// How many pages of 100 before the loaded ones a focus reads for its message before it gives up.
-    static let focusPageLimit = 20
+    static let focusPageLimit = 5
 
     /// Opens the selected room's feed at `messageID`, reading earlier pages until it turns up, or selects `room` with
     /// that focus when another room is selected.
@@ -1322,8 +1330,10 @@ final class ChatStore: ObservableObject {
         focus?.state = state
     }
 
-    /// Finds the focused message among the loaded ones, or reads pages of 100 before the oldest loaded with the
-    /// history-by-sequence call until it turns up, the room's start is reached, or `focusPageLimit` pages are read.
+    /// Finds the focused message among the loaded ones, or reads pages of 100 below the lowest sequence loaded with
+    /// the history-by-sequence call until it turns up, the room's start is reached, or `focusPageLimit` pages are read.
+    /// Each page goes on from the lowest sequence it held, thinking pulses included, so a page of nothing but pulses
+    /// still leads to the next. A room switch cancels the page on its way, as it cancels the first load.
     private func findFocus(in roomID: String) async {
         guard let focus, focus.roomID == roomID, focus.state == .searching else { return }
         let ticket = focus.ticket
@@ -1331,32 +1341,45 @@ final class ChatStore: ObservableObject {
         func current() -> Bool {
             self.focus?.ticket == ticket && selectedRoomID == roomID && generation == roomSelectionGeneration
         }
-        var oldest = messages.map(\.seq).min()
+        var failed = false
         for _ in 0..<Self.focusPageLimit where !messages.contains(where: { $0.id == focus.messageID }) {
-            guard let before = oldest else { break }
+            guard let before = ([historyFloorSeq] + messages.map(\.seq)).compactMap({ $0 }).min() else { break }
             let page: [ChatMessage]
             do {
-                page = try await connection.history(roomID: roomID, limit: 100, beforeSeq: before, kinds: [])
+                page = try await cancellableHistory(selectionGeneration: generation) { [connection] in
+                    try await connection.history(roomID: roomID, limit: 100, beforeSeq: before, kinds: [])
+                }
             } catch {
+                failed = true
                 break
             }
             guard current() else { return }
             let earlier = page.filter { $0.seq < before }
             guard !earlier.isEmpty else { break }
             messages = Self.merging(history: Self.visibleMessages(in: earlier), live: messages)
-            oldest = earlier.map(\.seq).min()
+            historyFloorSeq = earlier.map(\.seq).min()
         }
         guard current() else { return }
-        settleFocus(in: roomID, as: messages.contains(where: { $0.id == focus.messageID }) ? .found : .missing)
+        let found = messages.contains { $0.id == focus.messageID }
+        settleFocus(in: roomID, as: found ? .found : failed ? .failed : .missing)
     }
 
     private func loadRoomHistory(
         roomID: String,
         selectionGeneration: Int
     ) async throws -> [ChatMessage] {
-        let task = Task { [connection] in
+        try await cancellableHistory(selectionGeneration: selectionGeneration) { [connection] in
             try await connection.history(roomID: roomID, limit: 100)
         }
+    }
+
+    /// Runs a request for the selected room's history as the one a new selection cancels (`cancelRoomHistoryLoad`), so
+    /// opening another room never waits for it.
+    private func cancellableHistory(
+        selectionGeneration: Int,
+        _ request: @escaping () async throws -> [ChatMessage]
+    ) async throws -> [ChatMessage] {
+        let task = Task { try await request() }
         roomHistoryTask = task
         roomHistoryTaskGeneration = selectionGeneration
         defer {
@@ -2539,6 +2562,7 @@ final class ChatStore: ObservableObject {
                 excess = min(excess, kept)
             }
             messages.removeFirst(excess)
+            if excess > 0 { historyFloorSeq = messages.first?.seq }
         }
         updateRoomActivity(from: message)
     }
@@ -2741,6 +2765,7 @@ final class ChatStore: ObservableObject {
             roomSelectionGeneration += 1
             selectedRoomID = nil
             messages = []
+            historyFloorSeq = nil
             roomMembers = []
             isLoadingMessages = false
         }
@@ -2787,6 +2812,7 @@ final class ChatStore: ObservableObject {
         guard let fallback else {
             selectedRoomID = nil
             messages = []
+            historyFloorSeq = nil
             roomMembers = []
             isLoadingMessages = false
             return

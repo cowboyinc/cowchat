@@ -7,6 +7,7 @@ struct ChatRoomView: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     @EnvironmentObject private var sessions: LiveSessions
     @Environment(\.roomOffersPeople) private var roomOffersPeople
+    @Environment(\.roomSaysWhenItsMessageIsMissing) private var roomSaysWhenItsMessageIsMissing
     let room: Room
     @Binding var isSidebarVisible: Bool
     @State private var isRoomKeyPresented = false
@@ -419,6 +420,18 @@ struct ChatRoomView: View {
         return nil
     }
 
+    /// The line over the field when the focused message can't be shown, in a room that says so.
+    private var focusProblem: (text: String, icon: GallopIcon, fallback: String)? {
+        guard roomSaysWhenItsMessageIsMissing, let focus else { return nil }
+        switch focus.state {
+        // copy:
+        case .missing: return ("Can't find this message in this room.", .search, "magnifyingglass")
+        // copy:
+        case .failed: return ("Can't load this message.", .warning, "exclamationmark.triangle")
+        case .searching, .found: return nil
+        }
+    }
+
     /// Opens the run of hidden messages holding the focused message, so its row is drawn.
     private func openFocusedRun() {
         guard let focus, focus.state == .found else { return }
@@ -792,10 +805,20 @@ struct ChatRoomView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The message field and Send, under the feed, with the line confirming a copy of the connect prompt, and the room
-    /// key's or the connection's line, above them when the room needs one.
+    /// The message field and Send, under the feed, with the line saying the Inbox's message can't be shown, the line
+    /// confirming a copy of the connect prompt, and the room key's or the connection's line, above them when the room
+    /// needs one.
     private var composer: some View {
         VStack(spacing: 0) {
+            if let focusProblem {
+                Label {
+                    Text(focusProblem.text)
+                } icon: {
+                    GallopIconView(icon: focusProblem.icon, fallbackSystemName: focusProblem.fallback, size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
+            }
             if let copiedAccess {
                 Label {
                     Text(copiedAccess.confirmation)

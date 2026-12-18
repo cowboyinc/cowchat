@@ -1524,22 +1524,32 @@ final class InboxSelectionTests: XCTestCase {
     /// Message `seq` of r1 as the server sends it, `f<seq>`: Renzo's, or his session's, which the room hides, when
     /// `hidden`, with `tags`. `long` runs it over several lines, so a room of 30 scrolls.
     private func numbered(_ seq: Int, in roomID: String = "r1", long: Bool = true, hidden: Bool = false,
-                          tags: [String] = []) throws -> ChatMessage {
-        let words = long ? " The reconnect fix holds after a restart, the badge counts invitations, and the log is "
-            + "attached for the release notes. The narrow window case still needs a check before the build goes out, "
-            + "since the feed rewraps every row when the window changes width." : ""
+                          tags: [String] = [], thinking: Bool = false) throws -> ChatMessage {
         var metadata: [String: Any] = ["sender_kind": hidden ? "agent" : "person"]
         if !tags.isEmpty { metadata["tags"] = tags.map { ["key": $0] } }
+        if thinking { metadata["type"] = "thinking" }
         let wire: [String: Any] = [
             "message_id": "f\(seq)", "room_id": roomID, "agent_id": hidden ? "renzo-session" : "renzo-mac",
-            "agent_name": hidden ? "release-notes" : "Renzo", "content": "\(seq).\(words)", "metadata": metadata,
+            "agent_name": hidden ? "release-notes" : "Renzo", "content": Self.text(of: seq, long: long),
+            "metadata": metadata,
             "timestamp": String(format: "2026-12-08T%02d:%02d:00Z", 4 + seq / 60, seq % 60), "seq": seq]
         return try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: wire))
     }
 
-    /// Inbox requests for r1's messages `seqs`.
-    private func requests(_ seqs: [Int]) -> [InboxServer.Row] {
-        seqs.map { .init(id: "f\($0)", room: "r1", at: String(format: "2026-12-08T%02d:%02d:00Z", 4 + $0 / 60, $0 % 60)) }
+    /// The text of r1's message `seq`.
+    private static func text(of seq: Int, long: Bool) -> String {
+        let words = long ? " The reconnect fix holds after a restart, the badge counts invitations, and the log is "
+            + "attached for the release notes. The narrow window case still needs a check before the build goes out, "
+            + "since the feed rewraps every row when the window changes width." : ""
+        return "\(seq).\(words)"
+    }
+
+    /// Inbox requests for r1's messages `seqs`, each with its message's text, so the row reads as the message it opens.
+    private func requests(_ seqs: [Int], long: Bool = true) -> [InboxServer.Row] {
+        seqs.map {
+            .init(id: "f\($0)", room: "r1", at: String(format: "2026-12-08T%02d:%02d:00Z", 4 + $0 / 60, $0 % 60),
+                  content: Self.text(of: $0, long: long))
+        }
     }
 
     /// The Inbox page in a 1000 by 700 window, ordered in far off any screen.
@@ -1648,7 +1658,7 @@ final class InboxSelectionTests: XCTestCase {
     /// turns up. A request whose message the room no longer holds stays unread.
     func testARequestOlderThanTheFirstPageIsFoundInEarlierPages() async throws {
         let history = try (1...150).map { try numbered($0, long: false) }
-        let setup = try await setUp(InboxServer(rows: requests([10, 151])), histories: ["r1": history])
+        let setup = try await setUp(InboxServer(rows: requests([10, 151], long: false)), histories: ["r1": history])
         let inbox = setup.workspace.inbox
         await refresh(setup)
         XCTAssertFalse(setup.account.messages.contains { $0.id == "f10" }, "The first page starts at f51")
@@ -1701,12 +1711,12 @@ final class InboxSelectionTests: XCTestCase {
         setup.accountConnection.historyError = CowchatConnectionError.transport("History unavailable")
         await setup.workspace.selectInInbox(try item("message.m2", in: inbox))
         XCTAssertEqual(setup.account.selectedRoomID, "r2", "The room is selected")
-        XCTAssertEqual(setup.account.focus?.state, .missing)
+        XCTAssertEqual(setup.account.focus?.state, .failed)
         XCTAssertTrue(isUnread("message.m2", in: inbox))
 
         await setup.workspace.openInboxSelection()
         XCTAssertNil(setup.workspace.page, "Return opened the room")
-        XCTAssertEqual(setup.account.focus?.state, .missing)
+        XCTAssertEqual(setup.account.focus?.state, .failed)
         XCTAssertTrue(isUnread("message.m2", in: inbox), "Still unread")
     }
 
@@ -1770,7 +1780,7 @@ final class InboxSelectionTests: XCTestCase {
     /// While an older request shows, new arrivals trim the feed to its newest 200 messages but keep the request's.
     func testALiveArrivalKeepsTheShownRequestLoaded() async throws {
         let history = try (1...250).map { try numbered($0, long: false) }
-        let setup = try await setUp(InboxServer(rows: requests([60])), histories: ["r1": history])
+        let setup = try await setUp(InboxServer(rows: requests([60], long: false)), histories: ["r1": history])
         let inbox = setup.workspace.inbox
         await refresh(setup)
         await setup.workspace.selectInInbox(try item("message.f60", in: inbox))
@@ -1785,6 +1795,88 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(setup.account.messages.first?.id, "f60", "Trimmed up to the shown request and no further")
         try showFocusedMessage(setup)
         XCTAssertFalse(isUnread("message.f60", in: inbox))
+    }
+
+    /// A request whose message is under a page of nothing but thinking pulses: the feed shows none of the page, but
+    /// the next page is asked for below the page's own lowest sequence, and holds the message.
+    func testARequestUnderAPageOfThinkingPulsesIsFound() async throws {
+        let history = try (1...150).map { try numbered($0, long: false, thinking: $0 > 20) }
+        let setup = try await setUp(InboxServer(rows: requests([10], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.selectInInbox(try item("message.f10", in: inbox))
+        XCTAssertEqual(setup.accountConnection.historyBySequenceRequests.map(\.beforeSeq), [51],
+                       "Below the first page's lowest pulse")
+        XCTAssertEqual(setup.account.focus?.state, .found)
+        XCTAssertEqual(setup.account.messages.map(\.id), (1...20).map { "f\($0)" }, "The pulses stay out of the feed")
+    }
+
+    /// The bottom of the room's feed, in the window: a line over the field raises it.
+    private func feedBottom<Content: View>(in host: SheetHost<Content>) throws -> CGFloat {
+        let feed = try feed(in: host)
+        return feed.convert(feed.bounds, to: nil).minY
+    }
+
+    /// The search for an older message reads five pages before it gives up. The item stays unread, and the Inbox's
+    /// room says in a line over its field that the message can't be found, or, when a page fails, that it can't load.
+    func testTheSearchStopsAfterFivePagesAndTheInboxSaysSo() async throws {
+        let history = try (1...700).map { try numbered($0, long: false) }
+        let setup = try await setUp(InboxServer(rows: requests([10, 50, 690], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f690", in: inbox))
+        try await until(host, "a request on the first page is read once it shows") { !isUnread("message.f690", in: inbox) }
+        let plain = try feedBottom(in: host)
+
+        await setup.workspace.selectInInbox(try item("message.f10", in: inbox))
+        XCTAssertEqual(setup.accountConnection.historyBySequenceRequests.map(\.beforeSeq), [601, 501, 401, 301, 201])
+        XCTAssertEqual(setup.account.focus?.state, .missing, "f10 is on the sixth page")
+        XCTAssertEqual(setup.account.messages.count, 600, "f101 to f700")
+        host.settle(for: 0.3)
+        XCTAssertGreaterThan(try feedBottom(in: host), plain + 10, "A line over the field says it can't be found")
+        XCTAssertTrue(isUnread("message.f10", in: inbox))
+
+        setup.accountConnection.historyBySequenceError = CowchatConnectionError.transport("History unavailable")
+        await setup.workspace.selectInInbox(try item("message.f50", in: inbox))
+        XCTAssertEqual(setup.account.focus?.state, .failed)
+        host.settle(for: 0.3)
+        XCTAssertGreaterThan(try feedBottom(in: host), plain + 10, "A line over the field says it can't load")
+        XCTAssertTrue(isUnread("message.f50", in: inbox))
+
+        setup.accountConnection.historyBySequenceError = nil
+        await setup.workspace.selectInInbox(try item("message.f690", in: inbox))
+        host.settle(for: 0.3)
+        XCTAssertEqual(try feedBottom(in: host), plain, accuracy: 1, "A message that shows has no line")
+    }
+
+    /// Opening another room while an older page is read for a request doesn't wait for the page: the new selection
+    /// cancels it, as it cancels the first history load, and the request stays unread. The request's room wasn't open,
+    /// so the page is read in the room's opening, which the next room's opening would otherwise wait for.
+    func testOpeningAnotherRoomWhileAnOlderPageLoadsCancelsIt() async throws {
+        let history = try (1...150).map { try numbered($0, long: false) }
+        let setup = try await setUp(InboxServer(rows: requests([10], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.select(room: room("r2"), on: .accountGlobal)
+        XCTAssertEqual(setup.account.selectedRoomID, "r2")
+        setup.workspace.show(.inbox)
+        let request = try item("message.f10", in: inbox)
+        setup.accountConnection.holdsHistoryBySequence = true
+        let opening = Task { await setup.workspace.selectInInbox(request) }
+        try await until("the older page is on its way") { setup.accountConnection.heldHistoryBySequenceCount == 1 }
+
+        XCTAssertEqual(setup.account.selectedRoomID, "r1")
+        let switching = Task { await setup.workspace.select(room: room("r2"), on: .accountGlobal) }
+        try await until("r2 opened without waiting for the page") {
+            setup.account.selectedRoomID == "r2" && setup.account.messages.map(\.id) == ["m2"]
+        }
+        XCTAssertEqual(setup.accountConnection.heldHistoryBySequenceCount, 0, "The page was cancelled")
+        setup.accountConnection.releaseHeldHistoryBySequence()
+        await switching.value
+        await opening.value
+        XCTAssertNil(setup.account.focus)
+        XCTAssertTrue(isUnread("message.f10", in: inbox))
     }
 
     /// The account's items are `message.<id>` and a community room's `community.<room>.<id>`; each opens its feed at the

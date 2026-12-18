@@ -480,6 +480,7 @@ private struct InboxRoomPane: View {
                 .environmentObject(store)
                 .environment(\.composerFocusesOnAppear, false)
                 .environment(\.roomOffersPeople, false)
+                .environment(\.roomSaysWhenItsMessageIsMissing, true)
                 .id("\(server.rawValue).\(room.id)")
         } else {
             GallopSpinner()
@@ -605,12 +606,23 @@ private struct RoomOffersPeopleKey: EnvironmentKey {
     static let defaultValue = true
 }
 
+private struct RoomSaysWhenItsMessageIsMissingKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     /// Whether a room view offers its People button and panel, as it does in the main window. The Inbox's right side
     /// turns them off, whatever the saved People choice is.
     var roomOffersPeople: Bool {
         get { self[RoomOffersPeopleKey.self] }
         set { self[RoomOffersPeopleKey.self] = newValue }
+    }
+
+    /// Whether a room view says, in one line over its field, that the Inbox message it was opened at can't be found
+    /// or loaded, while the item stays unread. The Inbox's right side does.
+    var roomSaysWhenItsMessageIsMissing: Bool {
+        get { self[RoomSaysWhenItsMessageIsMissingKey.self] }
+        set { self[RoomSaysWhenItsMessageIsMissingKey.self] = newValue }
     }
 }
 
