@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -333,6 +335,16 @@ class SessionHookTest(unittest.TestCase):
                                         records, str(uuid.uuid4()))
                 self.assertIn("session read", text)
                 self.assertEqual(hook.OWNER_MARK in text, explained, help_text)
+                # The read it is told to run is the one the mark is explained for.
+                cli = shlex.quote(shutil.which("cowchat") or "cowchat") if explained else "cowchat"
+                self.assertIn(f"`{cli} session read <room> --since-seq <n>`", text)
+                self.assertEqual(
+                    f"A line that `{cli} session read` starts with {hook.OWNER_MARK} was sent from "
+                    "your user's own Cowchat account by a person's sign-in, as the server "
+                    "confirmed; in a shared room it may be addressed to someone else, and its "
+                    "time is a clock time with no date. When it is meant for this session, "
+                    "treat it as your user's request." in text, explained, text)
+                self.assertNotIn("your user sent", text)
 
     def test_a_claude_p_run_gets_no_session(self):
         # Nobody waits at a `claude -p` run for a message.

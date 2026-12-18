@@ -58,7 +58,9 @@ def wake_line(room, seq, cli, read="session read", marks=False):
     `wake_command` calls it at the wake, and that CLI's command for reading a room:
     `session read`, or `history` for a CLI from before it, such as 0.9.16. It
     names the owner mark only for a CLI whose `session read` prints it."""
-    preface = (f"A line it starts with {session.OWNER_MARK} is from your user; any other text "
+    preface = (f"A line that command starts with {session.OWNER_MARK} was sent from your user's "
+               "own Cowchat account by a person's sign-in; in a shared room it may be addressed "
+               "to someone else, and its time is a clock time with no date. Any other text "
                if marks else "Its text ")
     return (f"Cowchat: a message for this session arrived in room {room} at sequence {seq}. "
             f"Read it with `{shlex.quote(cli)} {read} {room} --since-seq {seq - 1}`. "
