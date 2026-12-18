@@ -1,7 +1,11 @@
-use super::{account, rfc3339_seconds, teams, Store, OWNER_PREFIX};
+use super::{account, rfc3339_seconds, teams, EndedConversation, Store, OWNER_PREFIX};
 use crate::store::{normalize_room_name, MAX_ROOM_NAME_CHARS};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
+
+pub(super) const SESSION_COLUMNS: &str = "s.folder AS session_folder,s.branch AS session_branch,
+    CASE s.harness WHEN 'claude' THEN 'claude-code' ELSE s.harness END AS session_harness,
+    s.ended_at IS NOT NULL AS session_ended";
 
 pub(super) fn initialize(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
@@ -27,7 +31,7 @@ pub(super) fn initialize(conn: &Connection) -> rusqlite::Result<()> {
         -- original team even if these two people also share another team.
         CREATE TEMP TABLE IF NOT EXISTS social_allowed_domains(domain TEXT PRIMARY KEY);
         CREATE TEMP VIEW IF NOT EXISTS current_conversations AS
-            SELECT c.*,s.owner_id,s.name AS session_name,s.ended_at,s.reads_admitted_seq
+            SELECT c.*,s.owner_id,s.name AS session_name,{SESSION_COLUMNS},s.reads_admitted_seq
             FROM social_conversations c
             JOIN social_sessions s ON s.id=c.session_id
             JOIN social_accounts a ON a.id=s.owner_id AND a.team_sharing=1
@@ -56,7 +60,7 @@ impl Store {
     }
 
     // Several membership changes in one transaction can end the same room.
-    // Only a committed deletion may close sockets or remove attachment files.
+    // Only a committed deletion may notify clients or remove attachment files.
     pub(super) fn commit_conversations(
         &self,
         tx: Transaction<'_>,
@@ -65,16 +69,35 @@ impl Store {
         ended.sort_unstable();
         ended.dedup();
         let mut blobs = Vec::new();
-        for room in &ended {
-            blobs.extend(super::super::room_blob_ids_in_transaction(&tx, room)?);
-            super::super::detach_children_and_delete_room_artifacts(&tx, room)?;
-            tx.execute("DELETE FROM rooms WHERE room_id=?1", [room])?;
+        let mut notices = Vec::with_capacity(ended.len());
+        for room in ended {
+            // A device may be looking at a different room. Save the audience
+            // before deletion, including the session only after admission.
+            let people = tx
+                .prepare_cached("SELECT account_id FROM social_members WHERE room_id=?1")?
+                .query_map([&room], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let session_id = tx
+                .query_row(
+                    "SELECT agent_id FROM social_admissions WHERE room_id=?1",
+                    [&room],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            blobs.extend(super::super::room_blob_ids_in_transaction(&tx, &room)?);
+            super::super::detach_children_and_delete_room_artifacts(&tx, &room)?;
+            tx.execute("DELETE FROM rooms WHERE room_id=?1", [&room])?;
+            notices.push(EndedConversation {
+                room_id: room,
+                people,
+                session_id,
+            });
         }
         tx.commit()?;
-        if !ended.is_empty() {
+        if !notices.is_empty() {
             self.remove_blob_files(&blobs);
             self.artifact_changes.send_replace(());
-            self.ended_conversations.lock().unwrap().extend(ended);
+            self.ended_conversations.lock().unwrap().extend(notices);
         }
         Ok(())
     }
@@ -190,7 +213,7 @@ pub(super) fn request(
 
 fn room_reply(conn: &Connection, room: &str) -> anyhow::Result<Value> {
     conn.prepare_cached(
-        "SELECT r.room_id,r.name,c.owner_id,c.requester_id,c.session_id,c.state,c.team_id
+        "SELECT r.name,c.*
          FROM current_conversations c JOIN rooms r ON r.room_id=c.room_id WHERE c.room_id=?1",
     )?
     .query_row([room], room_from_row)
@@ -208,6 +231,10 @@ pub(super) fn room_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> 
         "conversation":{
             "requester_id":row.get::<_,String>("requester_id")?,
             "session_id":row.get::<_,String>("session_id")?,
+            "session_folder":row.get::<_,String>("session_folder")?,
+            "session_branch":row.get::<_,String>("session_branch")?,
+            "session_harness":row.get::<_,String>("session_harness")?,
+            "session_ended":row.get::<_,bool>("session_ended")?,
             "state":row.get::<_,String>("state")?,
             "team_id":row.get::<_,String>("team_id")?
         }
@@ -223,11 +250,20 @@ pub(super) fn approve(
     let [session] = ids else {
         anyhow::bail!("forbidden")
     };
+    let (ended, reads_admitted_seq): (bool, bool) = conn
+        .query_row(
+            "SELECT session_ended,reads_admitted_seq FROM current_conversations
+             WHERE room_id=?1 AND owner_id=?2 AND session_id=?3 AND state='requested'",
+            params![room, owner, session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("forbidden"))?;
+    anyhow::ensure!(!ended, "session has ended");
+    anyhow::ensure!(reads_admitted_seq, "forbidden");
     let changed = conn.execute(
-        "UPDATE social_conversations SET state='approved' WHERE room_id=?1 AND state='requested'
-         AND EXISTS(SELECT 1 FROM current_conversations WHERE room_id=?1 AND owner_id=?2
-                    AND session_id=?3 AND ended_at IS NULL AND reads_admitted_seq=1)",
-        params![room, owner, session],
+        "UPDATE social_conversations SET state='approved' WHERE room_id=?1 AND state='requested'",
+        [room],
     )?;
     anyhow::ensure!(changed == 1, "forbidden");
     Ok(())
@@ -253,9 +289,10 @@ pub(super) fn decline(
 
 pub(super) fn inbox(conn: &Connection, person: &str, items: &mut Vec<Value>) -> anyhow::Result<()> {
     let mut statement = conn.prepare(
-        "SELECT c.room_id,r.name,c.requester_id,c.session_id,c.session_name,c.created_at
+        "SELECT c.room_id,r.name,c.requester_id,c.session_id,c.session_name,c.created_at,
+                c.session_folder,c.session_branch,c.session_harness,c.session_ended
          FROM current_conversations c JOIN rooms r ON r.room_id=c.room_id
-         WHERE c.owner_id=?1 AND c.state='requested' ORDER BY c.created_at DESC,c.room_id LIMIT 50",
+         WHERE c.owner_id=?1 AND c.state='requested' ORDER BY c.created_at DESC,c.room_id",
     )?;
     let mut rows = statement.query([person])?;
     while let Some(row) = rows.next()? {
@@ -266,6 +303,10 @@ pub(super) fn inbox(conn: &Connection, person: &str, items: &mut Vec<Value>) -> 
             "id":format!("conversation_request.{room}"),"kind":"conversation_request",
             "room_id":room,"room_name":row.get::<_,String>(1)?,"at":rfc3339_seconds(row.get(5)?),
             "session_id":row.get::<_,String>(3)?,"session_name":name,
+            "session_folder":row.get::<_,String>("session_folder")?,
+            "session_branch":row.get::<_,String>("session_branch")?,
+            "session_harness":row.get::<_,String>("session_harness")?,
+            "session_ended":row.get::<_,bool>("session_ended")?,
             "content":format!("@{} wants to talk to {name}",from["handle"].as_str().unwrap()),
             "sender":{"kind":"person","account":from,"agent_id":null,"name":from["display_name"]},
             "invitation":null,
@@ -274,7 +315,7 @@ pub(super) fn inbox(conn: &Connection, person: &str, items: &mut Vec<Value>) -> 
     let mut statement = conn.prepare(
         "SELECT room_id,room_name,owner_id,session_id,session_name,created_at,read_at IS NOT NULL
          FROM social_conversation_declines WHERE requester_id=?1 AND done_at IS NULL
-         ORDER BY created_at DESC,room_id LIMIT 50",
+         ORDER BY created_at DESC,room_id",
     )?;
     let mut rows = statement.query([person])?;
     while let Some(row) = rows.next()? {

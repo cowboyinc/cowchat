@@ -6,6 +6,12 @@ use sha2::{Digest, Sha256};
 mod conversations;
 mod teams;
 
+pub(crate) struct EndedConversation {
+    pub room_id: String,
+    pub people: Vec<String>,
+    pub session_id: Option<String>,
+}
+
 pub const PREFIX: &str = "csoc_";
 pub const GUEST_PREFIX: &str = "csoc_guest_";
 pub const GUEST_INVITE_PREFIX: &str = "cguest_invite_";
@@ -192,14 +198,22 @@ pub fn room_access(conn: &Connection, room: &str, key: &str) -> rusqlite::Result
     };
     Ok(Some(allowed))
 }
-pub(super) fn can_append(conn: &Connection, room: &str) -> rusqlite::Result<bool> {
+pub(super) fn check_conversation_write(
+    conn: &Connection,
+    room: &str,
+) -> Result<(), super::StoreError> {
     if !conversations::is_conversation(conn, room)? {
-        return Ok(true);
+        return Ok(());
     }
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM current_conversations WHERE room_id=?1 AND state='approved')",
-    )?
-    .query_row([room], |r| r.get(0))
+    let approved: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM current_conversations WHERE room_id=?1 AND state='approved')",
+        )?
+        .query_row([room], |r| r.get(0))?;
+    if !approved {
+        return Err(super::StoreError::ConversationNotApproved);
+    }
+    Ok(())
 }
 
 // A conversation has a session owner, but neither person has ordinary
@@ -1461,6 +1475,20 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     pub fn social_room_access(&self, room: &str, key: &str) -> Option<bool> {
         room_access(&self.conn.lock().unwrap(), room, key).unwrap_or(Some(false))
     }
+    pub(crate) fn social_room_requires_disconnect(&self, room: &str, key: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        if matches!(room_access(&conn, room, key), Ok(Some(true))) {
+            return false;
+        }
+        // An expired conversation may be waiting for the sweep, or a deleted
+        // room for its RoomDestroyed event. Neither invalidates the connection.
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM social_rooms WHERE room_id=?1 AND kind<>'conversation')",
+            [room],
+            |row| row.get(0),
+        )
+        .unwrap_or(true)
+    }
     pub fn room_presence_allowed(&self, room: &str, agent_id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         let managed = conn.query_row(
@@ -1669,8 +1697,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             )
             .ok()
     }
-    /// `GET inbox`: the first page includes conversation requests, declines
-    /// and invitations (at most 50 each). Message rows follow newest first,
+    /// `GET inbox`: the first page includes all pending conversation requests,
+    /// unfinished declines and up to 50 invitations. Messages follow newest first,
     /// 50 a page. The cursor is the last message row ID of the previous
     /// page. A message shows until it is deleted or marked done, and only
     /// while the person has access to the room. A
@@ -2260,19 +2288,23 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 json!({"room_id":room,"invitation":invitation})
             }
             ("GET", ["rooms"]) => {
-                let mut s = tx.prepare(
-                    "SELECT r.room_id,r.name,s.owner_id,x.id,x.name AS session_name,x.harness,x.folder,
-                            x.branch,x.started_at,x.last_seen,x.ended_at,x.room_name,s.kind,x.owner_id AS session_owner,
+                // A left join on current_conversations materializes every team's
+                // conversations. Check only the rooms this person belongs to.
+                let mut s = tx.prepare(&format!(
+                    "SELECT r.room_id,r.name,sr.owner_id,x.id,x.name AS session_name,x.harness,x.folder,
+                            x.branch,x.started_at,x.last_seen,x.ended_at,x.room_name,sr.kind,x.owner_id AS session_owner,
                             CASE WHEN x.ended_at IS NULL THEN x.state ELSE 'ended' END AS session_state,
-                            c.requester_id,c.session_id,c.state,c.team_id
-                     FROM rooms r JOIN social_rooms s ON s.room_id=r.room_id
+                            c.requester_id,c.session_id,c.state,c.team_id,{session_columns}
+                     FROM rooms r JOIN social_rooms sr ON sr.room_id=r.room_id
                      JOIN social_members m ON m.room_id=r.room_id
                      LEFT JOIN social_sessions x ON x.room_id=r.room_id
                      LEFT JOIN social_conversations c ON c.room_id=r.room_id
-                     WHERE m.account_id=?1 AND (s.kind<>'conversation' OR
+                     LEFT JOIN social_sessions s ON s.id=c.session_id
+                     WHERE m.account_id=?1 AND (sr.kind<>'conversation' OR
                            EXISTS(SELECT 1 FROM current_conversations v WHERE v.room_id=r.room_id))
-                     ORDER BY COALESCE(x.room_name,r.name)"
-                )?;
+                     ORDER BY COALESCE(x.room_name,r.name)",
+                    session_columns = conversations::SESSION_COLUMNS,
+                ))?;
                 let rooms = s
                     .query_map([a], |r| {
                         let room_kind: String = r.get(12)?;
@@ -2868,6 +2900,19 @@ impl Store {
             )
             .unwrap();
         }
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn social_joined_at_for_test(&self, team: &str, account: &str) -> Option<i64> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT joined_at FROM social_team_members WHERE team_id=?1 AND account_id=?2",
+                params![team, account],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
     }
     #[cfg(debug_assertions)]
     pub(crate) fn social_age_domain_for_test(&self, account: &str, domain: &str, days: i64) {

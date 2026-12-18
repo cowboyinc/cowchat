@@ -38,18 +38,36 @@ pub(crate) fn broadcast_session_state(
 // or the expiry sweep. Tombstone it before a racing join can restore it.
 fn close_ended_conversations(state: &AppState) {
     let ended = std::mem::take(&mut *state.store.ended_conversations.lock().unwrap());
-    for room in ended {
-        // Keep a replacement connection with the same ID from being
-        // disconnected in place of the one that was in the room.
-        let _guard = state.broker.lock_agent_lifecycle();
-        let members = state.broker.destroy_room(&room);
-        state.reconnect_mgr.forget_room(&room);
-        state.vote_mgr.forget_room(&room);
-        state.task_mgr.forget_room(&room);
-        for id in members {
-            if let Some(connection) = state.broker.agents.get(&id) {
-                connection.send_task.abort();
-                connection.disconnect.notify_one();
+    if ended.is_empty() {
+        return;
+    }
+    // Keep a replacement connection from taking over an ID between checking
+    // its identity and sending the event.
+    let _guard = state.broker.lock_agent_lifecycle();
+    let connections: Vec<_> = state
+        .broker
+        .agents
+        .iter()
+        .filter_map(|entry| {
+            let principal = state.store.social_principal(&entry.api_key)?;
+            Some((entry.key().clone(), principal))
+        })
+        .collect();
+    for conversation in ended {
+        let room = &conversation.room_id;
+        state.broker.destroy_room(room);
+        state.reconnect_mgr.forget_room(room);
+        state.vote_mgr.forget_room(room);
+        state.task_mgr.forget_room(room);
+        let frame = Frame::event(FrameType::RoomDestroyed, json!({"room_id":room}));
+        for (id, principal) in &connections {
+            let member = if principal.agent_id.is_none() {
+                conversation.people.contains(&principal.account_id)
+            } else {
+                principal.session_id.is_some() && principal.session_id == conversation.session_id
+            };
+            if member {
+                state.broker.send_to_agent(id, frame.clone());
             }
         }
     }
@@ -223,6 +241,8 @@ fn fail(error: anyhow::Error) -> Response {
         (StatusCode::UNAUTHORIZED, "unauthorized")
     } else if msg == "forbidden" {
         (StatusCode::FORBIDDEN, "forbidden")
+    } else if msg == "session has ended" {
+        (StatusCode::FORBIDDEN, "session has ended")
     } else if msg == "human approval required" {
         (StatusCode::FORBIDDEN, "human approval required")
     } else if msg == "session cannot restart" {
@@ -494,10 +514,10 @@ async fn action(
                         let invalid = !state.store.social_credential_valid(&entry.api_key)
                             || state.broker.room_members.iter().any(|members| {
                                 members.contains(entry.key())
-                                    && state
-                                        .store
-                                        .social_room_access(members.key(), &entry.api_key)
-                                        != Some(true)
+                                    && state.store.social_room_requires_disconnect(
+                                        members.key(),
+                                        &entry.api_key,
+                                    )
                             });
                         if invalid {
                             entry.send_task.abort();
