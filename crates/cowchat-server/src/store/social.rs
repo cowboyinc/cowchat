@@ -630,6 +630,23 @@ pub(super) fn record_inbox(
                 append.sender_account_id
             ])?;
         }
+        // A session's answer in a conversation its owner approved reaches the
+        // teammate who asked, who otherwise sees it only by opening the room.
+        let requester: Option<String> = conn
+            .prepare_cached(
+                "SELECT requester_id FROM social_conversations WHERE room_id=?1 AND session_id=?2 AND state='approved'",
+            )?
+            .query_row(params![append.room_id, append.agent_id], |r| r.get(0))
+            .optional()?;
+        if let Some(requester) = requester {
+            insert.execute(params![
+                requester,
+                append.room_id,
+                append.message_id,
+                "marked",
+                append.sender_account_id
+            ])?;
+        }
     }
     Ok(())
 }

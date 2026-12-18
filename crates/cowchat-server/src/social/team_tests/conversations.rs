@@ -1631,3 +1631,46 @@ async fn a_second_team_never_extends_the_original_conversations_access() {
     assert_eq!(next["conversation"]["team_id"], new_team["team"]["id"]);
     assert_eq!(next["conversation"]["state"], "requested");
 }
+
+#[tokio::test]
+async fn a_sessions_answer_in_an_approved_conversation_reaches_the_requesters_inbox() {
+    let pair = Pair::new().await;
+    let room = pair.request().await;
+    pair.approve(&room).await;
+    let messages = format!("sessions/{}/messages", pair.session);
+    // Only an answer the session marks for people lands in the Inbox, as in its own room.
+    call(
+        &pair.base,
+        &pair.token,
+        "POST",
+        &messages,
+        json!({"room_id":room,"content":"thinking aloud","metadata":{"display_external":false}}),
+    )
+    .await;
+    assert!(pair
+        .inbox(&pair.requester)
+        .await
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let answer = call(
+        &pair.base,
+        &pair.token,
+        "POST",
+        &messages,
+        json!({"room_id":room,"content":"The build is green.","metadata":{"display_external":true}}),
+    )
+    .await;
+    let inbox = pair.inbox(&pair.requester).await;
+    let items = inbox.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{inbox}");
+    assert_eq!(items[0]["room_id"], room);
+    assert_eq!(
+        items[0]["id"]
+            .as_str()
+            .unwrap()
+            .ends_with(answer["message_id"].as_str().unwrap()),
+        true,
+        "{inbox}"
+    );
+}
