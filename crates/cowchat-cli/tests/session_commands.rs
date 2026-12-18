@@ -3304,11 +3304,24 @@ sys.exit(listener.main(dict(session_id=identifier, hook_event_name="Stop")))
 
     #[tokio::test]
     async fn killing_the_parent_releases_a_quiet_waiter() {
+        killing_the_listener(r#"export COWCHAT_LISTENER_PID=$$; "$@" & wait"#).await;
+    }
+
+    // A `cowchat` that is a script running the real CLI without `exec`.
+    #[tokio::test]
+    async fn killing_the_listener_releases_a_waiter_behind_a_wrapper() {
+        killing_the_listener(
+            r#"export COWCHAT_LISTENER_PID=$$; /bin/sh -c '"$@" & wait' wrapper "$@" & wait"#,
+        )
+        .await;
+    }
+
+    async fn killing_the_listener(script: &str) {
         let f = Feed::new(&[]).await;
         let mut parent = tokio::process::Command::new("/bin/sh")
             .args([
                 "-c",
-                r#"export COWCHAT_LISTENER_PID=$$; "$@" & wait"#,
+                script,
                 "parent",
                 env!("CARGO_BIN_EXE_cowchat"),
             ])
@@ -3335,6 +3348,9 @@ sys.exit(listener.main(dict(session_id=identifier, hook_event_name="Stop")))
             .unwrap();
         let human = f.social.human().await;
         joined(&human, &f.session.room, &f.session.id).await;
+        // It keeps waiting for as long as the listener runs.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(listening(&human, &f.session.room, &f.session.id).await);
         parent.kill().await.unwrap();
         until_listening(&human, &f.session.room, &f.session.id, false).await;
         until_unlocked(&f.file).await;

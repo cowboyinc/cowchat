@@ -881,15 +881,28 @@ async fn listen(db: &mut Database, cli: &Cli, cursor: &Path) -> Result<Uuid> {
 
 /// A hook terminated by SIGKILL cannot stop its child. Don't leave that
 /// waiter renewing the session or preventing a new listener from taking over.
+/// Behind a wrapper script that doesn't `exec`, the hook was never this
+/// process's parent, so there only the hook's own exit counts.
 pub(crate) async fn listener_exited() {
     #[cfg(unix)]
-    if let Some(parent) =
+    if let Some(listener) =
         crate::env_non_empty("COWCHAT_LISTENER_PID").and_then(|pid| pid.parse::<libc::pid_t>().ok())
     {
-        while unsafe { libc::getppid() } == parent {
+        let child = unsafe { libc::getppid() } == listener;
+        loop {
+            // A killed hook nobody has reaped yet still has its PID, but
+            // is no longer the parent.
+            let gone = if child {
+                listener != unsafe { libc::getppid() }
+            } else {
+                0 != unsafe { libc::kill(listener, 0) }
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            };
+            if gone {
+                return;
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        return;
     }
     std::future::pending().await
 }

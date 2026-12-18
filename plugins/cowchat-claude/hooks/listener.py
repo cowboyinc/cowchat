@@ -485,7 +485,7 @@ class Listener:
         started = time.time()
         env = self.env(saved)
         env["COWCHAT_LISTENER_PID"] = str(os.getpid())
-        # A SIGKILL can't run stop(). The waiter notices its parent is gone
+        # A SIGKILL can't run stop(). The waiter notices this hook is gone
         # and holds this lock until it has released the cursor. Older helpers
         # cannot detect a dead hook and must not inherit its lock.
         self.child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -596,9 +596,8 @@ class Listener:
                     sys.stderr.write(line)
                     sys.stderr.flush()
                     return 2
-                if self.batches:
-                    return 0
-                continue
+                # Nothing to deliver. Pause below, so a waiter that exits at
+                # once can't spin and a session-wake one is started again.
             if code == 2 and ran >= WAIT_IDLE:
                 # `wait`'s own exit 2 is its idle timeout, never a wake.
                 backoff = 1
@@ -616,7 +615,7 @@ class Listener:
                 return 0
             if not self.batches and token_refused(err) and not self.revive(saved):
                 return 0
-            # A killed hook's child checks its parent once a second. Other
+            # A killed hook's child checks for the hook once a second. Other
             # errors, including a fast usage exit 2, wait at least five.
             if CURSOR_BUSY not in err:
                 backoff = max(5, backoff)

@@ -236,6 +236,13 @@ class BatchListenerTest(unittest.TestCase):
         self.assertIn(self.saved["cursor"], wait["args"])
         self.assertNotIn("--session-wake", wait["args"])
 
+    def test_a_waiter_that_exits_with_nothing_is_run_again_after_a_pause(self):
+        self.fixture.waits.write_text(json.dumps([{}, {"stdout": self.output}]))
+        self.assertEqual(self.run_listener()[0], 2)
+        first, second = self.fixture.waits_run()
+        self.assertIn("--session-wake", second["args"])
+        self.assertGreaterEqual(second["at"] - first["at"], 5)
+
     def test_modern_plain_waiter_starts_without_an_own_room_only_cursor(self):
         self.fixture.waits.write_text(json.dumps([{"code": 4}, {"stdout": message()}]))
         self.assertEqual(self.run_listener(False), (0, ""))
@@ -672,6 +679,15 @@ class ListenerTest(unittest.TestCase):
             code, _, err = fixture.run()
             self.assertEqual(code, 2)
             self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli))
+            first, second = fixture.waits_run()
+            self.assertGreaterEqual(second["at"] - first["at"], 5)
+
+    def test_a_plain_waiter_that_exits_with_nothing_does_not_spin(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{}, {"stdout": message()}])
+            fixture.write_mapping()
+            code, _, err = fixture.run()
+            self.assertEqual(code, 2)
             first, second = fixture.waits_run()
             self.assertGreaterEqual(second["at"] - first["at"], 5)
 
