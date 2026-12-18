@@ -1546,7 +1546,8 @@ enum ExportFormat {
 /// folder.
 fn default_data_dir() -> PathBuf {
     if let Some(folder) = std::env::var_os("COWCHAT_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(folder);
+        // Paths under it are saved and exported, and must outlast a `cd`.
+        return std::path::absolute(&folder).unwrap_or_else(|_| PathBuf::from(folder));
     }
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())

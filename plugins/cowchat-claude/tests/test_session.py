@@ -329,6 +329,8 @@ class SessionHookTest(unittest.TestCase):
             with patch.object(hook.Path, "home", return_value=home.home):
                 with patch.dict(os.environ, {"COWCHAT_HOME": str(moved)}):
                     self.assertEqual(hook.cowchat_binary(), str(cli))
+                with patch.dict(os.environ, {"COWCHAT_HOME": "live/.cowchat"}):
+                    self.assertEqual(hook.cowchat_home(), Path.cwd() / "live" / ".cowchat")
                 with patch.dict(os.environ, {"COWCHAT_HOME": ""}):
                     self.assertEqual(hook.cowchat_home(), home.home / ".cowchat")
                     self.assertEqual(hook.cowchat_binary(), "cowchat")

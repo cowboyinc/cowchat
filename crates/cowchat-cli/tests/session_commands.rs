@@ -397,6 +397,27 @@ async fn session_file_commands_post_over_http_with_the_session_token() {
     waiter.kill().await.unwrap();
 }
 
+/// A relative `COWCHAT_HOME` is read against the folder the command started
+/// in, so a path it prints still works after a `cd`.
+#[tokio::test]
+async fn a_relative_cowchat_home_gives_absolute_paths() {
+    let social = social().await;
+    let id = format!("session:{}", uuid::Uuid::new_v4());
+    let output = social
+        .cli()
+        .env("COWCHAT_HOME", ".cowchat")
+        .current_dir(&social.home)
+        .args(["--name", "relative", "session", "start", "--id", &id])
+        .args(["--harness", "codex", "--folder", "relative"])
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let started: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let file = Path::new(started["session_file"].as_str().unwrap());
+    assert!(file.is_absolute() && file.is_file(), "{}", file.display());
+}
+
 #[tokio::test]
 async fn a_second_waiter_is_refused_after_the_first_rewrites_its_cursor() {
     let dir = tempfile::tempdir().unwrap();

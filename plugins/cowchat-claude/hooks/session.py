@@ -94,8 +94,9 @@ def run_detached(commands):
 
 def cowchat_home():
     """Cowchat's folder: COWCHAT_HOME when it is set and not empty, as the CLI
-    reads it, and otherwise ~/.cowchat."""
-    return Path(os.environ.get("COWCHAT_HOME") or Path.home() / ".cowchat")
+    reads it, and otherwise ~/.cowchat. Absolute, since paths under it are
+    saved and exported to a session that may `cd`."""
+    return Path(os.path.abspath(os.environ.get("COWCHAT_HOME") or Path.home() / ".cowchat"))
 
 
 def cowchat_binary():
