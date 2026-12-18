@@ -3,6 +3,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+mod teams;
+
 pub const PREFIX: &str = "csoc_";
 pub const GUEST_PREFIX: &str = "csoc_guest_";
 pub const GUEST_INVITE_PREFIX: &str = "cguest_invite_";
@@ -650,6 +652,18 @@ CREATE TABLE IF NOT EXISTS social_guest_invites(
 CREATE INDEX IF NOT EXISTS social_guest_invites_by_room ON social_guest_invites(room_id);
 CREATE TABLE IF NOT EXISTS social_rooms(room_id TEXT PRIMARY KEY,owner_id TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'chat');
 CREATE TABLE IF NOT EXISTS social_members(room_id TEXT NOT NULL,account_id TEXT NOT NULL,PRIMARY KEY(room_id,account_id));
+CREATE INDEX IF NOT EXISTS social_members_by_account ON social_members(account_id,room_id);
+CREATE TABLE IF NOT EXISTS social_teams(
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, domain TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS social_team_members(
+    team_id TEXT NOT NULL REFERENCES social_teams(id), account_id TEXT NOT NULL REFERENCES social_accounts(id),
+    role TEXT NOT NULL CHECK(role IN ('admin','member')), joined_at INTEGER NOT NULL, PRIMARY KEY(team_id,account_id)
+);
+CREATE TABLE IF NOT EXISTS social_team_exclusions(
+    team_id TEXT NOT NULL REFERENCES social_teams(id), account_id TEXT NOT NULL REFERENCES social_accounts(id),
+    reason TEXT NOT NULL CHECK(reason IN ('removed','left')), PRIMARY KEY(team_id,account_id)
+);
 CREATE TABLE IF NOT EXISTS social_admissions(room_id TEXT NOT NULL,agent_id TEXT NOT NULL,PRIMARY KEY(room_id,agent_id));
 CREATE TABLE IF NOT EXISTS social_sessions(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL,owner_id TEXT NOT NULL,name TEXT NOT NULL,harness TEXT NOT NULL,folder TEXT NOT NULL,branch TEXT NOT NULL,room_id TEXT NOT NULL UNIQUE,room_name TEXT NOT NULL,token_digest TEXT UNIQUE,minted_by TEXT,started_at INTEGER NOT NULL,last_seen INTEGER NOT NULL,ended_at INTEGER,state TEXT NOT NULL DEFAULT 'idle');
 CREATE TABLE IF NOT EXISTS social_room_invitations(id TEXT PRIMARY KEY,room_id TEXT NOT NULL,from_id TEXT NOT NULL,to_id TEXT NOT NULL,proposed TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -709,6 +723,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             "kind",
             "TEXT NOT NULL DEFAULT 'chat'",
         )?;
+        // Keep the room's history and invitations when upgrading from room-based teams.
+        conn.execute("UPDATE social_rooms SET kind='chat' WHERE kind='team'", [])?;
         // Null on rows from before this column: the listener starts at the tip.
         super::ensure_column_exists(&conn, "social_admissions", "admitted_seq", "INTEGER")?;
         // Null on setups from before this column, whose reply leaves it out.
@@ -1213,6 +1229,13 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         )?)
     }
 
+    fn team_domains(&self) -> &[String] {
+        self.social_configuration
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(&[], |config| &config.team_domains)
+    }
+
     pub fn social_team(&self, key: &str, selected: Option<&str>) -> anyhow::Result<Value> {
         let conn = self.conn.lock().unwrap();
         let viewer = principal(&conn, key)?.ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
@@ -1222,27 +1245,15 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             [&viewer.account_id],
             |row| row.get(0),
         )?;
-        let team_id: Option<String> = match selected {
-            Some(id) => conn.query_row(
-                "SELECT s.room_id FROM social_rooms s JOIN social_members m ON m.room_id=s.room_id WHERE s.room_id=?1 AND s.kind='team' AND m.account_id=?2",
-                params![id, viewer.account_id], |row| row.get(0),
-            ).optional()?,
-            None => conn.query_row(
-                "SELECT s.room_id FROM social_rooms s JOIN social_members m ON m.room_id=s.room_id JOIN rooms r ON r.room_id=s.room_id WHERE s.kind='team' AND m.account_id=?1 ORDER BY r.name,s.room_id LIMIT 1",
-                [&viewer.account_id], |row| row.get(0),
-            ).optional()?,
+        let team = teams::for_account(&conn, &viewer.account_id, self.team_domains())?
+            .into_iter()
+            .find(|team| team.role.is_some() && selected.is_none_or(|id| team.id == id));
+        let Some(team) = team else {
+            anyhow::ensure!(selected.is_none(), "not found");
+            return Ok(json!({"team":null,"sharing":sharing,"people":[]}));
         };
-        anyhow::ensure!(selected.is_none() || team_id.is_some(), "not found");
-        let Some(team_id) = team_id else {
-            return Ok(json!({"sharing":sharing,"people":[]}));
-        };
-        let mut members = conn.prepare(
-            "SELECT a.id FROM social_members m JOIN social_accounts a ON a.id=m.account_id WHERE m.room_id=?1 AND a.team_sharing=1 ORDER BY a.display_name,a.id",
-        )?;
-        let member_ids = members
-            .query_map([&team_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(members);
+        let mut reply = json!({"team":team,"sharing":sharing});
+        let member_ids = teams::sharing_members(&conn, &team, &mut reply)?;
         let mut people = Vec::new();
         for member in member_ids {
             let mut sessions = conn.prepare(&format!(
@@ -1312,7 +1323,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 people.push(json!({"account":account(&conn,&member)?,"sessions":shown}));
             }
         }
-        Ok(json!({"sharing":sharing,"people":people}))
+        reply["people"] = Value::Array(people);
+        Ok(reply)
     }
 
     pub fn social_end_session(&self, key: &str, session_id: &str) -> anyhow::Result<String> {
@@ -1350,6 +1362,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
     pub fn social_expire_sessions(&self) -> anyhow::Result<Vec<String>> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        teams::expire_memberships(&tx)?;
         let mut stale = tx.prepare(
             "SELECT id FROM social_sessions WHERE ended_at IS NULL AND last_seen<unixepoch()-300",
         )?;
@@ -2121,7 +2134,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     Some(Value::String(kind)) => kind.as_str(),
                     _ => anyhow::bail!("invalid room kind"),
                 };
-                anyhow::ensure!(matches!(kind, "chat" | "team"), "invalid room kind");
+                anyhow::ensure!(kind == "chat", "invalid room kind");
                 let friend = match body.get("friend_id") {
                     None => None,
                     Some(Value::String(id)) if !id.trim().is_empty() => Some(id.as_str()),
@@ -2193,24 +2206,15 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     .collect::<Result<Vec<_>, _>>()?;
                 json!({"rooms":rooms})
             }
-            ("GET", ["teams"]) => {
-                let mut s = tx.prepare("SELECT s.room_id,r.name FROM social_rooms s JOIN rooms r ON r.room_id=s.room_id JOIN social_members m ON m.room_id=s.room_id WHERE s.kind='team' AND m.account_id=?1 ORDER BY r.name,s.room_id")?;
-                let teams = s
-                    .query_map([a], |row| {
-                        Ok(json!({"id":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?}))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                json!({"teams":teams})
+            (_, ["teams", rest @ ..]) => {
+                teams::action(&tx, a, method, rest, body, self.team_domains())?
             }
             ("PUT", ["team", "sharing"]) => {
                 let on = body
                     .get("sharing")
                     .and_then(Value::as_bool)
                     .ok_or_else(|| anyhow::anyhow!("invalid sharing"))?;
-                tx.execute(
-                    "UPDATE social_accounts SET team_sharing=?2 WHERE id=?1",
-                    params![a, on],
-                )?;
+                teams::set_sharing(&tx, a, on)?;
                 json!({"ok":true})
             }
             ("GET", ["room-invitations"]) => {
@@ -2627,12 +2631,19 @@ impl Store {
                 params![subject, id, label],
             )?;
         }
+        // A refresh after a lapse is a new membership even if the sweep hasn't run yet.
+        teams::expire_memberships(&tx)?;
         tx.execute(
             "UPDATE social_identities SET email=?1,hosted_domain=?2,
                     domain_verified_at=CASE WHEN ?2 IS NOT NULL THEN unixepoch() END
              WHERE provider='google' AND subject=?3 AND account_id=?4",
             params![email, domain, subject, id],
         )?;
+        // Google may have changed or withdrawn this identity's domain.
+        teams::expire_memberships(&tx)?;
+        if let Some(domain) = domain.filter(|domain| self.team_domains().contains(domain)) {
+            teams::join_domain(&tx, &domain, None)?;
+        }
         let mut response = json!({"status":"complete","account":account(&tx,&id)?});
         if !verify {
             response["device_key"] = json!(credential(&tx, &id, None)?);
@@ -2729,6 +2740,20 @@ impl Store {
             )
             .unwrap();
         }
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn social_age_domain_for_test(&self, account: &str, domain: &str, days: i64) {
+        let updated = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_identities SET domain_verified_at=unixepoch()-?3*86400
+             WHERE account_id=?1 AND hosted_domain=?2 AND provider='google'",
+                params![account, domain, days],
+            )
+            .unwrap();
+        assert!(updated > 0);
     }
     pub(crate) fn social_age_session_for_test(&self, id: &str) {
         self.conn
@@ -2907,6 +2932,34 @@ mod tests {
     use base64::Engine;
     fn login(store: &Store, subject: &str) -> (String, Value) {
         login_named(store, subject, subject)
+    }
+
+    #[test]
+    fn a_preexisting_team_room_stays_accessible_as_a_chat() {
+        let store = Store::open_in_memory().unwrap();
+        let (owner, _) = login(&store, "owner");
+        let room = store
+            .social_action(&owner, "POST", "rooms", &json!({"name":"Old team"}))
+            .unwrap();
+        let id = room["room_id"].as_str().unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE social_rooms SET kind='team' WHERE room_id=?1", [id])
+            .unwrap();
+        store.initialize_social().unwrap();
+        let rooms = store
+            .social_action(&owner, "GET", "rooms", &json!({}))
+            .unwrap();
+        assert_eq!(rooms["rooms"][0]["room_id"], id);
+        assert_eq!(rooms["rooms"][0]["kind"], "chat");
+        assert_eq!(store.social_room_access(id, &owner), Some(true));
+        let teams = store
+            .social_action(&owner, "GET", "teams", &json!({}))
+            .unwrap();
+        assert_eq!(teams["teams"], json!([]));
+        assert!(store.social_team(&owner, Some(id)).is_err());
     }
     #[test]
     fn account_guest_invites_and_credentials_expire_independently() {

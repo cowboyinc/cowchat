@@ -70,6 +70,7 @@ struct Provider {
 pub(crate) struct Configuration {
     origin: String,
     providers: std::collections::HashMap<String, Provider>,
+    pub(crate) team_domains: Vec<String>,
     /// Debug builds only: the loopback stand-in for Google, when it runs.
     #[cfg(debug_assertions)]
     debug_stand_in: Option<debug_oauth::StandIn>,
@@ -80,9 +81,18 @@ impl Configuration {
     }
 
     fn from_env(var: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        let team_domains = var("COWCHAT_TEAM_DOMAINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|domain| !domain.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
         #[cfg(debug_assertions)]
         if var(debug_oauth::ENVIRONMENT).is_some() {
-            return debug_oauth::configuration(var);
+            let mut config = debug_oauth::configuration(var)?;
+            config.team_domains = team_domains;
+            return Some(config);
         }
         let origin = var("COWCHAT_SOCIAL_PUBLIC_ORIGIN")?;
         let url = url::Url::parse(&origin).ok()?;
@@ -116,6 +126,7 @@ impl Configuration {
         Some(Self {
             origin: origin.trim_end_matches('/').into(),
             providers,
+            team_domains,
             #[cfg(debug_assertions)]
             debug_stand_in: None,
         })
@@ -177,6 +188,8 @@ fn fail(error: anyhow::Error) -> Response {
         (StatusCode::CONFLICT, "incoming_pending")
     } else if msg == "identity_not_linked" {
         (StatusCode::CONFLICT, "identity_not_linked")
+    } else if msg == "team_exists" {
+        (StatusCode::CONFLICT, "team_exists")
     } else if msg == "not found" {
         (StatusCode::NOT_FOUND, "not found")
     } else if msg == "unauthorized" {
@@ -772,6 +785,8 @@ mod contract_tests;
 mod debug_oauth;
 #[cfg(test)]
 mod session_tests;
+#[cfg(all(test, debug_assertions))]
+mod team_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,6 +885,7 @@ mod tests {
         let config = Configuration {
             origin: "https://chat.example".into(),
             providers: HashMap::from([("google".into(), google)]),
+            team_domains: vec!["example.test".into()],
             #[cfg(debug_assertions)]
             debug_stand_in: None,
         };
@@ -989,10 +1005,10 @@ mod tests {
         value
     }
     #[tokio::test]
-    async fn team_rooms_require_explicit_kind_and_sharing_is_off_by_default() {
+    async fn a_team_shares_sessions_only_after_opt_in_and_keeps_private_rooms_hidden() {
         let (_state, base, tasks) = fixture().await;
         let owner = login(&base, "google", "9301", None).await;
-        let friend = login(&base, "google", "9302", None).await;
+        let friend = login(&base, "google", "9302:outside.test", None).await;
         let owner_key = owner["device_key"].as_str().unwrap();
         let friend_key = friend["device_key"].as_str().unwrap();
         let chat = call(
@@ -1007,11 +1023,11 @@ mod tests {
             &base,
             owner_key,
             "POST",
-            "rooms",
-            json!({"name":"Cowboy","kind":"team"}),
+            "teams",
+            json!({"name":"Cowboy","domain":"example.test"}),
         )
         .await;
-        let team_id = team["room_id"].as_str().unwrap();
+        let team_id = team["team"]["id"].as_str().unwrap();
         let listed = call(&base, owner_key, "GET", "teams", json!({})).await;
         assert_eq!(listed["teams"].as_array().unwrap().len(), 1);
         assert_eq!(listed["teams"][0]["id"], team_id);
@@ -1078,44 +1094,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outsider.status(), StatusCode::NOT_FOUND);
-        let request = call(
-            &base,
-            owner_key,
-            "POST",
-            "friend-requests",
-            json!({"handle":friend["account"]["handle"]}),
-        )
-        .await;
-        call(
-            &base,
-            friend_key,
-            "POST",
-            &format!(
-                "friend-requests/{}/accept",
-                request["request"]["id"].as_str().unwrap()
-            ),
-            json!({}),
-        )
-        .await;
-        let invitation = call(
-            &base,
-            owner_key,
-            "POST",
-            &format!("rooms/{team_id}/invitations"),
-            json!({"friend_id":friend["account"]["id"],"proposed_agent_ids":[]}),
-        )
-        .await;
-        call(
-            &base,
-            friend_key,
-            "POST",
-            &format!(
-                "room-invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-            json!({"agent_ids":[]}),
-        )
-        .await;
+        login(&base, "google", "9302", None).await;
         let friend_team = call(
             &base,
             friend_key,
@@ -1142,7 +1121,11 @@ mod tests {
 
     /// Starts a session under a new mint-only bot of `owner_key`'s account,
     /// and returns its ID, token and room.
-    async fn team_session(base: &str, owner_key: &str, bot: &str) -> (String, String, String) {
+    pub(super) async fn team_session(
+        base: &str,
+        owner_key: &str,
+        bot: &str,
+    ) -> (String, String, String) {
         let bot = call(
             base,
             owner_key,
@@ -1194,11 +1177,11 @@ mod tests {
             &base,
             owner_key,
             "POST",
-            "rooms",
-            json!({"name":"Cowboy","kind":"team"}),
+            "teams",
+            json!({"name":"Cowboy","domain":"example.test"}),
         )
         .await;
-        let team_id = team["room_id"].as_str().unwrap();
+        let team_id = team["team"]["id"].as_str().unwrap();
         call(
             &base,
             owner_key,
@@ -1275,22 +1258,11 @@ mod tests {
             &base,
             chad_key,
             "POST",
-            "rooms",
-            json!({"name":"Cowboy","kind":"team","friend_id":ryan["account"]["id"]}),
+            "teams",
+            json!({"name":"Cowboy","domain":"example.test"}),
         )
         .await;
-        let team_id = team["room_id"].as_str().unwrap();
-        call(
-            &base,
-            ryan_key,
-            "POST",
-            &format!(
-                "room-invitations/{}/accept",
-                team["invitation"]["id"].as_str().unwrap()
-            ),
-            json!({"agent_ids":[]}),
-        )
-        .await;
+        let team_id = team["team"]["id"].as_str().unwrap();
         call(
             &base,
             ryan_key,
@@ -1672,7 +1644,7 @@ mod tests {
             }
         }
     }
-    async fn assert_no_marker(socket: &mut Socket, marker: &str) {
+    pub(super) async fn assert_no_marker(socket: &mut Socket, marker: &str) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
         loop {
             match tokio::time::timeout_at(deadline, socket.next()).await {
