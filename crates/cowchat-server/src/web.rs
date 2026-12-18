@@ -753,6 +753,9 @@ fn artifact_error(error: crate::artifact::ArtifactError) -> axum::response::Resp
         ArtifactError::Conflict => StatusCode::CONFLICT,
         ArtifactError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         ArtifactError::Invalid(_) => StatusCode::BAD_REQUEST,
+        ArtifactError::Storage(cause @ crate::store::StoreError::ConversationNotApproved) => {
+            return artifact_headers(json_error(StatusCode::FORBIDDEN, &cause.to_string()));
+        }
         ArtifactError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     artifact_headers(json_error(status, &error.to_string()))
@@ -1019,6 +1022,16 @@ fn room_not_found() -> axum::response::Response {
     json_error(StatusCode::NOT_FOUND, "room not found")
 }
 
+fn upload_error(error: crate::store::StoreError) -> axum::response::Response {
+    use crate::store::StoreError;
+    let status = match error {
+        StoreError::ConversationNotApproved => StatusCode::FORBIDDEN,
+        StoreError::BlobQuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_error(status, &error.to_string())
+}
+
 #[derive(serde::Deserialize)]
 struct UploadBlobParams {
     name: Option<String>,
@@ -1045,6 +1058,9 @@ async fn upload_blob(
         });
     if !accessible {
         return room_not_found();
+    }
+    if let Err(error) = state.store.check_attachment_allowed(&room_id) {
+        return upload_error(error);
     }
     let Some(name) = params.name.as_deref().and_then(sanitize_blob_name) else {
         return json_error(
@@ -1080,11 +1096,7 @@ async fn upload_blob(
             })),
         )
             .into_response(),
-        Err(crate::store::StoreError::BlobQuotaExceeded) => json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "blob storage quota exceeded (1 GiB per room and account)",
-        ),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(error) => upload_error(error),
     }
 }
 

@@ -94,7 +94,7 @@ async fn a_team_starts_with_the_current_verified_accounts_and_no_room() {
     let stale = work(&base, "stale").await;
     state
         .store
-        .social_age_domain_for_test(id(&stale), "example.test", 31);
+        .social_age_domain_for_test(id(&stale), "example.test", 46);
     // This personal account has an @example.test email too.
     let personal = sign_in(&base, &[("login", "personal")]).await;
     let outside = sign_in(
@@ -213,12 +213,12 @@ async fn the_same_identity_must_still_hold_the_domain_and_be_fresh() {
     share(&base, &personal).await;
     state
         .store
-        .social_age_domain_for_test(id(&personal), "example.test", 29);
+        .social_age_domain_for_test(id(&personal), "example.test", 44);
     sweep_sessions(&state);
     assert_eq!(page(&base, &personal).await["team"]["id"], team);
     state
         .store
-        .social_age_domain_for_test(id(&personal), "example.test", 30);
+        .social_age_domain_for_test(id(&personal), "example.test", 46);
     // The next sweep hasn't run. A fresh sign-in on the personal account
     // must not extend or replace the work verification.
     assert_eq!(list(&base, &personal).await["teams"], json!([]));
@@ -313,7 +313,7 @@ async fn two_domains_have_separate_roles_and_verifications_but_one_sharing_switc
     share(&base, &alice).await;
     state
         .store
-        .social_age_domain_for_test(id(&alice), "example.test", 30);
+        .social_age_domain_for_test(id(&alice), "example.test", 46);
     assert_eq!(page(&base, &bob).await["people"], json!([]));
     // A verified work.test identity cannot renew the example.test membership.
     exchange(&base, OAuthIntent::Verify(key(&alice)), &office).await;
@@ -346,7 +346,7 @@ async fn refreshing_after_a_lapse_before_the_sweep_is_a_rejoin() {
     share(&base, &admin).await;
     state
         .store
-        .social_age_domain_for_test(id(&admin), "example.test", 30);
+        .social_age_domain_for_test(id(&admin), "example.test", 46);
     let again = work(&base, "admin").await;
     let reply = page(&base, &again).await;
     assert_eq!(reply["team"]["role"], "member");
@@ -377,6 +377,7 @@ async fn only_admins_can_manage_a_team_or_lift_a_removal() {
     for (method, route, body) in [
         ("PATCH", &path, rename.clone()),
         ("POST", &promote, json!({})),
+        ("DELETE", &promote, json!({})),
         ("DELETE", &remove, json!({})),
     ] {
         refused(
@@ -455,6 +456,70 @@ async fn only_admins_can_manage_a_team_or_lift_a_removal() {
 }
 
 #[tokio::test]
+async fn an_admin_can_be_demoted_unless_they_are_the_last_admin() {
+    let (base, _) = serve(true).await;
+    let admin = work(&base, "admin").await;
+    let team = create(&base, &admin).await;
+    let member = work(&base, "member").await;
+    let role = format!("teams/{team}/members/{}/admin", id(&member));
+    call(&base, key(&admin), "POST", &role, json!({})).await;
+    assert_eq!(page(&base, &member).await["team"]["role"], "admin");
+    call(&base, key(&admin), "DELETE", &role, json!({})).await;
+    assert_eq!(page(&base, &member).await["team"]["role"], "member");
+    refused(
+        &base,
+        key(&admin),
+        "DELETE",
+        &format!("teams/{team}/members/{}/admin", id(&admin)),
+        json!({}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(page(&base, &admin).await["team"]["role"], "admin");
+}
+
+#[tokio::test]
+async fn removing_another_admin_requires_demoting_them_first() {
+    let (base, _) = serve(true).await;
+    let creator = work(&base, "creator").await;
+    let team = create(&base, &creator).await;
+    let other = work(&base, "other").await;
+    call(
+        &base,
+        key(&creator),
+        "POST",
+        &format!("teams/{team}/members/{}/admin", id(&other)),
+        json!({}),
+    )
+    .await;
+    let path = format!("teams/{team}/members/{}", id(&creator));
+    let error = refused(
+        &base,
+        key(&other),
+        "DELETE",
+        &path,
+        json!({}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error["error"], "forbidden");
+    assert_eq!(page(&base, &creator).await["team"]["role"], "admin");
+    call(
+        &base,
+        key(&other),
+        "DELETE",
+        &format!("{path}/admin"),
+        json!({}),
+    )
+    .await;
+    call(&base, key(&other), "DELETE", &path, json!({})).await;
+    assert_eq!(
+        page(&base, &other).await["removed"],
+        json!([creator["account"]])
+    );
+}
+
+#[tokio::test]
 async fn only_the_person_who_left_can_rejoin_and_the_oldest_member_succeeds_the_last_admin() {
     let (base, state) = serve(true).await;
     let admin = work(&base, "admin").await;
@@ -490,7 +555,7 @@ async fn only_the_person_who_left_can_rejoin_and_the_oldest_member_succeeds_the_
     assert_eq!(list(&base, &again).await["left"], json!([]));
     state
         .store
-        .social_age_domain_for_test(id(&first), "example.test", 30);
+        .social_age_domain_for_test(id(&first), "example.test", 46);
     sweep_sessions(&state);
     assert_eq!(page(&base, &second).await["team"]["role"], "admin");
     assert_eq!(page(&base, &again).await["team"]["role"], "member");
@@ -565,7 +630,7 @@ async fn losing_access_hides_sessions_on_the_live_connection_and_after_reconnect
             "expired" => {
                 state
                     .store
-                    .social_age_domain_for_test(id(&viewer), "example.test", 30);
+                    .social_age_domain_for_test(id(&viewer), "example.test", 46);
                 sweep_sessions(&state);
             }
             "withdrawn" => {

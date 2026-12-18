@@ -4,10 +4,11 @@ use serde_json::{json, Value};
 
 // The domain and verification time must belong to the same identity.
 // Reads check this too because a verification can lapse between sweeps.
+// Leave time to sign in again after the 30-day device key expires.
 pub(super) const VERIFIED_DOMAINS: &str =
     "SELECT DISTINCT account_id, hosted_domain AS domain FROM social_identities
     WHERE provider='google' AND hosted_domain IS NOT NULL
-      AND domain_verified_at > unixepoch()-30*86400 AND domain_verified_at <= unixepoch()";
+      AND domain_verified_at BETWEEN unixepoch()-45*86400 AND unixepoch()";
 
 #[derive(serde::Serialize)]
 pub(super) struct Team {
@@ -294,8 +295,28 @@ pub(super) fn action(
             )?;
             anyhow::ensure!(changed == 1, "not found");
         }
+        ("DELETE", ["members", member, "admin"]) => {
+            let other_admin: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM social_team_members
+                 WHERE team_id=?1 AND account_id<>?2 AND role='admin')",
+                params![id, member],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(other_admin, "forbidden");
+            let changed = tx.execute(
+                "UPDATE social_team_members SET role='member' WHERE team_id=?1 AND account_id=?2",
+                params![id, member],
+            )?;
+            anyhow::ensure!(changed == 1, "not found");
+        }
         ("DELETE", ["members", member]) => {
-            anyhow::ensure!(*member != person, "forbidden");
+            let admin: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM social_team_members
+                 WHERE team_id=?1 AND account_id=?2 AND role='admin')",
+                params![id, member],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(!admin, "forbidden");
             remove_member(tx, id, member, Some("removed"), ended)?;
         }
         ("DELETE", ["exclusions", member]) => {

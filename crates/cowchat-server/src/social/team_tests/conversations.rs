@@ -68,7 +68,9 @@ impl Pair {
             reply["conversation"],
             json!({
                 "team_id":self.team,"requester_id":id(&self.requester),
-                "session_id":self.session,"state":"requested"
+                "session_id":self.session,"state":"requested",
+                "session_folder":"Demo Project","session_branch":"main",
+                "session_harness":"codex","session_ended":false
             })
         );
         assert!(reply["session"].is_null());
@@ -154,16 +156,134 @@ async fn start(base: &str, bot: &Value, session: &str) -> Value {
     .await
 }
 
-async fn closed(socket: &mut Socket) {
+async fn event(socket: &mut Socket, kind: FrameType) -> Frame {
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(Ok(message)) = socket.next().await {
-            if message.is_close() {
-                break;
+            if !message.is_text() {
+                continue;
+            }
+            let frame = Frame::from_line(message.to_text().unwrap()).unwrap();
+            if frame.frame_type == kind {
+                return frame;
+            }
+        }
+        panic!("socket closed before {kind:?}");
+    })
+    .await
+    .unwrap()
+}
+
+async fn destroyed(socket: &mut Socket, room: &str) {
+    let notice = event(socket, FrameType::RoomDestroyed).await;
+    assert_eq!(notice.payload, json!({"room_id":room}));
+}
+
+async fn listener_saw_destruction(
+    events: &mut tokio::sync::broadcast::Receiver<cowchat_client::Event>,
+    room: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await.unwrap().frame;
+            if event.frame_type == FrameType::RoomDestroyed {
+                assert_eq!(event.payload["room_id"], room);
+                return;
             }
         }
     })
     .await
-    .expect("connection to a deleted conversation stayed open");
+    .expect("the session did not hear that its room ended");
+}
+
+#[tokio::test]
+async fn renewing_after_device_expiry_keeps_the_membership_until_a_real_domain_lapse() {
+    let pair = Pair::new().await;
+    let room = pair.request().await;
+    pair.approve(&room).await;
+    let store = &pair.state.store;
+    let owner = id(&pair.owner);
+    store.execute_batch_for_test("UPDATE social_team_members SET joined_at=1 WHERE role='admin'");
+    store.social_expire_credential_for_test(key(&pair.owner));
+    store.social_age_domain_for_test(owner, "example.test", 31);
+    sweep_sessions(&pair.state);
+    let renewed = work(&pair.base, "owner").await;
+    let current = page(&pair.base, &renewed).await;
+    assert_eq!(current["team"]["role"], "admin");
+    assert_eq!(current["sharing"], true);
+    assert_eq!(store.social_joined_at_for_test(&pair.team, owner), Some(1));
+    assert_eq!(pair.ask().await["room_id"], room);
+
+    store.social_age_domain_for_test(owner, "example.test", 44);
+    exchange(
+        &pair.base,
+        OAuthIntent::Verify(key(&renewed)),
+        &[("login", "owner"), ("hd", "example.test")],
+    )
+    .await;
+    let verified = page(&pair.base, &renewed).await;
+    assert_eq!(verified["team"]["role"], "admin");
+    assert_eq!(verified["sharing"], true);
+    assert_eq!(store.social_joined_at_for_test(&pair.team, owner), Some(1));
+    let kept = pair.ask().await;
+    assert_eq!(kept["room_id"], room);
+    assert_eq!(kept["conversation"]["state"], "approved");
+    assert!(store.conversation_has_admission(&room));
+
+    store.social_age_domain_for_test(owner, "example.test", 46);
+    sweep_sessions(&pair.state);
+    assert_eq!(store.social_joined_at_for_test(&pair.team, owner), None);
+    assert_eq!(
+        page(&pair.base, &pair.requester).await["team"]["role"],
+        "admin"
+    );
+    store.assert_conversation_gone(&room);
+}
+
+#[tokio::test]
+async fn requests_and_conversations_distinguish_same_named_sessions_on_different_branches() {
+    let pair = Pair::new().await;
+    let base = &pair.base;
+    let mut opened = Vec::new();
+    for branch in ["feature/one", "feature/two"] {
+        let session = format!("session:{}", uuid::Uuid::new_v4());
+        call(
+            base,
+            pair.bot["api_key"].as_str().unwrap(),
+            "POST",
+            "sessions",
+            json!({"id":session,"name":"Claude · Demo Project","harness":"claude",
+                   "folder":"Demo Project","branch":branch,"reads_admitted_seq":true}),
+        )
+        .await;
+        let room = call(
+            base,
+            key(&pair.requester),
+            "POST",
+            &format!("team/sessions/{session}/conversation"),
+            json!({}),
+        )
+        .await;
+        opened.push((branch, session, room));
+    }
+    let inbox = pair.inbox(&pair.owner).await;
+    let listed = call(base, key(&pair.owner), "GET", "rooms", json!({})).await;
+    for (branch, session, room) in opened {
+        let item = inbox
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["session_id"] == session)
+            .unwrap();
+        assert_eq!(item["session_name"], "Claude · Demo Project");
+        assert_eq!(item["room_id"], room["room_id"]);
+        assert!(listed["rooms"].as_array().unwrap().contains(&room));
+        for object in [item, &room["conversation"]] {
+            assert_eq!(object["session_folder"], "Demo Project");
+            assert_eq!(object["session_branch"], branch);
+            assert_eq!(object["session_harness"], "claude-code");
+            assert_eq!(object["session_ended"], false);
+        }
+    }
 }
 
 #[tokio::test]
@@ -282,6 +402,14 @@ async fn only_a_teammate_can_request_a_shared_live_session_that_reads_admitted_s
         StatusCode::FORBIDDEN,
     )
     .await;
+}
+
+#[tokio::test]
+async fn ending_a_session_marks_its_request_and_prevents_approval() {
+    let pair = Pair::new().await;
+    let base = &pair.base;
+    let owner = key(&pair.owner);
+    let requester = key(&pair.requester);
     let room = pair.request().await;
     call(
         base,
@@ -300,7 +428,7 @@ async fn only_a_teammate_can_request_a_shared_live_session_that_reads_admitted_s
         StatusCode::NOT_FOUND,
     )
     .await;
-    refused(
+    let ended = refused(
         base,
         owner,
         "POST",
@@ -309,6 +437,15 @@ async fn only_a_teammate_can_request_a_shared_live_session_that_reads_admitted_s
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert_eq!(ended["error"], "session has ended");
+    assert!(!pair.state.store.conversation_has_admission(&room));
+    let item = &pair.inbox(&pair.owner).await[0];
+    assert_eq!(item["room_id"], room);
+    assert_eq!(item["session_ended"], true);
+    let listed = call(base, requester, "GET", "rooms", json!({})).await;
+    let conversation = &listed["rooms"][0]["conversation"];
+    assert_eq!(conversation["state"], "requested");
+    assert_eq!(conversation["session_ended"], true);
 }
 
 #[tokio::test]
@@ -683,6 +820,190 @@ async fn switching_rooms_keeps_the_conversation_and_neither_person_can_change_it
 }
 
 #[tokio::test]
+async fn the_inbox_includes_all_pending_requests_and_all_unfinished_declines() {
+    let pair = Pair::new().await;
+    let base = &pair.base;
+    let owner = key(&pair.owner);
+    let requester = key(&pair.requester);
+    // A bot can have at most 40 live sessions.
+    let other = call(base, owner, "POST", "agents", json!({"name":"Other"})).await;
+    let mut rooms = Vec::new();
+    for bot in [&pair.bot, &other] {
+        for n in 0..26 {
+            let session = format!("session:{}", uuid::Uuid::new_v4());
+            call(
+                base,
+                bot["api_key"].as_str().unwrap(),
+                "POST",
+                "sessions",
+                json!({"id":session,"name":"Codex · Demo","harness":"codex","folder":"Demo",
+                       "branch":format!("work-{n}"),"reads_admitted_seq":true}),
+            )
+            .await;
+            let asked = call(
+                base,
+                requester,
+                "POST",
+                &format!("team/sessions/{session}/conversation"),
+                json!({}),
+            )
+            .await;
+            rooms.push(asked["room_id"].as_str().unwrap().to_owned());
+        }
+    }
+    let requests = pair.inbox(&pair.owner).await;
+    for room in &rooms {
+        call(
+            base,
+            owner,
+            "POST",
+            &format!("rooms/{room}/conversation/decline"),
+            json!({}),
+        )
+        .await;
+    }
+    let done = format!("conversation_declined.{}", rooms[0]);
+    call(base, requester, "POST", "inbox/done", json!({"ids":[done]})).await;
+    let declines = pair.inbox(&pair.requester).await;
+    let requests = requests.as_array().unwrap();
+    let declines = declines.as_array().unwrap();
+    assert_eq!((requests.len(), declines.len()), (52, 51));
+    for room in &rooms {
+        assert!(requests
+            .iter()
+            .any(|i| i["id"] == format!("conversation_request.{room}")));
+    }
+    for room in &rooms[1..] {
+        assert!(declines
+            .iter()
+            .any(|i| i["id"] == format!("conversation_declined.{room}")));
+    }
+}
+
+#[tokio::test]
+async fn a_pending_conversation_cannot_store_blobs_or_send_attachments() {
+    let pair = Pair::new().await;
+    let room = pair.request().await;
+    let http = reqwest::Client::new();
+    let upload = |who: &str| {
+        http.post(format!(
+            "{}/api/rooms/{room}/blobs?name=note.txt",
+            pair.base
+        ))
+        .header("x-cowchat-key", who)
+        .body("hello")
+    };
+    for person in [&pair.requester, &pair.owner] {
+        let response = upload(key(person)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "conversation requires approval"
+        );
+    }
+    let store = &pair.state.store;
+    assert!(matches!(
+        store.add_blob(&room, "note.txt", b"hello"),
+        Err(crate::store::StoreError::ConversationNotApproved)
+    ));
+    assert!(!store.blob_dir().exists());
+    let mut socket = pair.joined(&pair.requester, &room, "requester").await;
+    let attachment = |id: &str| {
+        json!({
+            "room_id":room,"content":"note","metadata":{"attachments":[{"blob_id":id}]}
+        })
+    };
+    let denied = frame(&mut socket, FrameType::SendMessage, attachment("missing")).await;
+    assert_eq!(denied.payload["code"], "access_denied");
+    // A room created by the previous server may already have a blob.
+    store.execute_batch_for_test(
+        "INSERT INTO blobs(blob_id,room_id,name,sha256,size)
+         SELECT 'prior-upload',room_id,'note.txt','digest',5 FROM social_conversations",
+    );
+    let prior = frame(
+        &mut socket,
+        FrameType::SendMessage,
+        attachment("prior-upload"),
+    )
+    .await;
+    assert_eq!(prior.payload["code"], "access_denied");
+    let chart = frame(
+        &mut socket,
+        FrameType::SendMessage,
+        json!({"room_id":room,"content":"chart","metadata":{"type":"chart"}}),
+    )
+    .await;
+    assert_eq!(chart.payload["code"], "access_denied");
+    assert_eq!(store.room_tip(&room).unwrap(), 0);
+
+    pair.approve(&room).await;
+    let response = upload(key(&pair.requester)).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let blob = response.json::<Value>().await.unwrap();
+    let sent = frame(
+        &mut socket,
+        FrameType::SendMessage,
+        attachment(blob["blob_id"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(sent.frame_type, FrameType::Ok);
+    assert_eq!(
+        sent.payload["metadata"]["attachments"][0]["name"],
+        "note.txt"
+    );
+    call(
+        &pair.base,
+        key(&pair.owner),
+        "DELETE",
+        &format!("rooms/{room}/membership"),
+        json!({}),
+    )
+    .await;
+    store.assert_conversation_gone(&room);
+}
+
+#[tokio::test]
+async fn a_pending_conversation_refuses_every_artifact_write() {
+    let pair = Pair::new().await;
+    let room = pair.request().await;
+    let http = reqwest::Client::new();
+    let url = format!("{}/api/rooms/{room}/artifact", pair.base);
+    let publish =
+        json!({"title":"Draft","view":"root = Stack([])","request_id":uuid::Uuid::new_v4()});
+    for person in [&pair.requester, &pair.owner] {
+        for request in [
+            http.put(&url).json(&publish),
+            http.patch(&url)
+                .json(&json!({"patch":{},"request_id":uuid::Uuid::new_v4()})),
+            http.post(format!("{url}/rotate"))
+                .json(&json!({"request_id":uuid::Uuid::new_v4()})),
+            http.delete(&url),
+        ] {
+            let response = request
+                .header("x-cowchat-key", key(person))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"],
+                "conversation requires approval"
+            );
+        }
+    }
+    assert!(pair.state.store.get_artifact(&room).unwrap().is_none());
+    pair.approve(&room).await;
+    let response = http
+        .put(&url)
+        .header("x-cowchat-key", key(&pair.requester))
+        .json(&publish)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn an_offline_requester_gets_a_decline_that_cannot_affect_the_next_request() {
     let pair = Pair::new().await;
     let room = pair.request().await;
@@ -759,7 +1080,7 @@ async fn an_offline_requester_gets_a_decline_that_cannot_affect_the_next_request
 }
 
 #[tokio::test]
-async fn leaving_or_losing_access_closes_live_sockets_and_reasking_starts_empty() {
+async fn leaving_or_losing_access_ends_only_that_room_and_reasking_starts_empty() {
     for loss in [
         "owner leaves room",
         "requester leaves room",
@@ -780,6 +1101,7 @@ async fn leaving_or_losing_access_closes_live_sockets_and_reasking_starts_empty(
         pair.approve(&room).await;
         let listener = pair.listener().await;
         listener.join_room(&room).await.unwrap();
+        let mut events = listener.subscribe();
         let mut asking = pair.joined(&pair.requester, &room, "asking-device").await;
         let mut owning = pair.joined(&pair.owner, &room, "owning-device").await;
         let ordinary = call(base, requester, "POST", "rooms", json!({"name":"ordinary"})).await;
@@ -857,7 +1179,7 @@ async fn leaving_or_losing_access_closes_live_sockets_and_reasking_starts_empty(
             "expired" => {
                 pair.state
                     .store
-                    .social_age_domain_for_test(id(&pair.owner), "example.test", 30);
+                    .social_age_domain_for_test(id(&pair.owner), "example.test", 46);
                 assert_eq!(
                     pair.state.store.social_room_access(&room, requester),
                     Some(false)
@@ -890,18 +1212,19 @@ async fn leaving_or_losing_access_closes_live_sockets_and_reasking_starts_empty(
             }
             _ => unreachable!(),
         }
-        closed(&mut asking).await;
-        closed(&mut owning).await;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while pair.state.broker.agents.contains_key(&pair.session) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the session listener stayed connected");
-        let replacement = pair.listener().await;
-        assert!(replacement.join_room(&room).await.is_err());
+        destroyed(&mut asking, &room).await;
+        destroyed(&mut owning, &room).await;
+        listener_saw_destruction(&mut events, &room).await;
+        assert!(listener.join_room(&room).await.is_err());
+        listener.join_room(&pair.private).await.unwrap();
+        assert_eq!(
+            frame(&mut owning, FrameType::Ping, json!({}))
+                .await
+                .frame_type,
+            FrameType::Pong
+        );
         assert!(pair.state.broker.is_room_destroyed(&room), "{loss}");
+        assert!(pair.state.broker.get_room_members(&room).is_empty());
         pair.state.store.assert_conversation_gone(&room);
         assert_eq!(pair.inbox(&pair.owner).await, json!([]));
         for credential in [owner, requester, &pair.token] {
@@ -910,6 +1233,21 @@ async fn leaving_or_losing_access_closes_live_sockets_and_reasking_starts_empty(
                 Some(false)
             );
         }
+        let ordinary_id = ordinary["room_id"].as_str().unwrap();
+        let mut second = pair
+            .joined(&pair.requester, ordinary_id, "another-device")
+            .await;
+        let sent = frame(
+            &mut second,
+            FrameType::SendMessage,
+            json!({"room_id":ordinary_id,"content":"still listening"}),
+        )
+        .await;
+        assert_eq!(sent.frame_type, FrameType::Ok);
+        let received = event(&mut asking, FrameType::MessageReceived).await;
+        assert_eq!(received.payload["room_id"], ordinary_id);
+        assert_eq!(received.payload["content"], "still listening");
+        drop(asking);
         tokio::time::timeout(Duration::from_secs(3), async {
             while !pair.state.reconnect_mgr.is_stashed("asking-device") {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -961,6 +1299,38 @@ async fn leaving_or_losing_access_closes_live_sockets_and_reasking_starts_empty(
 }
 
 #[tokio::test]
+async fn room_destruction_reaches_the_participants_even_while_they_are_in_other_rooms() {
+    let pair = Pair::new().await;
+    let room = pair.request().await;
+    pair.approve(&room).await;
+    let mut owner = pair.joined(&pair.owner, &pair.private, "owner").await;
+    let (mut requester, ok) = connect(&pair.base, key(&pair.requester), "requester").await;
+    assert_eq!(ok.frame_type, FrameType::Ok);
+    // The bot shares the owner's account but was never admitted.
+    let (mut outsider, ok) = connect(
+        &pair.base,
+        pair.bot["api_key"].as_str().unwrap(),
+        pair.bot["agent"]["id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(ok.frame_type, FrameType::Ok);
+    let listener = pair.listener().await;
+    let mut events = listener.subscribe();
+    call(
+        &pair.base,
+        key(&pair.requester),
+        "DELETE",
+        &format!("rooms/{room}/membership"),
+        json!({}),
+    )
+    .await;
+    destroyed(&mut owner, &room).await;
+    destroyed(&mut requester, &room).await;
+    listener_saw_destruction(&mut events, &room).await;
+    assert_no_marker(&mut outsider, &room).await;
+}
+
+#[tokio::test]
 async fn an_unanswered_request_expires_after_seven_days_even_between_sweeps() {
     let pair = Pair::new().await;
     let old = pair.request().await;
@@ -969,6 +1339,8 @@ async fn an_unanswered_request_expires_after_seven_days_even_between_sweeps() {
     sweep_sessions(&pair.state);
     assert_eq!(pair.ask().await["room_id"], old);
     pair.state.store.social_age_request_for_test(&old, 7);
+    // Another write checks live connections before the sweep delivers the event.
+    share(&pair.base, &pair.owner).await;
     refused(
         &pair.base,
         key(&pair.owner),
@@ -979,7 +1351,7 @@ async fn an_unanswered_request_expires_after_seven_days_even_between_sweeps() {
     )
     .await;
     sweep_sessions(&pair.state);
-    closed(&mut socket).await;
+    destroyed(&mut socket, &old).await;
     assert_eq!(pair.inbox(&pair.requester).await, json!([]));
     let next = pair.fresh_after(&old).await;
     pair.state.store.social_age_request_for_test(&next, 7);
@@ -1071,6 +1443,10 @@ async fn cleanup_uses_the_session_end_even_after_admissions_are_gone() {
             "old history"
         );
         assert_eq!(store.social_room_access(&room, owner), Some(true));
+        let rooms = call(&pair.base, key(&pair.requester), "GET", "rooms", json!({})).await;
+        let conversation = &rooms["rooms"][0]["conversation"];
+        assert_eq!(conversation["state"], "approved");
+        assert_eq!(conversation["session_ended"], true);
         store.social_age_end_for_test(&pair.session, 7);
         if end != "restart before sweep" {
             sweep_sessions(&pair.state);
@@ -1084,7 +1460,7 @@ async fn cleanup_uses_the_session_end_even_after_admissions_are_gone() {
                 Some(false)
             );
         }
-        closed(&mut socket).await;
+        destroyed(&mut socket, &room).await;
         store.assert_conversation_gone(&room);
         assert!(store.get_room(&pair.private).unwrap().is_some());
     }
@@ -1178,7 +1554,7 @@ async fn a_failed_write_neither_approves_nor_closes_a_conversation() {
         json!({"sharing":false}),
     )
     .await;
-    closed(&mut socket).await;
+    destroyed(&mut socket, &room).await;
     store.assert_conversation_gone(&room);
 }
 
@@ -1240,7 +1616,7 @@ async fn a_second_team_never_extends_the_original_conversations_access() {
 
     pair.state
         .store
-        .social_age_domain_for_test(id(&pair.requester), "example.test", 30);
+        .social_age_domain_for_test(id(&pair.requester), "example.test", 46);
     let after = page(&pair.base, &pair.requester).await;
     assert!(after["people"][0]["sessions"][0]["pull_request"].is_null());
     assert_eq!(after["people"][0]["sessions"][0]["id"], pair.session);

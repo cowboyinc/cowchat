@@ -18,7 +18,7 @@ use crate::connection::{matches_room_owner, LEGACY_UNOWNED_OWNER_KEY};
 
 pub struct Store {
     pub(crate) social_configuration: std::sync::OnceLock<Option<crate::social::Configuration>>,
-    pub(crate) ended_conversations: Mutex<Vec<String>>,
+    pub(crate) ended_conversations: Mutex<Vec<social::EndedConversation>>,
     tag_extraction: std::sync::OnceLock<crate::tags::TagExtraction>,
     conn: Mutex<Connection>,
     pub(crate) artifact_changes: tokio::sync::watch::Sender<()>,
@@ -970,9 +970,7 @@ impl Store {
         }
         // Decisions and thinking pulses also append messages. Check the
         // approval under the same lock that assigns the message sequence.
-        if !social::can_append(&tx, append.room_id)? {
-            return Err(StoreError::ConversationNotApproved);
-        }
+        social::check_conversation_write(&tx, append.room_id)?;
         actor_work::validate_reply(&tx, append)?;
         // Pre-upgrade messages have no receipt or durable mentions. Never guess
         // their equality or let their IDs be reused while the row is retained.
@@ -1782,6 +1780,12 @@ impl Store {
 
     // --- Blob attachment operations ---
 
+    // Reject a pending request before looking up attachments or spending an
+    // upload slot. The write checks again under the store lock.
+    pub(crate) fn check_attachment_allowed(&self, room_id: &str) -> Result<(), StoreError> {
+        social::check_conversation_write(&self.conn.lock().unwrap(), room_id)
+    }
+
     /// Directory holding blob bytes (one file per blob_id). May not exist yet.
     pub fn blob_dir(&self) -> &Path {
         &self.blob_dir
@@ -1803,6 +1807,7 @@ impl Store {
         let blob_id = uuid::Uuid::new_v4().to_string();
         let sha256 = crate::auth::sha256_hex(bytes);
         let conn = self.conn.lock().unwrap();
+        social::check_conversation_write(&conn, room_id)?;
         let used: i64 = conn.query_row(
             "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE room_id = ?1",
             params![room_id],

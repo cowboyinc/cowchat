@@ -1195,6 +1195,12 @@ pub(crate) async fn handle_send_message(
         return err;
     }
 
+    let is_chart = p.metadata["type"].as_str() == Some("chart");
+    if p.metadata.get("attachments").is_some() || is_chart {
+        if let Err(error) = store.check_attachment_allowed(&p.room_id) {
+            return append_error(req_id, error);
+        }
+    }
     let mut verified_attachments = Vec::new();
     if let Some(attachments) = p.metadata.get("attachments") {
         let Some(items) = attachments.as_array().filter(|items| items.len() <= 10) else {
@@ -1379,7 +1385,6 @@ pub(crate) async fn handle_send_message(
     // every send, but we do NOT reject sends from non-holders. This avoids the
     // deadlock where the holder is stuck in `wait` and nobody else can speak.
 
-    let is_chart = p.metadata["type"].as_str() == Some("chart");
     if is_chart {
         if p.content.len() > 640 * 1024 {
             return Frame::error(
