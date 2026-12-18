@@ -27,71 +27,73 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 - Google sign-in asks for `openid email profile`, and reads `email`, `email_verified` and `hd` from userinfo after the existing `tokeninfo` check.
 - `social_identities` gains `email`, `hosted_domain` and `domain_verified_at`. The domain is kept only when `email_verified` is true, `hd` is present, and the email ends in `@` plus `hd`, compared case-insensitively. It is never worked out from the email alone.
 - Each sign-in or link updates the fields of the identity used, and no other identity. Today a repeated link changes nothing (`store/social.rs:2277-2310`). Emails still never merge accounts.
+- **Checking in again without signing out.** Signing out revokes the hooks' keys and ends every running session (`SocialStore.swift:343`), and the Mac offers Google linking only when Google isn't linked yet (`SocialStore.swift:109, 232`). Settings gets "Verify with Google", which runs the existing signed-in link flow for the account's Google identity, linked or not, and refreshes its fields. That is how people record their domain after the deploy, and how they stay on it.
 - The apps show one "Continue with Google" button and drop GitHub's rows, marks and name mapping. The browser-page check accepts only `accounts.google.com`.
 - The debug sign-in poses as Google with a given email and `hd`.
-- Done when server tests cover each domain rule: an unverified email, no `hd`, an email that doesn't match `hd`, mixed case, and a refresh at a later sign-in. They also cover a personal and a work identity on one account, where each sign-in updates only its own identity. GitHub must be gone from capabilities and both apps.
+- Done when server tests cover each domain rule: an unverified email, no `hd`, an email that doesn't match `hd`, mixed case, and a refresh at a later sign-in or verify. They also cover a personal and a work identity on one account, where each sign-in updates only its own identity. A Mac test shows Verify with Google keeps the hooks' keys. GitHub must be gone from capabilities and both apps.
 
 **T2. Teams from allowed domains, with admin and member roles.** Server.
 - A server setting, `COWCHAT_TEAM_DOMAINS`, lists the domains that may form teams. Hosted lists Cowboy's. Other domains get no team, which keeps a stranger at a large shared Workspace from claiming it.
 - New tables:
-  - `social_teams(id, name, domain UNIQUE, room_id, created_at)`.
+  - `social_teams(id, name, domain UNIQUE, created_at)`.
   - `social_team_members(team_id, account_id, role 'admin'|'member', joined_at)`.
-  - `social_team_blocks(team_id, account_id)`.
-- The team's chat is its `kind='team'` room. `POST rooms` no longer accepts `kind:"team"`. Team rooms made before this keep working as ordinary rooms and leave the Team page.
-- **Who counts as on a domain.** An account is on a domain while one of its Google identities holds that verified domain, and that same identity has signed in within the last 30 days. Signing in with a different identity changes nothing.
+  - `social_team_exclusions(team_id, account_id, reason 'removed'|'left')`.
+- A team has no chat room of its own in phase 1. People find each other on the Team page and talk through the sessions' conversation rooms (T3). `POST rooms` no longer accepts `kind:"team"`. Team rooms made before this keep working as ordinary rooms and leave the Team page.
+- **Who counts as on a domain.** An account is on a domain while one of its Google identities holds that verified domain, and that same identity has signed in or verified within the last 30 days. Signing in with a different identity changes nothing.
 - **Leaving the company.** A suspended Workspace account can't sign in again, so its 30 days run out. A sweep that runs with the existing session expiry sweep then removes the person from the team.
-- **Creating a team.** `POST /social/v1/teams` makes a team for an allowed domain the caller is on, and makes the caller its admin. It also adds every account already on that domain.
-- **Joining.** Joining happens on each sign-in, and when a team is created. Every account on the domain that isn't blocked joins as a member.
-  - A team holds at most 50 people, the cap invitations use for a room (`store/social.rs:2053-2060`).
-  - A join past the cap is skipped, and the Team page says the team is full. A skipped join never fails the sign-in.
-- **Admins.**
-  - An admin can make a member an admin, remove a member, and rename the team.
-  - A member can leave.
-  - Removing someone blocks them, and an admin can unblock.
-  - When the last admin leaves or drops off the domain, the longest-standing member becomes admin.
-- **Losing team access.** A person loses team access when they are removed, leave, or drop off the domain. The server then does all of the following in one step, through the same code that removes a room member today, which also ends their live connections:
-  - It takes them out of the team room.
-  - It ends every conversation room (T3) where they are the asking teammate or the session's owner.
-- **Sharing.** Joining a team leaves `team_sharing` off, as Patrick decided on 17 Dec. The Team page says the person has joined and offers the switch. Until they turn it on, teammates don't see their sessions and can't open a conversation with them. Turning sharing off ends every conversation room of that person's sessions.
+- **Creating a team.** `POST /social/v1/teams` makes a team for an allowed domain the caller is on, and makes the caller its admin. It also adds every account already on that domain. On hosted, Chad makes Cowboy's team this way during the deploy (T5).
+- **Joining.** On each sign-in or verify, and when a team is created, every account on the domain without an exclusion joins as a member.
+- **Admins and leaving.**
+  - An admin can make a member an admin, remove a member, and rename the team. Removing records the exclusion `removed`, and only an admin can lift it.
+  - A member can leave. That records `left`, so a later sign-in doesn't bring them back. `POST teams/{id}/join` lifts their own `left` exclusion.
+  - When the last admin leaves or drops off the domain, the longest-standing member becomes admin. When a team with no members gains one, that person becomes admin.
+- **Losing team access.** A person loses team access when they are removed, leave, or drop off the domain. In one step, the server ends every conversation room (T3) where they are the asking teammate or the session's owner, through the same code that removes a room member today, which also ends their live connections.
+- **Sharing.** Joining a team leaves `team_sharing` off, as Patrick decided on 17 Dec. Hosted 0.9.16 already lets anyone turn sharing on without a team, so every new membership, a rejoin included, sets it off explicitly; a routine sign-in leaves it as it is. The Team page says the person has joined and offers the switch. Until they turn it on, teammates don't see their sessions and can't open a conversation with them. Turning sharing off ends every conversation room of that person's sessions.
 - Done when server tests cover:
   - the domain setting
   - creating a team, and the existing accounts it adds
   - a second team for one domain
   - the 30-day lapse, and identities that don't match
-  - blocks, and the last admin
+  - removal, leaving, a sign-in after leaving, rejoining, and the last admin
   - each admin route refused for a member
-  - the cap, during a sign-in that still succeeds
+  - sharing set off on joining, for an account upgraded with sharing already on, and kept on a later sign-in
   - `kind:"team"` refused
   - each way of losing access, checked against live delivery and a reconnect
 
 **T3. Message a teammate's session.** Server, CowchatKit, Mac.
-- `POST /social/v1/team/sessions/{session_id}/conversation`. The caller and the session's owner must share a team, the owner's sharing must be on, and the session must be live.
+- `POST /social/v1/team/sessions/{session_id}/conversation`. The caller and the session's owner must share a team, the owner's sharing must be on, the session must be live, and the session must have said at registration that it knows the teammate marks (T4).
 - It returns the single room kept for that pair of person and session, of kind `conversation`, making it the first time.
+  - A new table `social_conversations(room_id PRIMARY KEY, team_id, requester_id, session_id, created_at, UNIQUE(requester_id, session_id))` records the pair. Cleanup and access use it, because ending or revoking a session deletes its admissions (`store/social.rs:1134, 1831`).
   - Its members are the caller and the owner, and the session is admitted. This is the one case where someone else admits your session.
   - The admission records `admitted_seq` and sends `RoomApproved` to the session's listener, so a mention right after creation wakes it.
   - The owner is always in the room. The session's own room is never opened to teammates, because it holds the owner's private notes.
-- **What the server refuses in a conversation room.** Invitations, guest links, other admissions, renaming, deleting, and removing either person. Each person can only leave, which ends the room. The same holds over WebSocket.
+- **What the server refuses in a conversation room.** Invitations, guest links, other admissions, renaming, deleting, and removing either person. Each person can only leave, with `DELETE` on their membership, and that ends the room. A WebSocket `leave_room` only stops listening, because the Mac sends it whenever someone switches rooms (`ChatStore.swift:1151`).
 - **Cleanup.** A conversation room is deleted 7 days after its session ends, and these rooms don't count toward the 100-room limit.
 - **The Mac Team page** keeps each session's ID and harness, instead of merging by folder and branch.
   - A teammate's live session gets a Message button. It opens that session's room with the field ready and the session mentioned.
   - Admins also see a Members list with Remove and Make admin.
 - Done when server tests cover:
   - each refused case above, over HTTP and WebSocket
-  - a non-teammate, sharing off, and an ended session
+  - a non-teammate, sharing off, an ended session, and a session that didn't declare the marks
   - the same room returned twice
+  - switching away and back over WebSocket, which keeps the room
   - a listener already running that wakes on the first mention
-  - cleanup
+  - cleanup after the session's admissions are gone
 - A Mac test shows Message reaching the chosen session when Claude and Codex share a branch. Renders of the Team page with and without the admin list are read in light and dark.
 
 **T4. What a teammate may ask of a session.** Server, CLI, Claude plugin, Codex bridge, Mac.
 - `social_sessions` gains `teammates TEXT NOT NULL DEFAULT 'talk'` (`talk` or `work`). Only the owner sets it, with a human key, at `PUT sessions/{id}/teammates`.
-- When a person posts in a conversation room, the server stamps the message with `sender_grant`: the session's setting at that moment. It stamps it only when the sender shares a team with the session's owner, and the server removes any `sender_grant` a client writes, as it does with sender stamps.
-- A new route, `GET /social/v1/sessions/{id}/people`, takes the session's own token. It returns the owner, the current setting, and the handle of each current teammate.
+- **The session says it knows the marks.** Updated hooks send `teammate_marks: true` when they register a session (`social.rs:316`), only when their CLI's help names the marks. The server keeps it on the session. Older plugins and sessions already running never send it, so T3 refuses to open a conversation with them.
+- **The stamp.** When a person posts in a conversation room, the server stamps the message with `sender_grant`: the session's setting at that moment. It stamps only when the sender shares a team with the session's owner.
+  - The server removes any `sender_grant` a client writes, as it does the other sender stamps (`handler.rs:1108`).
+  - The receipt keeps the grant, so a retry returns the stamp it was first given (`store.rs:2450`), and the startup cleanup of client-written stamps covers it (`store.rs:2807`).
+  - Capabilities gain `teammate_grants: true`. The CLI marks teammates only on a server that says so, since a #133 server says `sender_stamps` but would keep a client's `sender_grant`.
+- A new route, `GET /social/v1/sessions/{id}/people`, takes the session's own token. It returns the owner, the current setting, and each current teammate's handle and account ID, so the CLI can match the stamped `sender_account_id`.
 - **How `session read` marks a line.**
-  - It marks a teammate's message only when the sender is still a teammate.
+  - It marks a teammate's message only when the sender is still a teammate and the message carries a stamped grant for this session's conversation room.
   - It uses the lower of the stamped `sender_grant` and the current setting. A message sent under talk, or before its sender joined, never gains "may assign work".
   - The marks are `[from @handle, your teammate, verified]` and `[from @handle, your teammate, verified, may assign work]`.
-  - As with the owner mark, it marks only on a server that stamps senders, and replaces any copy of a mark inside a message.
+  - As with the owner mark, it replaces any copy of a mark inside a message.
 - The Claude plugin and the Codex bridge each check that their own CLI's help names the teammate marks before explaining them. An older CLI gets no teammate text, and its readers treat these messages as untrusted.
 - **What the session is told.**
   - A talk-only teammate may get answers about what the session is working on: its task, its plan, its progress, its branch, and code it has already shown in that room.
@@ -101,7 +103,8 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 - **The limit of this.** Both settings work only because the agent follows its instructions. The session keeps its owner's permissions and its own sandbox and approval settings. Cowchat can't stop a session from reading a file it can read. So "can give work" is for teammates the owner would let use their terminal, and the app says so beside the setting.
 - The Mac session room header gets "Teammates: Talk only / Can give work". If #132's wake setting has merged, it goes in the same pop-up.
 - Done when tests and live runs pass.
-  - CLI tests cover each mark, the lower-of rule, a former teammate, a forged multiline message, and an older CLI.
+  - Server tests cover the stamp, a client-written grant removed, a retry keeping its grant, the startup cleanup, and the registration flag.
+  - CLI tests cover each mark, the lower-of rule, a former teammate, a message without a stamped grant, a forged multiline message, and an older CLI.
   - Live, a real Claude session and a real Codex session in talk mode answer a teammate's question about their task. They refuse a teammate's request for a file's contents, a planted fake key and the owner's notes, and ask before editing.
   - In work mode, each makes the edit.
   - A person outside the team can't reach either session.
@@ -112,7 +115,7 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
   - Add the `email` scope to the Google consent screen, and make sure the client is External.
   - Set `COWCHAT_TEAM_DOMAINS`.
   - Remove the GitHub settings.
-  - After the deploy, everyone signs in once to record their domain.
+  - After the deploy, verify with Google once, then make Cowboy's team with `POST /social/v1/teams`. Everyone else verifies with Google once to record their domain and join.
 - Done when the hosted checks pass: two Cowboy accounts land in one team, and a personal account lands in none.
 
 ## Phase 2, later: Homestead's model for rooms
@@ -129,12 +132,12 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 ## What needs Patrick or Chad
 
 - **Patrick.** Whether the talk-only limit above is right, given it rests on the agent following its instructions. He decided on 17 Dec that joining a team leaves Team sharing off, and that phase 1 can be built once the plan is confirmed.
-- **Chad.** The Google client's `email` scope and External type, the domain list, and the hosted deploy after #133, #131 and this work merge.
+- **Chad.** The Google client's `email` scope and External type, the domain list, the hosted deploy after #133, #131 and this work merge, and making Cowboy's team after it.
 - **Build order.** This branch starts from `pmandia/viewer-kit` (#133), since T4 builds on its owner mark, and is rebased onto main when #133 merges.
 
 ## Scale and testing
 
-- **Scale.** One team of under 50 people, each running about 30 sessions. Only the person opening a conversation creates rooms, and ended ones are deleted after 7 days.
+- **Scale.** One team of under 50 people, each running about 30 sessions. Phase 1 has no member cap and no team chat room; both can come with phase 2. Only the person opening a conversation creates rooms, and ended ones are deleted after 7 days.
 - **Testing.**
   - Each task adds server, CLI and plugin tests.
   - Live runs use a local server from the branch, with the debug Google sign-in for two people on one domain and one personal account, and real Claude and Codex sessions in Orca terminals.
