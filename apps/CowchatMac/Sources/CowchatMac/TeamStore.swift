@@ -210,7 +210,14 @@ final class TeamStore: ObservableObject {
     /// Every member of the team with their role, for an admin (Google teams plan, T2). Nil for an ordinary member, who
     /// gets no Members list, and on a server without teams.
     @Published private(set) var members: [TeamReply.Member]?
-    /// Why the last Remove or Make admin failed, under the Members list's head, until the next one.
+    /// The people an admin removed, whom Readmit lets back. Nil for an ordinary member.
+    @Published private(set) var removed: [SocialAccount]?
+    /// Whether the server has Workspace teams, so a page with no team says the person is on none.
+    @Published private(set) var hasTeams = false
+    /// Whether the team the page asked for answered 404, as it does once the person is no longer on it. Its sessions
+    /// and roster are gone from the page.
+    @Published private(set) var lostTeam = false
+    /// Why the last Remove, Make admin, Remove admin or Readmit failed, under the list's head, until the next one.
     @Published private(set) var memberFailure: String?
     @Published var query = ""
     /// The people whose more row is open. It is not kept across launches.
@@ -248,23 +255,31 @@ final class TeamStore: ObservableObject {
         sharing = nil
         team = nil
         members = nil
+        removed = nil
+        hasTeams = false
+        lostTeam = false
         memberFailure = nil
         expanded = []
     }
 
-    /// Asks the server for the chosen team's work. A server without the route leaves the page as it was. True when a
-    /// reply for this account and team arrived.
+    /// Asks the server for the chosen team's work. A server without the route leaves the page as it was. A chosen team
+    /// that answers 404, which the person is no longer on, takes its sessions and roster off the page (`lostTeam`).
+    /// True when a reply for this account and team arrived.
     @discardableResult
     func refresh(social: SocialStore) async -> Bool {
         guard let accountID, social.savedSession?.account.id == accountID else { return false }
         let ticket = generation
         let query = teamID.map { [URLQueryItem(name: "team_id", value: $0)] } ?? []
-        guard let reply: TeamReply = try? await social.readingAPI().social(["team"], query: query),
-              ticket == generation else {
+        do {
+            let reply: TeamReply = try await social.readingAPI().social(["team"], query: query)
+            guard ticket == generation else { return false }
+            receive(reply)
+            return true
+        } catch {
+            guard ticket == generation, teamID != nil, SocialAPI.httpStatus(of: error) == 404 else { return false }
+            loseTeam()
             return false
         }
-        receive(reply)
-        return true
     }
 
     func receive(_ reply: TeamReply) {
@@ -274,42 +289,78 @@ final class TeamStore: ObservableObject {
         if sharing != reply.sharing { sharing = reply.sharing }
         if team != reply.team { team = reply.team }
         if members != reply.members { members = reply.members }
+        if removed != reply.removed { removed = reply.removed }
+        if hasTeams != reply.hasTeams { hasTeams = reply.hasTeams }
+        if lostTeam { lostTeam = false }
         isLoaded = true
     }
 
-    /// What an admin does to a member from the Members list.
+    /// The team the page showed is gone for the person: its sessions, members and removed people leave the page, which
+    /// says the person is on no team until the account's teams are read again.
+    private func loseTeam() {
+        people = []
+        groups = []
+        team = nil
+        members = nil
+        removed = nil
+        hasTeams = true
+        lostTeam = true
+        expanded = []
+        isLoaded = true
+    }
+
+    /// What an admin does to someone from the Members or Removed list.
     enum MemberAction {
-        /// `DELETE /social/v1/teams/{id}/members/{account}`, which keeps them out until an admin lets them back.
+        /// `DELETE /social/v1/teams/{id}/members/{account}`, which keeps them out until an admin lets them back and
+        /// ends their conversations. The server refuses it for an admin, who is made a member first.
         case remove
         /// `POST /social/v1/teams/{id}/members/{account}/admin`.
         case makeAdmin
+        /// `DELETE /social/v1/teams/{id}/members/{account}/admin`, which makes an admin a member again. The server
+        /// refuses it for the last admin.
+        case removeAdmin
+        /// `DELETE /social/v1/teams/{id}/exclusions/{account}`, which lets a removed person back.
+        case readmit
     }
 
-    /// Removes a member or makes them an admin, then reads the page again for the roster and roles the server now
-    /// holds. A refusal, such as one for a person who is no longer an admin, says why under the list's head.
-    func perform(_ action: MemberAction, on member: TeamReply.Member, social: SocialStore) async {
+    /// Removes a member, makes them an admin or a member again, or readmits a person removed, then reads the page again
+    /// for the roster and roles the server now holds. A refusal, such as one for a person who is no longer an admin,
+    /// says why under the list's head.
+    func perform(_ action: MemberAction, on person: SocialAccount, social: SocialStore) async {
         guard let teamID = team?.id else { return }
         memberFailure = nil
         var failure: String?
         let done = await social.perform(onFailure: { failure = $0 }) { api in
+            let path: [String], method: String
             switch action {
-            case .remove:
-                let _: SocialAcknowledgement = try await api.social(["teams", teamID, "members", member.id],
-                                                                    method: "DELETE", body: [:])
-            case .makeAdmin:
-                let _: SocialAcknowledgement = try await api.social(["teams", teamID, "members", member.id, "admin"],
-                                                                    method: "POST", body: [:])
+            case .remove: (path, method) = (["members", person.id], "DELETE")
+            case .makeAdmin: (path, method) = (["members", person.id, "admin"], "POST")
+            case .removeAdmin: (path, method) = (["members", person.id, "admin"], "DELETE")
+            case .readmit: (path, method) = (["exclusions", person.id], "DELETE")
             }
+            let _: SocialAcknowledgement = try await api.social(["teams", teamID] + path, method: method, body: [:])
         }
         // copy:
         if !done, let failure {
-            let verb = action == .remove ? "remove" : "make an admin of"
-            memberFailure = "Couldn't \(verb) \(member.account.displayName). \(failure)"
+            let name = person.displayName
+            let what: String
+            switch action {
+            case .remove: what = "remove \(name)"
+            case .makeAdmin: what = "make \(name) an admin"
+            case .removeAdmin: what = "make \(name) a member"
+            case .readmit: what = "readmit \(name)"
+            }
+            memberFailure = "Couldn't \(what). \(failure)"
         }
         await refresh(social: social)
     }
 
-    /// Turns the person's own work on or off on Team, then asks again.
+    /// The team the person joined with their sharing off, which the Team page says they've joined, with the switch
+    /// that shows their sessions there. Nil once they share, and with no team.
+    var joinedTeam: TeamReply.Team? { sharing == false ? team : nil }
+
+    /// Turns the person's own work on or off on Team, then asks again. Off ends teammates' conversations with the
+    /// person's sessions, so the switch asks first (`TeamSharingSwitch`).
     func setSharing(_ on: Bool, social: SocialStore) async {
         await social.perform { api in
             let _: SocialAcknowledgement = try await api.social(["team", "sharing"], method: "PUT", body: ["sharing": on])
@@ -334,6 +385,30 @@ final class TeamStore: ObservableObject {
         return members?.filter {
             $0.account.displayName.lowercased().contains(typed) || $0.account.handle.lowercased().contains(typed)
         }
+    }
+
+    // copy:
+    /// The page's one line in place of its list, or nil when it shows the list: on no team, on a team where no one
+    /// shares and the person does, or a search that matches nothing. A person who joined and doesn't share sees the
+    /// list, which starts by saying so.
+    var emptyLine: String? {
+        let shows = !groups.isEmpty || members != nil || joinedTeam != nil
+        if !shows {
+            if hasTeams && team == nil { return "You're not on a team." }
+            if let name = team?.name { return "No one on \(name) is sharing live sessions." }
+            return "No one on your team is sharing live sessions."
+        }
+        if isSearching, shownGroups.isEmpty, (shownMembers ?? []).isEmpty, (shownRemoved ?? []).isEmpty {
+            return "Nothing matches."
+        }
+        return nil
+    }
+
+    /// The Removed list an admin sees: everyone removed, or while searching, those whose name or handle matches.
+    var shownRemoved: [SocialAccount]? {
+        guard isSearching else { return removed }
+        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return removed?.filter { $0.displayName.lowercased().contains(typed) || $0.handle.lowercased().contains(typed) }
     }
 
     var countLine: String {

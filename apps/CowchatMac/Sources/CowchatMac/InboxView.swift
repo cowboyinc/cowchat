@@ -619,18 +619,36 @@ struct InboxConversationRequestPane: View {
 
     private var busy: Bool { !social.canPerform || running != nil }
 
+    private var request: InboxItem.ConversationRequest? { item.conversationRequest }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.conversationRequest?.sessionName ?? item.roomName)
+                Text(request?.name ?? item.roomName)
                     .gallopText(.h4, color: SemanticColor.textPrimary)
                     .lineLimit(1)
-                Text(item.message)
+                // copy: who asks, as an invitation says who invited, once the session's place is shown under it.
+                Text(request?.place == nil ? item.message : "Asked by \(item.title { _ in nil })")
                     .gallopText(.bodyM, color: SemanticColor.textTertiary)
                     .lineLimit(2)
             }
+            // The session exactly, since its name alone can be another session's in the same folder.
+            if let place = request?.place, let detail = request?.detail {
+                HStack(spacing: 8) {
+                    HarnessMark(harness: place.harness, size: 16)
+                        .accessibilityHidden(true)
+                    Text(detail)
+                        .gallopText(.bodyS, color: SemanticColor.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
             VStack(alignment: .leading, spacing: 8) {
-                if let failure = workspace.invitationFailure, failure.itemID == item.id {
+                if request?.ended == true {
+                    // copy:
+                    Text("This session has ended.")
+                        .gallopText(.caption, color: SemanticColor.textTertiary)
+                } else if let failure = workspace.invitationFailure, failure.itemID == item.id {
                     Text(failure.message)
                         .gallopText(.caption, color: SemanticColor.textError)
                         .lineLimit(1)
@@ -641,8 +659,12 @@ struct InboxConversationRequestPane: View {
                         .buttonStyle(CowchatPillButtonStyle())
                         .disabled(busy)
                         .macAccessibleAction(label: "Decline", isEnabled: !busy, action: decline)
-                    // copy:
-                    SessionSubmitButton(title: "Approve", enabled: !busy, running: running == .approve, submit: approve)
+                    // An ended session can't be approved; Decline clears the request.
+                    if request?.ended != true {
+                        // copy:
+                        SessionSubmitButton(title: "Approve", enabled: !busy, running: running == .approve,
+                                            submit: approve)
+                    }
                 }
             }
         }

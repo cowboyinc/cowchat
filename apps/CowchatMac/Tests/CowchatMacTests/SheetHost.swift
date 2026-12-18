@@ -58,6 +58,47 @@ final class SheetHost<Content: View> {
         settle()
     }
 
+    /// Saves the view with the sheet `present` puts over it, such as an alert asking to confirm, as `<name>.png` in the
+    /// folder `COWCHAT_SHEET_SNAPSHOTS` names, then closes the sheet with its `cancel` button. The sheet is drawn at the
+    /// window's top centre, where AppKit attaches it, over the view dimmed a little. Only in light: offscreen, an alert
+    /// draws its background white in either appearance, so its dark text can't be read. Without the folder, nothing is
+    /// presented.
+    func snapshotWithSheet(_ name: String, cancel: String = "Cancel", present: () throws -> Void) throws {
+        guard let folder = ProcessInfo.processInfo.environment["COWCHAT_SHEET_SNAPSHOTS"] else { return }
+        let directory = URL(fileURLWithPath: folder, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        window.appearance = NSAppearance(named: .aqua)
+        settle()
+        try present()
+        settle()
+        let sheet = try XCTUnwrap(window.attachedSheet, "No sheet")
+        let base = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: base)
+        let content = try XCTUnwrap(sheet.contentView)
+        let top = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+        content.cacheDisplay(in: content.bounds, to: top)
+        let size = view.bounds.size
+        let composite = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: base.pixelsWide, pixelsHigh: base.pixelsHigh, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
+            bitsPerPixel: 0))
+        composite.size = size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: composite)
+        base.draw(in: CGRect(origin: .zero, size: size))
+        NSColor.black.withAlphaComponent(0.15).setFill()
+        CGRect(origin: .zero, size: size).fill(using: .sourceOver)
+        let sheetSize = content.bounds.size
+        top.draw(in: CGRect(x: (size.width - sheetSize.width) / 2, y: size.height - sheetSize.height,
+                            width: sheetSize.width, height: sheetSize.height))
+        NSGraphicsContext.restoreGraphicsState()
+        try XCTUnwrap(composite.representation(using: .png, properties: [:]))
+            .write(to: directory.appendingPathComponent(name + ".png"))
+        try pressInSheet(cancel)
+        window.appearance = nil
+        settle()
+    }
+
     var actions: [Action] {
         Self.actionViews(in: view).map {
             Action(label: $0.label, isEnabled: $0.actionIsEnabled, frame: $0.convert($0.bounds, to: nil))

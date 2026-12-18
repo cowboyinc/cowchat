@@ -122,7 +122,12 @@ final class AccountServer {
         return (status, Data(text.utf8))
     }
 
+    /// A request's JSON body, or for a GET its query's items, such as the Team page's `team_id`.
     private static func body(_ request: URLRequest) -> [String: Any] {
+        if request.httpMethod ?? "GET" == "GET" {
+            let items = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems ?? []
+            return Dictionary(items.map { ($0.name, $0.value ?? "") as (String, Any) }, uniquingKeysWith: { _, last in last })
+        }
         var data = request.httpBody ?? Data()
         if data.isEmpty, let stream = request.httpBodyStream {
             stream.open()

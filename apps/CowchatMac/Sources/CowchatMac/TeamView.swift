@@ -3,8 +3,9 @@ import CowchatKit
 
 /// The Team page: the header with the count under the title and the team field and the search at its end, then one
 /// group per person who shares their work, 32 apart, each with a head, up to five rows with the Inbox's seams between
-/// them and a row for the rest, in one column of 600. An admin also sees the team's Members last, with Remove and Make
-/// admin (Google teams plan, T3).
+/// them and a row for the rest, in one column of 600. A person on a team who doesn't share sees first that they've
+/// joined it, with the switch that shows their sessions. An admin also sees the team's Members, with Remove, Make admin
+/// and Remove admin, and the people removed, with Readmit (Google teams plan, T3 and fix round 1).
 struct TeamPage: View {
     /// The column's width: narrower than the message column's 760, so a row's state sits near its session's name.
     static let columnWidth: CGFloat = 600
@@ -18,6 +19,8 @@ struct TeamPage: View {
     @State private var rowsWidth: CGFloat?
     /// The widest end of the Members list's rows, which every row takes so the handles line up.
     @State private var memberEndWidth: CGFloat = 0
+    /// The member whose removal the confirmation asks about.
+    @State private var removing: TeamReply.Member?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -32,12 +35,8 @@ struct TeamPage: View {
                 }
             }
             if team.isLoaded {
-                if team.groups.isEmpty && team.members == nil {
-                    // copy:
-                    emptyLine("No one on your team is sharing live sessions.")
-                } else if team.shownGroups.isEmpty && (team.shownMembers ?? []).isEmpty {
-                    // copy:
-                    emptyLine("Nothing matches.")
+                if let line = team.emptyLine {
+                    emptyLine(line)
                 } else {
                     list
                 }
@@ -47,6 +46,28 @@ struct TeamPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onPreferenceChange(PageRowsWidthKey.self) { rowsWidth = $0 }
         .onPreferenceChange(FriendsEndWidthKey.self) { memberEndWidth = $0 }
+        .alert(removing.map { "Remove \($0.account.displayName)?" } ?? "", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+            // copy:
+            Button("Cancel", role: .cancel) { removing = nil }
+            // copy:
+            Button("Remove", role: .destructive) {
+                if let member = removing {
+                    Task { await team.perform(.remove, on: member.account, social: workspace.social) }
+                }
+                removing = nil
+            }
+        } message: {
+            // copy:
+            Text(removing.map { Self.removalLine(for: $0, team: team.team) } ?? "")
+        }
+    }
+
+    // copy:
+    /// The removal's one sentence, saying what happens: "This removes Nico Park from Cowboy and ends their
+    /// conversations."
+    static func removalLine(for member: TeamReply.Member, team: TeamReply.Team?) -> String {
+        "This removes \(member.account.displayName) from \(team?.name ?? "the team") and ends their conversations."
     }
 
     /// The count once the server has answered and someone shares their work, or the person is an admin, whose page
@@ -66,6 +87,9 @@ struct TeamPage: View {
         let roomIDs = Set(account.rooms.map(\.id))
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 32) {
+                if let joined = team.joinedTeam, !team.isSearching {
+                    TeamJoinedHead(team: joined, store: team, social: workspace.social)
+                }
                 ForEach(team.shownGroups) { group in
                     VStack(alignment: .leading, spacing: 0) {
                         TeamGroupHead(person: group.person)
@@ -96,6 +120,9 @@ struct TeamPage: View {
                 }
                 if let members = team.shownMembers, !members.isEmpty || team.memberFailure != nil {
                     membersList(members)
+                }
+                if let removed = team.shownRemoved, !removed.isEmpty {
+                    removedList(removed)
                 }
             }
             .frame(maxWidth: Self.columnWidth, alignment: .leading)
@@ -128,9 +155,59 @@ struct TeamPage: View {
                 if index > 0 { PageRowSeam() }
                 TeamMemberRow(member: member, isViewer: member.id == social.account?.id, endWidth: memberEndWidth,
                               isEnabled: social.canPerform) { action in
-                    Task { await team.perform(action, on: member, social: social) }
+                    // Remove ends the person's conversations, so it asks first.
+                    if action == .remove {
+                        removing = member
+                    } else {
+                        Task { await team.perform(action, on: member.account, social: social) }
+                    }
                 }
             }
+        }
+    }
+
+    /// An admin's Removed list: its head, and each person removed as a Friends row with Readmit at its end, which lets
+    /// them back.
+    private func removedList(_ removed: [SocialAccount]) -> some View {
+        let social = workspace.social
+        return VStack(alignment: .leading, spacing: 0) {
+            // copy:
+            TeamGroupHead(title: "Removed")
+            ForEach(Array(removed.enumerated()), id: \.element.id) { index, person in
+                if index > 0 { PageRowSeam() }
+                FriendRow(person: person, endWidth: memberEndWidth) {
+                    // copy:
+                    Button("Readmit") { readmit(person) }
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .disabled(!social.canPerform)
+                        .macAccessibleAction(label: "Readmit \(person.displayName)", isEnabled: social.canPerform) {
+                            readmit(person)
+                        }
+                }
+            }
+        }
+    }
+}
+
+private extension TeamPage {
+    func readmit(_ person: SocialAccount) {
+        Task { await team.perform(.readmit, on: person, social: workspace.social) }
+    }
+}
+
+/// The head of the Team page for a person on a team who doesn't share: the team's head saying they've joined it, and
+/// the switch that shows their live sessions on Team, at the rows' insets.
+struct TeamJoinedHead: View {
+    let team: TeamReply.Team
+    @ObservedObject var store: TeamStore
+    @ObservedObject var social: SocialStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // copy:
+            TeamGroupHead(title: "You've joined \(team.name)")
+            TeamSharingSwitch(team: store, social: social)
+                .padding(.horizontal, 16)
         }
     }
 }
@@ -147,8 +224,11 @@ struct TeamMemberRow: View {
     let act: (TeamStore.MemberAction) -> Void
     @State private var isHovering = false
 
+    /// Nothing on the person's own row. Another admin can only be made a member again, since the server refuses to
+    /// remove an admin; a member can be made an admin or removed.
     private var actions: [TeamStore.MemberAction] {
-        (member.isAdmin ? [] : [.makeAdmin]) + (isViewer ? [] : [.remove])
+        guard !isViewer else { return [] }
+        return member.isAdmin ? [.removeAdmin] : [.makeAdmin, .remove]
     }
 
     var body: some View {
@@ -190,7 +270,9 @@ struct TeamMemberRow: View {
     static func title(of action: TeamStore.MemberAction) -> String {
         switch action {
         case .makeAdmin: return "Make admin"
+        case .removeAdmin: return "Remove admin"
         case .remove: return "Remove"
+        case .readmit: return "Readmit"
         }
     }
 
@@ -493,20 +575,49 @@ struct TeamRow: View {
     }
 }
 
+/// The switch that shows the person's live sessions on their teammates' Team pages, a Settings switch row. It waits for
+/// the server to say where the person stands. Turning it off ends teammates' conversations with the person's sessions,
+/// so it asks first.
+struct TeamSharingSwitch: View {
+    @ObservedObject var team: TeamStore
+    @ObservedObject var social: SocialStore
+    @State private var isConfirmingOff = false
+
+    // copy:
+    static let title = "Show my live sessions on Team"
+    // copy:
+    static let offQuestion = "Stop showing your live sessions?"
+    // copy:
+    static let offLine = "This ends any conversations teammates have with your sessions."
+
+    var body: some View {
+        SettingsSwitchRow(title: Self.title, isOn: Binding(
+            get: { team.sharing ?? false },
+            set: { on in
+                if on { Task { await team.setSharing(true, social: social) } } else { isConfirmingOff = true }
+            }
+        ), isEnabled: team.sharing != nil && !social.busy)
+        .alert(Self.offQuestion, isPresented: $isConfirmingOff) {
+            // copy:
+            Button("Cancel", role: .cancel) {}
+            // copy:
+            Button("Turn off", role: .destructive) { Task { await team.setSharing(false, social: social) } }
+        } message: {
+            Text(Self.offLine)
+        }
+    }
+}
+
 /// Settings › Agents' switch that takes the person's live sessions off their teammates' Team pages: a switch row on its
 /// own under the Bots card, its title and switch lined up with the card's edges, as the approved Agents page draws its
-/// checkbox with no card. It waits for the server to say where the person stands.
+/// checkbox with no card.
 struct TeamSharingSettings: View {
     @ObservedObject var team: TeamStore
     @ObservedObject var social: SocialStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // copy:
-            SettingsSwitchRow(title: "Show my live sessions on Team", isOn: Binding(
-                get: { team.sharing ?? false },
-                set: { on in Task { await team.setSharing(on, social: social) } }
-            ), isEnabled: team.sharing != nil && !social.busy)
+            TeamSharingSwitch(team: team, social: social)
             if let error = social.errorMessage {
                 Text(error).gallopText(.bodyS, color: SemanticColor.notificationErrorTextDefault)
             }
