@@ -1400,11 +1400,41 @@ final class WorkspaceStore: ObservableObject {
         if keep { defaults.set(shown, forKey: Self.showsRoomPeopleKey) }
     }
 
-    /// Pressing a Team row that opens a room: the room its branch's newest session works in, on the account.
-    func open(_ branch: TeamBranch) async {
-        guard let roomID = branch.room?.roomId, let store = accountGlobal else { return }
+    /// Pressing a Team row that opens a room: the room its session works in, on the account.
+    func open(_ row: TeamSessionRow) async {
+        guard let roomID = row.room?.roomId, let store = accountGlobal else { return }
         if !store.rooms.contains(where: { $0.id == roomID }) { try? await store.refreshRooms() }
         guard let room = store.rooms.first(where: { $0.id == roomID }) else { return }
+        await select(room: room, on: .accountGlobal)
+    }
+
+    /// The session whose Message waits for the server, which keeps every Message from being pressed again meanwhile.
+    @Published private(set) var messagingSessionID: String?
+
+    /// Message on a teammate's session (Google teams plan, T3): the server returns the one conversation room kept for
+    /// the person and that session, made and sent to its owner's Inbox as a request the first time, on the team the
+    /// page shows. The room opens, listed again on both of the account's lists first. A refusal, such as a session that
+    /// has ended or an owner who stopped sharing, says so in the window's alert.
+    func message(_ row: TeamSessionRow) async {
+        guard messagingSessionID == nil, let store = accountGlobal else { return }
+        messagingSessionID = row.id
+        defer { messagingSessionID = nil }
+        let body: [String: Any] = team.team.map { ["team_id": $0.id] } ?? [:]
+        var roomID: String?
+        var failure: String?
+        let opened = await social.perform(onFailure: { failure = $0 }) { api in
+            let room: SocialRoom = try await api.social(["team", "sessions", row.id, "conversation"], method: "POST",
+                                                        body: body)
+            roomID = room.roomId
+        }
+        guard accountGlobal === store else { return }
+        guard opened, let roomID else {
+            // copy:
+            if let failure { activeStore.errorMessage = "Couldn't message \(row.name). \(failure)" }
+            return
+        }
+        if !store.rooms.contains(where: { $0.id == roomID }) { try? await store.refreshRooms() }
+        guard accountGlobal === store, let room = store.rooms.first(where: { $0.id == roomID }) else { return }
         await select(room: room, on: .accountGlobal)
     }
 
