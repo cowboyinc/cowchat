@@ -1665,12 +1665,11 @@ async fn a_sessions_answer_in_an_approved_conversation_reaches_the_requesters_in
     let items = inbox.as_array().unwrap();
     assert_eq!(items.len(), 1, "{inbox}");
     assert_eq!(items[0]["room_id"], room);
-    assert_eq!(
+    assert!(
         items[0]["id"]
             .as_str()
             .unwrap()
             .ends_with(answer["message_id"].as_str().unwrap()),
-        true,
         "{inbox}"
     );
 }
