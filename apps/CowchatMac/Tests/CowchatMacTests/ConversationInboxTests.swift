@@ -233,24 +233,16 @@ final class ConversationInboxTests: XCTestCase {
         try page.snapshot("inbox-conversation-request-placed")
     }
 
-    /// A request for a session that has ended says so beside the list and has no Approve there, and Approve from
-    /// anywhere else asks the server nothing. Decline stays, to clear it.
-    func testARequestForAnEndedSessionSaysSoAndHasNoApprove() async throws {
-        items.value = [placedRequest(room: "room-id", session: "session:codex", harness: "codex",
-                                     branch: "nico/fee-ledger", ended: true)]
+    /// A request for a session that has ended has nothing left to decide, so the Inbox leaves it out, as the server
+    /// does, and keeps the live one.
+    func testARequestForAnEndedSessionIsNotListed() async throws {
+        items.value = [
+            placedRequest(room: "room-ended", session: "session:ended", harness: "codex", branch: "nico/fee-ledger",
+                          ended: true),
+            placedRequest(room: "room-live", session: "session:live", harness: "codex", branch: "nico/store-feed"),
+        ]
         let workspace = try await signedIn(as: nico)
-        let item = try XCTUnwrap(workspace.inbox.items.first)
-        XCTAssertEqual(item.conversationRequest?.ended, true)
-        workspace.show(.inbox)
-        await workspace.selectInInbox(item)
-        let page = inboxPage(workspace)
-        try await until { page.labels.contains("Decline") }
-        page.settle(for: 0.2)
-        XCTAssertFalse(page.labels.contains("Approve"), "\(page.labels)")
-        let approved = await workspace.approve(item)
-        XCTAssertFalse(approved)
-        XCTAssertTrue(server.calls("POST", "/social/v1/rooms/room-id/agents").isEmpty)
-        try page.snapshot("inbox-conversation-request-ended")
+        XCTAssertEqual(workspace.inbox.items.map(\.id), ["conversation_request.room-live"])
     }
 
     // MARK: The requester's decline notice

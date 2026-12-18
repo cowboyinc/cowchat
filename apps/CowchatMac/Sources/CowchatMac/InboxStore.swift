@@ -36,7 +36,8 @@ struct InboxItem: Identifiable, Equatable {
     /// `community.<room>.<id>` on the API key. Nil for an invitation.
     var messageID: String?
     /// A teammate's request to talk to one of the person's sessions (Google teams plan, T3), which waits for Approve or
-    /// Decline: the session, with its full `session:` prefix, and its name. The server lists it until it is answered.
+    /// Decline: the session, with its full `session:` prefix, and its name. The server lists it until it is answered,
+    /// and leaves it out while the session has ended.
     var conversationRequest: ConversationRequest?
     /// The person's own request to talk to a teammate's session, which its owner declined. Its room no longer exists.
     var isDeclineNotice = false
@@ -47,8 +48,6 @@ struct InboxItem: Identifiable, Equatable {
         /// The session's place, from a server that sends it: the hooks name every session after its folder alone, so
         /// two in one folder are told apart by their branch and harness.
         var place: LiveSession?
-        /// Whether the session has ended, so the request can't be approved.
-        var ended = false
 
         // copy:
         /// The session as the Team page names it, "fee-ledger", or the server's name for it from an older server.
@@ -100,16 +99,17 @@ extension InboxItem {
     static let invitationPrefix = "Invited you to "
     static func invitationLine(for room: String) -> String { "\(invitationPrefix)\(room)." }
 
-    /// An item from the server, or nil for one this app does not show, such as a declined invitation.
+    /// An item from the server, or nil for one this app does not show, such as a declined invitation, or a request
+    /// for a session that has ended, which has nothing left to decide.
     init?(wire: InboxWireItem, viewer: SocialAccount) {
         guard let at = wire.at.cowchatDate else { return nil }
         if wire.kind == Self.conversationRequestKind || wire.kind == Self.conversationDeclinedKind {
             guard let sender = wire.sender, let sessionID = wire.sessionId else { return nil }
-            let session = wire.sessionName ?? ""
             let isRequest = wire.kind == Self.conversationRequestKind
+            if isRequest, wire.sessionEnded == true { return nil }
+            let session = wire.sessionName ?? ""
             let handle = sender.account?.handle ?? sender.name
-            var request = ConversationRequest(sessionID: sessionID, sessionName: session,
-                                              ended: wire.sessionEnded == true)
+            var request = ConversationRequest(sessionID: sessionID, sessionName: session)
             if isRequest, let folder = wire.sessionFolder,
                let harness = wire.sessionHarness.flatMap(LiveSession.Harness.init(rawValue:)) {
                 request.place = LiveSession(id: sessionID, harness: harness, folder: folder,

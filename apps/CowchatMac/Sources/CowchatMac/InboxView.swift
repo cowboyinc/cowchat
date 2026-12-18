@@ -644,11 +644,7 @@ struct InboxConversationRequestPane: View {
                 }
             }
             VStack(alignment: .leading, spacing: 8) {
-                if request?.ended == true {
-                    // copy:
-                    Text("This session has ended.")
-                        .gallopText(.caption, color: SemanticColor.textTertiary)
-                } else if let failure = workspace.invitationFailure, failure.itemID == item.id {
+                if let failure = workspace.invitationFailure, failure.itemID == item.id {
                     Text(failure.message)
                         .gallopText(.caption, color: SemanticColor.textError)
                         .lineLimit(1)
@@ -659,12 +655,9 @@ struct InboxConversationRequestPane: View {
                         .buttonStyle(CowchatPillButtonStyle())
                         .disabled(busy)
                         .macAccessibleAction(label: "Decline", isEnabled: !busy, action: decline)
-                    // An ended session can't be approved; Decline clears the request.
-                    if request?.ended != true {
-                        // copy:
-                        SessionSubmitButton(title: "Approve", enabled: !busy, running: running == .approve,
-                                            submit: approve)
-                    }
+                    // copy:
+                    SessionSubmitButton(title: "Approve", enabled: !busy, running: running == .approve,
+                                        submit: approve)
                 }
             }
         }

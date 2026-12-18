@@ -1208,10 +1208,10 @@ final class WorkspaceStore: ObservableObject {
 
     /// Approve on a teammate's conversation request (Google teams plan, T3): the requested session is admitted to the
     /// conversation room through `POST rooms/{id}/agents`, as adding a session to a room is, which marks the request
-    /// approved. The request leaves the Inbox. A request for a session that has ended can't be approved.
+    /// approved. The request leaves the Inbox.
     @discardableResult
     func approve(_ item: InboxItem) async -> Bool {
-        guard let request = item.conversationRequest, !request.ended else { return false }
+        guard let request = item.conversationRequest else { return false }
         let approved = await answer(item) { api in try await api.admit([request.sessionID], to: item.roomID) }
         guard approved else { return false }
         inbox.remove(item)
