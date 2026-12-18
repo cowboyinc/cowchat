@@ -961,10 +961,13 @@ final class WorkspaceStore: ObservableObject {
     /// One per opening, so a Mark as unread after the message showed sticks while it stays on screen.
     private var awaitingRead: AwaitingRead?
 
-    /// A room's feed shows its focused message on screen: the Inbox item opened at it is read, once.
+    /// A room's feed shows its focused message on screen: the Inbox item opened at it is read, once, and the store
+    /// stops keeping the message past its trim.
     func focusedMessageShown(_ focus: ChatStore.MessageFocus, in store: ChatStore) {
+        guard store.focus?.ticket == focus.ticket else { return }
+        defer { store.endFocusHold(focus) }
         guard let awaiting = awaitingRead, awaiting.store == ObjectIdentifier(store), awaiting.roomID == focus.roomID,
-              awaiting.messageID == focus.messageID, store.focus?.ticket == focus.ticket else { return }
+              awaiting.messageID == focus.messageID else { return }
         awaitingRead = nil
         guard let item = inbox.items.first(where: { $0.id == awaiting.itemID }) else { return }
         inbox.markRead(item)

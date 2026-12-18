@@ -99,6 +99,9 @@ final class ChatStore: ObservableObject {
     /// The message the selected room's feed opens at in place of its newest, as an Inbox item asks (`MessageFocus`).
     @Published private(set) var focus: MessageFocus?
     private var focusTickets = 0
+    /// Whether the focused message stays loaded past the 200-message trim (`append`), as it does until its message
+    /// has shown and its Inbox item is read (`endFocusHold`).
+    private var focusHoldsHistory = false
     /// The lowest sequence the selected room's loaded history reaches, counting the thinking pulses the feed leaves out,
     /// so a search for an older message asks for the page below it.
     private var historyFloorSeq: Int?
@@ -1160,6 +1163,7 @@ final class ChatStore: ObservableObject {
         if let messageID {
             focusTickets += 1
             focus = MessageFocus(roomID: room.roomID, messageID: messageID, ticket: focusTickets, state: .searching)
+            focusHoldsHistory = true
         } else if let focus, focus.roomID == room.roomID {
             self.focus?.state = .searching
         } else {
@@ -1282,7 +1286,7 @@ final class ChatStore: ObservableObject {
 
     /// The message a room's feed opens at in place of its newest, for an Inbox item: the feed scrolls to it, opens the
     /// run of hidden messages holding it, sets aside a tag filter that hides it, and tells the workspace once it is on
-    /// screen. It stays loaded while it is the focus (`append`).
+    /// screen. It stays loaded until then (`append`).
     struct MessageFocus: Equatable {
         enum State: Equatable {
             /// The room's history is loading, or earlier pages are read until the message turns up.
@@ -1314,6 +1318,7 @@ final class ChatStore: ObservableObject {
         focusTickets += 1
         let ticket = focusTickets
         focus = MessageFocus(roomID: room.roomID, messageID: messageID, ticket: ticket, state: .searching)
+        focusHoldsHistory = true
         // A history still loading finds the focus it holds when it lands; this one may have replaced that one since.
         if isLoadingMessages { await roomLoadTask?.value }
         guard focus?.ticket == ticket, focus?.state == .searching, selectedRoomID == room.roomID else { return }
@@ -1323,6 +1328,13 @@ final class ChatStore: ObservableObject {
     /// Ends the focus, as opening a room any other way does, so its feed shows its newest message.
     func clearFocus() {
         focus = nil
+    }
+
+    /// The focused message has shown and its Inbox item is read: from now on history is trimmed to 200 as before, so a
+    /// busy room can't grow without limit. The focus stays, with its open run and the filter it set aside.
+    func endFocusHold(_ focus: MessageFocus) {
+        guard self.focus?.ticket == focus.ticket else { return }
+        focusHoldsHistory = false
     }
 
     private func settleFocus(in roomID: String, as state: MessageFocus.State) {
@@ -1483,7 +1495,15 @@ final class ChatStore: ObservableObject {
     /// The tag a room's feed is narrowed to, for this run of the app.
     func tagFilter(in roomID: String) -> String? { tagFilterByRoomID[roomID] }
 
-    func setTagFilter(_ tag: String?, in roomID: String) { tagFilterByRoomID[roomID] = tag }
+    /// Narrows a room's feed to `tag`. A filter chosen while the room is focused applies at once, and when it hides the
+    /// focused message the focus ends; only a filter set before the focus is set aside for it.
+    func setTagFilter(_ tag: String?, in roomID: String) {
+        tagFilterByRoomID[roomID] = tag
+        guard let tag, let focus, focus.roomID == roomID,
+              let message = messages.first(where: { $0.id == focus.messageID }),
+              !message.metadata.tags.contains(where: { $0.matches(tag) }) else { return }
+        self.focus = nil
+    }
 
     func showsAllMessages(in roomID: String) -> Bool {
         showsAllMessagesRoomIDs.contains(roomID)
@@ -2555,9 +2575,9 @@ final class ChatStore: ObservableObject {
         messages.append(message)
         messages.sort { $0.seq < $1.seq }
         if messages.count > 200 {
-            // The focused message stays, with the ones after it, however many there are.
+            // Until it has shown and its item is read, the focused message stays, with the ones after it.
             var excess = messages.count - 200
-            if let focus, focus.roomID == message.roomID,
+            if focusHoldsHistory, let focus, focus.roomID == message.roomID,
                let kept = messages.firstIndex(where: { $0.id == focus.messageID }) {
                 excess = min(excess, kept)
             }

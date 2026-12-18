@@ -35,7 +35,9 @@ struct ChatRoomView: View {
     /// The runs of hidden agent messages opened in place, by their first message.
     @State private var openRuns: Set<String> = []
     /// The focused message's row, in the feed's visible area, while it is laid out.
-    @State private var focusFrame: CGRect?
+    @State private var focusFrame: FocusedRowFrame?
+    /// The run of hidden messages opened for the focused message, which stays open when a trim renames it.
+    @State private var focusRun: String?
     /// The focus whose message the feed last told the workspace was on screen, so it tells it once.
     @State private var shownFocusTicket: Int?
     /// The focused message while its row is tinted, for a moment after the feed scrolls to it.
@@ -412,7 +414,8 @@ struct ChatRoomView: View {
         store.focus.flatMap { $0.roomID == room.id ? $0 : nil }
     }
 
-    /// The room's tag filter, set aside while the focused message is one it would hide.
+    /// The room's tag filter, set aside while the focused message is one it would hide. A filter chosen while the room
+    /// is focused ends a focus it hides (`ChatStore.setTagFilter`), so it applies.
     private var tagFilter: String? {
         guard let tag = store.tagFilter(in: room.id) else { return nil }
         guard let focus, let message = store.messages.first(where: { $0.id == focus.messageID }),
@@ -432,26 +435,41 @@ struct ChatRoomView: View {
         }
     }
 
-    /// Opens the run of hidden messages holding the focused message, so its row is drawn.
+    private var feedItems: [MessageFeedItem] {
+        MessageFeed.items(store.messages, showsAll: store.showsAllMessages(in: room.id), openRuns: openRuns,
+                          tag: tagFilter)
+    }
+
+    /// Opens the run of hidden messages holding the focused message, so its row is drawn, and remembers it.
     private func openFocusedRun() {
         guard let focus, focus.state == .found else { return }
-        let feed = MessageFeed.items(store.messages, showsAll: store.showsAllMessages(in: room.id), openRuns: openRuns,
-                                     tag: tagFilter)
-        for case .run(let run) in feed where !run.isOpen && run.messages.contains(where: { $0.id == focus.messageID }) {
+        focusRun = nil
+        for case .run(let run) in feedItems where run.messages.contains(where: { $0.id == focus.messageID }) {
             openRuns.insert(run.id)
+            focusRun = run.id
         }
     }
 
-    /// The feed's first place, while it is still hidden: at the focused message, at its end with no focus or one that
-    /// wasn't found, or nowhere yet while earlier pages are read for the focus. Then the feed shows.
-    private func positionFeed(_ proxy: ScrollViewProxy) {
+    /// A trim that takes the first messages of the run opened for the focused message names the run by the next one,
+    /// which would close it again. It opens under its new name.
+    private func keepFocusedRunOpen() {
+        guard let opened = focusRun else { return }
+        let stillNamed = feedItems.contains { if case .run(let run) = $0 { return run.id == opened } else { return false } }
+        if !stillNamed { openFocusedRun() }
+    }
+
+    /// The feed's first place, while it is still hidden: at the focused message, at its end with no focus, one that
+    /// wasn't found or one whose message a trim has taken since, or nowhere yet while earlier pages are read for the
+    /// focus. Then the feed shows.
+    private func positionFeed(_ proxy: ScrollViewProxy, viewportHeight: CGFloat) {
         if let focus, focus.state == .searching { return }
-        if let focus, focus.state == .found {
+        if let focus, focus.state == .found, store.messages.contains(where: { $0.id == focus.messageID }) {
             openFocusedRun()
             DispatchQueue.main.async {
                 proxy.scrollTo(focus.messageID, anchor: .center)
                 hasPositionedInitialScroll = true
                 highlight(focus.messageID)
+                reportFocusShown(viewportHeight: viewportHeight)
             }
             return
         }
@@ -459,12 +477,13 @@ struct ChatRoomView: View {
         hasPositionedInitialScroll = true
     }
 
-    /// A focus that changed under a feed already shown: the feed scrolls to its message. One that arrives before the
-    /// feed has a place gives it one.
-    private func follow(_ focus: ChatStore.MessageFocus?, _ proxy: ScrollViewProxy) {
+    /// A focus that changed under a feed already shown: the feed scrolls to its message, and whether it is on screen
+    /// is checked then, since a feed already at the message doesn't move. One that arrives before the feed has a place
+    /// gives it one.
+    private func follow(_ focus: ChatStore.MessageFocus?, _ proxy: ScrollViewProxy, viewportHeight: CGFloat) {
         guard let focus, focus.state != .searching else { return }
         guard hasPositionedInitialScroll else {
-            if !store.messages.isEmpty { positionFeed(proxy) }
+            if !store.messages.isEmpty { positionFeed(proxy, viewportHeight: viewportHeight) }
             return
         }
         guard focus.state == .found else { return }
@@ -472,6 +491,7 @@ struct ChatRoomView: View {
         DispatchQueue.main.async {
             proxy.scrollTo(focus.messageID, anchor: .center)
             highlight(focus.messageID)
+            reportFocusShown(viewportHeight: viewportHeight)
         }
     }
 
@@ -486,12 +506,15 @@ struct ChatRoomView: View {
     /// Tells the workspace the focused message is on screen, once a shown feed has some of its row in view.
     private func reportFocusShown(viewportHeight: CGFloat) {
         guard let focus, focus.state == .found, hasPositionedInitialScroll, shownFocusTicket != focus.ticket,
-              let frame = focusFrame, frame.maxY > 0, frame.minY < viewportHeight else { return }
+              let row = focusFrame, row.messageID == focus.messageID, row.frame.maxY > 0,
+              row.frame.minY < viewportHeight else { return }
         shownFocusTicket = focus.ticket
         workspace.focusedMessageShown(focus, in: store)
     }
 
     private func toggleRun(_ run: HiddenMessageRun) {
+        // A run the person opens or closes is theirs from then on.
+        if run.id == focusRun { focusRun = nil }
         withAnimation(.easeInOut(duration: 0.16)) { openRuns.formSymmetricDifference([run.id]) }
     }
 
@@ -580,8 +603,10 @@ struct ChatRoomView: View {
                                 .background {
                                     if message.id == focus?.messageID {
                                         GeometryReader { row in
-                                            Color.clear.preference(key: FocusedRowFrameKey.self,
-                                                                   value: row.frame(in: .named("cowchatFeed")))
+                                            Color.clear.preference(
+                                                key: FocusedRowFrameKey.self,
+                                                value: FocusedRowFrame(messageID: message.id,
+                                                                       frame: row.frame(in: .named("cowchatFeed"))))
                                         }
                                     }
                                 }
@@ -704,7 +729,7 @@ struct ChatRoomView: View {
                         // bottom, or to the focused message, unanimated while
                         // the list is still hidden, then fade it in already in
                         // place.
-                        DispatchQueue.main.async { positionFeed(proxy) }
+                        DispatchQueue.main.async { positionFeed(proxy, viewportHeight: viewport.size.height) }
                     case .follow:
                         newMessageCount = 0
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -730,7 +755,8 @@ struct ChatRoomView: View {
                         hasPositionedInitialScroll = true
                     }
                 }
-                .onChange(of: focus) { follow($0, proxy) }
+                .onChange(of: focus) { follow($0, proxy, viewportHeight: viewport.size.height) }
+                .onChange(of: store.messages.first?.id) { _ in keepFocusedRunOpen() }
                 // Whether the focused message is on screen is judged only once the feed shows.
                 .onChange(of: hasPositionedInitialScroll) { _ in
                     reportFocusShown(viewportHeight: viewport.size.height)
@@ -738,7 +764,7 @@ struct ChatRoomView: View {
                 .onAppear {
                     actedOnArrival = MessageArrivalIdentity.latest(in: store.messages)
                     if !store.messages.isEmpty {
-                        positionFeed(proxy)
+                        positionFeed(proxy, viewportHeight: viewport.size.height)
                     } else if !store.isLoadingMessages {
                         hasPositionedInitialScroll = true
                     }
@@ -946,10 +972,16 @@ private struct FeedBottomMarker: Equatable {
     var width: CGFloat = 0
 }
 
-/// The focused message's row in the feed's visible area, while it is laid out.
+/// The focused message's row in the feed's visible area, while it is laid out, with the message it belongs to, so a
+/// row laid out for an earlier focus never counts for the next.
+private struct FocusedRowFrame: Equatable {
+    let messageID: String
+    let frame: CGRect
+}
+
 private struct FocusedRowFrameKey: PreferenceKey {
-    static var defaultValue: CGRect?
-    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+    static var defaultValue: FocusedRowFrame?
+    static func reduce(value: inout FocusedRowFrame?, nextValue: () -> FocusedRowFrame?) {
         value = nextValue() ?? value
     }
 }

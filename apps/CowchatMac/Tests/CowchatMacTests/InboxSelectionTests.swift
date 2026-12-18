@@ -1777,24 +1777,34 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(isUnread("message.m2", in: inbox), "Its message never showed")
     }
 
-    /// While an older request shows, new arrivals trim the feed to its newest 200 messages but keep the request's.
-    func testALiveArrivalKeepsTheShownRequestLoaded() async throws {
+    /// Live messages from Renzo in r1, `seqs`, as the server pushes them.
+    private func arrive(_ seqs: ClosedRange<Int>, in setup: Setup) async throws {
+        for seq in seqs {
+            let wire: [String: Any] = ["message_id": "f\(seq)", "room_id": "r1", "agent_id": "renzo-mac",
+                                       "agent_name": "Renzo", "content": "\(seq).", "metadata": ["sender_kind": "person"],
+                                       "timestamp": "2026-12-08T09:30:00Z", "seq": seq]
+            setup.accountConnection.onEvent?("message_received", wire)
+        }
+        try await until("the arrivals landed") { setup.account.messages.last?.id == "f\(seqs.upperBound)" }
+    }
+
+    /// Until an older request has shown and been read, new arrivals trim the feed to its newest 200 messages but keep
+    /// the request's. Once it is read, they trim as before, so a busy room can't grow without limit.
+    func testALiveArrivalKeepsTheShownRequestLoadedUntilItIsRead() async throws {
         let history = try (1...250).map { try numbered($0, long: false) }
         let setup = try await setUp(InboxServer(rows: requests([60], long: false)), histories: ["r1": history])
         let inbox = setup.workspace.inbox
         await refresh(setup)
         await setup.workspace.selectInInbox(try item("message.f60", in: inbox))
         XCTAssertEqual(setup.account.messages.count, 200, "f51 to f250")
-        for seq in 251...265 {
-            let wire: [String: Any] = ["message_id": "f\(seq)", "room_id": "r1", "agent_id": "renzo-mac",
-                                       "agent_name": "Renzo", "content": "\(seq).", "metadata": ["sender_kind": "person"],
-                                       "timestamp": "2026-12-08T09:30:00Z", "seq": seq]
-            setup.accountConnection.onEvent?("message_received", wire)
-        }
-        try await until("the arrivals landed") { setup.account.messages.last?.id == "f265" }
+        try await arrive(251...265, in: setup)
         XCTAssertEqual(setup.account.messages.first?.id, "f60", "Trimmed up to the shown request and no further")
         try showFocusedMessage(setup)
         XCTAssertFalse(isUnread("message.f60", in: inbox))
+
+        try await arrive(266...266, in: setup)
+        XCTAssertEqual(setup.account.messages.count, 200, "Read, the request no longer holds history")
+        XCTAssertEqual(setup.account.messages.first?.id, "f67")
     }
 
     /// A request whose message is under a page of nothing but thinking pulses: the feed shows none of the page, but
@@ -1877,6 +1887,71 @@ final class InboxSelectionTests: XCTestCase {
         await opening.value
         XCTAssertNil(setup.account.focus)
         XCTAssertTrue(isUnread("message.f10", in: inbox))
+    }
+
+    /// The run of hidden messages opened for a request stays open when a trim takes its first message, which renames
+    /// the run by the next one.
+    func testTheOpenedGroupStaysOpenWhenATrimTakesItsFirstMessage() async throws {
+        let history = try (1...250).map { try numbered($0, long: false, hidden: (58...62).contains($0)) }
+        let setup = try await setUp(InboxServer(rows: requests([60], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        func run(_ title: String) -> String? {
+            SheetHost<EmptyView>.actionViews(in: host.view).first { $0.label == title }?.accessibilityValueText
+        }
+        await setup.workspace.selectInInbox(try item("message.f60", in: inbox))
+        try await until(host, "the folded request is read once it shows") { !isUnread("message.f60", in: inbox) }
+        XCTAssertEqual(run("5 agent messages"), "expanded", "f58 to f62, opened for f60")
+
+        try await arrive(251...258, in: setup)
+        host.settle(for: 0.3)
+        XCTAssertEqual(setup.account.messages.first?.id, "f59", "The trim took f51 to f58")
+        XCTAssertEqual(run("4 agent messages"), "expanded", "f59 to f62 stay open")
+    }
+
+    /// After Mark as unread, pressing the item again reads it once its message is on screen, though the feed is already
+    /// at the message and doesn't move.
+    func testPressingAnItemAgainAfterMarkAsUnreadReadsItWhereItIs() async throws {
+        let setup = try await setUp(InboxServer(rows: requests([3])),
+                                    histories: ["r1": try (1...30).map { try numbered($0) }])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        try await until(host, "read once it shows") { !isUnread("message.f3", in: inbox) }
+        let feed = try feed(in: host)
+        let place = feed.documentVisibleRect.minY
+        inbox.markUnread(try item("message.f3", in: inbox))
+        host.settle(for: 0.3)
+        XCTAssertTrue(isUnread("message.f3", in: inbox))
+
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        try await until(host, "read again once it shows") { !isUnread("message.f3", in: inbox) }
+        XCTAssertEqual(feed.documentVisibleRect.minY, place, accuracy: 1, "The feed didn't move")
+    }
+
+    /// A tag filter chosen while a request shows applies: one that keeps the request keeps its focus, and one that hides
+    /// it ends the focus, so the feed narrows to the filter.
+    func testChoosingAFilterWhileARequestShowsAppliesIt() async throws {
+        let history = try (1...30).map { try numbered($0, tags: $0 == 5 ? ["notes"] : ["release"]) }
+        let setup = try await setUp(InboxServer(rows: requests([5])), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f5", in: inbox))
+        try await until(host, "read once it shows") { !isUnread("message.f5", in: inbox) }
+        let feed = try feed(in: host)
+        let all = feed.documentView?.frame.height ?? 0
+
+        setup.account.setTagFilter("notes", in: "r1")
+        XCTAssertEqual(setup.account.focus?.messageID, "f5", "A filter that keeps the request keeps its focus")
+        setup.account.setTagFilter(nil, in: "r1")
+        setup.account.setTagFilter("release", in: "r1")
+        XCTAssertNil(setup.account.focus, "A filter that hides the request ends its focus")
+        host.settle(for: 0.3)
+        XCTAssertLessThan(feed.documentView?.frame.height ?? 0, all - 50, "The feed left f5 out")
+        XCTAssertEqual(setup.account.tagFilter(in: "r1"), "release")
     }
 
     /// The account's items are `message.<id>` and a community room's `community.<room>.<id>`; each opens its feed at the
