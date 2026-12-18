@@ -45,13 +45,9 @@ impl Drop for Social {
     }
 }
 
-async fn social() -> Social {
+fn google_key(store: &cowchat_server::store::Store, claims: serde_json::Value) -> String {
     use base64::Engine;
     use sha2::Digest;
-    std::env::set_var("COWCHAT_SOCIAL_PUBLIC_ORIGIN", "https://chat.example");
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("server.db");
-    let store = cowchat_server::store::Store::open(&db_path).unwrap();
     let verifier = "v".repeat(64);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(sha2::Sha256::digest(verifier.as_bytes()));
@@ -66,16 +62,23 @@ async fn social() -> Social {
         .unwrap();
     store.social_oauth_claim("google", &state).unwrap();
     let (_, code) = store
-        .social_oauth_complete(
-            "google",
-            &state,
-            &serde_json::json!({"sub":"cli-owner","name":"Owner"}),
-        )
+        .social_oauth_complete("google", &state, &claims)
         .unwrap();
     let owner = store
         .social_oauth_exchange(&request, &verifier, &code)
         .unwrap();
-    let device_key = owner["device_key"].as_str().unwrap().to_owned();
+    owner["device_key"].as_str().unwrap().to_owned()
+}
+
+async fn social() -> Social {
+    std::env::set_var("COWCHAT_SOCIAL_PUBLIC_ORIGIN", "https://chat.example");
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("server.db");
+    let store = cowchat_server::store::Store::open(&db_path).unwrap();
+    let device_key = google_key(
+        &store,
+        serde_json::json!({"sub":"cli-owner","name":"Owner"}),
+    );
     let bot = store
         .social_action(
             &device_key,
@@ -3874,6 +3877,143 @@ sys.exit(listener.main(dict(session_id=identifier, hook_event_name="Stop")))
                     waiter.kill().await.unwrap();
                 }
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn conversation_first_mention_wakes_a_running_or_reconnecting_waiter_and_replies_are_visible()
+{
+    use serde_json::{json, Value};
+    std::env::set_var("COWCHAT_TEAM_DOMAINS", "example.test");
+    let social = social().await;
+    let work = |sub: &str| {
+        google_key(
+            &social.store,
+            json!({
+                "sub":sub,"name":sub,"email":format!("{sub}@example.test"),
+                "email_verified":true,"hd":"example.test"
+            }),
+        )
+    };
+    let owner = work("cli-owner");
+    let requester = work("requester");
+    let http = reqwest::Client::new();
+    let url = |path: &str| format!("http://{}/social/v1/{path}", social.addr);
+    http.post(url("teams"))
+        .header("x-cowchat-key", &owner)
+        .json(&json!({"domain":"example.test","name":"Cowboy"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    http.put(url("team/sharing"))
+        .header("x-cowchat-key", &owner)
+        .json(&json!({"sharing":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let person = CowchatClient::connect_ws(&social.url, &requester, "Requester", None, vec![])
+        .await
+        .unwrap();
+    let owner_client = social.human().await;
+    for timing in ["live", "before", "after"] {
+        let session = social.start(timing).await;
+        let cursor = social.dir.path().join(format!("{timing}.cursor"));
+        let options = ["--heartbeat-secs", "0", "--since-seq", "tip"];
+        let mut waiter = Some(social.waiter(&session, &cursor, &options));
+        until_listening(&owner_client, &session.room, &session.id, true).await;
+        let path = url(&format!("team/sessions/{}/conversation", session.id));
+        if timing == "before" {
+            // Simulate an old listener's last heartbeat. The new CLI must
+            // declare support on its next heartbeat as well as at start.
+            http.post(url(&format!("sessions/{}/heartbeat", session.id)))
+                .header("x-cowchat-key", social.token(&session))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            assert_eq!(
+                http.post(&path)
+                    .header("x-cowchat-key", &requester)
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::NOT_FOUND
+            );
+            let beat = social
+                .bound(&session)
+                .args(["session", "heartbeat", &session.id])
+                .output()
+                .await
+                .unwrap();
+            assert!(beat.status.success(), "{}", stderr(&beat));
+        }
+        let request: Value = http
+            .post(&path)
+            .header("x-cowchat-key", &requester)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let room = request["room_id"].as_str().unwrap();
+        person.join_room(room).await.unwrap();
+        if timing != "live" {
+            waiter.take().unwrap().kill().await.unwrap();
+            until_listening(&owner_client, &session.room, &session.id, false).await;
+            let saved: Value = serde_json::from_slice(&std::fs::read(&cursor).unwrap()).unwrap();
+            assert!(saved.get(room).is_none());
+        }
+        social.approve(room, &session).await;
+        if timing == "before" {
+            waiter = Some(social.waiter(&session, &cursor, &options));
+            until_listening(&person, room, &session.id, true).await;
+        }
+        person
+            .send_message(room, "first question", None, vec![session.id.clone()])
+            .await
+            .unwrap();
+        // The first message is already at the tip. Only the approval
+        // sequence tells a replacement listener that it has not read it.
+        if timing == "after" {
+            waiter = Some(social.waiter(&session, &cursor, &options));
+        }
+        let output = finished(waiter.unwrap(), 10).await;
+        assert!(output.status.success(), "{timing}: {}", stderr(&output));
+        let wake: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(wake["room_id"], room);
+        assert_eq!(wake["seq"], 1);
+        assert_eq!(wake["content"], "first question");
+        let read = social.session_command(&session, &["read", room]).await;
+        assert!(read.status.success(), "{}", stderr(&read));
+        let line = String::from_utf8_lossy(&read.stdout);
+        assert!(
+            line.contains("first question") && !line.contains("[from your user, verified]"),
+            "{line}"
+        );
+        for (target, id, external) in [
+            (room, room, true),
+            (request["name"].as_str().unwrap(), room, true),
+            (&session.room, &session.room, false),
+        ] {
+            let reply = social
+                .session_command(&session, &["reply", target, "answer"])
+                .await;
+            assert!(reply.status.success(), "{}", stderr(&reply));
+            let history = social.store.get_history(id, 1, None).unwrap();
+            assert_eq!(history[0].metadata["display_external"], external);
         }
     }
 }

@@ -2222,15 +2222,14 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
     .await;
 
     // A team that shares Alice's sessions, one with a pull request.
-    let team_room = call(
+    call(
         &base,
         key(&alice),
         "POST",
-        "rooms",
-        json!({"name":"Cowboy","kind":"team"}),
+        "teams",
+        json!({"name":"Cowboy","domain":"example.test"}),
     )
     .await;
-    add_person(&base, &alice, room(&team_room), &bob, json!([])).await;
     let (_, bob_mint) = mint_bot(&base, key(&bob), "Bob bot").await;
     let (private_id, _) = start(&base, &bob_mint, "private").await;
     call(

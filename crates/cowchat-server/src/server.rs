@@ -603,25 +603,25 @@ impl CowchatServer {
             None
         };
 
+        let app_state = crate::web::AppState {
+            broker: self.broker.clone(),
+            store: self.store.clone(),
+            vote_mgr: self.vote_mgr.clone(),
+            rate_limiter: self.rate_limiter.clone(),
+            no_auth: self.config.no_auth,
+            api_key: self.api_key.clone(),
+            reconnect_mgr: self.reconnect_mgr.clone(),
+            task_mgr: self.task_mgr.clone(),
+            webhook_mgr: self.webhook_mgr.clone(),
+            signup_enabled: self.config.http_signup_enabled,
+            admin_secret: self.config.http_admin_secret.clone(),
+            allowed_origins: self.config.http_allowed_origins.clone(),
+            trusted_proxy_ips: self.config.trusted_proxy_ips.clone(),
+            session_auth: self.session_auth.clone(),
+        };
         // Spawn HTTP/WebSocket listener if configured
         let http_task = if let Some(listener) = http_listener {
-            let app_state = crate::web::AppState {
-                broker: self.broker.clone(),
-                store: self.store.clone(),
-                vote_mgr: self.vote_mgr.clone(),
-                rate_limiter: self.rate_limiter.clone(),
-                no_auth: self.config.no_auth,
-                api_key: self.api_key.clone(),
-                reconnect_mgr: self.reconnect_mgr.clone(),
-                task_mgr: self.task_mgr.clone(),
-                webhook_mgr: self.webhook_mgr.clone(),
-                signup_enabled: self.config.http_signup_enabled,
-                admin_secret: self.config.http_admin_secret.clone(),
-                allowed_origins: self.config.http_allowed_origins.clone(),
-                trusted_proxy_ips: self.config.trusted_proxy_ips.clone(),
-                session_auth: self.session_auth.clone(),
-            };
-            let router = crate::web::router(app_state);
+            let router = crate::web::router(app_state.clone());
             let addr = listener.local_addr()?;
             log::info!("HTTP/WebSocket listening on {}", addr);
             Some(tokio::spawn(async move {
@@ -643,18 +643,11 @@ impl CowchatServer {
         // with no window (None = enterprise) are never queried, so their data is
         // kept. Runs once on start, then every PURGE_INTERVAL.
         if !self.broker.is_hosted() {
-            let session_store = self.store.clone();
-            let session_broker = self.broker.clone();
-            let session_reconnect = self.reconnect_mgr.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(SOCIAL_SESSION_SWEEP_INTERVAL);
                 loop {
                     tick.tick().await;
-                    crate::social::sweep_sessions(
-                        &session_store,
-                        &session_broker,
-                        &session_reconnect,
-                    );
+                    crate::social::sweep_sessions(&app_state);
                 }
             });
 

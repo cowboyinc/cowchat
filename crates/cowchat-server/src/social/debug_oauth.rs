@@ -204,6 +204,7 @@ pub(super) fn configuration_for(
     Some(Configuration {
         origin,
         providers: HashMap::from([("google".to_owned(), provider)]),
+        team_domains: Vec::new(),
         debug_stand_in: Some(StandIn {
             person,
             secret: secret.into(),
@@ -545,19 +546,20 @@ mod tests {
 }
 
 #[cfg(test)]
-mod flow_tests {
+pub(super) mod flow_tests {
     use super::*;
+    use crate::store::social::OAuthIntent;
     use axum::http::StatusCode;
     use serde_json::Value;
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-    async fn serve(stand_in: bool) -> (String, AppState) {
+    pub(in crate::social) async fn serve(stand_in: bool) -> (String, AppState) {
         let state = super::super::tests::state();
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let base = format!("http://{address}");
-        let config = stand_in
+        let mut config = stand_in
             .then(|| {
                 configuration_for(
                     &format!("{base}/"),
@@ -567,6 +569,9 @@ mod flow_tests {
                 )
             })
             .flatten();
+        if let Some(config) = &mut config {
+            config.team_domains = vec!["example.test".into(), "work.test".into()];
+        }
         state.store.social_configuration.set(config).ok().unwrap();
         let app = crate::web::router(state.clone());
         tokio::spawn(async move {
@@ -602,11 +607,23 @@ mod flow_tests {
     /// Starts a sign-in as the app does and returns the verifier, the request
     /// id and the stand-in's authorize URL.
     async fn start(base: &str) -> (String, Value, url::Url) {
+        start_with(base, OAuthIntent::SignIn).await
+    }
+
+    async fn start_with(base: &str, intent: OAuthIntent<'_>) -> (String, Value, url::Url) {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
-        let start: Value = client()
-            .post(format!("{base}/auth/social/start"))
+        let request = match intent {
+            OAuthIntent::SignIn => client().post(format!("{base}/auth/social/start")),
+            OAuthIntent::Link(key) => client()
+                .post(format!("{base}/auth/social/start"))
+                .header("x-cowchat-key", key),
+            OAuthIntent::Verify(key) => client()
+                .post(format!("{base}/auth/social/verify/start"))
+                .header("x-cowchat-key", key),
+        };
+        let start: Value = request
             .json(&json!({"provider":"google","code_challenge":challenge,"callback_port":49233}))
             .send()
             .await
@@ -620,8 +637,16 @@ mod flow_tests {
 
     /// Signs in as the app does, with the browser's part done by following
     /// the redirects, and returns the exchange's reply.
-    async fn sign_in(base: &str, claims: &[(&str, &str)]) -> Value {
-        let (verifier, start, mut authorize) = start(base).await;
+    pub(in crate::social) async fn sign_in(base: &str, claims: &[(&str, &str)]) -> Value {
+        exchange(base, OAuthIntent::SignIn, claims).await
+    }
+
+    pub(in crate::social) async fn exchange(
+        base: &str,
+        intent: OAuthIntent<'_>,
+        claims: &[(&str, &str)],
+    ) -> Value {
+        let (verifier, start, mut authorize) = start_with(base, intent).await;
         assert_eq!(
             authorize.as_str().split('?').next().unwrap(),
             format!("{base}/debug/oauth/authorize")

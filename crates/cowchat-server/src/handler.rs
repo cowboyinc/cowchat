@@ -1086,10 +1086,10 @@ async fn handle_leave_room(
 }
 
 fn append_error(req_id: Option<&str>, error: crate::store::StoreError) -> Frame {
-    let code = if matches!(error, crate::store::StoreError::MessageConflict) {
-        ErrorCode::MessageConflict
-    } else {
-        ErrorCode::InternalError
+    let code = match error {
+        crate::store::StoreError::MessageConflict => ErrorCode::MessageConflict,
+        crate::store::StoreError::ConversationNotApproved => ErrorCode::AccessDenied,
+        _ => ErrorCode::InternalError,
     };
     Frame::error(req_id, ErrorPayload::new(code, error.to_string()))
 }
@@ -1556,12 +1556,7 @@ async fn handle_thinking(
         &metadata,
     ) {
         Ok(msg) => msg,
-        Err(e) => {
-            return Frame::error(
-                req_id,
-                ErrorPayload::new(ErrorCode::InternalError, e.to_string()),
-            )
-        }
+        Err(error) => return append_error(req_id, error),
     };
 
     if !agent_api_key.is_empty() {
@@ -2627,10 +2622,7 @@ async fn handle_decision(
         None,
         &decision_metadata,
     ) {
-        return Frame::error(
-            req_id,
-            ErrorPayload::new(ErrorCode::InternalError, e.to_string()),
-        );
+        return append_error(req_id, e);
     }
 
     // Broadcast DecisionMade to room
