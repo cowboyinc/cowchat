@@ -145,10 +145,14 @@ private struct SignInRow<End: View>: View {
 
 /// Settings › Agents' second list: the account's bots, less the one setup made for the hooks (`listedBots`), each with
 /// Connect, which shows a new credential once, and Revoke in its ⋯, then a New bot row. The list sits under Claude
-/// Code and Codex, in a card of its own.
+/// Code and Codex, in a card of its own, with the bot this Mac's sessions use named under it. Connect on a bot other
+/// than that one asks first (`SwitchBotSheet`), since it disconnects them.
 struct BotSettings: View {
     @ObservedObject var social: SocialStore
     @State private var isCreating = false
+    /// The bot whose Connect waits for Switch bot, and the name of the bot it replaces, read as Connect was pressed,
+    /// since Connect removes the key it is read from.
+    @State private var switching: (bot: SocialAgent, replacing: String?)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -157,7 +161,7 @@ struct BotSettings: View {
             VStack(spacing: 0) {
                 ForEach(social.listedBots) { bot in
                     BotRow(bot: bot, busy: social.busy, connect: {
-                        Task { await social.connectAgent(bot.id) }
+                        connect(bot)
                     }, revoke: {
                         Task { await social.revokeAgent(bot.id) }
                     })
@@ -166,21 +170,107 @@ struct BotSettings: View {
                 NewBotRow { isCreating = true }
             }
             .gallopCard(cornerRadius: 14)
+            if let bot = social.hooksBot {
+                // copy:
+                Text("This Mac's sessions use \(bot).")
+                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                    .padding(.top, 8)
+            }
         }
         .sheet(isPresented: Binding(
-            get: { isCreating || social.issuedAgent != nil },
-            set: { if !$0 { isCreating = false; social.dismissAgentCredential() } }
+            get: { isCreating || switching != nil || social.issuedAgent != nil },
+            set: { if !$0 { close() } }
         )) {
-            // Creating a bot shows its credential in the same sheet.
+            // Creating or connecting a bot shows its credential in the same sheet.
             if let issued = social.issuedAgent {
-                BotCredentialSheet(issued: issued, endpoint: social.endpoint, unsaved: social.unsavedBotKey) {
-                    isCreating = false
-                    social.dismissAgentCredential()
-                }
+                BotCredentialSheet(issued: issued, endpoint: social.endpoint, unsaved: social.unsavedBotKey, done: close)
+            } else if let switching {
+                SwitchBotSheet(social: social, bot: switching.bot, replacing: switching.replacing, cancel: close)
             } else {
                 NewBotSheet(social: social) { isCreating = false }
             }
         }
+    }
+
+    /// Connect on `bot`: at once when it keeps this Mac's sessions, or after Switch bot when it disconnects them.
+    private func connect(_ bot: SocialAgent) {
+        if case .replaces(let replacing) = social.hooksKeyChange(connecting: bot.id) {
+            switching = (bot, replacing)
+        } else {
+            Task { await social.connectAgent(bot.id) }
+        }
+    }
+
+    private func close() {
+        isCreating = false
+        switching = nil
+        social.dismissAgentCredential()
+    }
+}
+
+/// What a sheet says before a bot's key replaces the one this Mac's sessions use (`SocialStore.HooksKeyChange`).
+enum BotSwitch {
+    // copy:
+    /// The disconnect, then what restarting a session does: the replaced key is revoked, so a session can't restart
+    /// under it, and its room approvals go with it (`social.rs`, `DELETE credentials`).
+    static func warning(replacing bot: String?) -> String {
+        "Sessions using \(bot ?? "this Mac's current bot") will disconnect from Cowchat. Restarting a session gives it a "
+            + "new Cowchat session, and you'll need to add it to shared rooms again."
+    }
+}
+
+/// Connect on a bot other than the one this Mac's sessions use: what that does to them, then Cancel and Switch bot.
+/// Escape is Cancel. Return does nothing, so switching takes a click.
+struct SwitchBotSheet: View {
+    @ObservedObject var social: SocialStore
+    let bot: SocialAgent
+    /// The bot whose key Connect replaces, when its name is known.
+    let replacing: String?
+    let cancel: () -> Void
+
+    var body: some View {
+        // copy:
+        BotSheetFrame(title: "Connect \(bot.name)") {
+            VStack(alignment: .leading, spacing: 8) {
+                BotSwitchWarning(text: BotSwitch.warning(replacing: replacing))
+                if let error = social.errorMessage {
+                    Text(error)
+                        .gallopText(.caption, color: SemanticColor.textError)
+                }
+            }
+        } buttons: {
+            Spacer(minLength: 0)
+            // copy:
+            Button("Cancel", action: cancel)
+                .keyboardShortcut(.cancelAction)
+                .macAccessibleAction(label: "Cancel", action: cancel)
+            Button(action: connect) {
+                HStack(spacing: 6) {
+                    if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
+                    // copy:
+                    Text("Switch bot")
+                }
+            }
+            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
+            .disabled(social.busy)
+            .macAccessibleAction(label: "Switch bot", isEnabled: !social.busy, action: connect)
+        }
+    }
+
+    private func connect() {
+        guard !social.busy else { return }
+        Task { await social.connectAgent(bot.id) }
+    }
+}
+
+/// The switch's warning in a bot sheet: Body S in Text/Secondary, wrapping.
+private struct BotSwitchWarning: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .gallopText(.bodyS, color: SemanticColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -279,18 +369,23 @@ private struct BotSheetFrame<Content: View, Buttons: View>: View {
 }
 
 /// New bot: its name in a 40 field, empty when it opens, then Cancel and Create at the right. Escape is Cancel and
-/// Return is Create.
+/// Return is Create. When a key is saved for this Mac's sessions, the new bot's key replaces it: the sheet says what
+/// that does to them, the button reads Switch bot, and Return does nothing, so switching takes a click.
 struct NewBotSheet: View {
     @ObservedObject var social: SocialStore
     let cancel: () -> Void
     @State private var name = ""
 
     var body: some View {
+        let change = social.hooksKeyChange()
         // copy:
         BotSheetFrame(title: "New bot") {
             VStack(alignment: .leading, spacing: 8) {
                 // copy:
-                CapsuleField(placeholder: "Bot name", text: $name, onSubmit: create)
+                CapsuleField(placeholder: "Bot name", text: $name, onSubmit: { if !Self.switches(change) { create() } })
+                if case .replaces(let bot) = change {
+                    BotSwitchWarning(text: BotSwitch.warning(replacing: bot))
+                }
                 if let error = social.errorMessage {
                     Text(error)
                         .gallopText(.caption, color: SemanticColor.textError)
@@ -306,14 +401,21 @@ struct NewBotSheet: View {
                 HStack(spacing: 6) {
                     if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                     // copy:
-                    Text("Create")
+                    Text(Self.switches(change) ? "Switch bot" : "Create")
                 }
             }
             .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: social.busy))
-            .keyboardShortcut(.defaultAction)
+            .keyboardShortcut(Self.switches(change) ? nil : .defaultAction)
             .disabled(!canCreate)
-            .macAccessibleAction(label: "Create bot", isEnabled: canCreate, action: create)
+            // copy:
+            .macAccessibleAction(label: Self.switches(change) ? "Switch bot" : "Create bot", isEnabled: canCreate,
+                                 action: create)
         }
+    }
+
+    private static func switches(_ change: SocialStore.HooksKeyChange) -> Bool {
+        if case .replaces = change { return true }
+        return false
     }
 
     private var canCreate: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !social.busy }

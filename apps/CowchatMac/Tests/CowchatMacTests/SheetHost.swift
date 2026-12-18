@@ -80,12 +80,7 @@ final class SheetHost<Content: View> {
     /// Clicks at `point`, in the window with its origin at the bottom left, as the mouse does. A window that was never
     /// ordered in takes no mouse events, so the first click orders it in, transparent and far off any screen.
     func click(at point: CGPoint) {
-        if !window.isVisible {
-            window.alphaValue = 0
-            window.setFrameOrigin(CGPoint(x: -20_000, y: -20_000))
-            window.orderFrontRegardless()
-            settle()
-        }
+        orderIn()
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                            timestamp: ProcessInfo.processInfo.systemUptime,
@@ -94,6 +89,15 @@ final class SheetHost<Content: View> {
             if let event { window.sendEvent(event) }
             settle(for: 0.05)
         }
+        settle()
+    }
+
+    /// Orders the window in, transparent and far off any screen, as a click or a sheet over it needs.
+    func orderIn() {
+        guard !window.isVisible else { return }
+        window.alphaValue = 0
+        window.setFrameOrigin(CGPoint(x: -20_000, y: -20_000))
+        window.orderFrontRegardless()
         settle()
     }
 

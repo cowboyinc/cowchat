@@ -772,6 +772,28 @@ final class SocialStore: ObservableObject {
         return true
     }
 
+    /// What New bot, or Connect on a bot, does to the key this Mac's sessions use.
+    enum HooksKeyChange: Equatable {
+        /// No key is saved, or one New bot and Connect refuse to touch: another account's, or one that can't be read.
+        case none
+        /// Connect on the bot whose key is saved: the key is renewed and its sessions keep running.
+        case keeps
+        /// The saved key is replaced, which disconnects its sessions. The name of its bot, when it is known.
+        case replaces(bot: String?)
+    }
+
+    /// What New bot (`connecting` nil) or Connect on the bot `connecting` would do to the saved key, read from the key
+    /// file as `createAgent` and `connectAgent` read it, so it holds when the bot's name isn't known.
+    func hooksKeyChange(connecting bot: String? = nil) -> HooksKeyChange {
+        guard let accountID = account?.id, let saved = try? hostedCredentialFile.load() else { return .none }
+        if let owner = saved.accountID, owner != accountID { return .none }
+        if let bot, savedBotKey(accountID: accountID)?.agentID == bot { return .keeps }
+        return .replaces(bot: hooksBotName(accountID: accountID))
+    }
+
+    /// The name of the bot this Mac's sessions use, when a key is saved for it and its name is known.
+    var hooksBot: String? { account.flatMap { hooksBotName(accountID: $0.id) } }
+
     /// The name of the bot whose key the hooks hold for this account, when it is known.
     private func hooksBotName(accountID: String) -> String? {
         guard let bot = savedBotKey(accountID: accountID)?.agentID else { return nil }

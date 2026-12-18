@@ -572,6 +572,184 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertNil(try keyFile.load()?.revoke)
     }
 
+    // MARK: The switch's warning (Mac fixes, F1)
+
+    /// Serves the account with two bots, Chad_DePue_bot and Second, so a refresh lists both by name.
+    private func serveTheAccount() {
+        server.routes["GET /social/v1/agents"] = { [second] _ in
+            (200, #"{"agents":[{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true},\#(second)]}"#)
+        }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/me"] = { _ in
+            (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
+        }
+        for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
+            server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
+        }
+        server.routes["POST /social/v1/agents/second/credentials"] = { [second] _ in
+            (200, #"{"agent":\#(second),"api_key":"csoc_second","expires_at":"2099-01-01T00:00:00+00:00"}"#)
+        }
+    }
+
+    /// Whether New bot or Connect disconnects this Mac's sessions comes from the saved key, with or without its bot's
+    /// name: nothing saved changes nothing, Connect on the saved key's bot keeps it, and anything else replaces it.
+    /// Another account's key is refused, so it changes nothing either.
+    func testWhatNewBotAndConnectDoToTheSavedKey() async throws {
+        serveTheAccount()
+        let social = try signedInStore()
+        XCTAssertEqual(social.hooksKeyChange(), .none, "No key saved")
+        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .none)
+        XCTAssertNil(social.hooksBot)
+
+        try save(key: "csoc_saved", expiresIn: 20)
+        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .keeps, "The same bot")
+        XCTAssertEqual(social.hooksKeyChange(connecting: "second"), .replaces(bot: nil), "Its name isn't known yet")
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil))
+        await social.refresh()
+        XCTAssertEqual(social.hooksKeyChange(connecting: "second"), .replaces(bot: "Chad_DePue_bot"))
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: "Chad_DePue_bot"))
+        XCTAssertEqual(social.hooksBot, "Chad_DePue_bot", "The bot Settings › Bots names")
+
+        try saveAKeyThatNamesNoAccount()
+        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .replaces(bot: nil), "Connect replaces it")
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil), "New bot replaces it")
+        XCTAssertNil(social.hooksBot)
+        try saveThisAccountsKeyFromAnotherServer()
+        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .replaces(bot: nil))
+        try save(key: "csoc_theirs", account: "someone-else", expiresIn: 20)
+        XCTAssertEqual(social.hooksKeyChange(), .none, "Another account's key is refused, not replaced")
+    }
+
+    /// The warning names the bot, or this Mac's current bot when its name isn't known, and says what restarting does.
+    func testTheSwitchWarning() {
+        XCTAssertEqual(BotSwitch.warning(replacing: "Chad_DePue_bot"),
+                       "Sessions using Chad_DePue_bot will disconnect from Cowchat. Restarting a session gives it a new "
+                        + "Cowchat session, and you'll need to add it to shared rooms again.")
+        XCTAssertEqual(BotSwitch.warning(replacing: nil),
+                       "Sessions using this Mac's current bot will disconnect from Cowchat. Restarting a session gives it "
+                        + "a new Cowchat session, and you'll need to add it to shared rooms again.")
+    }
+
+    private func newBotSheet(_ social: SocialStore, cancel: @escaping () -> Void = {}) -> SheetHost<NewBotSheet> {
+        SheetHost(NewBotSheet(social: social, cancel: cancel), size: CGSize(width: 480, height: 300))
+    }
+
+    /// Types `name` into New bot's field, which then has the keyboard.
+    private func type(_ name: String, in host: SheetHost<NewBotSheet>) throws {
+        func field(_ view: NSView) -> NSTextField? {
+            (view as? NSTextField).flatMap { $0.isEditable ? $0 : nil } ?? view.subviews.lazy.compactMap(field).first
+        }
+        XCTAssertTrue(host.window.makeFirstResponder(try XCTUnwrap(field(host.view), "The name field")))
+        for character in name { host.window.pressKey(String(character), code: 0) }
+        host.settle()
+    }
+
+    private var newBots: [AccountServer.Call] { server.calls("POST", "/social/v1/agents") }
+
+    /// With nothing saved, New bot's button reads Create and Return creates.
+    func testNewBotWithNothingToReplaceCreatesOnReturn() async throws {
+        serveNewBot()
+        let host = newBotSheet(try signedInStore())
+        XCTAssertFalse(host.labels.contains("Switch bot"))
+        try type("Second", in: host)
+        XCTAssertTrue(try host.action("Create bot").isEnabled)
+        host.window.pressKey("\r", code: 36)
+        for _ in 0..<200 where newBots.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(newBots.count, 1)
+    }
+
+    /// With a key saved, New bot's button reads Switch bot, over the warning. Neither Return, in the field or the
+    /// sheet, nor Escape nor Cancel makes the bot; Switch bot does.
+    func testNewBotThatReplacesTheSavedKeyWaitsForSwitchBot() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        serveNewBot()
+        let social = try signedInStore()
+        var cancelled = 0
+        let host = newBotSheet(social) { cancelled += 1 }
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil), "What the sheet's warning reads")
+        XCTAssertFalse(host.labels.contains("Create bot"))
+        try type("Second", in: host)
+        XCTAssertTrue(try host.action("Switch bot").isEnabled)
+
+        host.window.pressKey("\r", code: 36)
+        host.pressReturn()
+        host.window.pressKey("\u{1b}", code: 53)
+        try host.press("Cancel")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(cancelled, 2, "Escape and Cancel")
+        XCTAssertTrue(newBots.isEmpty, "Neither Return nor Cancel makes the bot")
+        XCTAssertTrue(revocations.isEmpty)
+
+        try host.press("Switch bot")
+        for _ in 0..<200 where social.issuedAgent == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(newBots.count, 1)
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
+    }
+
+    /// Settings › Bots for an account with two bots, Chad_DePue_bot, whose key is saved, and Second.
+    private func botSettings() async throws -> (SocialStore, SheetHost<BotSettings>) {
+        try save(key: "csoc_saved", expiresIn: 20)
+        serveTheAccount()
+        let social = try signedInStore()
+        await social.refresh()
+        XCTAssertEqual(social.listedBots.map(\.id), ["bot", "second"])
+        let host = SheetHost(BotSettings(social: social), size: CGSize(width: 600, height: 400))
+        host.orderIn()
+        return (social, host)
+    }
+
+    /// The labels of the buttons in the sheet over Settings, or nil with no sheet.
+    private func sheetLabels(over host: SheetHost<BotSettings>) -> [String]? {
+        host.window.attachedSheet?.contentView.map { SheetHost<BotSettings>.actionViews(in: $0).map(\.label) }
+    }
+
+    private func pressInTheSheet(_ label: String, over host: SheetHost<BotSettings>) throws {
+        let content = try XCTUnwrap(host.window.attachedSheet?.contentView, "No sheet")
+        let button = try XCTUnwrap(SheetHost<BotSettings>.actionViews(in: content).first { $0.label == label },
+                                   "No \(label) in the sheet")
+        XCTAssertTrue(button.accessibilityPerformPress())
+        host.settle()
+    }
+
+    private func waitForTheSheet(over host: SheetHost<BotSettings>, showing label: String) async throws {
+        for _ in 0..<100 where !(sheetLabels(over: host)?.contains(label) ?? false) {
+            host.settle(for: 0.02)
+        }
+        XCTAssertTrue(sheetLabels(over: host)?.contains(label) ?? false, "\(String(describing: sheetLabels(over: host)))")
+    }
+
+    /// Connect on the bot this Mac's sessions use goes ahead with no warning, as before, and shows its key.
+    func testSettingsConnectOnTheSessionsBotDoesNotWarn() async throws {
+        let (social, host) = try await botSettings()
+        try host.press("Connect Chad_DePue_bot")
+        for _ in 0..<200 where social.issuedAgent == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(mints.count, 1, "Connect ran at once")
+        XCTAssertTrue(revocations.isEmpty, "Its sessions keep running")
+        try await waitForTheSheet(over: host, showing: "Copy key")
+        XCTAssertFalse(sheetLabels(over: host)?.contains("Switch bot") ?? true, "No warning")
+    }
+
+    /// Connect on another bot asks first. Cancel connects nothing; Switch bot connects it, revoking the saved key, and
+    /// its key shows in the same sheet.
+    func testSettingsConnectOnAnotherBotWaitsForSwitchBot() async throws {
+        let (social, host) = try await botSettings()
+        try host.press("Connect Second")
+        try await waitForTheSheet(over: host, showing: "Switch bot")
+        try pressInTheSheet("Cancel", over: host)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(server.calls("POST", "/social/v1/agents/second/credentials").isEmpty, "Cancel connects nothing")
+        XCTAssertTrue(revocations.isEmpty)
+
+        try host.press("Connect Second")
+        try await waitForTheSheet(over: host, showing: "Switch bot")
+        try pressInTheSheet("Switch bot", over: host)
+        for _ in 0..<200 where social.issuedAgent == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(server.calls("POST", "/social/v1/agents/second/credentials").count, 1)
+        XCTAssertEqual(revoked, ["csoc_saved"])
+        XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
+        try await waitForTheSheet(over: host, showing: "Copy key")
+    }
+
     /// New bot opens with its name empty, where it offered the setup bot's name, which the server refuses.
     func testNewBotOpensEmpty() throws {
         let host = SheetHost(NewBotSheet(social: try signedInStore(), cancel: {}), size: CGSize(width: 480, height: 300))
