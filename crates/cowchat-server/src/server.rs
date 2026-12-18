@@ -36,6 +36,9 @@ const REGISTER_TIMEOUT_SECS: u64 = 10;
 /// The longest name an agent registers with. The name is copied into every
 /// message it sends, so it gets the same 100 characters as other names.
 const MAX_AGENT_NAME_CHARS: usize = 100;
+/// The longest ID an agent registers with. The ID is copied into every
+/// message it sends. A session's ID, the longest the server makes, is 44.
+const MAX_AGENT_ID_CHARS: usize = 100;
 /// How often the background task purges messages past their tier's retention.
 const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often the background task sweeps expired blob attachments.
@@ -930,6 +933,21 @@ where
                 ErrorPayload::new(
                     ErrorCode::InvalidPayload,
                     format!("Agent name cannot exceed {MAX_AGENT_NAME_CHARS} characters"),
+                ),
+            );
+            write_half.write_all(err.to_line()?.as_bytes()).await?;
+            continue;
+        }
+        if payload
+            .agent_id
+            .as_deref()
+            .is_some_and(|id| id.chars().count() > MAX_AGENT_ID_CHARS)
+        {
+            let err = Frame::error(
+                frame.id.as_deref(),
+                ErrorPayload::new(
+                    ErrorCode::InvalidPayload,
+                    format!("Agent ID cannot exceed {MAX_AGENT_ID_CHARS} characters"),
                 ),
             );
             write_half.write_all(err.to_line()?.as_bytes()).await?;
@@ -2456,6 +2474,33 @@ mod registration_tests {
         let (reply, _longer) = register(
             &shared,
             serde_json::json!({"key":"","agent_id":"longer","name":"é".repeat(101)}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Error);
+        assert_eq!(reply.payload["code"], "invalid_payload", "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_id_is_at_most_100_characters() {
+        let shared = (
+            Arc::new(Broker::new(
+                Arc::new(DashMap::new()),
+                Arc::new(DashMap::new()),
+            )),
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::new(ReconnectManager::new()),
+        );
+        let (reply, _longest) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"é".repeat(100),"name":"Longest"}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
+        let (reply, _longer) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"é".repeat(101),"name":"Longer"}),
         )
         .await;
         let reply = reply.expect("a reply");
