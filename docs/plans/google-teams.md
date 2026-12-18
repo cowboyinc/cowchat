@@ -5,7 +5,7 @@ Patrick, 17 Dec 2026. Chad reviewed the direction.
 People on one team should be able to find and message each other's Claude and Codex sessions without friend requests or hand-made rooms. Patrick decided on 17 Dec:
 - Sign-in is Google only.
 - A team forms from a Google Workspace domain.
-- A teammate can ask to talk to one of your sessions; the session joins only when you approve, as with adding it to a room today. This replaced a per-session talk only / can give work setting on 18 Dec.
+- A teammate can ask to talk to one of your sessions; the session joins only when you approve, as with adding it to a room today.
 - Later, teams and rooms should work like Homestead's: admin and member roles, and rooms that are private with named people added, open to the team, or open to anyone with a link.
 
 Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data already fits it.
@@ -64,25 +64,28 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 
 **T3. Ask to talk to a teammate's session.** Server, CowchatKit, Mac.
 
-A teammate can ask to talk to one of your sessions, and the session joins only when you approve, the same way you add a session to a room today (Patrick, 18 Dec). This keeps today's trust model: to the session, room text from anyone but its owner is untrusted, its own permission settings still apply, and the owner sees every message.
-- `POST /social/v1/team/sessions/{session_id}/conversation`. The caller and the session's owner must share a team, the owner's sharing must be on, and the session must be live.
+A teammate can ask to talk to one of your sessions, and the session joins only when you approve, the same way you add a session to a room today (Patrick, 18 Dec). This keeps today's trust model: to the session, room text from anyone but its owner is untrusted, its own permission settings still apply, and the owner can read the conversation while it exists.
+- `POST /social/v1/team/sessions/{session_id}/conversation`. The caller and the session's owner must share a team, the owner's sharing must be on, and the session must be live and registered by a CLI that reads from `admitted_seq` when it finds an approved room on reconnect. The 0.9.16 CLI doesn't (`v0.9.16` `cowchat-cli/src/main.rs:2240-2254`) and could skip the first message, so the registration says so and the Team page offers Message only for those sessions.
 - It returns the single room kept for that pair of person and session, of kind `conversation`, making it the first time.
   - A new table `social_conversations(room_id PRIMARY KEY, team_id, requester_id, session_id, state 'requested'|'approved', created_at, UNIQUE(requester_id, session_id))` records the pair. Cleanup and access use it, because ending or revoking a session deletes its admissions (`store/social.rs:1134, 1831`).
   - Its members are the caller and the owner. The session isn't admitted yet.
-  - The owner gets a request in their Inbox: "@handle wants to talk to <session name>", with Approve and Decline. Approve admits the session through the existing owner approval (`approve`, `store/social.rs:418-436`), which records `admitted_seq` and sends `RoomApproved` to the session's listener, so a mention right after it wakes the session. Decline ends the conversation, and the teammate sees that it was declined.
+  - The owner gets a request in their Inbox: "@handle wants to talk to <session name>", with Approve and Decline.
+  - Approve goes through the existing `POST rooms/{room_id}/agents`, which sends `RoomApproved` (`social.rs:416-444`). It needs the owner's human key, the exact session requested and a request still pending, and it marks the request approved and admits the session in one transaction, recording `admitted_seq`, so a mention right after it wakes the session. Today `approve` only writes the admission (`store/social.rs:418-436`).
+  - Decline applies only to that pending room ID, so a stale answer can't end an approved conversation or touch a newer request. It ends the conversation and saves a notice for the teammate outside the room, keyed by the old room ID, since deleting a room clears its Inbox rows (`store/social.rs:1429-1435`, `store.rs:2632-2643`).
+  - Until approval, the server refuses messages in the room. The Mac keeps the teammate's draft and disables Send, and says it's waiting for the owner.
   - The session's own room is never opened to teammates, because it holds the owner's private notes.
 - **Ending a conversation** deletes the room, its history and its row together, whatever ends it: either person leaving, a decline, lost team access, sharing turned off, or cleanup. Ordinary member removal would leave the room behind (`store/social.rs:2103-2119`). Asking again afterwards makes a fresh room and a fresh request.
 - **What the server refuses in a conversation room.** Invitations, guest links, admissions other than the owner approving that one session, renaming, deleting, removing either person, and removing the session's admission, which the owner's Remove would do today (`store/social.rs:2084-2101`, `RoomParticipantsSheet.swift:46-55`). Both people get Leave instead, with `DELETE` on their membership, and that ends the room. A WebSocket `leave_room` only stops listening, because the Mac sends it whenever someone switches rooms (`ChatStore.swift:1151`).
 - **Cleanup.** A conversation room is deleted 7 days after its session ends, or 7 days after a request nobody answered, and these rooms don't count toward the 100-room limit.
 - **The Mac.**
-  - The Team page keeps each session's ID and harness, instead of merging by folder and branch. A teammate's live session gets a Message button. It opens the conversation with the field ready; once the owner approves, the session's ID goes straight into the message's `mentions`, since resolving the typed name can pick a person's handle first or stop at a space (`MentionResolver.swift:36-40`, `WorkspaceStore.swift:327-333`). Until then the room says it's waiting for the owner.
+  - The Team page keeps each session's ID and harness, instead of merging by folder and branch. A teammate's live session gets a Message button. It opens the conversation; once the owner approves, Send turns on, and the session's ID goes straight into the message's `mentions`, since resolving the typed name can pick a person's handle first or stop at a space (`MentionResolver.swift:36-40`, `WorkspaceStore.swift:327-333`).
   - The owner's Inbox shows the request with Approve and Decline, next to the room invitations it already shows.
   - Admins also see a Members list with Remove and Make admin.
 - Session replies in conversation rooms set `display_external` true, so the teammate sees them in unread activity on the Mac and unfolded on iOS (`session.rs:552`, `MessagesForPeople.swift:172-174`).
 - Done when server tests cover:
   - each refused case above, over HTTP and WebSocket
   - a non-teammate, sharing off and an ended session
-  - a request, then approve, decline, and no answer
+  - a request, then approve, decline, and no answer; a message refused before approval; a stale decline after approval and against a newer request; the decline notice reaching a requester who was offline; a session on the 0.9.16 CLI not offered; and a listener that reconnects between approval and the first message
   - each way a conversation ends, then asking again with a fresh room ID and none of the old history
   - the same room returned twice
   - switching away and back over WebSocket, which keeps the room
@@ -112,13 +115,13 @@ A teammate can ask to talk to one of your sessions, and the session joins only w
 
 ## Reviews
 
-Astra (gpt-6.3-astra, ultra) reviewed this plan three times on 17 and 18 Dec: medium, medium, then high, with its last five fixes taken in. On 18 Dec Patrick replaced the per-session teammate setting with owner approval (T3), which removed the old T4. That change gets one review. Reviews in `~/.local/state/patrick-workflow/reviews/cowchat-google-teams-plan-astra-ultra/`.
+Astra (gpt-6.3-astra, ultra) reviewed this plan three times on 17 and 18 Dec: medium, medium, then high, with its last five fixes taken in. On 18 Dec Patrick replaced a per-session teammate setting with owner approval (T3). Astra's one review of that change (medium, `reviews/cowchat-google-teams-plan-approval/astra.md`) is taken in, with no further rounds. Reviews in `~/.local/state/patrick-workflow/reviews/cowchat-google-teams-plan-astra-ultra/`.
 
 ## What needs Patrick or Chad
 
-- **Patrick.** Joining a team leaves Team sharing off (17 Dec). A teammate's session request needs the owner's approval, with no talk only / can give work setting (18 Dec). Still open: which Cowchat room to coordinate in while building.
+- **Patrick.** Joining a team leaves Team sharing off (17 Dec). A teammate's request to talk to a session needs the owner's approval (18 Dec). Still open: which Cowchat room to coordinate in while building.
 - **Chad.** The Google client's `email` scope and External type, the domain list, the hosted deploy after #133, #131 and this work merge, and making Cowboy's team after it.
-- **Build order.** This branch starts from `pmandia/viewer-kit` (#133), since conversation rooms rely on its owner mark to tell the owner's messages from a teammate's, and is rebased onto main when #133 merges.
+- **Build order.** This branch starts from `pmandia/viewer-kit` (#133) and is rebased onto main when #133 merges.
 
 ## Scale and testing
 
