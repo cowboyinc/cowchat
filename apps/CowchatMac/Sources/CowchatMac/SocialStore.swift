@@ -5,10 +5,12 @@ import CowchatKit
 @MainActor
 final class SocialStore: ObservableObject {
     enum Phase: Equatable { case signedOut, awaitingBrowser, signedIn }
-    /// What the browser is out for: signing in, or linking another Google account to the signed-in account.
+    /// What the browser is out for: signing in, linking another Google account to the signed-in account, or Verify
+    /// with Google, which refreshes a Google account the signed-in account already has.
     enum OAuthFlow: Equatable {
         case signIn
         case link(accountID: String)
+        case verify(accountID: String)
     }
     @Published private(set) var phase: Phase = .signedOut
     @Published private(set) var endpoint: URL
@@ -47,6 +49,9 @@ final class SocialStore: ObservableObject {
     /// listed.
     @Published private(set) var identities: [SocialMe.Identity] = []
     @Published private(set) var oauthFlow: OAuthFlow?
+    /// Why Settings' last Google step, Link another Google account or Verify with Google, failed, which the Account
+    /// page shows under the sign-ins. Nil once another starts.
+    @Published private(set) var googleFailure: String?
     @Published private(set) var friends: [SocialFriend] = []
     @Published private(set) var requests: [SocialFriendRequest] = []
     @Published private(set) var agents: [SocialAgent] = []
@@ -112,14 +117,15 @@ final class SocialStore: ObservableObject {
         errorMessage = nil
     }
 
-    /// Whether Settings offers to link Google: the server offers it and the account has no Google sign-in yet.
-    var canLinkGoogle: Bool {
-        signInSupported && !identities.contains { $0.provider == SocialSignIn.provider }
-    }
-
     /// Whether a link waits for the browser.
     var isLinking: Bool {
         if case .link = oauthFlow { return true }
+        return false
+    }
+
+    /// Whether Verify with Google waits for the browser.
+    var isVerifying: Bool {
+        if case .verify = oauthFlow { return true }
         return false
     }
 
@@ -240,11 +246,40 @@ final class SocialStore: ObservableObject {
         return startOAuth(flow: .signIn, open: open)
     }
 
-    /// Link on Google in Settings: the Google account the person picks joins the signed-in account.
+    /// Link another Google account in Settings: the Google account the person picks joins the signed-in account, which
+    /// is how a person signed in with a personal account adds their work one. It gives a new device key for the same
+    /// account, and the hooks' keys stay.
     @discardableResult
     func linkGoogle(open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
-        guard phase == .signedIn, !busy, oauthFlow == nil, let savedSession, canLinkGoogle else { return nil }
+        guard phase == .signedIn, !busy, oauthFlow == nil, signInSupported, let savedSession else { return nil }
         return startOAuth(flow: .link(accountID: savedSession.account.id), open: open)
+    }
+
+    /// Verify with Google in Settings: Google is asked again about a Google account the signed-in account already has,
+    /// so the server records its email and Workspace domain afresh. Nothing on this Mac changes: the device key and the
+    /// hooks' keys stay. A Google account the signed-in account doesn't have is refused, and nothing changes.
+    @discardableResult
+    func verifyGoogle(open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
+        guard phase == .signedIn, !busy, oauthFlow == nil, signInSupported, let savedSession else { return nil }
+        return startOAuth(flow: .verify(accountID: savedSession.account.id), open: open)
+    }
+
+    // copy:
+    /// The line Settings shows when Verify with Google comes back with a Google account the signed-in account doesn't
+    /// have (HTTP 409 `identity_not_linked`).
+    static let notLinkedLine = "That Google account isn't linked to this Cowchat account."
+    // copy:
+    /// The line for a server from before Verify with Google, which doesn't know its route.
+    static let verifyUnsupportedLine = "This server needs an update before you can verify with Google."
+
+    /// What Settings says when its Google step failed.
+    private static func googleFailureLine(_ error: Error, flow: OAuthFlow) -> String {
+        let status = SocialAPI.httpStatus(of: error)
+        if case .verify = flow {
+            if status == 409, error.localizedDescription == "identity_not_linked" { return notLinkedLine }
+            if status == 404 { return verifyUnsupportedLine }
+        }
+        return error.localizedDescription
     }
 
     private func startOAuth(flow: OAuthFlow, open: @escaping (URL) -> Bool) -> Task<Void, Never> {
@@ -254,18 +289,32 @@ final class SocialStore: ObservableObject {
         oauthFlow = flow
         if flow == .signIn { phase = .awaitingBrowser }
         errorMessage = nil
+        googleFailure = nil
         let task = Task {
             do {
                 let boundAPI = try boundAPI()
                 let callback = SocialOAuthCallback()
                 oauthCallback = callback
                 defer { callback.cancel(); if ticket == generation { oauthCallback = nil } }
+                let intent: SocialSignIn.Intent
+                switch flow {
+                case .signIn: intent = .signIn
+                case .link: intent = .link
+                case .verify: intent = .verify
+                }
                 let result = try await SocialSignIn.run(
-                    api: boundAPI, intent: flow == .signIn ? .signIn : .link, callback: callback,
+                    api: boundAPI, intent: intent, callback: callback,
                     allowsPage: { [weak self] url in self?.isProviderPage(url) ?? false }, open: open)
                 guard ticket == generation, !Task.isCancelled else { return }
-                guard let key = result.deviceKey else { throw CowchatConnectionError.invalidResponse }
                 let account = result.account
+                if case .verify(let accountID) = flow {
+                    // The server checked the Google account is this account's own; nothing on this Mac changes.
+                    guard account.id == accountID else { throw CowchatConnectionError.invalidResponse }
+                    oauthFlow = nil
+                    await refresh()
+                    return
+                }
+                guard let key = result.deviceKey else { throw CowchatConnectionError.invalidResponse }
                 if case .link(let accountID) = flow, account.id != accountID {
                     throw CowchatConnectionError.transport("The linked provider returned a different Cowchat account. Your current sign-in was kept.")
                 }
@@ -291,7 +340,9 @@ final class SocialStore: ObservableObject {
                 guard ticket == generation, !Task.isCancelled else { return }
                 phase = previousSession == nil ? .signedOut : .signedIn
                 oauthFlow = nil
-                errorMessage = error.localizedDescription
+                // First run shows a sign-in's failure; Settings shows its own step's.
+                if flow == .signIn { errorMessage = error.localizedDescription }
+                else { googleFailure = Self.googleFailureLine(error, flow: flow) }
             }
         }
         loginTask = task
@@ -327,8 +378,8 @@ final class SocialStore: ObservableObject {
 
     func closeFriends() { cancel(keepingSetup: phase == .signedIn) }
 
-    /// Settings › Account's Cancel, or the page closing while a link is under way: cancels the link, and keeps a
-    /// signed-in account's setup.
+    /// Settings › Account's Cancel, or the page closing while a link or Verify with Google is under way: cancels it, and
+    /// keeps a signed-in account's setup.
     func cancelLink() { cancel(keepingSetup: phase == .signedIn) }
 
     /// First run closing on the session's room or the Inbox: the same as cancelling a link, so the setup it made stays.
@@ -374,6 +425,7 @@ final class SocialStore: ObservableObject {
         sessionWakeSupported = false
         account = nil
         identities = []
+        googleFailure = nil
         friends = []; requests = []; agents = []; invitations = []; sentInvitations = []; rooms = []; issuedAgent = nil
         unsavedBotKey = nil
         lastHandover = nil

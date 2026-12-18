@@ -3,7 +3,7 @@ import SwiftUI
 import CowchatKit
 
 /// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the account's Google
-/// sign-ins with Link when it has none, and Sign out. Every button is 36.
+/// sign-ins with Link another Google account under them, then Verify with Google and Sign out. Every button is 36.
 struct AccountSettings: View {
     @ObservedObject var social: SocialStore
     let signOut: () -> Void
@@ -43,43 +43,53 @@ struct AccountSettings: View {
                                 .truncationMode(.middle)
                         }
                     }
-                    if social.canLinkGoogle {
+                    if social.signInSupported {
                         if !social.identities.isEmpty { AgentHookSeparator() }
-                        SignInRow { linkEnd }
+                        LinkGoogleRow(social: social, another: !social.identities.isEmpty)
                     }
                 }
                 .gallopCard(cornerRadius: 14)
+                if let failure = social.googleFailure {
+                    Text(failure)
+                        .gallopText(.bodyS, color: SemanticColor.textError)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 8)
+                }
             }
-            // copy:
-            Button("Sign out", action: signOut)
-                .buttonStyle(CowchatPillButtonStyle())
-                .macAccessibleAction(label: "Sign out", action: signOut)
+            HStack(spacing: 10) {
+                // Verify needs a Google sign-in the account has.
+                if social.signInSupported, !social.identities.isEmpty { verify }
+                // copy:
+                Button("Sign out", action: signOut)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Sign out", action: signOut)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear(perform: fill)
         .onChange(of: social.account) { _ in fill() }
         .onChange(of: name) { _ in saveError = nil }
         .onChange(of: handle) { _ in saveError = nil }
-        .onDisappear { if social.isLinking { social.cancelLink() } }
+        .onDisappear { if social.isLinking || social.isVerifying { social.cancelLink() } }
     }
 
-    /// Link on Google when the account has no Google sign-in, or the wait for the browser with Cancel.
-    @ViewBuilder private var linkEnd: some View {
-        if social.isLinking {
+    /// Verify with Google, or while the browser is out a spinner and Cancel.
+    @ViewBuilder private var verify: some View {
+        if social.isVerifying {
             HStack(spacing: 8) {
                 GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Button("Cancel") { social.cancelLink() }
                     .buttonStyle(CowchatPillButtonStyle())
-                    .macAccessibleAction(label: "Cancel linking") { social.cancelLink() }
+                    .macAccessibleAction(label: "Cancel verifying") { social.cancelLink() }
             }
         } else {
+            let enabled = !social.busy && social.oauthFlow == nil
             // copy:
-            Button("Link") { social.linkGoogle() }
+            Button("Verify with Google") { social.verifyGoogle() }
                 .buttonStyle(CowchatPillButtonStyle())
-                .disabled(social.busy)
-                // copy:
-                .macAccessibleAction(label: "Link Google", isEnabled: !social.busy) { social.linkGoogle() }
+                .disabled(!enabled)
+                .macAccessibleAction(label: "Verify with Google", isEnabled: enabled) { social.verifyGoogle() }
         }
     }
 
@@ -87,7 +97,7 @@ struct AccountSettings: View {
     private var trimmedHandle: String { SocialAPI.normalizedHandle(handle) }
 
     private var canSave: Bool {
-        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && !social.isLinking
+        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && social.oauthFlow == nil
             && (trimmedName != social.account?.displayName || trimmedHandle != social.account?.handle)
     }
 
@@ -132,6 +142,51 @@ private struct SignInRow<End: View>: View {
         }
         .frame(height: 36)
         .padding(.vertical, 12)
+    }
+}
+
+/// The sign-in list's last row, drawn as New bot's is: the 20 add mark in a 24 box, 12, then "Link another Google
+/// account" in Body M, pressed as a whole. With no Google sign-in yet it reads "Link a Google account". While the
+/// browser is out the row ends in a spinner and Cancel.
+private struct LinkGoogleRow: View {
+    @ObservedObject var social: SocialStore
+    /// Whether the account has a Google sign-in already.
+    let another: Bool
+
+    var body: some View {
+        // copy:
+        let title = another ? "Link another Google account" : "Link a Google account"
+        if social.isLinking {
+            row(title) {
+                HStack(spacing: 8) {
+                    GallopSpinner().frame(width: 16, height: 16)
+                    // copy:
+                    Button("Cancel") { social.cancelLink() }
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .macAccessibleAction(label: "Cancel linking") { social.cancelLink() }
+                }
+            }
+        } else {
+            let enabled = !social.busy && social.oauthFlow == nil
+            Button { social.linkGoogle() } label: { row(title) { EmptyView() } }
+                .buttonStyle(.plain)
+                .disabled(!enabled)
+                .macAccessibleAction(label: title, isEnabled: enabled) { social.linkGoogle() }
+        }
+    }
+
+    private func row<End: View>(_ title: String, @ViewBuilder end: () -> End) -> some View {
+        HStack(spacing: 12) {
+            GallopIconView(icon: .add, fallbackSystemName: "plus", size: 20)
+                .foregroundStyle(SemanticColor.iconSecondary)
+                .frame(width: 24, height: 24)
+            Text(title).gallopText(.bodyM, color: SemanticColor.textSecondary).lineLimit(1)
+            Spacer(minLength: 12)
+            end()
+        }
+        .frame(height: 36)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
     }
 }
 

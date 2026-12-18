@@ -710,7 +710,7 @@ final class SocialTests: XCTestCase {
         let store = fixture.store()
         await store.refresh()
         XCTAssertEqual(store.identities.map(\.provider), [], "The account's GitHub sign-in isn't listed")
-        XCTAssertTrue(store.canLinkGoogle)
+        XCTAssertTrue(store.signInSupported)
         // The page cancels a link under way as it closes, so its render is gone before Link is pressed.
         try autoreleasepool { try render(AccountSettings(social: store, signOut: {}), name: "mac-account-link-provider") }
         try await Task.sleep(for: .milliseconds(200))
@@ -728,13 +728,13 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(fixture.exchanges, 1)
         XCTAssertEqual(store.phase, .signedIn)
         XCTAssertNil(store.errorMessage)
+        XCTAssertNil(store.googleFailure)
         XCTAssertFalse(store.isLinking)
         XCTAssertEqual(activated?.account.id, fixture.original.account.id)
         XCTAssertEqual(activated?.deviceKey, "csoc_linked")
         XCTAssertNotEqual(activated?.scopeId, fixture.original.scopeId)
         XCTAssertEqual(try fixture.savedCredential()?.deviceKey, "csoc_linked")
         XCTAssertEqual(store.identities.map(\.provider), ["google"])
-        XCTAssertFalse(store.canLinkGoogle)
         try render(AccountSettings(social: store, signOut: {}), name: "mac-account-linked-providers")
     }
 
@@ -754,7 +754,7 @@ final class SocialTests: XCTestCase {
         await linking?.value
         XCTAssertEqual(fixture.exchanges, 1)
         XCTAssertEqual(store.phase, .signedIn)
-        XCTAssertNotNil(store.errorMessage)
+        XCTAssertNotNil(store.googleFailure, "Settings shows why the link failed")
         XCTAssertEqual(store.savedSession, fixture.original)
         XCTAssertEqual(try fixture.savedCredential(), fixture.original)
         XCTAssertEqual(store.identities.map(\.provider), [])
@@ -786,7 +786,7 @@ final class SocialTests: XCTestCase {
             return true
         })
         await failed?.value
-        XCTAssertNotNil(store.errorMessage)
+        XCTAssertNotNil(store.googleFailure, "Settings shows why the link failed")
         XCTAssertEqual(store.phase, .signedIn)
         XCTAssertFalse(store.isLinking)
         XCTAssertEqual(store.savedSession, fixture.original)

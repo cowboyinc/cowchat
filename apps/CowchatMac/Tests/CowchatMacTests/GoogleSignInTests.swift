@@ -6,43 +6,87 @@ import XCTest
 @testable import CowchatKit
 
 /// Google is the only sign-in (Google teams plan, T1): first run, a friend's invitation and Settings offer Google alone,
-/// even on a server that still lists GitHub.
+/// even on a server that still lists GitHub. Settings verifies with Google and links another Google account without
+/// touching the keys this Mac holds.
 @MainActor
 final class GoogleSignInTests: XCTestCase {
     private let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
+    private let meJSON = #"{"id":"me","handle":"chad","display_name":"Chad DePue"}"#
     private var server: AccountServer!
+    private var folder: URL!
+    private var keyFile: HostedAgentCredentialFile!
 
     override func setUp() async throws {
         server = AccountServer()
         server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github","google"],"setup_version":1}"#) }
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("cowchat-google-\(UUID().uuidString)")
+        keyFile = HostedAgentCredentialFile(directory: folder)
     }
 
     override func tearDown() async throws {
         server.close()
+        try? FileManager.default.removeItem(at: folder)
     }
 
     private func signedOutStore() -> SocialStore {
         SocialStore(endpoint: server.endpoint, credentials: AccountCredentials(), session: server.session,
-                    hostedCredentialFile: .temporary())
+                    hostedCredentialFile: keyFile)
     }
 
-    /// `me` signed in, with `identities` as the server lists them.
-    private func signedInStore(identities: String) async throws -> SocialStore {
-        let account = #"{"id":"me","handle":"chad","display_name":"Chad DePue"}"#
+    /// Serves the account `account` with `identities` as the server lists them, and the lists a refresh reads.
+    private func serveAccount(_ account: String? = nil, identities: String) {
+        let account = account ?? meJSON
         server.routes["GET /social/v1/me"] = { _ in (200, #"{"account":\#(account),"identities":[\#(identities)]}"#) }
         for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations",
                      "rooms": "rooms", "agents": "agents"] {
             server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
         }
         server.routes["GET /social/v1/setup"] = { _ in (200, #"{"setup":null}"#) }
-        let social = SocialStore(endpoint: server.endpoint, credentials: try AccountCredentials.signedIn(me, endpoint: server.endpoint),
-                                 session: server.session, hostedCredentialFile: .temporary())
+    }
+
+    /// `me` signed in with the device key `csoc_device`, with `identities` as the server lists them.
+    private func signedInStore(identities: String) async throws -> (SocialStore, AccountCredentials) {
+        serveAccount(identities: identities)
+        let credentials = try AccountCredentials.signedIn(me, endpoint: server.endpoint)
+        let social = SocialStore(endpoint: server.endpoint, credentials: credentials, session: server.session,
+                                 hostedCredentialFile: keyFile)
         await social.refresh()
-        return social
+        XCTAssertNil(social.errorMessage)
+        return (social, credentials)
+    }
+
+    /// Settings as the window shows it, on its Account page, for `me` signed in with `identities`.
+    private func settings(identities: String) async throws -> (SheetHost<some View>, SocialStore) {
+        serveAccount(identities: identities)
+        let workspace = try AccountWorkspace.make(server: server, keyFile: keyFile,
+                                                  credentials: try .signedIn(me, endpoint: server.endpoint), test: self)
+        await workspace.social.refresh()
+        XCTAssertNil(workspace.social.errorMessage)
+        let host = SheetHost(SettingsView(isPresented: .constant(true))
+            .environmentObject(SoftwareUpdater())
+            .environmentObject(workspace)
+            .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
+        return (host, workspace.social)
     }
 
     private let github = #"{"provider":"github","subject":"github-1","label":"chadd"}"#
     private let personal = #"{"provider":"google","subject":"google-personal","label":"Chad DePue"}"#
+    private let work = #"{"provider":"google","subject":"google-work","label":"Chad DePue (Cowboy)"}"#
+
+    /// Scrolls Settings' page to its end, where Verify with Google and Sign out sit once the page is taller than the
+    /// window.
+    private func scrollToEnd<Content: View>(_ host: SheetHost<Content>) throws {
+        func scrollViews(_ view: NSView) -> [NSScrollView] {
+            (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+        }
+        let scroll = try XCTUnwrap(scrollViews(host.view).first)
+        let page = try XCTUnwrap(scroll.documentView).frame.height, shown = scroll.contentView.bounds.height
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: max(0, page - shown)))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        host.settle()
+    }
+
+    // MARK: Google only
 
     func testGitHubIsGoneFromFirstRunInvitationsAndSettings() async throws {
         let signedOut = signedOutStore()
@@ -58,15 +102,13 @@ final class GoogleSignInTests: XCTestCase {
         XCTAssertEqual(invited.labels, ["Continue with Google"], "An invitation has one sign-in button")
 
         // An account from before Google was the only sign-in still has its GitHub sign-in on the server.
-        let social = try await signedInStore(identities: github)
-        XCTAssertNil(social.errorMessage)
+        let (social, _) = try await signedInStore(identities: github)
         XCTAssertEqual(social.identities, [], "The GitHub sign-in isn't listed")
         let settings = SheetHost(AccountSettings(social: social, signOut: {}), size: CGSize(width: 700, height: 520))
         XCTAssertFalse(settings.labels.contains { $0.contains("GitHub") }, "\(settings.labels)")
         XCTAssertTrue(settings.labels.contains { $0.contains("Google") }, "\(settings.labels)")
 
-        let linked = try await signedInStore(identities: [github, personal].joined(separator: ","))
-        XCTAssertNil(linked.errorMessage)
+        let (linked, _) = try await signedInStore(identities: [github, personal].joined(separator: ","))
         XCTAssertEqual(linked.identities.map(\.provider), ["google"])
         let linkedSettings = SheetHost(AccountSettings(social: linked, signOut: {}), size: CGSize(width: 700, height: 520))
         XCTAssertFalse(linkedSettings.labels.contains { $0.contains("GitHub") }, "\(linkedSettings.labels)")
@@ -83,5 +125,163 @@ final class GoogleSignInTests: XCTestCase {
                                size: CGSize(width: 900, height: 640))
         XCTAssertEqual(wizard.labels, [])
         XCTAssertTrue(server.calls("POST", "/auth/social/start").isEmpty)
+    }
+
+    // MARK: The browser step
+
+    /// Answers the browser step's start at `route` and its exchange with `exchange`, and gives the `open` that returns
+    /// from the browser as Google's page does once the person picks an account.
+    private func serveBrowserStep(start route: String, exchange: (Int, String)) -> (URL) -> Bool {
+        let port = Locked(0)
+        server.routes["POST \(route)"] = { body in
+            port.value = body["callback_port"] as? Int ?? 0
+            return (200, #"{"request_id":"request","authorization_url":"https://accounts.google.com/o/oauth2/v2/auth","expires_in":600}"#)
+        }
+        server.routes["POST /auth/social/exchange"] = { _ in exchange }
+        let code = String(repeating: "b", count: 64)
+        return { url in
+            XCTAssertEqual(url.host, "accounts.google.com")
+            Task.detached {
+                let callback = URL(string: "http://127.0.0.1:\(port.value)/cowchat/oauth?request_id=request&completion_code=\(code)")!
+                _ = try? await URLSession.shared.data(from: callback)
+            }
+            return true
+        }
+    }
+
+    /// The hooks' key for `me` and a session file, as a Mac whose agents are connected has them.
+    private func saveHooksKey(account: String = "me") throws {
+        try keyFile.save(apiKey: "csoc_hooks", endpoint: server.endpoint, accountID: account, agentID: "bot",
+                         expiresAt: "2099-01-01T00:00:00+00:00")
+        let session = folder.appendingPathComponent("sessions/a.json")
+        try FileManager.default.createDirectory(at: session.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: session)
+    }
+
+    /// The hooks' key and its session file are as `saveHooksKey` left them, and the server was asked to revoke nothing.
+    private func assertHooksKept(file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_hooks", file: file, line: line)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("sessions/a.json").path),
+                      "The sessions keep running", file: file, line: line)
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/credentials").isEmpty, file: file, line: line)
+    }
+
+    // MARK: Verify with Google
+
+    /// Verify with Google starts at its own route with the device key, comes back with the account and no key, and
+    /// changes nothing on this Mac: the device key, the saved sign-in and the hooks' keys stay.
+    func testVerifyKeepsTheDeviceKeyAndTheHooksKeys() async throws {
+        try saveHooksKey()
+        let (social, credentials) = try await signedInStore(identities: personal)
+        let saved = credentials.values
+        let session = social.savedSession
+        var changes = 0
+        social.onSessionChanged = { _ in changes += 1 }
+        let open = serveBrowserStep(start: "/auth/social/verify/start", exchange: (200, #"{"status":"complete","account":\#(meJSON)}"#))
+
+        let verifying = social.verifyGoogle(open: open)
+        XCTAssertTrue(social.isVerifying)
+        await verifying?.value
+
+        XCTAssertEqual(server.calls("POST", "/auth/social/verify/start").map(\.key), ["csoc_device"])
+        XCTAssertEqual(server.calls("POST", "/auth/social/verify/start").first?.body["provider"] as? String, "google")
+        XCTAssertTrue(server.calls("POST", "/auth/social/start").isEmpty, "Never the ordinary start route")
+        XCTAssertEqual(server.calls("POST", "/auth/social/exchange").count, 1)
+        XCTAssertFalse(social.isVerifying)
+        XCTAssertNil(social.googleFailure)
+        XCTAssertEqual(social.phase, .signedIn)
+        XCTAssertEqual(social.savedSession, session, "Same device key and scope")
+        XCTAssertEqual(credentials.values, saved, "The saved sign-in isn't rewritten")
+        XCTAssertEqual(changes, 0)
+        try assertHooksKept()
+    }
+
+    /// A Google account this Cowchat account doesn't have comes back 409 `identity_not_linked`: Settings says so in one
+    /// line, nothing changes, and no link is tried.
+    func testVerifyWithAGoogleAccountNotLinkedShowsTheLineAndChangesNothing() async throws {
+        try saveHooksKey()
+        let (host, social) = try await settings(identities: personal)
+        XCTAssertTrue(host.labels.contains("Verify with Google"), "\(host.labels)")
+        let session = social.savedSession
+        var changes = 0
+        social.onSessionChanged = { _ in changes += 1 }
+        let open = serveBrowserStep(start: "/auth/social/verify/start", exchange: (409, #"{"error":"identity_not_linked"}"#))
+
+        await social.verifyGoogle(open: open)?.value
+
+        XCTAssertEqual(social.googleFailure, "That Google account isn't linked to this Cowchat account.")
+        XCTAssertNil(social.errorMessage)
+        XCTAssertTrue(server.calls("POST", "/auth/social/start").isEmpty, "Never tried again as a link")
+        XCTAssertEqual(social.phase, .signedIn)
+        XCTAssertEqual(social.savedSession, session)
+        XCTAssertEqual(social.identities.map(\.subject), ["google-personal"])
+        XCTAssertEqual(changes, 0)
+        try assertHooksKept()
+        host.settle()
+        XCTAssertTrue(try host.action("Verify with Google").isEnabled, "Verify can be tried again")
+        try host.snapshot("settings-account-not-linked")
+        try scrollToEnd(host)
+        try host.snapshot("settings-account-not-linked-end")
+    }
+
+    /// A server from before Verify with Google doesn't know its route: Settings says the server needs an update, and
+    /// Verify never falls back to the ordinary start, which that server would take as a link.
+    func testVerifyOnAnOlderServerNeverFallsBackToALink() async throws {
+        let (social, _) = try await signedInStore(identities: personal)
+        await social.verifyGoogle(open: { _ in XCTFail("No page opens"); return true })?.value
+        XCTAssertEqual(server.calls("POST", "/auth/social/verify/start").count, 1)
+        XCTAssertTrue(server.calls("POST", "/auth/social/start").isEmpty)
+        XCTAssertEqual(social.googleFailure, SocialStore.verifyUnsupportedLine)
+        XCTAssertEqual(social.phase, .signedIn)
+    }
+
+    // MARK: Link another Google account
+
+    /// With a Google sign-in already, Settings still offers to link another, which is how a person signed in with a
+    /// personal account adds their work one. Linking keeps the hooks' keys and lists both.
+    func testLinkAnotherGoogleAccountAppearsWhenAGoogleIdentityExists() async throws {
+        try saveHooksKey()
+        let (host, social) = try await settings(identities: personal)
+        XCTAssertEqual(host.labels.filter { ["Link another Google account", "Verify with Google", "Sign out"].contains($0) },
+                       ["Link another Google account", "Verify with Google", "Sign out"])
+        XCTAssertTrue(try host.action("Link another Google account").isEnabled)
+        try host.snapshot("settings-account")
+
+        let open = serveBrowserStep(start: "/auth/social/start",
+                                    exchange: (200, #"{"status":"complete","device_key":"csoc_linked","account":\#(meJSON)}"#))
+        serveAccount(identities: [personal, work].joined(separator: ","))
+        await social.linkGoogle(open: open)?.value
+
+        XCTAssertEqual(server.calls("POST", "/auth/social/start").map(\.key), ["csoc_device"], "A link sends the key")
+        XCTAssertNil(social.googleFailure)
+        XCTAssertEqual(social.savedSession?.account.id, "me")
+        XCTAssertEqual(social.savedSession?.deviceKey, "csoc_linked")
+        XCTAssertEqual(social.identities.map(\.subject), ["google-personal", "google-work"], "One row per subject")
+        try assertHooksKept()
+        host.settle()
+        XCTAssertTrue(host.labels.contains("Link another Google account"), "Still offered with two")
+        try host.snapshot("settings-account-two-google")
+        try scrollToEnd(host)
+        try host.snapshot("settings-account-two-google-end")
+    }
+
+    /// An account with no Google sign-in yet, as one from before Google was the only sign-in, links a Google account
+    /// and has nothing to verify.
+    func testAnAccountWithoutGoogleLinksOneAndHasNothingToVerify() async throws {
+        let (host, _) = try await settings(identities: github)
+        XCTAssertTrue(host.labels.contains("Link a Google account"), "\(host.labels)")
+        XCTAssertFalse(host.labels.contains("Verify with Google"))
+        XCTAssertFalse(host.labels.contains("Link another Google account"))
+    }
+}
+
+/// A value read and written from the account server's thread and the test's.
+private final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
     }
 }
