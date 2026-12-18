@@ -623,12 +623,18 @@ final class SocialStore: ObservableObject {
     /// stays in the file until its sessions are handed over to the new one, so they keep running and can still
     /// resume. Any other saved key of this account from this server is revoked first, which ends its sessions; a key
     /// the server no longer knows counts as revoked. It waits for a renewal under way and starts from the key that
-    /// renewal wrote.
-    func connectAgent(_ id: String) async {
+    /// renewal wrote. `warned` is what the person was shown (`hooksKeyChange`): when the key file by then holds a key
+    /// it would replace that they weren't warned about, as one setup saved meanwhile, nothing changes and that change
+    /// comes back for the sheet to show.
+    @discardableResult
+    func connectAgent(_ id: String, warned: HooksKeyChange) async -> HooksKeyChange? {
         let ticket = generation
+        var unwarned: HooksKeyChange?
         await perform { api in
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
             _ = try await self.oneKeyChangeAtATime(ticket) {
+                unwarned = self.unwarnedChange(connecting: id, warned: warned)
+                guard unwarned == nil else { return }
                 if self.savedBotKey(accountID: accountID)?.agentID != id {
                     try await self.revokeHostedCredential(using: api, accountID: accountID, ticket: ticket)
                     guard ticket == self.generation else { return }
@@ -640,6 +646,7 @@ final class SocialStore: ObservableObject {
                 await self.handOverPreviousKeys(using: api, accountID: accountID)
             }
         }
+        return ticket == generation ? unwarned : nil
     }
 
     /// New bot in Settings. Its key becomes the hooks' key, and since a session can't move from one bot to another, the
@@ -648,12 +655,17 @@ final class SocialStore: ObservableObject {
     /// nothing, and a key that can't be saved leaves the saved one as it was, while the key sheet still shows the new
     /// one. A key whose revoke fails stays listed, and is revoked again on the next signed-in launch, after the next
     /// refresh that succeeds, when the server answers again, and at the next key check (`ensureHostedBotKey`); the
-    /// server limits keys per bot, not per account.
-    func createAgent(name: String) async {
+    /// server limits keys per bot, not per account. Like Connect, it changes nothing when the key it would replace
+    /// isn't the one the person was warned about (`warned`), and gives back the change to show.
+    @discardableResult
+    func createAgent(name: String, warned: HooksKeyChange) async -> HooksKeyChange? {
         let ticket = generation
+        var unwarned: HooksKeyChange?
         await perform { api in
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
             _ = try await self.oneKeyChangeAtATime(ticket) {
+                unwarned = self.unwarnedChange(connecting: nil, warned: warned)
+                guard unwarned == nil else { return }
                 let replaced = try self.replaceableKeys(accountID: accountID)
                 let created: SocialCreatedAgent = try await api.social(["agents"], method: "POST",
                                                                          body: ["name": name, "mint_only": true])
@@ -671,6 +683,7 @@ final class SocialStore: ObservableObject {
                 await self.revokeReplacedKeys(using: api, accountID: accountID)
             }
         }
+        return ticket == generation ? unwarned : nil
     }
 
     // MARK: The hooks' key
@@ -758,6 +771,37 @@ final class SocialStore: ObservableObject {
         await handOverPreviousKeys(using: api, accountID: accountID)
         return true
     }
+
+    /// What New bot, or Connect on a bot, does to the key this Mac's sessions use.
+    enum HooksKeyChange: Equatable {
+        /// No key is saved, or one New bot and Connect refuse to touch: another account's, or one that can't be read.
+        case none
+        /// Connect on the bot whose key is saved: the key is renewed and its sessions keep running.
+        case keeps
+        /// The saved key `key` is replaced, which disconnects its sessions. The name of its bot, when it is known.
+        case replaces(bot: String?, key: String)
+    }
+
+    /// What New bot (`connecting` nil) or Connect on the bot `connecting` would do to the saved key, read from the key
+    /// file as `createAgent` and `connectAgent` read it, so it holds when the bot's name isn't known.
+    func hooksKeyChange(connecting bot: String? = nil) -> HooksKeyChange {
+        guard let accountID = account?.id, let saved = try? hostedCredentialFile.load() else { return .none }
+        if let owner = saved.accountID, owner != accountID { return .none }
+        if let bot, savedBotKey(accountID: accountID)?.agentID == bot { return .keeps }
+        return .replaces(bot: hooksBotName(accountID: accountID), key: saved.apiKey)
+    }
+
+    /// What New bot or Connect would do to the key file now, inside the key change, when it replaces a key other than
+    /// the one `warned` named; nil when the person was warned about it, or nothing is replaced.
+    private func unwarnedChange(connecting bot: String?, warned: HooksKeyChange) -> HooksKeyChange? {
+        let change = hooksKeyChange(connecting: bot)
+        guard case .replaces(_, let key) = change else { return nil }
+        if case .replaces(_, key) = warned { return nil }
+        return change
+    }
+
+    /// The name of the bot this Mac's sessions use, when a key is saved for it and its name is known.
+    var hooksBot: String? { account.flatMap { hooksBotName(accountID: $0.id) } }
 
     /// The name of the bot whose key the hooks hold for this account, when it is known.
     private func hooksBotName(accountID: String) -> String? {

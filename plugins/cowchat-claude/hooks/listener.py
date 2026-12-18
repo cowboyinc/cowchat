@@ -432,8 +432,7 @@ class Listener:
             db.close()
 
     def seed_cursor(self, saved):
-        """Restore committed positions for fallback. Older helpers also
-        need the own-room tip saved before their first wait for takeover."""
+        """Restore committed positions before a mentions-only wait."""
         cursor = Path(self.cursor)
         if cursor.is_symlink() or cursor.parent != self.mapping.parent:
             raise ValueError("invalid fallback cursor")
@@ -444,12 +443,9 @@ class Listener:
             # The current CLI seeds the entire approval list atomically. An
             # own-room-only file would make every legacy approval look new.
             return
-        if self.room_id not in positions:
-            tip = self.own_tip(saved)
-            if tip is not None:
-                positions[self.room_id] = tip
-        if not positions:
-            return
+        # Registration creates an empty room. An older CLI needs this cursor
+        # or --since-seq tip skips messages sent before the first wait.
+        positions.setdefault(saved["room_id"], 0)
         temporary = Path(f"{self.cursor}.{uuid.uuid4()}.tmp")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as stream:
@@ -458,19 +454,6 @@ class Listener:
             temporary.unlink(missing_ok=True)
         else:
             os.replace(temporary, cursor)
-
-    def own_tip(self, saved):
-        try:
-            tip = subprocess.run(
-                [self.cli, "--url", self.url, "--agent-id", self.agent_id, "rooms", "tip",
-                 self.room_id],
-                env=self.env(saved), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                timeout=15, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return
-        if tip.returncode != 0 or not tip.stdout.strip().isdigit():
-            return
-        return int(tip.stdout.strip())
 
     def pause(self, seconds):
         """Sleep between waits. False once this listener should stop."""

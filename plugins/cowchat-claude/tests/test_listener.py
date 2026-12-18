@@ -35,6 +35,8 @@ session = listener.session
 # $WAITS: sleep, print, exit. `session heartbeat` fails with $HEARTBEAT_ERROR
 # and exit code $HEARTBEAT_CODE when it is set. `--help` exits $HELP_CODE, so
 # 2 stands for a 0.9.16 CLI without `session read`. `rooms tip` prints $TIP.
+# For a pending message, use the saved position before --since-seq tip.
+# Exit 4 ends the test if the waiter skipped the message.
 # `session start` writes a new token file and prints it, or fails with
 # $START_ERROR.
 FAKE_CLI = (
@@ -59,6 +61,14 @@ FAKE_CLI = (
     "steps=json.load(open(os.environ['WAITS']))\n"
     "n=sum(1 for line in open(calls) if '\"wait\"' in line)-1\n"
     "step=steps[min(n,len(steps)-1)]\n"
+    "if 'pending' in step:\n"
+    "  path=sys.argv[sys.argv.index('--cursor-file')+1]\n"
+    "  positions={}\n"
+    "  if os.path.exists(path):\n"
+    "    with open(path) as cursor: positions=json.load(cursor)\n"
+    "  msg=json.loads(step['pending'])\n"
+    "  if msg['seq'] <= positions.get(msg['room_id'],int(os.environ['TIP'])): sys.exit(4)\n"
+    "  step['stdout']=step['pending']\n"
     "time.sleep(step.get('sleep',0))\n"
     "sys.stdout.write(step.get('stdout','')); sys.stderr.write(step.get('stderr',''))\n"
     "sys.exit(step.get('code',0))\n"
@@ -580,7 +590,7 @@ class ListenerTest(unittest.TestCase):
                 self.assertIn(flag, args)
             # One room per wake: the listener never drains.
             self.assertNotIn("--drain", args)
-            # No cursor yet, so the room starts at its tip.
+            # The own-room cursor takes precedence over this default.
             self.assertEqual(args[args.index("--since-seq") + 1], "tip")
             self.assertEqual(wait["file"], str(fixture.session_file))
 
@@ -886,25 +896,36 @@ class ListenerTest(unittest.TestCase):
             self.assertFalse(running(old_wait["pid"]))
             self.assertFalse(session.takeover_request(fixture.mapping).exists())
 
-    def test_the_cursor_starts_at_the_tip_before_the_first_wait(self):
+    def test_an_older_cli_delivers_a_message_sent_before_the_first_wait(self):
         with tempfile.TemporaryDirectory() as root:
-            fixture = Fixture(root, [{"stdout": message()}])
-            fixture.env["TIP"] = "17"
+            fixture = Fixture(root, [{"pending": message(seq=1)}])
+            fixture.env.update(HELP_CODE="2", TIP="1")
             fixture.write_mapping()
-            self.assertEqual(fixture.run()[0], 2)
-            cursor = fixture.records / f"{fixture.identifier}.cursor"
-            self.assertEqual(json.loads(cursor.read_text()), {ROOM: 17})
+            with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                    patch.object(session, "process_started", return_value="then"):
+                self.assertEqual(fixture.main(event="SessionStart"),
+                                 (2, listener.wake_line(ROOM, 1, fixture.cli, "history")))
+            cursor = Path(session.load(fixture.mapping)["cursor"])
+            self.assertEqual(json.loads(cursor.read_text()), {ROOM: 0})
             self.assertEqual(os.stat(cursor).st_mode & 0o077, 0)
-            calls = [json.loads(line)["args"] for line in fixture.calls.read_text().splitlines()]
-            tip = next(i for i, args in enumerate(calls) if "rooms" in args)
-            first_wait = next(i for i, args in enumerate(calls) if "wait" in args)
-            self.assertLess(tip, first_wait)
-            # The next listener reuses that cursor instead of reading a new tip.
-            fixture.env["TIP"] = "99"
-            self.assertEqual(fixture.run()[0], 2)
-            self.assertEqual(json.loads(cursor.read_text()), {ROOM: 17})
-            self.assertEqual(sum("rooms" in json.loads(line)["args"]
-                                 for line in fixture.calls.read_text().splitlines()), 1)
+            self.assertFalse(any("rooms" in json.loads(line)["args"]
+                                 for line in fixture.calls.read_text().splitlines()))
+
+    def test_an_older_cli_keeps_saved_positions_across_restarts(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"code": 4}])
+            fixture.env.update(HELP_CODE="2", TIP="99")
+            fixture.write_mapping()
+            cursor = Path(session.load(fixture.mapping)["cursor"])
+            shared = str(uuid.uuid4())
+            with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                    patch.object(session, "process_started", return_value="then"), \
+                    patch.object(listener.Listener, "committed_positions", return_value={ROOM: 17, shared: 8}):
+                self.assertEqual(fixture.main(), (0, ""))
+                self.assertEqual(json.loads(cursor.read_text()), {ROOM: 17, shared: 8})
+                cursor.write_text(json.dumps({ROOM: 21, shared: 9}))
+                self.assertEqual(fixture.main(), (0, ""))
+                self.assertEqual(json.loads(cursor.read_text()), {ROOM: 21, shared: 9})
 
     def test_a_listener_without_its_mapping_leaves_the_running_one_alone(self):
         with tempfile.TemporaryDirectory() as root:

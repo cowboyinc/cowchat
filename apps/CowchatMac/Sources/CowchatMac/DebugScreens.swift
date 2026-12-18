@@ -184,6 +184,11 @@ enum DebugScreens {
         else { return nil }
         return scene
     }
+
+    /// The Codex capture needs the viewer's live session. An ended session can still have the same name and icon.
+    static func room(named name: String, among rooms: [SidebarRoom], scene: FeedScene? = feedScene) -> SidebarRoom? {
+        rooms.first { $0.room.name == name && (scene != .codex || $0.session?.harness == .codex) }
+    }
 }
 
 /// Offscreen tests supply the same scene a loopback launch selects with -debugScreen.
@@ -325,13 +330,9 @@ struct DebugScreenOpener: ViewModifier {
         }
     }
 
-    /// A People or wake scene: its room with People open, or the Team page. A scene with a choice then picks it as a
-    /// click on the menu does, for the session the room was made for or for the person's newest Claude Code row on
-    /// Team. A failure scene's line stays for the whole capture.
-    /// A People or wake scene: its room, with People open but in the header scene, or the Team page. A scene with a
-    /// choice then picks it through the handler its menu calls: the room's header for the room's session, the sidebar
-    /// cell's menu for the sidebar scene, the first of the person's Team rows with one Claude Code session, or with
-    /// more than one for the partial failure, and for the longest words, inbox-badges from mac-launch.
+    /// A wake scene opens the session's room or Team and uses the same handler as the menu for any pick.
+    /// Team uses the person's first branch with one live session, or several for the partial failure.
+    /// The longest choice is picked for inbox-badges from mac-launch.
     private func open(_ scene: DebugScreens.FeedScene) async {
         var failed = false
         workspace.sessionWakes.beforeSave = { _ in
@@ -386,12 +387,12 @@ struct DebugScreenOpener: ViewModifier {
         guard let store = workspace.accountGlobal, store.connectionStatus.isConnected, !store.rooms.isEmpty,
               !workspace.social.rooms.isEmpty else { return false }
         guard let roomName else { return true }
-        return workspace.sidebarRooms.contains { $0.room.name == roomName }
+        return DebugScreens.room(named: roomName, among: workspace.sidebarRooms) != nil
     }
 
     @discardableResult
     private func select(_ name: String?) async -> Room? {
-        guard let name, let row = workspace.sidebarRooms.first(where: { $0.room.name == name }) else {
+        guard let name, let row = DebugScreens.room(named: name, among: workspace.sidebarRooms) else {
             NSLog("Cowchat -debugScreen: no room named %@", name ?? "")
             return nil
         }

@@ -130,7 +130,7 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(restored.setup?.agentId, store.setup?.agentId)
         XCTAssertEqual(fixture.setupPosts, 1)
         XCTAssertEqual(fixture.credentialPosts, 0)
-        await store.connectAgent("starter-agent")
+        await store.connectAgent("starter-agent", warned: store.hooksKeyChange(connecting: "starter-agent"))
         XCTAssertEqual(store.issuedAgent?.apiKey, "csoc_agent_fixture")
         XCTAssertEqual(fixture.credentialPosts, 1)
         let savedBot = try Data(contentsOf: fixture.credentialDirectory.appendingPathComponent("hosted-bot.json"))
@@ -1048,7 +1048,8 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(list.wake(of: peer)?.title, "Mentions now, rest hourly")
         XCTAssertEqual(list.wake(of: room.agents[1])?.title, "Every message")
         for (supported, mode, minutes, expected) in [
-            (false, "all", nil, "Mentions only"), (false, "roundup", 15, "Mentions only"),
+            (false, "all", nil, "Mentions only for now"), (false, "roundup", 15, "Mentions only for now"),
+            (false, "mentions", nil, "Mentions only"),
             (true, "mentions", nil, "Mentions only"), (true, "roundup", 15, "Mentions now, rest every 15 min"),
             (true, "roundup", 30, "Mentions now, rest every 30 min"), (true, "roundup", 10, nil),
             (true, "future", nil, nil)

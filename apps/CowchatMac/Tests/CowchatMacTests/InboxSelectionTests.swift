@@ -142,12 +142,15 @@ final class InboxSelectionTests: XCTestCase {
         let defaults: UserDefaults
     }
 
-    private func setUp(_ inbox: InboxServer, defaults given: UserDefaults? = nil) async throws -> Setup {
+    /// `histories` replaces the account rooms' histories it names.
+    private func setUp(_ inbox: InboxServer, defaults given: UserDefaults? = nil,
+                       histories: [String: [ChatMessage]] = [:]) async throws -> Setup {
         inbox.install(on: server)
         let defaults = try given ?? defaults()
         let accountConnection = MockRoomConnection()
         accountConnection.listedRooms = [room("r1"), room("r2")]
-        accountConnection.historiesByRoom = ["r1": [try message("a1", in: "r1")], "r2": [try message("a2", in: "r2")]]
+        accountConnection.historiesByRoom = ["r1": [try message("m1", in: "r1")], "r2": [try message("m2", in: "r2")]]
+            .merging(histories) { _, given in given }
         let communityConnection = MockRoomConnection()
         communityConnection.listedRooms = [room("c1")]
         communityConnection.historiesByRoom = ["c1": [try message("cm1", in: "c1", from: "renzo-community",
@@ -177,6 +180,16 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(condition(), what)
     }
 
+    /// Shows the focused message of a store on screen, as its room's feed does once it scrolls there, which reads the
+    /// item opened at it. The tests that leave the feed undrawn use it in place of the feed.
+    private func showFocusedMessage(_ setup: Setup, on server: WorkspaceStore.Server = .accountGlobal,
+                                    file: StaticString = #filePath, line: UInt = #line) throws {
+        let store = server == .global ? setup.community : setup.account
+        let focus = try XCTUnwrap(store.focus, "No message to show", file: file, line: line)
+        XCTAssertEqual(focus.state, .found, file: file, line: line)
+        setup.workspace.focusedMessageShown(focus, in: store)
+    }
+
     private func item(_ id: String, in inbox: InboxStore) throws -> InboxItem {
         try XCTUnwrap(inbox.items.first { $0.id == id }, "\(id) is not in \(inbox.items.map(\.id))")
     }
@@ -199,7 +212,8 @@ final class InboxSelectionTests: XCTestCase {
 
     // MARK: Selection
 
-    func testSelectingAMessageReadsItAndShowsItsRoomFromItsOwnStore() async throws {
+    /// Selecting a message shows its room from its own store at once, and reads it only once its message is on screen.
+    func testSelectingAMessageShowsItsRoomFromItsOwnStoreAndReadsItOnceItShows() async throws {
         let server = InboxServer(rows: rows)
         let setup = try await setUp(server)
         let inbox = setup.workspace.inbox
@@ -213,8 +227,11 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(setup.account.selectedRoomID, "r2")
         XCTAssertEqual(setup.workspace.activeServer, .accountGlobal)
         XCTAssertEqual(shown(setup.workspace), "room message.m2 accountGlobal r2")
-        XCTAssertTrue(setup.account.isOnScreen, "The room beside the list is on screen, so it is read")
-        XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)), "Selecting reads it at once")
+        XCTAssertTrue(setup.account.isOnScreen, "The room beside the list is on screen")
+        XCTAssertEqual(setup.account.focus?.messageID, "m2", "Its feed opens at the message")
+        XCTAssertTrue(inbox.isUnread(try item("message.m2", in: inbox)), "Not read before its message shows")
+        try showFocusedMessage(setup)
+        XCTAssertFalse(inbox.isUnread(try item("message.m2", in: inbox)), "Read once it shows")
 
         await inbox.marksSettled()
         XCTAssertEqual(server.readIDs, ["message.m2"], "The server holds the read")
@@ -752,16 +769,8 @@ final class InboxSelectionTests: XCTestCase {
 
     // MARK: Keys
 
-    /// Presses a key as AppKit hands it on: to the window's key equivalents first, then to whoever has the keyboard.
     private func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = [], in window: NSWindow) {
-        let arrow = code == 125 || code == 126
-        let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
-                                     modifierFlags: arrow ? [.numericPad, .function] : modifiers,
-                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                                     context: nil, characters: characters, charactersIgnoringModifiers: characters,
-                                     isARepeat: false, keyCode: code)
-        guard let event, !window.performKeyEquivalent(with: event) else { return }
-        window.firstResponder?.keyDown(with: event)
+        window.pressKey(characters, code: code, modifiers: modifiers)
     }
 
     private func composer(in view: NSView) -> ComposerTextView? {
@@ -1025,6 +1034,7 @@ final class InboxSelectionTests: XCTestCase {
 
         self.server.hold("POST /social/v1/inbox/read")
         await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        try showFocusedMessage(setup)
         try await until("the read is on its way") { server.markRequests.count == 1 }
         XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
         inbox.markUnread(try item("message.m1", in: inbox))
@@ -1075,7 +1085,8 @@ final class InboxSelectionTests: XCTestCase {
         inbox.markUnread(try item("message.m1", in: inbox))
         try await until("the unread is on its way") { server.markRequests.count == 1 }
         await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
-        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)), "Read again at once")
+        try showFocusedMessage(setup)
+        XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)), "Read again once it shows")
 
         self.server.release("GET /social/v1/inbox")
         await polling.value
@@ -1124,6 +1135,7 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(try item("message.m1", in: inbox).readOnServer, true)
         XCTAssertFalse(inbox.isUnread(try item("message.m1", in: inbox)))
         await setup.workspace.selectInInbox(try item("message.m2", in: inbox))
+        try showFocusedMessage(setup)
         await inbox.marksSettled()
         XCTAssertTrue(inbox.serverLacksMarks, "Reading m2 met the 404")
 
@@ -1218,6 +1230,7 @@ final class InboxSelectionTests: XCTestCase {
         let inbox = setup.workspace.inbox
         await refresh(setup)
         await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        try showFocusedMessage(setup)
         await inbox.marksSettled()
         await setup.workspace.selectInInbox(nil)
         await setup.workspace.clearInbox()
@@ -1402,6 +1415,7 @@ final class InboxSelectionTests: XCTestCase {
         await refresh(setup)
         XCTAssertNil(try item("message.m1", in: inbox).readOnServer)
         await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        try showFocusedMessage(setup)
         await setup.workspace.markInboxDone([try item("message.m2", in: inbox)])
         await inbox.marksSettled()
         XCTAssertTrue(self.server.calls.filter { $0.method == "POST" }.isEmpty, "Nothing is sent")
@@ -1426,6 +1440,7 @@ final class InboxSelectionTests: XCTestCase {
         let inbox = setup.workspace.inbox
         await refresh(setup)
         await setup.workspace.selectInInbox(try item("message.m1", in: inbox))
+        try showFocusedMessage(setup)
         await inbox.marksSettled()
         XCTAssertTrue(inbox.serverLacksMarks)
         XCTAssertEqual(inbox.readIDs, ["message.m1"], "The read stays here")
@@ -1477,8 +1492,8 @@ final class InboxSelectionTests: XCTestCase {
     // MARK: The capture run's screen
 
     /// `-debugScreen inbox:<room>` waits for the Inbox's poll, then selects the room's newest message as a press on its
-    /// row does, so its room shows beside the list and it is read; for a room with only an open invitation it shows the
-    /// invitation's Join and Decline.
+    /// row does, so its room shows beside the list at that message, which is read once it shows; for a room with only
+    /// an open invitation it shows the invitation's Join and Decline.
     func testTheInboxDebugScreenSelectsARoomsItemOnceThePollBringsIt() async throws {
         let server = InboxServer(rows: rows + [.init(id: "m3", room: "r1", at: "2026-12-08T09:05:00Z")],
                                  invitations: [invitation("inv1")])
@@ -1491,7 +1506,8 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(opened)
         XCTAssertEqual(workspace.page, .inbox)
         XCTAssertEqual(shown(workspace), "room message.m1 accountGlobal r1", "r1's newest message, beside the list")
-        XCTAssertFalse(workspace.inbox.isUnread(try item("message.m1", in: workspace.inbox)), "Selected, it is read")
+        try showFocusedMessage(setup)
+        XCTAssertFalse(workspace.inbox.isUnread(try item("message.m1", in: workspace.inbox)), "Shown, it is read")
         XCTAssertTrue(workspace.inbox.isUnread(try item("message.m3", in: workspace.inbox)))
 
         let invited = await DebugScreens.openInbox(selectingFrom: "launch-plan", in: workspace)
@@ -1502,6 +1518,497 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(shown(workspace), "invitation invitation.inv1", "Nothing found, the selection stays")
     }
     #endif
+
+    // MARK: The message an item opens at (Mac fixes, F2)
+
+    /// Message `seq` of r1 as the server sends it, `f<seq>`: Renzo's, or his session's, which the room hides, when
+    /// `hidden`, with `tags`. `long` runs it over several lines, so a room of 30 scrolls.
+    private func numbered(_ seq: Int, in roomID: String = "r1", long: Bool = true, hidden: Bool = false,
+                          tags: [String] = [], thinking: Bool = false) throws -> ChatMessage {
+        var metadata: [String: Any] = ["sender_kind": hidden ? "agent" : "person"]
+        if !tags.isEmpty { metadata["tags"] = tags.map { ["key": $0] } }
+        if thinking { metadata["type"] = "thinking" }
+        let wire: [String: Any] = [
+            "message_id": "f\(seq)", "room_id": roomID, "agent_id": hidden ? "renzo-session" : "renzo-mac",
+            "agent_name": hidden ? "release-notes" : "Renzo", "content": Self.text(of: seq, long: long),
+            "metadata": metadata,
+            "timestamp": String(format: "2026-12-08T%02d:%02d:00Z", 4 + seq / 60, seq % 60), "seq": seq]
+        return try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: wire))
+    }
+
+    /// The text of r1's message `seq`.
+    private static func text(of seq: Int, long: Bool) -> String {
+        let words = long ? " The reconnect fix holds after a restart, the badge counts invitations, and the log is "
+            + "attached for the release notes. The narrow window case still needs a check before the build goes out, "
+            + "since the feed rewraps every row when the window changes width." : ""
+        return "\(seq).\(words)"
+    }
+
+    /// Inbox requests for r1's messages `seqs`, each with its message's text, so the row reads as the message it opens.
+    private func requests(_ seqs: [Int], long: Bool = true) -> [InboxServer.Row] {
+        seqs.map {
+            .init(id: "f\($0)", room: "r1", at: String(format: "2026-12-08T%02d:%02d:00Z", 4 + $0 / 60, $0 % 60),
+                  content: Self.text(of: $0, long: long))
+        }
+    }
+
+    /// The Inbox page in a 1000 by 700 window, ordered in far off any screen, on the card's Surface/500 as the main
+    /// window draws it, so a dark render's list isn't on the test window's white.
+    private func inboxPage(_ setup: Setup) -> SheetHost<some View> {
+        let host = SheetHost(InboxPage(inbox: setup.workspace.inbox, sessions: setup.workspace.liveSessions,
+                                       social: setup.workspace.social, isSidebarVisible: .constant(true))
+                                .environmentObject(setup.workspace)
+                                .environmentObject(setup.workspace.local)
+                                .environmentObject(setup.workspace.liveSessions)
+                                .background(SemanticColor.surface500),
+                             size: CGSize(width: 1000, height: 700))
+        host.orderIn()
+        return host
+    }
+
+    /// The account store's room filling a 900 by 700 window, as the main area shows it once the Inbox opens it.
+    private func mainArea(_ setup: Setup) throws -> SheetHost<some View> {
+        let room = try XCTUnwrap(setup.account.selectedRoom)
+        let host = SheetHost(ChatRoomView(room: room, isSidebarVisible: .constant(true))
+                                .environmentObject(setup.account)
+                                .environmentObject(setup.workspace)
+                                .environmentObject(setup.workspace.liveSessions),
+                             size: CGSize(width: 900, height: 700))
+        host.orderIn()
+        return host
+    }
+
+    /// Lays the window out until `condition` holds.
+    private func until<Content: View>(_ host: SheetHost<Content>, _ what: String,
+                                      _ condition: () -> Bool) async throws {
+        for _ in 0..<150 where !condition() {
+            host.settle(for: 0.02)
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(condition(), what)
+    }
+
+    private func isUnread(_ id: String, in inbox: InboxStore) -> Bool {
+        inbox.items.first { $0.id == id }.map(inbox.isUnread) ?? false
+    }
+
+    /// The room's feed: the scroll view with the tallest content.
+    private func feed<Content: View>(in host: SheetHost<Content>) throws -> NSScrollView {
+        func scrolls(_ view: NSView) -> [NSScrollView] {
+            ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap(scrolls)
+        }
+        return try XCTUnwrap(scrolls(host.view).max { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height
+                                                                                              ?? 0) })
+    }
+
+    /// Whether row `index` of a feed of `count` rows of one size is in the feed's visible area. The feed's rows have no
+    /// views of their own, so the row's middle is placed from the feed's height: 18 above the rows, 12 under them and
+    /// the 1 point end marker.
+    private func isShown(row index: Int, of count: Int, in feed: NSScrollView) -> Bool {
+        let height = feed.documentView?.frame.height ?? 0
+        let middle = 18 + (CGFloat(index) + 0.5) * (height - 31) / CGFloat(count)
+        let visible = feed.documentVisibleRect
+        return middle > visible.minY && middle < visible.maxY
+    }
+
+    private func distanceFromTheEnd(_ feed: NSScrollView) -> CGFloat {
+        (feed.documentView?.frame.height ?? 0) - feed.documentVisibleRect.maxY
+    }
+
+    /// Two requests in one long room. Selecting the older opens the feed at its message, which is then in the feed's
+    /// visible area and the end isn't, and reads it alone. Selecting the newer scrolls to it and reads it.
+    func testTheOlderOfTwoRequestsInARoomOpensAtItsMessageAndReadsOnlyIt() async throws {
+        let setup = try await setUp(InboxServer(rows: requests([3, 28])),
+                                    histories: ["r1": try (1...30).map { try numbered($0) }])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        try await until(host, "the older request is read once it shows") { !isUnread("message.f3", in: inbox) }
+        let feed = try feed(in: host)
+        XCTAssertTrue(isShown(row: 2, of: 30, in: feed), "f3 is in the feed's visible area")
+        XCTAssertGreaterThan(distanceFromTheEnd(feed), 1_000, "The feed is far from its end")
+        XCTAssertTrue(isUnread("message.f28", in: inbox), "The newer request stays unread")
+        try host.snapshot("inbox-older-request")
+
+        await setup.workspace.selectInInbox(try item("message.f28", in: inbox))
+        try await until(host, "the newer request is read once it shows") { !isUnread("message.f28", in: inbox) }
+        XCTAssertTrue(isShown(row: 27, of: 30, in: feed), "f28 is in the feed's visible area")
+        XCTAssertFalse(isShown(row: 2, of: 30, in: feed))
+    }
+
+    /// A request for a message the room folds into "3 agent messages" opens the fold, so the message's row is drawn and
+    /// shows, and is read.
+    func testARequestInsideACollapsedGroupOpensTheGroup() async throws {
+        let history = try (1...30).map { try numbered($0, hidden: (14...16).contains($0)) }
+        let setup = try await setUp(InboxServer(rows: requests([15])), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        XCTAssertTrue(MessageFeed.items(history, showsAll: false, openRuns: []).contains {
+            if case .run(let run) = $0 { return run.messages.map(\.id) == ["f14", "f15", "f16"] && !run.isOpen }
+            return false
+        }, "f15 is folded")
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f15", in: inbox))
+        try await until(host, "the folded request is read once it shows") { !isUnread("message.f15", in: inbox) }
+        let feed = try feed(in: host)
+        XCTAssertGreaterThan(distanceFromTheEnd(feed), 1_000, "The feed is at f15, far from its end")
+        XCTAssertTrue(isShown(row: 15, of: 31, in: feed), "f15 after f1 to f13, the fold's row and f14")
+    }
+
+    /// A request older than the first page of 100: the store reads the pages before it by sequence until the message
+    /// turns up. A request whose message the room no longer holds stays unread.
+    func testARequestOlderThanTheFirstPageIsFoundInEarlierPages() async throws {
+        let history = try (1...150).map { try numbered($0, long: false) }
+        let setup = try await setUp(InboxServer(rows: requests([10, 151], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        XCTAssertFalse(setup.account.messages.contains { $0.id == "f10" }, "The first page starts at f51")
+
+        await setup.workspace.selectInInbox(try item("message.f10", in: inbox))
+        XCTAssertEqual(setup.account.focus?.state, .found)
+        XCTAssertTrue(setup.account.messages.contains { $0.id == "f10" })
+        XCTAssertEqual(setup.accountConnection.historyBySequenceRequests.map(\.beforeSeq), [51])
+        XCTAssertTrue(isUnread("message.f10", in: inbox), "Not read before it shows")
+        try showFocusedMessage(setup)
+        XCTAssertFalse(isUnread("message.f10", in: inbox))
+
+        await setup.workspace.selectInInbox(try item("message.f151", in: inbox))
+        XCTAssertEqual(setup.account.focus?.state, .missing, "Paged to the room's start without finding it")
+        XCTAssertTrue(isUnread("message.f151", in: inbox))
+    }
+
+    /// A tag filter that would hide the request's message is set aside while it shows. The room keeps its filter.
+    func testARequestAFilterWouldHideIsShownPastTheFilter() async throws {
+        let history = try (1...30).map { try numbered($0, tags: $0 == 5 ? [] : ["release"]) }
+        let setup = try await setUp(InboxServer(rows: requests([5])), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        setup.account.setTagFilter("release", in: "r1")
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f5", in: inbox))
+        try await until(host, "the filtered request is read once it shows") { !isUnread("message.f5", in: inbox) }
+        XCTAssertTrue(isShown(row: 4, of: 30, in: try feed(in: host)), "f5 shows among all 30")
+        XCTAssertEqual(setup.account.tagFilter(in: "r1"), "release", "The filter is set aside, not cleared")
+    }
+
+    /// A request in a room the person can't open stays unread, and no feed opens at it.
+    func testARequestInARoomThatCantOpenStaysUnread() async throws {
+        let setup = try await setUp(InboxServer(rows: [.init(id: "gone", room: "r9", at: "2026-12-08T09:30:00Z")]))
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.selectInInbox(try item("message.gone", in: inbox))
+        XCTAssertEqual(shown(setup.workspace), "unavailable message.gone")
+        XCTAssertNil(setup.account.focus)
+        XCTAssertTrue(isUnread("message.gone", in: inbox))
+        await setup.workspace.openInboxSelection()
+        XCTAssertTrue(isUnread("message.gone", in: inbox), "Return can't open it either")
+    }
+
+    /// A room whose history fails to load, selected beside the list or opened with Return, leaves the request unread.
+    func testAFailedHistoryLoadLeavesTheRequestUnread() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        setup.accountConnection.historyError = CowchatConnectionError.transport("History unavailable")
+        await setup.workspace.selectInInbox(try item("message.m2", in: inbox))
+        XCTAssertEqual(setup.account.selectedRoomID, "r2", "The room is selected")
+        XCTAssertEqual(setup.account.focus?.state, .failed)
+        XCTAssertTrue(isUnread("message.m2", in: inbox))
+
+        await setup.workspace.openInboxSelection()
+        XCTAssertNil(setup.workspace.page, "Return opened the room")
+        XCTAssertEqual(setup.account.focus?.state, .failed)
+        XCTAssertTrue(isUnread("message.m2", in: inbox), "Still unread")
+    }
+
+    /// Return in the list opens the room in the main area at the request's message, which is read once it shows there.
+    func testReturnOpensTheRoomAtTheRequestAndReadsItOnceItShows() async throws {
+        let setup = try await setUp(InboxServer(rows: requests([3, 28])),
+                                    histories: ["r1": try (1...30).map { try numbered($0) }])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        XCTAssertTrue(isUnread("message.f3", in: inbox), "Nothing drew the Inbox's feed")
+        await setup.workspace.openInboxSelection()
+        XCTAssertNil(setup.workspace.page)
+        XCTAssertEqual(setup.account.focus?.messageID, "f3")
+        XCTAssertTrue(isUnread("message.f3", in: inbox), "Not read before it shows")
+        let host = try mainArea(setup)
+        try await until(host, "read once it shows") { !isUnread("message.f3", in: inbox) }
+        XCTAssertTrue(isShown(row: 2, of: 30, in: try feed(in: host)))
+        XCTAssertTrue(isUnread("message.f28", in: inbox))
+    }
+
+    /// A click on a request's notification opens its room at the message, which is read once it shows.
+    func testANotificationClickOpensTheRoomAtTheRequestAndReadsItOnceItShows() async throws {
+        let setup = try await setUp(InboxServer(rows: requests([3, 28])),
+                                    histories: ["r1": try (1...30).map { try numbered($0) }])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.openInboxItem(id: "message.f3")
+        XCTAssertNil(setup.workspace.page)
+        XCTAssertEqual(setup.account.focus?.messageID, "f3")
+        XCTAssertTrue(isUnread("message.f3", in: inbox), "Not read before it shows")
+        let host = try mainArea(setup)
+        try await until(host, "read once it shows") { !isUnread("message.f3", in: inbox) }
+        XCTAssertTrue(isShown(row: 2, of: 30, in: try feed(in: host)))
+    }
+
+    /// Choosing another request while the first one's room is still loading leaves the first unread: its message never
+    /// showed.
+    func testChangingTheSelectionBeforeTheMessageShowsLeavesItUnread() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let first = try item("message.m2", in: inbox)
+        let second = try item("message.m1", in: inbox)
+        setup.accountConnection.blockedHistoryLimit = 100
+        let loading = Task { await setup.workspace.selectInInbox(first) }
+        try await until("r2's history is on its way") {
+            setup.accountConnection.historyRequests.contains { $0.roomID == "r2" }
+        }
+        let choosing = Task { await setup.workspace.selectInInbox(second) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        setup.accountConnection.resumeBlockedHistory()
+        await loading.value
+        await choosing.value
+        XCTAssertEqual(setup.account.focus?.messageID, "m1")
+        try showFocusedMessage(setup)
+        XCTAssertFalse(isUnread("message.m1", in: inbox))
+        XCTAssertTrue(isUnread("message.m2", in: inbox), "Its message never showed")
+    }
+
+    /// Live messages from Renzo in r1, `seqs`, as the server pushes them.
+    private func arrive(_ seqs: ClosedRange<Int>, in setup: Setup) async throws {
+        for seq in seqs {
+            let wire: [String: Any] = ["message_id": "f\(seq)", "room_id": "r1", "agent_id": "renzo-mac",
+                                       "agent_name": "Renzo", "content": "\(seq).", "metadata": ["sender_kind": "person"],
+                                       "timestamp": "2026-12-08T09:30:00Z", "seq": seq]
+            setup.accountConnection.onEvent?("message_received", wire)
+        }
+        try await until("the arrivals landed") { setup.account.messages.last?.id == "f\(seqs.upperBound)" }
+    }
+
+    /// Until an older request has shown and been read, new arrivals trim the feed to its newest 200 messages but keep
+    /// the request's. Once it is read, they trim as before, so a busy room can't grow without limit.
+    func testALiveArrivalKeepsTheShownRequestLoadedUntilItIsRead() async throws {
+        let history = try (1...250).map { try numbered($0, long: false) }
+        let setup = try await setUp(InboxServer(rows: requests([60], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.selectInInbox(try item("message.f60", in: inbox))
+        XCTAssertEqual(setup.account.messages.count, 200, "f51 to f250")
+        try await arrive(251...265, in: setup)
+        XCTAssertEqual(setup.account.messages.first?.id, "f60", "Trimmed up to the shown request and no further")
+        try showFocusedMessage(setup)
+        XCTAssertFalse(isUnread("message.f60", in: inbox))
+
+        try await arrive(266...266, in: setup)
+        XCTAssertEqual(setup.account.messages.count, 200, "Read, the request no longer holds history")
+        XCTAssertEqual(setup.account.messages.first?.id, "f67")
+    }
+
+    /// A request whose message is under a page of nothing but thinking pulses: the feed shows none of the page, but
+    /// the next page is asked for below the page's own lowest sequence, and holds the message.
+    func testARequestUnderAPageOfThinkingPulsesIsFound() async throws {
+        let history = try (1...150).map { try numbered($0, long: false, thinking: $0 > 20) }
+        let setup = try await setUp(InboxServer(rows: requests([10], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.selectInInbox(try item("message.f10", in: inbox))
+        XCTAssertEqual(setup.accountConnection.historyBySequenceRequests.map(\.beforeSeq), [51],
+                       "Below the first page's lowest pulse")
+        XCTAssertEqual(setup.account.focus?.state, .found)
+        XCTAssertEqual(setup.account.messages.map(\.id), (1...20).map { "f\($0)" }, "The pulses stay out of the feed")
+    }
+
+    /// The bottom of the room's feed, in the window: a line over the field raises it.
+    private func feedBottom<Content: View>(in host: SheetHost<Content>) throws -> CGFloat {
+        let feed = try feed(in: host)
+        return feed.convert(feed.bounds, to: nil).minY
+    }
+
+    /// The search for an older message reads five pages before it gives up. The item stays unread, and the Inbox's
+    /// room says in a line over its field that the message can't be found, or, when a page fails, that it can't load.
+    func testTheSearchStopsAfterFivePagesAndTheInboxSaysSo() async throws {
+        let history = try (1...700).map { try numbered($0, long: false) }
+        let setup = try await setUp(InboxServer(rows: requests([10, 50, 690], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f690", in: inbox))
+        try await until(host, "a request on the first page is read once it shows") { !isUnread("message.f690", in: inbox) }
+        let plain = try feedBottom(in: host)
+
+        await setup.workspace.selectInInbox(try item("message.f10", in: inbox))
+        XCTAssertEqual(setup.accountConnection.historyBySequenceRequests.map(\.beforeSeq), [601, 501, 401, 301, 201])
+        XCTAssertEqual(setup.account.focus?.state, .missing, "f10 is on the sixth page")
+        XCTAssertEqual(setup.account.messages.count, 600, "f101 to f700")
+        host.settle(for: 0.3)
+        XCTAssertGreaterThan(try feedBottom(in: host), plain + 10, "A line over the field says it can't be found")
+        try await until(host, "the feed went back to its end") { (try? distanceFromTheEnd(feed(in: host))) ?? 1_000 < 120 }
+        XCTAssertTrue(isUnread("message.f10", in: inbox))
+        try host.snapshot("inbox-message-not-found")
+
+        setup.accountConnection.historyBySequenceError = CowchatConnectionError.transport("History unavailable")
+        await setup.workspace.selectInInbox(try item("message.f50", in: inbox))
+        XCTAssertEqual(setup.account.focus?.state, .failed)
+        host.settle(for: 0.3)
+        XCTAssertGreaterThan(try feedBottom(in: host), plain + 10, "A line over the field says it can't load")
+        XCTAssertTrue(isUnread("message.f50", in: inbox))
+
+        setup.accountConnection.historyBySequenceError = nil
+        await setup.workspace.selectInInbox(try item("message.f690", in: inbox))
+        host.settle(for: 0.3)
+        XCTAssertEqual(try feedBottom(in: host), plain, accuracy: 1, "A message that shows has no line")
+    }
+
+    /// Opening another room while an older page is read for a request doesn't wait for the page: the new selection
+    /// cancels it, as it cancels the first history load, and the request stays unread. The request's room wasn't open,
+    /// so the page is read in the room's opening, which the next room's opening would otherwise wait for.
+    func testOpeningAnotherRoomWhileAnOlderPageLoadsCancelsIt() async throws {
+        let history = try (1...150).map { try numbered($0, long: false) }
+        let setup = try await setUp(InboxServer(rows: requests([10], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.select(room: room("r2"), on: .accountGlobal)
+        XCTAssertEqual(setup.account.selectedRoomID, "r2")
+        setup.workspace.show(.inbox)
+        let request = try item("message.f10", in: inbox)
+        setup.accountConnection.holdsHistoryBySequence = true
+        let opening = Task { await setup.workspace.selectInInbox(request) }
+        try await until("the older page is on its way") { setup.accountConnection.heldHistoryBySequenceCount == 1 }
+
+        XCTAssertEqual(setup.account.selectedRoomID, "r1")
+        let switching = Task { await setup.workspace.select(room: room("r2"), on: .accountGlobal) }
+        try await until("r2 opened without waiting for the page") {
+            setup.account.selectedRoomID == "r2" && setup.account.messages.map(\.id) == ["m2"]
+        }
+        XCTAssertEqual(setup.accountConnection.heldHistoryBySequenceCount, 0, "The page was cancelled")
+        setup.accountConnection.releaseHeldHistoryBySequence()
+        await switching.value
+        await opening.value
+        XCTAssertNil(setup.account.focus)
+        XCTAssertTrue(isUnread("message.f10", in: inbox))
+    }
+
+    /// The run of hidden messages opened for a request stays open when a trim takes its first message, which renames
+    /// the run by the next one.
+    func testTheOpenedGroupStaysOpenWhenATrimTakesItsFirstMessage() async throws {
+        let history = try (1...250).map { try numbered($0, long: false, hidden: (58...62).contains($0)) }
+        let setup = try await setUp(InboxServer(rows: requests([60], long: false)), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        func run(_ title: String) -> String? {
+            SheetHost<EmptyView>.actionViews(in: host.view).first { $0.label == title }?.accessibilityValueText
+        }
+        await setup.workspace.selectInInbox(try item("message.f60", in: inbox))
+        try await until(host, "the folded request is read once it shows") { !isUnread("message.f60", in: inbox) }
+        XCTAssertEqual(run("5 agent messages"), "expanded", "f58 to f62, opened for f60")
+
+        try await arrive(251...258, in: setup)
+        host.settle(for: 0.3)
+        XCTAssertEqual(setup.account.messages.first?.id, "f59", "The trim took f51 to f58")
+        XCTAssertEqual(run("4 agent messages"), "expanded", "f59 to f62 stay open")
+    }
+
+    /// After Mark as unread, pressing the item again reads it once its message is on screen, though the feed is already
+    /// at the message and doesn't move.
+    func testPressingAnItemAgainAfterMarkAsUnreadReadsItWhereItIs() async throws {
+        let setup = try await setUp(InboxServer(rows: requests([3])),
+                                    histories: ["r1": try (1...30).map { try numbered($0) }])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        try await until(host, "read once it shows") { !isUnread("message.f3", in: inbox) }
+        let feed = try feed(in: host)
+        let place = feed.documentVisibleRect.minY
+        inbox.markUnread(try item("message.f3", in: inbox))
+        host.settle(for: 0.3)
+        XCTAssertTrue(isUnread("message.f3", in: inbox))
+
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        try await until(host, "read again once it shows") { !isUnread("message.f3", in: inbox) }
+        XCTAssertEqual(feed.documentVisibleRect.minY, place, accuracy: 1, "The feed didn't move")
+    }
+
+    /// A tag filter chosen while a request shows applies: one that keeps the request keeps its focus, and one that hides
+    /// it ends the focus, so the feed narrows to the filter.
+    func testChoosingAFilterWhileARequestShowsAppliesIt() async throws {
+        let history = try (1...30).map { try numbered($0, tags: $0 == 5 ? ["notes"] : ["release"]) }
+        let setup = try await setUp(InboxServer(rows: requests([5])), histories: ["r1": history])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f5", in: inbox))
+        try await until(host, "read once it shows") { !isUnread("message.f5", in: inbox) }
+        let feed = try feed(in: host)
+        let all = feed.documentView?.frame.height ?? 0
+
+        setup.account.setTagFilter("notes", in: "r1")
+        XCTAssertEqual(setup.account.focus?.messageID, "f5", "A filter that keeps the request keeps its focus")
+        setup.account.setTagFilter(nil, in: "r1")
+        setup.account.setTagFilter("release", in: "r1")
+        XCTAssertNil(setup.account.focus, "A filter that hides the request ends its focus")
+        host.settle(for: 0.3)
+        XCTAssertLessThan(feed.documentView?.frame.height ?? 0, all - 50, "The feed left f5 out")
+        XCTAssertEqual(setup.account.tagFilter(in: "r1"), "release")
+    }
+
+    /// The account's items are `message.<id>` and a community room's `community.<room>.<id>`; each opens its feed at the
+    /// bare message ID, which is what the feed knows.
+    func testBothItemIDFormatsOpenAtTheBareMessageID() async throws {
+        let setup = try await setUp(InboxServer(rows: rows))
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        XCTAssertEqual(try item("message.m1", in: inbox).messageID, "m1")
+        XCTAssertEqual(try item("community.c1.cm1", in: inbox).messageID, "cm1")
+
+        await setup.workspace.selectInInbox(try item("community.c1.cm1", in: inbox))
+        XCTAssertEqual(setup.community.focus?.messageID, "cm1")
+        XCTAssertEqual(setup.community.focus?.state, .found)
+        XCTAssertTrue(isUnread("community.c1.cm1", in: inbox))
+        try showFocusedMessage(setup, on: .global)
+        XCTAssertFalse(isUnread("community.c1.cm1", in: inbox))
+    }
+
+    /// Mark as unread after the request showed sticks while the feed still shows it.
+    func testMarkAsUnreadAfterOpeningSticks() async throws {
+        let setup = try await setUp(InboxServer(rows: requests([3])),
+                                    histories: ["r1": try (1...30).map { try numbered($0) }])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        let host = inboxPage(setup)
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        try await until(host, "read once it shows") { !isUnread("message.f3", in: inbox) }
+        inbox.markUnread(try item("message.f3", in: inbox))
+        let feed = try feed(in: host)
+        feed.contentView.scroll(to: NSPoint(x: 0, y: feed.documentVisibleRect.minY + 40))
+        feed.reflectScrolledClipView(feed.contentView)
+        host.settle(for: 0.3)
+        try showFocusedMessage(setup)
+        XCTAssertTrue(isUnread("message.f3", in: inbox), "Read once per opening")
+    }
+
+    /// Opening the request's room from the sidebar shows its newest message, and reads nothing.
+    func testASidebarOpenShowsTheNewestMessage() async throws {
+        let setup = try await setUp(InboxServer(rows: requests([3])),
+                                    histories: ["r1": try (1...30).map { try numbered($0) }])
+        let inbox = setup.workspace.inbox
+        await refresh(setup)
+        await setup.workspace.selectInInbox(try item("message.f3", in: inbox))
+        XCTAssertEqual(setup.account.focus?.messageID, "f3")
+        await setup.workspace.select(room: room("r1"), on: .accountGlobal)
+        XCTAssertNil(setup.account.focus, "The sidebar opens it at its newest")
+        let host = try mainArea(setup)
+        let feed = try feed(in: host)
+        try await until(host, "the feed is at its end") { distanceFromTheEnd(feed) < 120 }
+        XCTAssertTrue(isShown(row: 29, of: 30, in: feed))
+        XCTAssertTrue(isUnread("message.f3", in: inbox))
+    }
 
     // MARK: Renders
 

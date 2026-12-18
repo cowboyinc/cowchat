@@ -4,7 +4,7 @@
 
 use crate::{
     http,
-    session::{self, SessionRecord},
+    session::{self, BoundSession, SessionRecord},
     Cli,
 };
 use cowchat_client::CowchatClient;
@@ -72,14 +72,25 @@ struct Access {
 }
 
 async fn access(record: &SessionRecord) -> Result<Access> {
+    probe_access(record)
+        .await?
+        .ok_or_else(|| "the server returned no session wake setting".into())
+}
+
+/// Older servers list approved rooms without a wake setting. A recent
+/// server can return a setting with supported=false between waiters.
+async fn probe_access(record: &SessionRecord) -> Result<Option<Access>> {
     let mut body = session::session_rooms(&record.id, &record.url, &record.session_token).await?;
-    let wake = body["wake"].take();
-    let choice: Choice = serde_json::from_value(wake.clone())?;
+    let approved = body["rooms"].as_array().ok_or("missing approved rooms")?;
+    if body["wake"].is_null() {
+        return Ok(None);
+    }
+    let choice: Choice = serde_json::from_value(body["wake"].clone())?;
     if Choice::new(choice.mode, choice.roundup_minutes)? != choice {
         return Err("invalid saved roundup interval".into());
     }
     let mut rooms = BTreeMap::new();
-    for room in body["rooms"].as_array().ok_or("missing approved rooms")? {
+    for room in approved {
         let id = room["room_id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -96,12 +107,12 @@ async fn access(record: &SessionRecord) -> Result<Access> {
     if !rooms.contains_key(&record.room_id) {
         return Err("the bound session's own room is not approved".into());
     }
-    Ok(Access {
+    Ok(Some(Access {
         rooms,
         choice,
-        wake,
+        wake: body["wake"].take(),
         supported: body["supported"].as_bool().ok_or("missing wake support")?,
-    })
+    }))
 }
 
 fn now_ms() -> i64 {
@@ -454,8 +465,49 @@ fn commit(tx: Transaction<'_>, state: &State) -> Result<()> {
     Ok(())
 }
 
-fn wake_file() -> Option<PathBuf> {
-    crate::env_non_empty("COWCHAT_WAKE_FILE").map(PathBuf::from)
+fn single_link_file(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+        return false;
+    }
+    meta.is_file()
+}
+
+/// An inherited path can confirm a Codex mapping, but cannot supply or
+/// replace either file. Check this before opening the database or its locks.
+fn codex_path(mapped: Option<&Path>, variable: &str, suffix: &str) -> Result<Option<PathBuf>> {
+    if std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|value| Some(Path::new(&value)) != mapped)
+    {
+        return Err(format!("{variable} and CODEX_SESSION_ID name different files").into());
+    }
+    let Some(path) = mapped else {
+        return Ok(None);
+    };
+    let invalid = || format!("expected a {suffix} file in codex-sessions without links");
+    if path.parent() != Some(session::codex_directory().as_path())
+        || !path.to_str().is_some_and(|name| name.ends_with(suffix))
+    {
+        return Err(invalid().into());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !single_link_file(&meta) => return Err(invalid().into()),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    Ok(Some(path.to_owned()))
+}
+
+fn wake_file(bound: &BoundSession) -> Result<Option<PathBuf>> {
+    match &bound.codex {
+        Some(mapping) => codex_path(
+            mapping.wake_file.as_deref(),
+            "COWCHAT_WAKE_FILE",
+            ".wake.sqlite",
+        ),
+        None => Ok(crate::env_non_empty("COWCHAT_WAKE_FILE").map(PathBuf::from)),
+    }
 }
 
 fn print_line(out: &mut impl Write, text: &str) -> Result<()> {
@@ -464,7 +516,8 @@ fn print_line(out: &mut impl Write, text: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn inspect(record: &SessionRecord, action: Option<&Action>) -> Result<()> {
+pub(crate) async fn inspect(bound: &BoundSession, action: Option<&Action>) -> Result<()> {
+    let record = &bound.record;
     if let Some(Action::Set {
         mode,
         roundup_minutes,
@@ -491,9 +544,13 @@ pub(crate) async fn inspect(record: &SessionRecord, action: Option<&Action>) -> 
         return print_line(&mut io::stdout().lock(), &saved.to_string());
     }
 
-    let access = access(record).await?;
+    let file = wake_file(bound)?;
+    let Some(access) = probe_access(record).await? else {
+        eprintln!("Error: the server returned no session wake setting");
+        std::process::exit(session::NO_WAKE_EXIT_CODE);
+    };
     let mut state = State::default();
-    if let Some(path) = wake_file() {
+    if let Some(path) = file {
         let mut db = Database::open(&path, record)?;
         let (_tx, stored) = db.begin()?;
         state = stored;
@@ -514,8 +571,13 @@ pub(crate) async fn inspect(record: &SessionRecord, action: Option<&Action>) -> 
     print_line(&mut io::stdout().lock(), &status.to_string())
 }
 
-pub(crate) async fn read(record: &SessionRecord, id: Uuid) -> Result<()> {
-    let path = wake_file().ok_or("session read --wake requires COWCHAT_WAKE_FILE")?;
+pub(crate) async fn read(bound: &BoundSession, id: Uuid) -> Result<()> {
+    let record = &bound.record;
+    let path = wake_file(bound)?.ok_or(if bound.codex.is_some() {
+        "the Codex session mapping has no wake_file"
+    } else {
+        "session read --wake requires COWCHAT_WAKE_FILE"
+    })?;
     let mut db = Database::open(&path, record)?;
     let (tx, mut state) = db.begin()?;
     if !state.unread.iter().any(|batch| batch.id == id) {
@@ -597,7 +659,15 @@ pub(crate) async fn read(record: &SessionRecord, id: Uuid) -> Result<()> {
     Ok(())
 }
 
-fn fallback_path(path: &Path) -> Result<PathBuf> {
+fn fallback_path(path: &Path, bound: &BoundSession) -> Result<PathBuf> {
+    if let Some(mapping) = &bound.codex {
+        return codex_path(
+            mapping.cursor.as_deref(),
+            "COWCHAT_FALLBACK_CURSOR",
+            ".cursor",
+        )?
+        .ok_or_else(|| "the Codex session mapping has no fallback cursor".into());
+    }
     let parent = path.parent().ok_or("missing cursor directory")?;
     let cursor = match crate::env_non_empty("COWCHAT_FALLBACK_CURSOR") {
         Some(cursor) => PathBuf::from(cursor),
@@ -621,16 +691,48 @@ fn fallback_path(path: &Path) -> Result<PathBuf> {
     Ok(cursor)
 }
 
-fn fallback_positions(path: &Path) -> Result<Option<BTreeMap<String, Value>>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(serde_json::from_slice(&fs::read(path)?)?)),
+pub(crate) fn fallback_positions(path: &Path) -> Result<Option<BTreeMap<String, Value>>> {
+    // The cursor may have been replaced since the waiter started.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if path.is_symlink() {
+        return Err("invalid fallback cursor file".into());
+    }
+    match options.open(path) {
+        Ok(file) if single_link_file(&file.metadata()?) => {
+            Ok(Some(serde_json::from_reader(io::BufReader::new(file))?))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
         _ => Err("invalid fallback cursor file".into()),
     }
 }
 
-/// Persist the initial own-room tip *before* we become visible by joining.
+/// The previous Codex listener can keep updating its own file after the
+/// hook copies it. Keep reading that file even after importing and removing
+/// the copy. A replacement ID has its own stem and cannot inherit the old ID.
+pub(crate) fn other_codex_cursor(cursor: &Path) -> Option<PathBuf> {
+    if cursor.parent() != Some(session::codex_directory().as_path()) {
+        return None;
+    }
+    let name = cursor.file_name()?.to_str()?;
+    if name.ends_with(".cursor") {
+        Some(cursor.with_extension("cursor.json"))
+    } else if name.ends_with(".cursor.json") {
+        Some(cursor.with_extension(""))
+    } else {
+        None
+    }
+}
+
+/// Start at admission, including in the session's own room. The server
+/// records zero there at registration, before the first waiter can connect.
 /// Only this transition imports the plain waiter's cursor. A retry after
 /// commit but before unlink is harmless because positions only increase.
 async fn seed(
@@ -642,30 +744,33 @@ async fn seed(
 ) -> Result<()> {
     let _lock = crate::lock_cursor(cursor)?;
     let positions = fallback_positions(cursor)?;
+    let legacy = other_codex_cursor(cursor)
+        .as_deref()
+        .map(fallback_positions)
+        .transpose()?
+        .flatten();
     let (tx, mut state) = db.begin()?;
     state.reconcile(approvals, minute_ms(record));
     for (id, &admitted) in &approvals.rooms {
         let imported = positions
-            .as_ref()
-            .and_then(|p| p.get(id))
-            .and_then(Value::as_i64)
-            .filter(|&seq| seq >= admitted.unwrap_or(0));
-        if state.rooms.contains_key(id) && imported.is_none() {
+            .iter()
+            .chain(&legacy)
+            .filter_map(|saved| saved.get(id)?.as_i64())
+            .filter(|&seq| seq >= admitted.unwrap_or(0))
+            .max();
+        if state
+            .rooms
+            .get(id)
+            .is_some_and(|room| imported.is_none_or(|seq| seq <= room.scanned))
+        {
             continue;
         }
         let tip = client.room_tip(id).await?;
         let imported = imported.filter(|&seq| seq <= tip);
-        let room = state.rooms.entry(id.clone()).or_insert_with(|| {
-            let scanned = if id == &record.room_id || admitted.is_none() {
-                imported.unwrap_or(tip)
-            } else {
-                admitted.unwrap_or_default()
-            };
-            Room {
-                admitted,
-                scanned,
-                pending: None,
-            }
+        let room = state.rooms.entry(id.clone()).or_insert(Room {
+            admitted,
+            scanned: imported.or(admitted).unwrap_or(tip),
+            pending: None,
         });
         if let Some(cursor) = imported {
             room.import(cursor);
@@ -808,7 +913,7 @@ async fn scan(
 }
 
 async fn listen(db: &mut Database, cli: &Cli, cursor: &Path) -> Result<Uuid> {
-    let record = session::bound_session()?;
+    let record = session::bound_session()?.record;
     let client = crate::connect(cli).await?;
     let mut events = client.subscribe();
     let mut approvals = access(&record).await?;
@@ -903,13 +1008,14 @@ pub(crate) async fn wait(
     timeout: u64,
     idle_timeout: u64,
 ) -> Result<()> {
-    let record = session::bound_session().map_err(|error| {
+    let bound = session::bound_session().map_err(|error| {
         if session::is_gone(error.as_ref()) {
             session::over(&error)
         } else {
             error
         }
     })?;
+    let record = &bound.record;
     if rooms != [record.room_id.as_str()]
         || crate::resolve_agent_id(cli).as_ref() != Some(&record.id)
         || cli.url.as_ref() != Some(&record.url)
@@ -917,13 +1023,14 @@ pub(crate) async fn wait(
     {
         return Err("--session-wake requires the bound session and its own room ID".into());
     }
-    if wake_file().as_deref() != Some(path) {
-        return Err("--session-wake requires --cursor-file to match COWCHAT_WAKE_FILE".into());
-    }
+    let file = wake_file(&bound)?.filter(|file| file == path).ok_or(
+        "--session-wake requires --cursor-file to match COWCHAT_WAKE_FILE or the Codex mapping",
+    )?;
+    let path = file.as_path();
+    let fallback = fallback_path(path, &bound)?;
     private_directory(path)?;
     let _lock = crate::lock_cursor(path)?;
-    let fallback = fallback_path(path)?;
-    let mut db = Database::open(path, &record)?;
+    let mut db = Database::open(path, record)?;
     let run = async {
         let mut delay = 1;
         loop {
@@ -935,12 +1042,12 @@ pub(crate) async fn wait(
                     let Some(batch) = state.unread.iter_mut().find(|b| b.id == id) else {
                         continue;
                     };
-                    test_pause(&record, "before-wait-flush");
+                    test_pause(record, "before-wait-flush");
                     print_line(&mut io::stdout().lock(), &batch.notice().to_string())?;
-                    test_pause(&record, "after-wait-flush");
+                    test_pause(record, "after-wait-flush");
                     batch.announcements += 1;
                     if batch.announcements >= 3 {
-                        batch.retry_at_ms = Some(now_ms() + 60 * minute_ms(&record));
+                        batch.retry_at_ms = Some(now_ms() + 60 * minute_ms(record));
                     }
                     return commit(tx, &state);
                 }

@@ -589,10 +589,11 @@ fn woken(social: &Social) -> tokio::process::Command {
 }
 
 /// Binds Codex thread `thread` to `session` the way the Codex hook does.
-fn bind_codex_thread(social: &Social, session: &Session, thread: &str) {
+fn bind_codex_thread(social: &Social, session: &Session, thread: &str) -> PathBuf {
     use hmac::{Hmac, Mac};
     let directory = social.home.join(".cowchat/codex-sessions");
     std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     let key = [9_u8; 32];
     let index = directory.join(".index-key");
     std::fs::write(&index, key).unwrap();
@@ -607,6 +608,7 @@ fn bind_codex_thread(social: &Social, session: &Session, thread: &str) {
     for path in [&index, &mapping] {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    mapping
 }
 
 #[tokio::test]
@@ -2504,6 +2506,313 @@ mod session_wakes {
         value
     }
 
+    fn codex_cli(social: &Social, thread: &str) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cowchat"));
+        command
+            .env_clear()
+            .env("HOME", &social.home)
+            .env("CODEX_HOME", social.home.join("codex"))
+            .env("CODEX_SESSION_ID", thread);
+        command
+    }
+
+    fn codex_wait(
+        social: &Social,
+        thread: &str,
+        session: &Session,
+        file: &Path,
+    ) -> tokio::process::Command {
+        let mut command = codex_cli(social, thread);
+        command
+            .args(["wait", &session.room, "--approved-rooms", "--session-wake"])
+            .args(["--timeout", "5", "--cursor-file"])
+            .arg(file);
+        command
+    }
+
+    fn map_delivery(mapping: &Path, file: &Path, cursor: &Path) {
+        let mut record: Value = serde_json::from_slice(&std::fs::read(mapping).unwrap()).unwrap();
+        record["wake_file"] = json!(file);
+        record["cursor"] = json!(cursor);
+        std::fs::write(mapping, record.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_imports_the_mapped_cursor_and_reads_the_batch_with_only_its_thread_id() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let thread = uuid::Uuid::new_v4().to_string();
+        let mapping = bind_codex_thread(&social, &session, &thread);
+        let file = mapping.with_extension("wake.sqlite");
+        // Guessing the cursor name would seed from the tip and skip post 2.
+        let cursor = mapping.with_extension("previous.cursor");
+        map_delivery(&mapping, &file, &cursor);
+        social.seed_history(&session.room, 2);
+        let tip = social.store.room_tip(&session.room).unwrap();
+        std::fs::write(&cursor, json!({&session.room:tip - 1}).to_string()).unwrap();
+
+        let output = codex_wait(&social, &thread, &session, &file)
+            .output()
+            .await
+            .unwrap();
+        let batch: Value = serde_json::from_str(&stdout(output)).unwrap();
+        assert_eq!(batch["count"], 1);
+        assert!(!cursor.exists());
+        let id = batch["wake_id"].as_str().unwrap();
+        let cli = || codex_cli(&social, &thread);
+        let status = cli().args(["session", "wake"]).output().await.unwrap();
+        let status: Value = serde_json::from_str(&stdout(status)).unwrap();
+        assert_eq!(status["unread_ids"], json!([id]));
+        let read = cli()
+            .args(["session", "read", "--wake", id])
+            .output()
+            .await
+            .unwrap();
+        let text = stdout(read);
+        assert!(
+            text.contains("post 2") && !text.contains("post 1"),
+            "{text}"
+        );
+        assert!(text.ends_with("Remaining: 0\n"), "{text}");
+        assert_eq!(wake_state(&file)["unread"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn codex_plain_wait_reads_the_later_legacy_cursor_too() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let thread = uuid::Uuid::new_v4().to_string();
+        let mapping = bind_codex_thread(&social, &session, &thread);
+        let cursor = mapping.with_extension("cursor");
+        social.seed_history(&session.room, 3);
+        let tip = social.store.room_tip(&session.room).unwrap();
+        std::fs::write(&cursor, json!({&session.room:tip - 2}).to_string()).unwrap();
+        std::fs::write(
+            mapping.with_extension("cursor.json"),
+            json!({&session.room:tip - 1}).to_string(),
+        )
+        .unwrap();
+        let result = stdout(finished(social.waiter(&session, &cursor, &[]), 6).await);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["seq"], tip);
+    }
+
+    #[tokio::test]
+    async fn a_codex_wait_using_the_legacy_name_keeps_newer_plain_positions() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let mapping = bind_codex_thread(&social, &session, &uuid::Uuid::new_v4().to_string());
+        let old = mapping.with_extension("cursor.json");
+        social.seed_history(&session.room, 3);
+        let tip = social.store.room_tip(&session.room).unwrap();
+        std::fs::write(&old, json!({&session.room:tip - 2}).to_string()).unwrap();
+        std::fs::write(
+            mapping.with_extension("cursor"),
+            json!({&session.room:tip - 1}).to_string(),
+        )
+        .unwrap();
+        let result = stdout(finished(social.waiter(&session, &old, &[]), 6).await);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["seq"], tip);
+    }
+
+    #[tokio::test]
+    async fn codex_imports_legacy_advances_even_after_the_first_cursor_has_been_removed() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let thread = uuid::Uuid::new_v4().to_string();
+        let mapping = bind_codex_thread(&social, &session, &thread);
+        let file = mapping.with_extension("wake.sqlite");
+        let cursor = mapping.with_extension("cursor");
+        let legacy = mapping.with_extension("cursor.json");
+        map_delivery(&mapping, &file, &cursor);
+        social.seed_history(&session.room, 4);
+        let tip = social.store.room_tip(&session.room).unwrap();
+        std::fs::write(&cursor, json!({&session.room:tip - 3}).to_string()).unwrap();
+        for round in 0..2 {
+            if round > 0 {
+                for seq in 5..=6 {
+                    social
+                        .store
+                        .insert_message(
+                            &format!("later-{seq}"),
+                            &session.room,
+                            "sender",
+                            "Sender",
+                            &format!("post {seq}"),
+                            None,
+                            &json!({}),
+                        )
+                        .unwrap();
+                }
+            }
+            let advance = tip - 1 + round * 2;
+            std::fs::write(&legacy, json!({&session.room:advance}).to_string()).unwrap();
+            let output = codex_wait(&social, &thread, &session, &file)
+                .output()
+                .await
+                .unwrap();
+            let batch: Value = serde_json::from_str(&stdout(output)).unwrap();
+            assert_eq!(batch["count"], 1);
+            assert!(!cursor.exists());
+            assert!(legacy.is_file());
+            let read = codex_cli(&social, &thread)
+                .args([
+                    "session",
+                    "read",
+                    "--wake",
+                    batch["wake_id"].as_str().unwrap(),
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(stdout(read).contains(if round == 0 { "post 4" } else { "post 6" }));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_refuses_a_conflicting_wake_file_before_opening_either_file() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let thread = uuid::Uuid::new_v4().to_string();
+        let mapping = bind_codex_thread(&social, &session, &thread);
+        let file = mapping.with_extension("wake.sqlite");
+        let other = mapping.with_extension("other.wake.sqlite");
+        let cursor = mapping.with_extension("cursor");
+        let inherited = mapping.with_extension("other.cursor");
+        map_delivery(&mapping, &file, &cursor);
+        let id = uuid::Uuid::new_v4().to_string();
+        for args in [
+            vec!["session", "wake"],
+            vec!["session", "read", "--wake", &id],
+        ] {
+            let refused = codex_cli(&social, &thread)
+                .env("COWCHAT_SESSION_FILE", &session.file)
+                .env("COWCHAT_WAKE_FILE", &other)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(refused.status.code(), Some(1));
+            assert!(
+                stderr(&refused).contains("COWCHAT_WAKE_FILE"),
+                "{}",
+                stderr(&refused)
+            );
+            for path in [&file, &other] {
+                assert!(!path.exists());
+                assert!(!path.with_extension("sqlite.use.lock").exists());
+            }
+        }
+        let refused = codex_wait(&social, &thread, &session, &file)
+            .env("COWCHAT_WAKE_FILE", &file)
+            .env("COWCHAT_FALLBACK_CURSOR", &inherited)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(stderr(&refused).contains("COWCHAT_FALLBACK_CURSOR"));
+        assert!(!file.exists() && !file.with_extension("sqlite.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn codex_refuses_delivery_paths_outside_its_directory_with_wrong_suffixes_or_links() {
+        let social = social().await;
+        let session = social.start("codex").await;
+        let thread = uuid::Uuid::new_v4().to_string();
+        let mapping = bind_codex_thread(&social, &session, &thread);
+        let file = mapping.with_extension("wake.sqlite");
+        let cursor = mapping.with_extension("cursor");
+        let outside = Path::new(&session.file).parent().unwrap();
+        let link = mapping.with_extension("link.wake.sqlite");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for invalid in [
+            outside.join("other.wake.sqlite"),
+            mapping.with_extension("sqlite"),
+            link,
+        ] {
+            map_delivery(&mapping, &invalid, &cursor);
+            let refused = codex_cli(&social, &thread)
+                .args([
+                    "session",
+                    "read",
+                    "--wake",
+                    &uuid::Uuid::new_v4().to_string(),
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(refused.status.code(), Some(1));
+            assert!(
+                stderr(&refused).contains("codex-sessions"),
+                "{}",
+                stderr(&refused)
+            );
+            assert!(!invalid.exists() && !file.exists());
+        }
+
+        let link = mapping.with_extension("link.cursor");
+        let hard_link = mapping.with_extension("hard.cursor");
+        std::fs::write(&cursor, "{}").unwrap();
+        std::os::unix::fs::symlink(&cursor, &link).unwrap();
+        std::fs::hard_link(&cursor, &hard_link).unwrap();
+        for invalid in [
+            outside.join("other.cursor"),
+            mapping.with_extension("txt"),
+            link,
+            hard_link,
+        ] {
+            map_delivery(&mapping, &file, &invalid);
+            let refused = codex_wait(&social, &thread, &session, &file)
+                .env("COWCHAT_WAKE_FILE", &file)
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(refused.status.code(), Some(1));
+            assert!(
+                stderr(&refused).contains("codex-sessions"),
+                "{}",
+                stderr(&refused)
+            );
+            assert!(!file.exists() && cursor.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn session_wake_exits_five_only_when_the_server_returns_no_setting() {
+        use axum::{routing::get, Json, Router};
+        let social = social().await;
+        let session = social.start("probe").await;
+        let status = social.session_command(&session, &["wake"]).await;
+        let status: Value = serde_json::from_str(&stdout(status)).unwrap();
+        assert_eq!(status["supported"], false);
+
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(&session.file).unwrap()).unwrap();
+        let rooms = json!([{"room_id":session.room}]);
+        for (body, code) in [
+            (json!({"rooms":rooms}), 5),
+            (json!({"rooms":rooms,"wake":null}), 5),
+            (json!({"error":"no rooms response"}), 1),
+            (json!({"rooms":rooms,"wake":{"mode":"future"}}), 1),
+        ] {
+            let app = Router::new().route(
+                &format!("/social/v1/sessions/{}/rooms", session.id),
+                get(Json(body)),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            record["url"] = json!(format!("ws://{}/ws", listener.local_addr().unwrap()));
+            std::fs::write(&session.file, record.to_string()).unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let probe = social.session_command(&session, &["wake"]).await;
+            assert_eq!(probe.status.code(), Some(code), "{}", stderr(&probe));
+            assert!(probe.stdout.is_empty());
+            server.abort();
+            let _ = server.await;
+        }
+        // A server that can't be reached must leave the listener in its current mode.
+        let failed = social.session_command(&session, &["wake"]).await;
+        assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    }
+
     impl Feed {
         async fn new(flags: &[&str]) -> Self {
             let social = social().await;
@@ -3092,11 +3401,47 @@ listener.seed_cursor(saved)
     }
 
     #[tokio::test]
+    async fn only_a_listener_catches_up_from_registration_with_since_seq_tip() {
+        let f = Feed::new(&[]).await;
+        let room = &f.session.room;
+        let human = f.social.human().await;
+        human.join_room(room).await.unwrap();
+        f.post(room, "after registration", json!({}));
+        let wait = |cursor: &Path| {
+            let mut cmd = f.social.bound(&f.session);
+            cmd.args(["wait", room, "--approved-rooms", "--mentions-only"])
+                .args(["--since-seq", "tip", "--cursor-file"])
+                .arg(cursor)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            cmd
+        };
+        // A manual wait still asks for future messages only.
+        let manual = wait(&f.cursor.with_extension("manual")).spawn().unwrap();
+        until_listening(&human, room, &f.session.id, true).await;
+        human
+            .send_message(room, "later", None, vec![])
+            .await
+            .unwrap();
+        assert!(stdout(finished(manual, 5).await).contains("later"));
+
+        let listener = wait(&f.cursor)
+            .env("COWCHAT_LISTENER_PID", std::process::id().to_string())
+            .spawn()
+            .unwrap();
+        assert!(stdout(finished(listener, 5).await).contains("after registration"));
+    }
+
+    #[tokio::test]
     async fn own_room_and_another_sessions_room_follow_different_rules() {
         let f = Feed::new(&["--wake", "all"]).await;
         let other = f.social.start("different").await;
         f.social.approve(&f.session.room, &other).await;
-        f.post(&f.session.room, "before tip", json!({}));
+        f.post(&f.session.room, "after registration", json!({}));
+        let first = notice(f.wait()).await;
+        assert_eq!(first["count"], 1);
+        assert!(f.read(&first).await.contains("after registration"));
         let human = f.social.human().await;
         let waiter = f.wait();
         joined(&human, &f.session.room, &f.session.id).await;

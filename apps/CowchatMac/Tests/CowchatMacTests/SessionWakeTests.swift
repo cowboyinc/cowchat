@@ -29,7 +29,7 @@ final class SessionWakeTests: XCTestCase {
                            ])
     }
 
-    private func routes(_ server: AccountServer, viewer: SocialAccount, wake: Int? = 1) {
+    private func routes(_ server: AccountServer, viewer: SocialAccount, wake: Int? = 1, supported: Bool = true) {
         let capability = wake.map { #","session_wake":\#($0)"# } ?? ""
         server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":[]\#(capability)}"#) }
         server.routes["GET /social/v1/me"] = { _ in
@@ -40,10 +40,10 @@ final class SessionWakeTests: XCTestCase {
             server.routes["GET /social/v1/\(route)"] = { _ in (200, #"{"\#(key)":[]}"#) }
         }
         let echo: ([String: Any]) throws -> (Int, String) = { body in
-            let json = try JSONSerialization.data(withJSONObject: ["wake": body, "supported": true] as [String: Any])
+            let json = try JSONSerialization.data(withJSONObject: ["wake": body, "supported": supported] as [String: Any])
             return (200, String(decoding: json, as: UTF8.self))
         }
-        for id in ["session:badges", "session:docs", "session:tests", "session:search"] {
+        for id in ["session:badges", "session:codex", "session:docs", "session:tests", "session:search"] {
             server.routes["PUT /social/v1/sessions/\(id)/wake"] = echo
         }
     }
@@ -109,18 +109,15 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertEqual(SessionWakes.Failure(choice: .all, attempted: 3, failed: ["a"]).words, "Changed 2 of 3.")
     }
 
-    /// A listener honouring choices shows the saved one. A Codex session always gets mentions only. A Claude Code
-    /// session whose listener isn't honouring a saved choice other than mentions shows Mentions only for now, so it
-    /// doesn't look lost.
+    /// The header and People distinguish an inactive saved choice from a deliberate pick of Mentions only.
     func testAPausedSessionIsToldApartFromASavedMentionsOnly() {
         for choice in SessionWakeChoice.menuOrder {
-            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: true, harness: .claudeCode), .choice(choice))
-            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: false, harness: .codex), .choice(.mentions))
-            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: false, harness: .claudeCode),
+            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: true), .choice(choice))
+            XCTAssertEqual(SessionWakeChoice.shown(choice, supported: false),
                            choice == .mentions ? .choice(.mentions) : .mentionsForNow)
         }
         XCTAssertEqual(SessionWakeShown.mentionsForNow.title, "Mentions only for now")
-        XCTAssertNil(SessionWakeChoice.shown(nil, supported: true, harness: .claudeCode))
+        XCTAssertNil(SessionWakeChoice.shown(nil, supported: true))
         let paused = RoomPeopleList(room: room(.init(mode: "all"), supported: false), viewerID: owner.id, bots: [])
         XCTAssertEqual(paused.wake(of: own), .mentionsForNow)
         XCTAssertEqual(paused.wake(of: own, saving: .roundup(.thirty)), .mentionsForNow,
@@ -130,7 +127,7 @@ final class SessionWakeTests: XCTestCase {
                                        encrypted: false, slackConnected: false, members: [owner], agents: [own],
                                        sessionWakes: [own.id: .init(harness: "codex", wake: .init(mode: "all"),
                                                                     supported: false)])
-        XCTAssertEqual(RoomPeopleList(room: codex, viewerID: owner.id, bots: []).wake(of: own), .choice(.mentions))
+        XCTAssertEqual(RoomPeopleList(room: codex, viewerID: owner.id, bots: []).wake(of: own), .mentionsForNow)
     }
 
     /// People reads every session's choice and has no editor, chevron or detail page. A session the viewer may take
@@ -172,35 +169,98 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertFalse(bound.labels.contains(own.name), "Read-only, with no actions")
     }
 
-    /// Only the person's own live Claude Code sessions take a choice, and only on a server that keeps one.
-    func testOnlyTheOwnersLiveClaudeCodeSessionsTakeAChoice() async throws {
-        let server = AccountServer()
-        defer { server.close() }
-        routes(server, viewer: owner)
+    private func workspaceWithSessions(_ server: AccountServer, supported: Bool = true) async throws -> WorkspaceStore {
+        routes(server, viewer: owner, supported: supported)
         let codexRoom = #"{"room_id":"r-codex","name":"fix-reconnect","owner_id":"chad","kind":"session","session":{"agent_id":"session:codex","harness":"codex","folder":"cowchat","branch":"chad/fix-reconnect","started_at":"2026-12-14T08:00:00Z"}}"#
         let claudeRoom = #"{"room_id":"r-badges","name":"inbox-badges","owner_id":"chad","kind":"session","session":{"agent_id":"session:badges","harness":"claude","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-14T08:00:00Z"}}"#
         let peerRoom = #"{"room_id":"r-search","name":"sidebar-search","owner_id":"ryan","kind":"session","session":{"agent_id":"session:search","harness":"claude","folder":"cowchat","branch":"ryan/sidebar-search","started_at":"2026-12-14T08:00:00Z"}}"#
         let endedRoom = #"{"room_id":"r-old","name":"mail-drafts","owner_id":"chad","kind":"session","session":{"agent_id":"session:old","harness":"claude","folder":"cowchat","branch":"chad/mail-drafts","started_at":"2026-12-14T07:00:00Z","ended_at":"2026-12-14T07:30:00Z"}}"#
         server.routes["GET /social/v1/rooms"] = { _ in (200, #"{"rooms":[\#(codexRoom),\#(claudeRoom),\#(peerRoom),\#(endedRoom)]}"#) }
-        let workspace = try AccountWorkspace.make(server: server,
+        let connection = QuietConnection()
+        connection.rooms = [Room(roomID: "r-codex", name: "fix-reconnect", description: nil, parentID: nil,
+                                 createdAt: "2026-12-14T08:00:00Z", createdBy: nil, visibility: "private",
+                                 lastActivity: nil, memberCount: nil, encrypted: false)]
+        let workspace = try AccountWorkspace.make(server: server, accountConnection: connection,
                                                   credentials: try .signedIn(owner, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
         await workspace.social.refresh()
-        try await until { !workspace.liveSessions.sessions.isEmpty }
+        try await until { workspace.sidebarRooms.contains { $0.session?.id == "session:codex" } }
+        return workspace
+    }
+
+    /// Only the person's own live sessions take a choice, and only on a server that keeps one.
+    func testOnlyTheOwnersLiveSessionsTakeAChoice() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let workspace = try await workspaceWithSessions(server)
         XCTAssertEqual(SessionWakes.editable(["session:badges", "session:codex", "session:search", "session:old"],
-                                             live: workspace.liveSessions.sessions), ["session:badges"])
+                                             live: workspace.liveSessions.sessions), ["session:badges", "session:codex"])
         XCTAssertNotNil(workspace.wakeMenu(for: ["session:badges"]))
-        for id in ["session:codex", "session:search", "session:old"] {
+        XCTAssertNotNil(workspace.wakeMenu(for: ["session:codex"]))
+        for id in ["session:search", "session:old"] {
             XCTAssertNil(workspace.wakeMenu(for: [id]), id)
             workspace.chooseWake(.all, for: [id], from: .room(id))
         }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/session:search/wake").count, 0)
-        XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/session:codex/wake").count, 0)
+        XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/session:old/wake").count, 0)
 
         let older = AccountServer()
         defer { older.close() }
         let oldSocial = try await store(older, wake: nil)
         XCTAssertNil(SessionWakes().menu(for: [own.id], social: oldSocial), "A server without wake choices")
+    }
+
+    func testCodexWakeIsEditableFromTheRoomHeaderSidebarAndTeamOnAnOlderBridge() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let path = "/social/v1/sessions/session:codex/wake"
+        server.routes["GET " + path] = { _ in (200, #"{"wake":{"mode":"all"},"supported":false}"#) }
+        let workspace = try await workspaceWithSessions(server, supported: false)
+        let session = try XCTUnwrap(workspace.liveSessions.session(inRoom: "r-codex"))
+        XCTAssertEqual(session.harness, .codex)
+        #if DEBUG
+        let scene = DebugScreens.FeedScene.codex
+        let ended = SidebarRoom(server: .accountGlobal, room: try XCTUnwrap(workspace.room(of: session)), harness: .codex)
+        let row = DebugScreens.room(named: scene.room, among: [ended] + workspace.sidebarRooms, scene: scene)
+        XCTAssertEqual(row?.session, session)
+        #endif
+
+        workspace.refreshWake(of: session)
+        try await until { workspace.sessionWakes.readings[session.id] != nil }
+        XCTAssertEqual(server.calls("GET", path).count, 1)
+        let header = try XCTUnwrap(SessionWakeHeaderControl(session: session, workspace: workspace))
+        XCTAssertEqual(header.menu, .init(chosen: .all, inEffect: false, isEnabled: true))
+        XCTAssertEqual(header.shown?.title, "Mentions only for now")
+        header.choose(.roundup(.fifteen))
+        try await until { workspace.sessionWakes.readings[session.id]?.wake.roundupMinutes == 15 }
+        XCTAssertEqual(workspace.sessionWakes.shown(session.id), .mentionsForNow)
+
+        let sidebar = SheetHost(SidebarView(isSidebarVisible: .constant(true)).environmentObject(workspace),
+                                size: CGSize(width: 280, height: 420))
+        let cell = try XCTUnwrap(sidebar.labels.first { $0.hasPrefix("fix-reconnect, Codex session") })
+        XCTAssertTrue(try namedActions(of: cell, in: sidebar).contains(
+            "Messages from shared rooms: Mentions now, rest every 15 min, chosen"))
+        try sidebar.perform("Messages from shared rooms: Mentions only", on: cell)
+        try await until { workspace.sessionWakes.readings[session.id]?.wake.mode == "mentions" }
+        XCTAssertEqual(workspace.sessionWakes.shown(session.id), .choice(.mentions))
+
+        let teamSession = TeamSession(id: session.id, folder: session.folder, branch: session.branch,
+                                      state: "idle", startedAt: "", room: nil, pullRequest: nil)
+        workspace.team.receive(TeamReply(sharing: true, people: [TeamPerson(account: owner, sessions: [teamSession])]))
+        let branch = try XCTUnwrap(workspace.team.groups.first?.branches.first)
+        let team = SheetHost(TeamPage(team: workspace.team, account: try XCTUnwrap(workspace.accountGlobal))
+            .environmentObject(workspace), size: CGSize(width: 800, height: 420))
+        try team.perform("Messages from shared rooms: Every message", on: TeamList.accessibilityLabel(for: branch))
+        try await until { workspace.sessionWakes.readings[session.id]?.wake.mode == "all" }
+        XCTAssertEqual(workspace.sessionWakes.shown(session.id), .mentionsForNow)
+        XCTAssertEqual(server.calls("PUT", path).map { $0.body as NSDictionary },
+                       [["mode": "roundup", "roundup_minutes": 15], ["mode": "mentions"], ["mode": "all"]])
+
+        workspace.sessionWakes.record(.init(mode: "all"), supported: true, for: session.id)
+        let resumed = try XCTUnwrap(SessionWakeHeaderControl(session: session, workspace: workspace))
+        XCTAssertTrue(resumed.menu.inEffect)
+        XCTAssertEqual(resumed.shown, .choice(.all))
     }
 
     /// A pick shows at once in the menu and in People, holds only that session's menu while it saves, and once the
@@ -309,7 +369,7 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertNil(wakes.failure(at: .room(own.id)))
     }
 
-    /// A Team row changes every Claude Code session on its branch. Its menu says how many, ticks nothing when they
+    /// A Team row changes every live session on its branch. Its menu says how many, ticks nothing when they
     /// differ and says so, and a pick refused for some says how many changed and retries only the others.
     func testATeamPickNamesItsSessionsAndRetriesOnlyTheOnesThatFailed() async throws {
         let server = AccountServer()
@@ -322,14 +382,15 @@ final class SessionWakeTests: XCTestCase {
                     LiveSession(id: tests, harness: .codex, folder: "cowchat", branch: "chad/release-train",
                                 startedAt: .distantPast)]
         let ids = SessionWakes.editable([own.id, docs, tests], live: live)
-        XCTAssertEqual(ids, [own.id, docs], "The Codex session takes no choice")
+        XCTAssertEqual(ids, [own.id, docs, tests])
         let wakes = SessionWakes()
         wakes.record(.init(mode: "all"), supported: true, for: own.id)
         wakes.record(.init(mode: "mentions"), supported: true, for: docs)
+        wakes.record(.init(mode: "mentions"), supported: true, for: tests)
         let mixed = try XCTUnwrap(wakes.menu(for: ids, social: social))
-        XCTAssertEqual(mixed, SessionWakes.Menu(chosen: nil, inEffect: true, isEnabled: true, count: 2, differs: true))
+        XCTAssertEqual(mixed, SessionWakes.Menu(chosen: nil, inEffect: true, isEnabled: true, count: 3, differs: true))
         XCTAssertEqual(SessionWakeMenuItems.namedActions(mixed) { _ in }.first?.name,
-                       "Messages from shared rooms (2 sessions): Mentions only")
+                       "Messages from shared rooms (3 sessions): Mentions only")
 
         var failedOnce = false
         server.routes["PUT /social/v1/sessions/\(docs)/wake"] = { body in
@@ -343,18 +404,19 @@ final class SessionWakeTests: XCTestCase {
         let origin = SessionWakes.Origin.team("chad/cowchat/chad/release-train")
         await wakes.choose(.roundup(.thirty), for: ids, from: origin, social: social)
         let failure = try XCTUnwrap(wakes.failure(at: origin))
-        XCTAssertEqual(failure.words, "Changed 1 of 2.")
+        XCTAssertEqual(failure.words, "Changed 2 of 3.")
         XCTAssertEqual(failure.failed, [docs])
-        XCTAssertEqual(wakes.menu(for: ids, social: social)?.differs, true, "One changed, one didn't")
+        XCTAssertEqual(wakes.shown(tests), .choice(.roundup(.thirty)))
+        XCTAssertEqual(wakes.menu(for: ids, social: social)?.differs, true)
         XCTAssertNil(wakes.failure(at: .sidebar(own.id)))
 
         await wakes.retry(origin, social: social)
         XCTAssertNil(wakes.failure(at: origin))
         XCTAssertEqual(server.calls("PUT", path).count, 1, "Retry doesn't send the one that changed again")
         XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/\(docs)/wake").count, 2)
-        XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/\(tests)/wake").count, 0)
+        XCTAssertEqual(server.calls("PUT", "/social/v1/sessions/\(tests)/wake").count, 1)
         XCTAssertEqual(wakes.menu(for: ids, social: social),
-                       SessionWakes.Menu(chosen: .roundup(.thirty), inEffect: true, isEnabled: true, count: 2))
+                       SessionWakes.Menu(chosen: .roundup(.thirty), inEffect: true, isEnabled: true, count: 3))
     }
 
     /// A saved choice the listener isn't honouring stays ticked for its owner, under a line saying the session gets

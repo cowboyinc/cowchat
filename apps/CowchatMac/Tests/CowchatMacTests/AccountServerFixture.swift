@@ -433,8 +433,51 @@ final class MockRoomConnection: CowchatConnectionProtocol {
         if let joinError { throw joinError }
     }
     func leave(roomID: String) async throws { operations.append("leave:\(roomID)") }
+    /// What every history request throws while it is set, as a server that can't answer does.
+    var historyError: Error?
+    /// Each history-by-sequence request: its room and the sequence it pages below.
+    var historyBySequenceRequests: [(roomID: String, beforeSeq: Int?)] = []
+    /// What a history-by-sequence request throws while it is set, when the first page loaded and a later one fails.
+    var historyBySequenceError: Error?
+    /// Holds each history-by-sequence request until it is cancelled, as a slow server's reply is.
+    var holdsHistoryBySequence = false
+    /// A page of a room's messages below `beforeSeq`, oldest first, as the server pages by sequence.
+    func history(roomID: String, limit: Int, beforeSeq: Int?, kinds: [String]) async throws -> [ChatMessage] {
+        historyBySequenceRequests.append((roomID, beforeSeq))
+        if let historyError { throw historyError }
+        if let historyBySequenceError { throw historyBySequenceError }
+        if holdsHistoryBySequence {
+            let held = historyBySequenceRequests.count
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        heldHistoryBySequence[held] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.heldHistoryBySequence.removeValue(forKey: held)?.resume(throwing: CancellationError())
+                }
+            }
+        }
+        let messages = (historiesByRoom[roomID] ?? []).filter { message in beforeSeq.map { message.seq < $0 } ?? true }
+        return Array(messages.suffix(limit))
+    }
+    private var heldHistoryBySequence: [Int: CheckedContinuation<[ChatMessage], Error>] = [:]
+    /// How many history-by-sequence requests are held.
+    var heldHistoryBySequenceCount: Int { heldHistoryBySequence.count }
+    /// Ends every held history-by-sequence request as a cancelled one, so nothing waits on it after a test.
+    func releaseHeldHistoryBySequence() {
+        holdsHistoryBySequence = false
+        let held = heldHistoryBySequence.values
+        heldHistoryBySequence = [:]
+        held.forEach { $0.resume(throwing: CancellationError()) }
+    }
     func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] {
         historyRequests.append((roomID, limit, before))
+        if let historyError { throw historyError }
         let requestNumber = historyRequests.count
         if capturesHistoryRequests {
             return try await withTaskCancellationHandler {

@@ -86,7 +86,9 @@ final class RoomPageRenderTests: XCTestCase {
 
     /// Chad signed in on a fake account server with three rooms: mac-launch, which he shares with Ryan and both their
     /// sessions; standup, empty; and inbox-badges, his Claude Code session's room, whose session is `session`.
-    private func signedIn(on server: AccountServer, session: String) async throws -> (WorkspaceStore, ChatStore) {
+    private func signedIn(on server: AccountServer, session: String,
+                          messages: @escaping (String, String) -> [[String: Any]] = messages) async throws
+        -> (WorkspaceStore, ChatStore) {
         let account = { (person: SocialAccount) in
             #"{"id":"\#(person.id)","handle":"\#(person.handle)","display_name":"\#(person.displayName)"}"#
         }
@@ -106,7 +108,7 @@ final class RoomPageRenderTests: XCTestCase {
         server.routes["GET /social/v1/rooms/inbox-badges/participants"] = { [chad] _ in
             (200, #"{"room_id":"inbox-badges","name":"inbox-badges","owner_id":"chad","history_policy":"full","encrypted":false,"slack_connected":false,"members":[\#(account(chad))],"agents":[{"id":"s-inbox","owner_id":"chad","name":"inbox-badges","discoverable":false}]}"#)
         }
-        let connection = RenderConnection(messages: Self.messages)
+        let connection = RenderConnection(messages: messages)
         let workspace = try AccountWorkspace.make(server: server, accountConnection: connection,
                                                   credentials: .signedIn(chad, endpoint: server.endpoint), test: self)
         workspace.useSocialSession(workspace.social.savedSession)
@@ -117,7 +119,7 @@ final class RoomPageRenderTests: XCTestCase {
     }
 
     /// Each room's history, with `me` standing for the Mac's own agent ID.
-    private static func messages(_ roomID: String, me: String) -> [[String: Any]] {
+    private nonisolated static func messages(_ roomID: String, me: String) -> [[String: Any]] {
         let now = Date()
         func at(_ minutesAgo: Double) -> String {
             ISO8601DateFormatter().string(from: now.addingTimeInterval(-minutesAgo * 60))
@@ -166,10 +168,11 @@ final class RoomPageRenderTests: XCTestCase {
              visibility: "private", lastActivity: nil, memberCount: nil, encrypted: false)
     }
 
-    /// The room as the main card shows it at `width`, with the People panel open or closed, saved as `name`.
+    /// The room as the main card shows it at `width`, with the People panel open or closed, saved as `name` when one
+    /// is given.
     @discardableResult
     private func render(_ roomID: String, in workspace: WorkspaceStore, store: ChatStore, width: CGFloat = 800,
-                        people: Bool = false, name: String) async throws -> SheetHost<some View> {
+                        people: Bool = false, name: String?) async throws -> SheetHost<some View> {
         workspace.showRoomPeople(people, keep: false)
         let room = room(roomID)
         await workspace.select(room: room, on: .accountGlobal)
@@ -183,7 +186,7 @@ final class RoomPageRenderTests: XCTestCase {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         host.settle(for: 0.6)
-        try host.snapshot(name)
+        if let name { try host.snapshot(name) }
         return host
     }
 
@@ -210,23 +213,93 @@ final class RoomPageRenderTests: XCTestCase {
         try await render("inbox-badges", in: endedWorkspace, store: endedStore, name: "room-session-ended")
     }
 
-    /// A room with no messages: its one line, and Copy connect prompt as the secondary pill, which is no louder than
-    /// the line (Fable, 9).
+    /// A room with no messages: its one line, and Copy invite for an agent as the secondary pill, which is no louder
+    /// than the line (Fable, 9).
     func testTheEmptyRoomsButtonIsTheSecondaryPill() async throws {
         let server = AccountServer()
         defer { server.close() }
         let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
         let (workspace, store) = try await signedIn(on: server, session: live)
         let empty = try await render("standup", in: workspace, store: store, name: "room-empty")
-        let secondary = SheetHost(Button("Copy connect prompt") {}
+        let secondary = SheetHost(Button("Copy invite for an agent") {}
                                     .buttonStyle(CowchatPillButtonStyle())
-                                    .macAccessibleAction(label: "Copy connect prompt") {},
+                                    .macAccessibleAction(label: "Copy invite for an agent") {},
                                   size: CGSize(width: 240, height: 60))
         for dark in [false, true] {
-            XCTAssertEqual(try empty.fill(of: empty.action("Copy connect prompt"), dark: dark),
-                           try secondary.fill(of: secondary.action("Copy connect prompt"), dark: dark),
+            XCTAssertEqual(try empty.fill(of: empty.action("Copy invite for an agent"), dark: dark),
+                           try secondary.fill(of: secondary.action("Copy invite for an agent"), dark: dark),
                            dark ? "Dark" : "Light")
         }
+    }
+
+    /// A draft of three lines, one indented, grows the field to three lines with Send level with the last (Mac fixes,
+    /// F3).
+    func testAThreeLineDraft() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
+        let (workspace, store) = try await signedIn(on: server, session: live)
+        let host = try await render("mac-launch", in: workspace, store: store, name: "room-before-draft")
+        store.draft = "Can you check the reconnect after sleep?\n    func reconnect() { retry(after: 30) }\nThanks."
+        host.settle(for: 0.4)
+        func fields(_ view: NSView) -> [ComposerTextView] {
+            ((view as? ComposerTextView).map { [$0] } ?? []) + view.subviews.flatMap(fields)
+        }
+        let field = try XCTUnwrap(fields(host.view).first?.enclosingScrollView)
+        XCTAssertEqual(field.frame.height, ComposerTextField.naturalHeight * 3, accuracy: 3)
+        try host.snapshot("room-three-line-draft")
+    }
+
+    /// An empty ordinary room offers Copy invite for an agent. An empty session's room doesn't, since the server let
+    /// its session in as it made the room (Mac fixes, F4).
+    func testAnEmptySessionRoomHasNoCopyButton() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
+        let (workspace, store) = try await signedIn(on: server, session: live, messages: { _, _ in [] })
+        let ordinary = try await render("standup", in: workspace, store: store, name: "room-empty-ordinary")
+        XCTAssertTrue(ordinary.labels.contains("Copy invite for an agent"), "\(ordinary.labels)")
+        XCTAssertFalse(ordinary.labels.contains("Copy connect prompt"))
+        let session = try await render("inbox-badges", in: workspace, store: store, name: "room-empty-session")
+        XCTAssertTrue(store.messages.isEmpty)
+        XCTAssertFalse(session.labels.contains { $0.hasPrefix("Copy") }, "\(session.labels)")
+    }
+
+    /// A copy puts the invite on the pasteboard and a line over the field saying what was copied, which goes after a
+    /// minute (shortened here) as well as when the room changes or a message arrives (Mac fixes, F4). The line pushes
+    /// the empty room's centred pill up by half its height.
+    func testTheCopyConfirmationShowsOverTheFieldThenGoes() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
+        let (workspace, store) = try await signedIn(on: server, session: live, messages: { _, _ in [] })
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("RoomPageRenderTests.\(UUID().uuidString)"))
+        ChatRoomView.pasteboard = pasteboard
+        ChatRoomView.copyConfirmationLifetime = .milliseconds(800)
+        defer {
+            ChatRoomView.pasteboard = .general
+            ChatRoomView.copyConfirmationLifetime = .seconds(60)
+            pasteboard.releaseGlobally()
+        }
+        let host = try await render("standup", in: workspace, store: store, name: nil)
+        let pill = { try host.action("Copy invite for an agent").frame.midY }
+        let before = try pill()
+
+        try host.press("Copy invite for an agent")
+        for _ in 0..<100 where pasteboard.string(forType: .string) == nil {
+            host.settle(for: 0.01)
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        host.settle(for: 0.1)
+        XCTAssertTrue(pasteboard.string(forType: .string)?.contains("cguest_render") ?? false, "The invite was copied")
+        XCTAssertGreaterThan(try pill(), before + 6, "A line over the field")
+        try host.snapshot("room-copy-confirmation")
+
+        for _ in 0..<100 where try pill() > before + 1 {
+            host.settle(for: 0.02)
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(try pill(), before, accuracy: 1, "The line went once its time was up")
     }
 }
 
@@ -258,7 +331,8 @@ private final class RenderConnection: CowchatConnectionProtocol {
     }
     func rename(roomID: String, name: String) async throws -> Room { throw CancellationError() }
     func destroy(roomID: String) async throws {}
-    func createInvite(roomID: String, singleUse: Bool) async throws -> String { throw CancellationError() }
+    /// An account room's guest invite, which only a copy asks for.
+    func createInvite(roomID: String, singleUse: Bool) async throws -> String { "cguest_render" }
     func listInvites(roomID: String) async throws -> [RoomInvite] { [] }
     func revokeInvite(inviteID: String) async throws {}
     func redeemInvite(token: String) async throws -> String { throw CancellationError() }

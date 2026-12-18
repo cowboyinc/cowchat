@@ -32,6 +32,9 @@ struct InboxItem: Identifiable, Equatable {
     /// keeps nothing for, whose marks stay on this Mac: an invitation, a community room's mention, and every item from
     /// a server older than read and done.
     var readOnServer: Bool?
+    /// The message's own ID, as its room's feed knows it, which the item's `id` prefixes: `message.<id>` on the account,
+    /// `community.<room>.<id>` on the API key. Nil for an invitation.
+    var messageID: String?
 
     var isInvitation: Bool { invitationID != nil }
     var isOpenInvitation: Bool { isInvitation && isOpen }
@@ -86,8 +89,13 @@ extension InboxItem {
         }
         self.init(id: wire.id, sender: from, roomID: wire.roomId, roomName: wire.roomName, server: .accountGlobal,
                   at: at, message: Self.line(for: content, viewer: viewer),
-                  senderAgentID: sender.kind == "agent" ? sender.agentId : nil, readOnServer: wire.read)
+                  senderAgentID: sender.kind == "agent" ? sender.agentId : nil, readOnServer: wire.read,
+                  messageID: wire.id.hasPrefix(Self.messagePrefix)
+                      ? String(wire.id.dropFirst(Self.messagePrefix.count)) : nil)
     }
+
+    /// The prefix of a message item's ID on the account (`store/social.rs`, `message.{message_id}`).
+    static let messagePrefix = "message."
 
     /// The Inbox's order: open invitations first, newest first, then every other item, newest first.
     static func ordered(_ items: [InboxItem]) -> [InboxItem] {
@@ -661,7 +669,7 @@ final class InboxStore: ObservableObject {
                                  sender: Self.communitySender(of: message, agents: agents, people: people,
                                                               viewer: viewer, owner: owner),
                                  roomID: room.id, roomName: room.name, server: .global, at: at,
-                                 message: InboxItem.line(for: message.content, viewer: viewer))
+                                 message: InboxItem.line(for: message.content, viewer: viewer), messageID: message.id)
             }
             communityMentions[room.id] = (activity, items)
             found += items

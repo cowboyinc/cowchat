@@ -55,8 +55,7 @@ struct RoomPeopleList {
     /// which shows no value.
     func wake(of agent: SocialAgent, saving: SessionWakeChoice? = nil) -> SessionWakeShown? {
         guard let entry = room.sessionWakes?[agent.id] else { return room.sessionWakes == nil ? .choice(.mentions) : nil }
-        return SessionWakeChoice.shown(saving ?? SessionWakeChoice(entry.wake), supported: entry.supported,
-                                       harness: harness(of: agent))
+        return SessionWakeChoice.shown(saving ?? SessionWakeChoice(entry.wake), supported: entry.supported)
     }
 
     // copy:

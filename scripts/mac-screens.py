@@ -1484,10 +1484,10 @@ def phase_dark(state: dict) -> None:
 # A single run can capture the feed alone or after the ordinary screens. Each Join has its own test account,
 # invitation and defaults. No capture has to undo a successful Join or hide sessions that really exist.
 FEED = {
-    "wake-people:mac-launch": "Chad and Ryan each head a group. Under each session's name is what it gets from shared "
-                              "rooms: Mentions now, rest hourly, Mentions only for the Codex sessions, Mentions only "
-                              "for now for changelog, whose listener isn't wake-aware, and Every message. No row has a "
-                              "chevron, and sidebar-search-keyboard-shortcuts is cut in its middle.",
+    "wake-people:mac-launch": "Chad and Ryan each head a group. Under Chad, inbox-badges says Mentions now, rest "
+                              "hourly. Both fix-reconnect and changelog say Mentions only for now. Under Ryan, "
+                              "share-sheet says Mentions only and both sidebar-search sessions say Every message. "
+                              "No row has a chevron, and sidebar-search-keyboard-shortcuts is cut in its middle.",
     "wake-remove:mac-launch": "Remove from room… asks first: “Remove sidebar-search-keyboard-shortcuts (@ryan) from "
                               "mac-launch?” with Cancel and Remove side by side, over People.",
     "wake-header:inbox-badges": "inbox-badges' own room with People closed. Before the People button, 12 from it, the "
@@ -1505,7 +1505,7 @@ FEED = {
     "join-error:pricing-page": "The message “mail-drafts ended.” sits above Decline and Join. Valid picks remain.",
     "join-complete:pricing-page": "The joined room has People open with the admitted sessions and their choices.",
 }
-# Each scene picks its choice through the menu's own handler once the room is open, as a click does.
+# Scenes that change a choice use the menu's own handler once the room or Team is open.
 WAKE_CHOICES = {
     "wake-mentions:inbox-badges": "After Mentions only was picked in the header's pop-up, the pop-up and People say "
                                   "Mentions only.",
@@ -1514,14 +1514,15 @@ WAKE_CHOICES = {
     "wake-error:inbox-badges": "Mentions now, rest every 30 min was picked in the pop-up and refused. The pop-up and "
                                "People still say Every message, and “Didn't change. Retry” sits before the pop-up, and "
                                "nowhere else.",
-    "wake-codex:fix-reconnect": "A Codex session's own room has no pop-up. People says Mentions only under "
-                                "fix-reconnect, although its saved choice is Every message.",
+    "wake-codex:fix-reconnect": "Chad's Codex session fix-reconnect has a pop-up with a chevron in its room header. "
+                                "The pop-up and People both say Mentions only for now. The saved choice is Every "
+                                "message, but the older bridge sends no wake-aware heartbeat.",
     "wake-paused:changelog": "A Claude Code session whose listener sent no wake-aware heartbeat. Its saved choice is "
                              "Every message, so the pop-up and People say Mentions only for now.",
-    "wake-team-error:team": "Team. A pick on the first of Chad's rows with one Claude Code session was refused, so "
+    "wake-team-error:team": "A pick on the first of Chad's Team rows with one live session was refused, so "
                             "“Didn't change. Retry” takes the place of its repo line. Its sidebar cell keeps its time.",
-    "wake-team-partial:team": "Team. release-train holds two Claude Code sessions and a Codex one. A pick for the two "
-                              "was refused for one, so “Changed 1 of 2. Retry” takes the place of its repo line.",
+    "wake-team-partial:team": "Chad's release-train row covers two Claude Code sessions and one Codex session. "
+                              "One save failed, so “Changed 2 of 3. Retry” takes the place of its repo line.",
     "wake-paused-pick:changelog": "Mentions now, rest every 30 min was picked for changelog, whose listener isn't "
                                   "wake-aware. The pop-up and People still say Mentions only for now, which is what "
                                   "it gets.",
@@ -1630,7 +1631,7 @@ def seed_feed(state: dict) -> None:
         launch_room = social(state, chad, "POST", "rooms", {"name": "mac-launch"})["room_id"]
         invitation = invite(chad, "ryan", launch_room)
         social(state, ryan, "POST", f"room-invitations/{invitation}/accept", {"agent_ids": []})
-    # changelog's listener never sends a wake-aware heartbeat, as one of an older plugin's or in a long turn.
+    # The older Codex bridge on fix-reconnect and the paused Claude Code listener on changelog send no wake version.
     own = [register("chad", "inbox-badges", "claude", "roundup"),
            register("chad", "fix-reconnect", "codex", "all", legacy=True),
            register("chad", "changelog", "claude", "all", legacy=True)]
@@ -1665,7 +1666,7 @@ def seed_feed(state: dict) -> None:
     # One branch with two Claude Code sessions with different choices and a Codex session, for Team's partial failure.
     for name, harness, mode in (("release-train", "claude", "all"), ("release-train-docs", "claude", "mentions"),
                                 ("release-train-tests", "codex", "mentions")):
-        register("chad", name, harness, mode, branch="chad/release-train", legacy=harness == "codex")
+        register("chad", name, harness, mode, branch="chad/release-train")
     register("chad", "mail-drafts", "codex", ended=True)
 
     pricing = state["rooms"].get("pricing-page")
@@ -1739,7 +1740,8 @@ def connect_feed_sessions(stack: ExitStack) -> list:
 
 # The choices the wake scenes change, as the other captures show them.
 SAVED_CHOICES = {"inbox-badges": {"mode": "roundup", "roundup_minutes": 60}, "changelog": {"mode": "all"},
-                 "release-train": {"mode": "all"}, "release-train-docs": {"mode": "mentions"}}
+                 "release-train": {"mode": "all"}, "release-train-docs": {"mode": "mentions"},
+                 "release-train-tests": {"mode": "mentions"}}
 
 
 def own_sessions(state: dict) -> tuple[str, dict]:

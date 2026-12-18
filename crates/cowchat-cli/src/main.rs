@@ -1781,9 +1781,9 @@ fn env_non_empty(key: &str) -> Option<String> {
 fn url_from_env(cli: &mut Cli, socket_given: bool, env_url: Option<String>) {
     if cli.url.is_none() && cli.tcp.is_none() && !socket_given {
         cli.url = env_url.or_else(|| {
-            session::codex_binding().and_then(|(_, path)| {
+            session::codex_binding().and_then(|mapping| {
                 let record: session::SessionRecord =
-                    serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+                    serde_json::from_slice(&std::fs::read(mapping.session_file).ok()?).ok()?;
                 Some(record.url)
             })
         });
@@ -1813,7 +1813,7 @@ fn resolve_agent_id(cli: &Cli) -> Option<String> {
         .clone()
         .filter(|value| !value.is_empty())
         .or_else(|| env_non_empty("COWCHAT_AGENT_ID"))
-        .or_else(|| session::codex_binding().map(|(id, _)| id))
+        .or_else(|| session::codex_binding().map(|mapping| mapping.id))
 }
 
 fn external_display_flag(flag: Option<bool>, agent_id: Option<&str>) -> Option<bool> {
@@ -2413,8 +2413,10 @@ struct MultiWait {
 struct Seeding<'a> {
     since_seq: Option<&'a str>,
     own_id: Option<&'a str>,
+    listener_room: Option<&'a str>,
     mentions_only: bool,
     cursor_file: &'a std::path::Path,
+    checkpoint: Option<&'a std::path::Path>,
 }
 
 impl Seeding<'_> {
@@ -2422,7 +2424,13 @@ impl Seeding<'_> {
         &self,
         cursors: &std::collections::HashMap<String, i64>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        write_cursor_bytes_atomic(self.cursor_file, &serde_json::to_vec(cursors)?)?;
+        let bytes = serde_json::to_vec(cursors)?;
+        // The Codex listener stages a printed mention until the queue accepts
+        // it. Discoveries and filtered messages are safe to keep immediately.
+        if let Some(path) = self.checkpoint {
+            write_cursor_bytes_atomic(path, &bytes)?;
+        }
+        write_cursor_bytes_atomic(self.cursor_file, &bytes)?;
         Ok(())
     }
 
@@ -2453,7 +2461,14 @@ impl Seeding<'_> {
     ) -> Result<i64, Box<dyn std::error::Error>> {
         Ok(match self.since_seq {
             Some(s) if s.eq_ignore_ascii_case("tip") || s.eq_ignore_ascii_case("auto") => {
-                client.room_tip(room_id).await?
+                // Both hooks pass tip. The server creates the session's own
+                // room empty at registration and auto-joins it on connect.
+                // A later tip can already include messages for the listener.
+                if self.listener_room == Some(room_id) {
+                    0
+                } else {
+                    client.room_tip(room_id).await?
+                }
             }
             Some(s) => s.parse::<i64>()?,
             None => 0,
@@ -2545,8 +2560,8 @@ async fn open_multi_wait(
         if room_ids.contains(&id) {
             continue;
         }
-        // A named room's seed is read before joining, so a message sent once
-        // the waiter is visible in the room is never below it.
+        // Resolve named rooms before the explicit join. A session is already
+        // visible in its own room by the time connect returns.
         if approved.is_none() && !cursors.contains_key(&id) {
             let seed = seeding.named(&client, &id).await?;
             cursors.insert(id.clone(), seed);
@@ -2667,11 +2682,35 @@ async fn run_wait_multiple(
     let not_kinds_spec = not_kind.map(str::to_owned);
     let only_kinds = parse_kinds(only_kinds_spec.as_ref());
     let not_kinds = parse_kinds(not_kinds_spec.as_ref());
+    let listener_room = own_session_room.as_deref().filter(|_| {
+        approved_rooms && mentions_only && env_non_empty("COWCHAT_LISTENER_PID").is_some()
+    });
+    // Only a Codex listener's private working copy may checkpoint its
+    // namesake one directory up. Claude and ordinary waits use one file.
+    let checkpoint = std::env::var_os("COWCHAT_FALLBACK_CURSOR")
+        .map(PathBuf::from)
+        .filter(|path| {
+            listener_room.is_some()
+                && path.parent() == cursor_file.parent().and_then(|p| p.parent())
+                && path.file_name() == cursor_file.file_name()
+                && wake::other_codex_cursor(path).is_some()
+        });
+    let _checkpoint_lock = checkpoint.as_deref().map(lock_cursor).transpose()?;
+    let other = wake::other_codex_cursor(checkpoint.as_deref().unwrap_or(cursor_file));
+    for path in checkpoint.iter().chain(&other) {
+        for (room, value) in wake::fallback_positions(path)?.unwrap_or_default() {
+            let seq = value.as_i64().ok_or("invalid Codex room cursor")?;
+            let position = cursors.entry(room).or_default();
+            *position = (*position).max(seq);
+        }
+    }
     let seeding = Seeding {
         since_seq,
         own_id: own_id.as_deref(),
+        listener_room,
         mentions_only,
         cursor_file,
+        checkpoint: checkpoint.as_deref(),
     };
     // A cursor that names no room has not followed this session before. Once
     // this wait has read its rooms, any room it hasn't seen is a new approval.
@@ -2911,7 +2950,7 @@ async fn run_wait_multiple(
             }
             if batch.is_empty() {
                 cursors = next_cursors;
-                write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
+                seeding.save(&cursors)?;
                 continue;
             }
             batch.sort_by(|a, b| {

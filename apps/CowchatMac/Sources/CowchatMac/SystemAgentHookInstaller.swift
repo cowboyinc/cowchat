@@ -84,7 +84,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
 
     /// The Codex home the helpers use: `CODEX_HOME` in the environment they run with, or `~/.codex`.
     nonisolated static func codexHome(home: URL, environment: [String: String]) -> URL {
-        let environment = childEnvironment(environment) ?? environment
+        let environment = childEnvironment(environment)
         guard let directory = environment["CODEX_HOME"], !directory.isEmpty else {
             return home.appendingPathComponent(".codex")
         }
@@ -211,15 +211,18 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
         return helperTeam == ownTeam
     }
 
-    /// The environment the agents' installers run with: the app's own. Against servers on this Mac, the variables
-    /// that point Claude Code or Codex at a configuration folder are dropped, so `HOME`, the test home, decides.
-    nonisolated static func childEnvironment(_ environment: [String: String]) -> [String: String]? {
+    /// The bridge must use the same ~/.cowchat as the app's CLI binding and trust record.
+    nonisolated static func childEnvironment(_ environment: [String: String]) -> [String: String] {
+        var child = environment
+        child.removeValue(forKey: "COWCHAT_HOME")
         #if DEBUG
-        guard DebugLoopback.current != nil else { return nil }
-        return environment.filter { $0.key != "CLAUDE_CONFIG_DIR" && $0.key != "CODEX_HOME" }
-        #else
-        return nil
+        if DebugLoopback.current != nil {
+            // Only the test home's agent configurations belong in a loopback run.
+            child.removeValue(forKey: "CLAUDE_CONFIG_DIR")
+            child.removeValue(forKey: "CODEX_HOME")
+        }
         #endif
+        return child
     }
 
     /// Runs a helper and throws when it fails: with `failure`, that and the last line the helper wrote to its error
@@ -274,7 +277,7 @@ final class SystemAgentHookInstaller: AgentHookInstaller {
             let process = Process()
             process.executableURL = binary
             process.arguments = arguments
-            if let environment { process.environment = environment }
+            process.environment = environment
             process.standardOutput = FileHandle.nullDevice
             let errors = readsErrors ? Pipe() : nil
             if let errors { process.standardError = errors } else { process.standardError = FileHandle.nullDevice }

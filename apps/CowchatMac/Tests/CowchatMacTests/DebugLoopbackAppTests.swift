@@ -118,13 +118,14 @@ final class DebugLoopbackAppTests: XCTestCase {
     @MainActor
     func testWhileOnNothingRealIsLaunched() async throws {
         XCTAssertNotNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: []))
-        XCTAssertNil(SystemAgentHookInstaller.childEnvironment(["CLAUDE_CONFIG_DIR": "/Users/someone/.claude"]))
+        let folders = ["CLAUDE_CONFIG_DIR": "/Users/someone/.claude", "CODEX_HOME": "/Users/someone/.codex"]
+        XCTAssertEqual(SystemAgentHookInstaller.childEnvironment(folders), folders)
 
         turnOn()
         XCTAssertNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: ["/opt/homebrew/bin/cowchat-server"]))
         let environment = SystemAgentHookInstaller.childEnvironment(
             ["CLAUDE_CONFIG_DIR": "/Users/someone/.claude", "CODEX_HOME": "/Users/someone/.codex",
-             "HOME": home.path, "PATH": "/usr/bin"])
+             "COWCHAT_HOME": "/Users/someone/.cowchat", "HOME": home.path, "PATH": "/usr/bin"])
         XCTAssertEqual(environment, ["HOME": home.path, "PATH": "/usr/bin"])
 
         // A system folder that holds `claude` is not searched; only the test home's own helpers count.

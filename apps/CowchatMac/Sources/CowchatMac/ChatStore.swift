@@ -96,6 +96,15 @@ final class ChatStore: ObservableObject {
     @Published private(set) var promptInviteTokens: [String: String] = [:]
     @Published var errorMessage: String?
     @Published var isLoadingMessages = false
+    /// The message the selected room's feed opens at in place of its newest, as an Inbox item asks (`MessageFocus`).
+    @Published private(set) var focus: MessageFocus?
+    private var focusTickets = 0
+    /// Whether the focused message stays loaded past the 200-message trim (`append`), as it does until its message
+    /// has shown and its Inbox item is read (`endFocusHold`).
+    private var focusHoldsHistory = false
+    /// The lowest sequence the selected room's loaded history reaches, counting the thinking pulses the feed leaves out,
+    /// so a search for an older message asks for the page below it.
+    private var historyFloorSeq: Int?
     /// Called with each `session_state` frame, which says one of the person's sessions registered, changed state or
     /// ended (navigation note, section 4.1).
     var onSessionState: ((SessionStateEvent) -> Void)?
@@ -491,27 +500,63 @@ final class ChatStore: ObservableObject {
         connectPrompt(for: room, inviteToken: promptInviteTokens[room.id])
     }
 
+    /// What a copy of the connect prompt carried, which its confirmation names.
+    enum CopiedAccess: Equatable {
+        /// An account room's one-time guest invite (`store/social.rs`): it must be redeemed within 15 minutes, and
+        /// the guest key it gives lasts up to 24 hours.
+        case accountInvite
+        /// A room's single-use invite, with no expiry, redeemed for an API key with the room's grant.
+        case invite
+        /// How to connect or sign up, with no access in it.
+        case instructions
+
+        // copy:
+        /// The line that confirms a copy.
+        var confirmation: String {
+            switch self {
+            case .accountInvite: return "Invite copied. It works once within 15 minutes and gives access to this room "
+                + "for up to 24 hours."
+            case .invite: return "Invite copied. It can be redeemed once."
+            case .instructions: return "Instructions copied. No access was included."
+            }
+        }
+    }
+
+    /// A copy of the connect prompt and what it carried.
+    struct CopiedPrompt: Equatable {
+        let text: String
+        let access: CopiedAccess
+    }
+
+    /// Whether a copy of the connect prompt can carry an invite, as a room on the account or on Cowchat Cloud can.
+    var copiesInvites: Bool { connectionProfile.kind == .cowchatCloud }
+
+    // copy:
+    /// The copy action's name in the empty room and the ⋯ menu.
+    var copyPromptTitle: String { copiesInvites ? "Copy invite for an agent" : "Copy connect prompt" }
+
     /// Prompt for the copy action. Every copy carries its own single-use
     /// invite: the cached one when it's ready, otherwise a mint awaited
     /// inline — so copying N times yields N distinct invitations. Only a
     /// failed mint falls back to self-serve wording.
-    func copyableConnectPrompt(for room: Room) async throws -> String {
+    func copyableConnectPrompt(for room: Room) async throws -> CopiedPrompt {
         if connectionProfile.apiKey.hasPrefix("csoc_") {
             let expectedProfileGeneration = profileGeneration
             let token = try await connection.createInvite(roomID: room.roomID, singleUse: true)
             guard expectedProfileGeneration == profileGeneration else { throw CancellationError() }
-            return connectPrompt(for: room, inviteToken: token)
+            return CopiedPrompt(text: connectPrompt(for: room, inviteToken: token), access: .accountInvite)
         }
         if let token = promptInviteTokens.removeValue(forKey: room.id) {
             ensurePromptInvite(for: room)
-            return connectPrompt(for: room, inviteToken: token)
+            return CopiedPrompt(text: connectPrompt(for: room, inviteToken: token), access: .invite)
         }
         guard connectionProfile.kind == .cowchatCloud, connectionStatus.isConnected else {
-            return connectPrompt(for: room, inviteToken: nil)
+            return CopiedPrompt(text: connectPrompt(for: room, inviteToken: nil), access: .instructions)
         }
         let token = try? await connection.createInvite(roomID: room.roomID, singleUse: true)
         ensurePromptInvite(for: room)
-        return connectPrompt(for: room, inviteToken: token)
+        return CopiedPrompt(text: connectPrompt(for: room, inviteToken: token),
+                            access: token == nil ? .instructions : .invite)
     }
 
     enum AttachmentError: LocalizedError {
@@ -939,6 +984,8 @@ final class ChatStore: ObservableObject {
         rooms = []
         selectedRoomID = nil
         messages = []
+        historyFloorSeq = nil
+        focus = nil
         roomMembers = []
         draft = ""
         searchText = ""
@@ -1110,7 +1157,18 @@ final class ChatStore: ObservableObject {
         try await connection.history(roomID: roomID, limit: limit, before: nil)
     }
 
-    func select(room: Room) async {
+    /// Selects `room` with its feed at its newest message, or at `messageID` when one is given (`focus`). Selecting the
+    /// focused room again, as a reconnect does, keeps its focus, which is found again in the new history.
+    func select(room: Room, focusing messageID: String? = nil) async {
+        if let messageID {
+            focusTickets += 1
+            focus = MessageFocus(roomID: room.roomID, messageID: messageID, ticket: focusTickets, state: .searching)
+            focusHoldsHistory = true
+        } else if let focus, focus.roomID == room.roomID {
+            self.focus?.state = .searching
+        } else {
+            focus = nil
+        }
         loadRoomSecret(for: room)
         let expectedProfileGeneration = profileGeneration
         roomSelectionGeneration += 1
@@ -1133,9 +1191,11 @@ final class ChatStore: ObservableObject {
         markSelectedRoomRead()
         draft = draftsByRoomID[room.roomID] ?? ""
         messages = []
+        historyFloorSeq = nil
         roomMembers = []
         guard connectionStatus.isConnected else {
             isLoadingMessages = false
+            settleFocus(in: room.roomID, as: .failed)
             return
         }
         isLoadingMessages = true
@@ -1198,7 +1258,10 @@ final class ChatStore: ObservableObject {
                 lastSeenSeqByRoomID[room.roomID] = max(lastSeenSeqByRoomID[room.roomID] ?? 0, maxSeq)
                 let history = Self.visibleMessages(in: rawHistory)
                 messages = Self.merging(history: history, live: messages)
+                historyFloorSeq = rawHistory.map(\.seq).min()
                 if let latest = messages.last(where: showsInFeed) { updateRoomPreview(from: latest) }
+                await findFocus(in: room.roomID)
+                guard generation == roomSelectionGeneration, selectedRoomID == room.roomID else { return }
                 isLoadingMessages = false
                 await memberRefresh.value
             } catch {
@@ -1206,6 +1269,7 @@ final class ChatStore: ObservableObject {
                       expectedProfileGeneration == profileGeneration,
                       generation == roomSelectionGeneration,
                       selectedRoomID == room.roomID else { return }
+                settleFocus(in: room.roomID, as: .failed)
                 present(error)
             }
             if !Task.isCancelled,
@@ -1218,13 +1282,116 @@ final class ChatStore: ObservableObject {
         startSetupReadinessPolling()
     }
 
+    // MARK: A message to open at
+
+    /// The message a room's feed opens at in place of its newest, for an Inbox item: the feed scrolls to it, opens the
+    /// run of hidden messages holding it, sets aside a tag filter that hides it, and tells the workspace once it is on
+    /// screen. It stays loaded until then (`append`).
+    struct MessageFocus: Equatable {
+        enum State: Equatable {
+            /// The room's history is loading, or earlier pages are read until the message turns up.
+            case searching
+            case found
+            /// The pages read hold no such message: the room's start came first, or `focusPageLimit` pages did.
+            case missing
+            /// The room's history, or a page of it, couldn't load.
+            case failed
+        }
+
+        let roomID: String
+        let messageID: String
+        /// Tells one focus from the next, on the same message too.
+        let ticket: Int
+        var state: State
+    }
+
+    /// How many pages of 100 before the loaded ones a focus reads for its message before it gives up.
+    static let focusPageLimit = 5
+
+    /// Opens the selected room's feed at `messageID`, reading earlier pages until it turns up, or selects `room` with
+    /// that focus when another room is selected.
+    func focus(on messageID: String, in room: Room) async {
+        guard selectedRoomID == room.roomID else {
+            await select(room: room, focusing: messageID)
+            return
+        }
+        focusTickets += 1
+        let ticket = focusTickets
+        focus = MessageFocus(roomID: room.roomID, messageID: messageID, ticket: ticket, state: .searching)
+        focusHoldsHistory = true
+        // A history still loading finds the focus it holds when it lands; this one may have replaced that one since.
+        if isLoadingMessages { await roomLoadTask?.value }
+        guard focus?.ticket == ticket, focus?.state == .searching, selectedRoomID == room.roomID else { return }
+        await findFocus(in: room.roomID)
+    }
+
+    /// Ends the focus, as opening a room any other way does, so its feed shows its newest message.
+    func clearFocus() {
+        focus = nil
+    }
+
+    /// The focused message has shown and its Inbox item is read: from now on history is trimmed to 200 as before, so a
+    /// busy room can't grow without limit. The focus stays, with its open run and the filter it set aside.
+    func endFocusHold(_ focus: MessageFocus) {
+        guard self.focus?.ticket == focus.ticket else { return }
+        focusHoldsHistory = false
+    }
+
+    private func settleFocus(in roomID: String, as state: MessageFocus.State) {
+        guard focus?.roomID == roomID, focus?.state == .searching else { return }
+        focus?.state = state
+    }
+
+    /// Finds the focused message among the loaded ones, or reads pages of 100 below the lowest sequence loaded with
+    /// the history-by-sequence call until it turns up, the room's start is reached, or `focusPageLimit` pages are read.
+    /// Each page goes on from the lowest sequence it held, thinking pulses included, so a page of nothing but pulses
+    /// still leads to the next. A room switch cancels the page on its way, as it cancels the first load.
+    private func findFocus(in roomID: String) async {
+        guard let focus, focus.roomID == roomID, focus.state == .searching else { return }
+        let ticket = focus.ticket
+        let generation = roomSelectionGeneration
+        func current() -> Bool {
+            self.focus?.ticket == ticket && selectedRoomID == roomID && generation == roomSelectionGeneration
+        }
+        var failed = false
+        for _ in 0..<Self.focusPageLimit where !messages.contains(where: { $0.id == focus.messageID }) {
+            guard let before = ([historyFloorSeq] + messages.map(\.seq)).compactMap({ $0 }).min() else { break }
+            let page: [ChatMessage]
+            do {
+                page = try await cancellableHistory(selectionGeneration: generation) { [connection] in
+                    try await connection.history(roomID: roomID, limit: 100, beforeSeq: before, kinds: [])
+                }
+            } catch {
+                failed = true
+                break
+            }
+            guard current() else { return }
+            let earlier = page.filter { $0.seq < before }
+            guard !earlier.isEmpty else { break }
+            messages = Self.merging(history: Self.visibleMessages(in: earlier), live: messages)
+            historyFloorSeq = earlier.map(\.seq).min()
+        }
+        guard current() else { return }
+        let found = messages.contains { $0.id == focus.messageID }
+        settleFocus(in: roomID, as: found ? .found : failed ? .failed : .missing)
+    }
+
     private func loadRoomHistory(
         roomID: String,
         selectionGeneration: Int
     ) async throws -> [ChatMessage] {
-        let task = Task { [connection] in
+        try await cancellableHistory(selectionGeneration: selectionGeneration) { [connection] in
             try await connection.history(roomID: roomID, limit: 100)
         }
+    }
+
+    /// Runs a request for the selected room's history as the one a new selection cancels (`cancelRoomHistoryLoad`), so
+    /// opening another room never waits for it.
+    private func cancellableHistory(
+        selectionGeneration: Int,
+        _ request: @escaping () async throws -> [ChatMessage]
+    ) async throws -> [ChatMessage] {
+        let task = Task { try await request() }
         roomHistoryTask = task
         roomHistoryTaskGeneration = selectionGeneration
         defer {
@@ -1328,7 +1495,15 @@ final class ChatStore: ObservableObject {
     /// The tag a room's feed is narrowed to, for this run of the app.
     func tagFilter(in roomID: String) -> String? { tagFilterByRoomID[roomID] }
 
-    func setTagFilter(_ tag: String?, in roomID: String) { tagFilterByRoomID[roomID] = tag }
+    /// Narrows a room's feed to `tag`. A filter chosen while the room is focused applies at once, and when it hides the
+    /// focused message the focus ends; only a filter set before the focus is set aside for it.
+    func setTagFilter(_ tag: String?, in roomID: String) {
+        tagFilterByRoomID[roomID] = tag
+        guard let tag, let focus, focus.roomID == roomID,
+              let message = messages.first(where: { $0.id == focus.messageID }),
+              !message.metadata.tags.contains(where: { $0.matches(tag) }) else { return }
+        self.focus = nil
+    }
 
     func showsAllMessages(in roomID: String) -> Bool {
         showsAllMessagesRoomIDs.contains(roomID)
@@ -1664,8 +1839,9 @@ final class ChatStore: ObservableObject {
     /// Sends the open room's draft. `mentions` holds the agent IDs it names.
     func sendDraft(mentions: [String] = []) {
         guard let room = selectedRoom, !room.encrypted || unlockedRoomIDs.contains(room.id) else { return }
-        let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return }
+        // Only an empty draft is refused. The text goes as typed or pasted, its line breaks and indentation kept.
+        let content = draft
+        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard connectionStatus.isConnected else {
             start()
             return
@@ -2398,7 +2574,16 @@ final class ChatStore: ObservableObject {
         guard !messages.contains(where: { $0.id == message.id }) else { return }
         messages.append(message)
         messages.sort { $0.seq < $1.seq }
-        if messages.count > 200 { messages.removeFirst(messages.count - 200) }
+        if messages.count > 200 {
+            // Until it has shown and its item is read, the focused message stays, with the ones after it.
+            var excess = messages.count - 200
+            if focusHoldsHistory, let focus, focus.roomID == message.roomID,
+               let kept = messages.firstIndex(where: { $0.id == focus.messageID }) {
+                excess = min(excess, kept)
+            }
+            messages.removeFirst(excess)
+            if excess > 0 { historyFloorSeq = messages.first?.seq }
+        }
         updateRoomActivity(from: message)
     }
 
@@ -2600,9 +2785,11 @@ final class ChatStore: ObservableObject {
             roomSelectionGeneration += 1
             selectedRoomID = nil
             messages = []
+            historyFloorSeq = nil
             roomMembers = []
             isLoadingMessages = false
         }
+        if focus?.roomID == roomID { focus = nil }
     }
 
     private func replaceRoom(_ room: Room) {
@@ -2645,6 +2832,7 @@ final class ChatStore: ObservableObject {
         guard let fallback else {
             selectedRoomID = nil
             messages = []
+            historyFloorSeq = nil
             roomMembers = []
             isLoadingMessages = false
             return

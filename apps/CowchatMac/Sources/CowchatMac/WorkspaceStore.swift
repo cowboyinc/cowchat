@@ -274,8 +274,7 @@ final class WorkspaceStore: ObservableObject {
         return wakes
     }()
 
-    /// The menu for the person's own sessions among `ids`: their live Claude Code sessions, on a server that keeps wake
-    /// choices. Nil when none can take a choice.
+    /// The menu for the person's own live sessions among `ids`, on a server that keeps wake choices.
     func wakeMenu(for ids: [String]) -> SessionWakes.Menu? {
         sessionWakes.menu(for: SessionWakes.editable(ids, live: liveSessions.sessions), social: social)
     }
@@ -294,7 +293,7 @@ final class WorkspaceStore: ObservableObject {
     /// Reads one of the person's sessions' choice again when the last reading is old, as its cell comes under the
     /// pointer or its room opens, so its menu ticks what is saved.
     func refreshWake(of session: LiveSession) {
-        guard session.harness == .claudeCode, social.sessionWakeSupported else { return }
+        guard social.sessionWakeSupported else { return }
         Task { await sessionWakes.refresh(session.id, social: social) }
     }
 
@@ -704,11 +703,19 @@ final class WorkspaceStore: ObservableObject {
         activeServer = server
     }
 
-    func select(room: Room, on server: Server) async {
+    /// Opens a room in the main area: at its newest message, as the sidebar opens it, or at `messageID`, as an Inbox
+    /// item opens it.
+    func select(room: Room, on server: Server, focusing messageID: String? = nil) async {
         guard let store = store(for: server) else { return }
         page = nil
         activeServer = server
-        await store.select(room: room)
+        if let messageID {
+            await store.select(room: room, focusing: messageID)
+        } else {
+            awaitingRead = nil
+            store.clearFocus()
+            await store.select(room: room)
+        }
         // The room that was open may be an ended session's, which archives once something else opens.
         scheduleSessionRoomArchive()
     }
@@ -778,12 +785,14 @@ final class WorkspaceStore: ObservableObject {
     // MARK: The Inbox and Team
 
     /// Shows a page in the main area in place of the room, which stays open under it. The Inbox shows its selected
-    /// message's room again, which another room may have replaced in its store since. That waits its turn, and a
-    /// selection made meanwhile, such as an invitation chosen from the sidebar's search, drops it.
+    /// message's room again at the message, which another room, or the same room opened at its newest, may have
+    /// replaced in its store since. That waits its turn, and a selection made meanwhile, such as an invitation chosen
+    /// from the sidebar's search, drops it.
     func show(_ page: Page) {
         self.page = page
         scheduleSessionRoomArchive()
-        if page == .inbox, let item = inbox.selected, !item.isOpenInvitation, !showsSelectedRoom(of: item.server) {
+        if page == .inbox, let item = inbox.selected, !item.isOpenInvitation,
+           !showsSelectedRoom(of: item.server) || !focuses(item) {
             let selection = inbox.selectionCount
             Task { [weak self] in
                 guard let self, self.inbox.selectionCount == selection else { return }
@@ -793,6 +802,13 @@ final class WorkspaceStore: ObservableObject {
     }
 
     // MARK: The Inbox's selection
+
+    /// Whether the store of an Inbox message's room holds the feed at that message, as showing the item left it.
+    private func focuses(_ item: InboxItem) -> Bool {
+        guard let messageID = item.messageID else { return true }
+        let focus = store(for: item.server)?.focus
+        return focus?.roomID == item.roomID && focus?.messageID == messageID
+    }
 
     /// What the Inbox's right side shows for its selected item.
     enum InboxDetail: Equatable {
@@ -824,16 +840,19 @@ final class WorkspaceStore: ObservableObject {
         return .room(item, item.server, roomID: item.roomID)
     }
 
-    /// Selects an Inbox item for the right side. A message is read, and its room is selected in its own store, as
-    /// opening it does, so the right side's feed, field and Send all use that room and nothing goes to a room that isn't
-    /// shown. An open invitation shows its answer instead, and stays unread until it is answered.
+    /// Selects an Inbox item for the right side. A message's room is selected in its own store, as opening it does, so
+    /// the right side's feed, field and Send all use that room and nothing goes to a room that isn't shown, with its
+    /// feed at the item's message, and the item is read once that message is on screen (`focusedMessageShown`). An
+    /// answered invitation, which has no message, is read at once. An open invitation shows its answer instead, and
+    /// stays unread until it is answered.
     func selectInInbox(_ item: InboxItem?) async {
         // A successful Join removes its own row on the next poll. Only navigation cancels opening the room.
         if item?.id != inbox.selectedID { invitationContextChanged() }
         inbox.select(item)
         inboxRoomProblem = nil
+        awaitingRead = nil
         guard let item, !item.isOpenInvitation else { return }
-        inbox.markRead(item)
+        if item.messageID == nil { inbox.markRead(item) }
         guard let store = store(for: item.server) else {
             // copy:
             inboxRoomProblem = InboxRoomProblem(itemID: item.id, message: "Reconnect before opening this room.")
@@ -848,7 +867,13 @@ final class WorkspaceStore: ObservableObject {
             return
         }
         activeServer = item.server
-        if store.selectedRoomID != room.id { await store.select(room: room) }
+        if let messageID = item.messageID {
+            awaitingRead = AwaitingRead(itemID: item.id, store: ObjectIdentifier(store), roomID: room.id,
+                                        messageID: messageID)
+            await store.focus(on: messageID, in: room)
+        } else if store.selectedRoomID != room.id {
+            await store.select(room: room)
+        }
         showSelectedRooms()
         // The room that was shown may be an ended session's, which archives once something else opens.
         scheduleSessionRoomArchive()
@@ -900,9 +925,10 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    /// Pressing an Inbox message, or an answered invitation: its room opens at its latest messages, and only then is it
-    /// read. When the room cannot be opened the item stays unread, and the window's alert says so, as it does for the
-    /// app's other failures.
+    /// Pressing an Inbox message, or an answered invitation: its room opens in the main area, at the message, which is
+    /// read once its feed shows it on screen (`focusedMessageShown`), or at its latest messages for an answered
+    /// invitation, which is read once the room is selected. When the room cannot be opened, or the message can't be
+    /// found, the item stays unread, and for a room the window's alert says so, as it does for the app's other failures.
     func open(_ item: InboxItem) async {
         guard let store = store(for: item.server) else {
             // copy:
@@ -915,8 +941,36 @@ final class WorkspaceStore: ObservableObject {
             activeStore.errorMessage = "Can't open this room. You may no longer be in it."
             return
         }
-        await select(room: room, on: item.server)
-        if isSelected(room, on: item.server) { inbox.markRead(item) }
+        guard let messageID = item.messageID else {
+            await select(room: room, on: item.server)
+            if isSelected(room, on: item.server) { inbox.markRead(item) }
+            return
+        }
+        awaitingRead = AwaitingRead(itemID: item.id, store: ObjectIdentifier(store), roomID: room.id, messageID: messageID)
+        await select(room: room, on: item.server, focusing: messageID)
+    }
+
+    /// The Inbox item opened last at its message, which is read once a feed shows that message on screen.
+    private struct AwaitingRead {
+        let itemID: String
+        let store: ObjectIdentifier
+        let roomID: String
+        let messageID: String
+    }
+
+    /// One per opening, so a Mark as unread after the message showed sticks while it stays on screen.
+    private var awaitingRead: AwaitingRead?
+
+    /// A room's feed shows its focused message on screen: the Inbox item opened at it is read, once, and the store
+    /// stops keeping the message past its trim.
+    func focusedMessageShown(_ focus: ChatStore.MessageFocus, in store: ChatStore) {
+        guard store.focus?.ticket == focus.ticket else { return }
+        defer { store.endFocusHold(focus) }
+        guard let awaiting = awaitingRead, awaiting.store == ObjectIdentifier(store), awaiting.roomID == focus.roomID,
+              awaiting.messageID == focus.messageID else { return }
+        awaitingRead = nil
+        guard let item = inbox.items.first(where: { $0.id == awaiting.itemID }) else { return }
+        inbox.markRead(item)
     }
 
     /// A click on an Inbox message's notification: the message's room opens in the main window. An open invitation
@@ -1021,8 +1075,8 @@ final class WorkspaceStore: ObservableObject {
     /// no `.global` API key is configured yet.
     var canRedeemInvite: Bool { true }
 
-    /// Whether a room offers Copy connect prompt: every room but an account room someone else owns, since only an
-    /// account room's owner can mint the guest invite the prompt carries.
+    /// Whether a room offers its copy action (`ChatStore.copyPromptTitle`): every room but an account room someone
+    /// else owns, since only an account room's owner can mint the guest invite the prompt carries.
     func offersConnectPrompt(roomID: String, on server: Server) -> Bool {
         guard server == .accountGlobal else { return true }
         guard let viewer = social.account?.id else { return false }

@@ -1,7 +1,8 @@
 import SwiftUI
 import CowchatKit
 
-/// The choices this version can both display and send. Attribution belongs to the server.
+/// Claude Code and Codex use the same choices for shared rooms. Codex queues the batch ID for the thread.
+/// In the session's own room both listeners start at registration unless they have a saved position.
 enum SessionWakeChoice: Hashable {
     enum Interval: Int, CaseIterable {
         case fifteen = 15, thirty = 30, hour = 60
@@ -59,16 +60,12 @@ enum SessionWakeChoice: Hashable {
         return reply
     }
 
-    /// What a session gets now, as People and the room's header show it. Only a listener that sent a wake-aware
-    /// heartbeat in the last 150 seconds (`supported`) honours a saved choice. Codex's listener never does and waits on
-    /// mentions only, which is all it ever gets. A Claude Code session's listener stops honouring it during a long turn
-    /// or when it is an older one, and then a saved choice other than mentions shows as mentions only for now, so it
-    /// doesn't look lost. Nil for a choice this version can't name.
-    static func shown(_ choice: SessionWakeChoice?, supported: Bool,
-                      harness: LiveSession.Harness?) -> SessionWakeShown? {
+    /// During a long turn or with an older listener, the server may go 150 seconds without a version 1 heartbeat.
+    /// People and the header then show “Mentions only for now” for a saved roundup or Every message.
+    /// The menu keeps the saved choice ticked.
+    static func shown(_ choice: SessionWakeChoice?, supported: Bool) -> SessionWakeShown? {
         guard let choice else { return nil }
-        if supported || choice == .mentions { return .choice(choice) }
-        return harness == .codex ? .choice(.mentions) : .mentionsForNow
+        return supported || choice == .mentions ? .choice(choice) : .mentionsForNow
     }
 }
 
@@ -90,8 +87,7 @@ enum SessionWakeShown: Equatable {
 enum SessionWakeWords {
     /// Its name, in the menus and People's tooltips.
     static let setting = "Messages from shared rooms"
-    /// What a Claude Code session gets while its saved choice isn't honoured, in its menu above the choices and in
-    /// People and the room's header.
+    /// What a session gets while its listener can't honour the saved choice.
     static let notInEffect = "Mentions only for now"
     /// Above the choices when the sessions a Team row changes have different choices.
     static let different = "Different settings"
@@ -100,13 +96,11 @@ enum SessionWakeWords {
     static func setting(count: Int) -> String { count > 1 ? "\(setting) (\(count) sessions)" : setting }
 }
 
-/// The owner's own live Claude Code sessions' wake choices, which the room header's pop-up, the room's and the sidebar
-/// cell's menus and Team's rows change. A choice applies when it is picked: everything showing the session shows it at
-/// once, and goes back when the server refuses it, with the failure shown once, where the pick was made, until a retry
-/// succeeds or another pick is made. Readings come from Team's poll, from People's, from a read of the session when its
-/// cell is under the pointer or its room opens, and from each save's reply. A read that started before a save of the
-/// same session finished is dropped, so it can't put the old choice back. Codex's listener still waits on mentions only,
-/// so a Codex session has no choice to make.
+/// The room header, sidebar and Team use the same wake choice for each of the person's live sessions.
+/// A pick shows everywhere at once. If the server refuses it, the previous choice returns and the failure stays
+/// where the pick was made until a retry succeeds or another pick is made. Team and People poll for choices.
+/// Opening a room, hovering over its cell and saving a choice also refresh it. A read that started before a save
+/// of the same session finished is dropped, so it can't put the old choice back.
 @MainActor
 final class SessionWakes: ObservableObject {
     struct Reading: Equatable {
@@ -162,8 +156,7 @@ final class SessionWakes: ObservableObject {
     private var lastWrite: [String: Int] = [:]
     private var generation = 0
 
-    /// The menu for `ids`, or nil when none of them can take a choice: the server is older than wake choices, or none
-    /// of the sessions is the person's own live Claude Code session.
+    /// The menu needs at least one editable session and a server that keeps wake choices.
     func menu(for ids: [String], social: SocialStore) -> Menu? {
         guard social.sessionWakeSupported, !ids.isEmpty else { return nil }
         let chosen = ids.map { saving[$0] ?? readings[$0].flatMap { SessionWakeChoice($0.wake) } }
@@ -174,18 +167,19 @@ final class SessionWakes: ObservableObject {
                     isEnabled: ids.allSatisfy { saving[$0] == nil }, count: ids.count, differs: Set(known).count > 1)
     }
 
-    /// The person's sessions a menu changes: their own live Claude Code sessions among `ids`.
+    /// LiveSessions already limits this list to the signed-in person's live sessions. A runner can set
+    /// COWCHAT_WAKE with `codex --no-daemon`. The hook ignores it under a shared app-server because one
+    /// process supplies the environment for many sessions. The owner can still choose here for each session.
     static func editable(_ ids: [String], live: [LiveSession]) -> [String] {
-        let claude = Set(live.filter { $0.harness == .claudeCode }.map(\.id))
-        return ids.filter(claude.contains)
+        let liveIDs = Set(live.map(\.id))
+        return ids.filter(liveIDs.contains)
     }
 
     /// What one of the person's sessions gets now, for the room's header: the choice saving, or else the one read, as
     /// it is honoured right now. Nil until it has been read.
     func shown(_ id: String) -> SessionWakeShown? {
         guard let reading = readings[id] else { return nil }
-        return SessionWakeChoice.shown(saving[id] ?? SessionWakeChoice(reading.wake), supported: reading.supported,
-                                       harness: .claudeCode)
+        return SessionWakeChoice.shown(saving[id] ?? SessionWakeChoice(reading.wake), supported: reading.supported)
     }
 
     func failure(at origin: Origin) -> Failure? { failures[origin] }
@@ -370,7 +364,7 @@ struct SessionWakeFailureLine: View {
     }
 }
 
-/// The session room's header pop-up, for the person's own live Claude Code session, drawn as a pop-up in a Mac toolbar
+/// The session room's header pop-up, for the person's own live session, drawn as a pop-up in a Mac toolbar
 /// is: what the session gets now in Body S, Text/Secondary, then 4 and Gallop's `chevronDown` at 14 in Icon/Tertiary,
 /// with no fill or edge at rest, so the People button stays the header's one filled control. It is 36 tall, as People
 /// is, 12 in at its start and 10 at its end, and takes People's hover, Button/Ghost/Hover in a capsule. Its menu holds
@@ -425,4 +419,17 @@ struct SessionWakeHeaderControl: View {
     }
 
     private var title: String { shown?.title ?? SessionWakeWords.setting }
+}
+
+extension SessionWakeHeaderControl {
+    @MainActor
+    init?(session: LiveSession, workspace: WorkspaceStore) {
+        let id = session.id
+        guard let menu = workspace.wakeMenu(for: [id]) else { return nil }
+        let origin = SessionWakes.Origin.room(id)
+        self.init(menu: menu, shown: workspace.sessionWakes.shown(id),
+                  failure: workspace.sessionWakes.failure(at: origin),
+                  choose: { workspace.chooseWake($0, for: [id], from: origin) },
+                  retry: { workspace.retryWake(at: origin) })
+    }
 }
