@@ -168,10 +168,11 @@ final class RoomPageRenderTests: XCTestCase {
              visibility: "private", lastActivity: nil, memberCount: nil, encrypted: false)
     }
 
-    /// The room as the main card shows it at `width`, with the People panel open or closed, saved as `name`.
+    /// The room as the main card shows it at `width`, with the People panel open or closed, saved as `name` when one
+    /// is given.
     @discardableResult
     private func render(_ roomID: String, in workspace: WorkspaceStore, store: ChatStore, width: CGFloat = 800,
-                        people: Bool = false, name: String) async throws -> SheetHost<some View> {
+                        people: Bool = false, name: String?) async throws -> SheetHost<some View> {
         workspace.showRoomPeople(people, keep: false)
         let room = room(roomID)
         await workspace.select(room: room, on: .accountGlobal)
@@ -185,7 +186,7 @@ final class RoomPageRenderTests: XCTestCase {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         host.settle(for: 0.6)
-        try host.snapshot(name)
+        if let name { try host.snapshot(name) }
         return host
     }
 
@@ -263,6 +264,43 @@ final class RoomPageRenderTests: XCTestCase {
         XCTAssertTrue(store.messages.isEmpty)
         XCTAssertFalse(session.labels.contains { $0.hasPrefix("Copy") }, "\(session.labels)")
     }
+
+    /// A copy puts the invite on the pasteboard and a line over the field saying what was copied, which goes after a
+    /// minute (shortened here) as well as when the room changes or a message arrives (Mac fixes, F4). The line pushes
+    /// the empty room's centred pill up by half its height.
+    func testTheCopyConfirmationShowsOverTheFieldThenGoes() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
+        let (workspace, store) = try await signedIn(on: server, session: live, messages: { _, _ in [] })
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("RoomPageRenderTests.\(UUID().uuidString)"))
+        ChatRoomView.pasteboard = pasteboard
+        ChatRoomView.copyConfirmationLifetime = .milliseconds(800)
+        defer {
+            ChatRoomView.pasteboard = .general
+            ChatRoomView.copyConfirmationLifetime = .seconds(60)
+            pasteboard.releaseGlobally()
+        }
+        let host = try await render("standup", in: workspace, store: store, name: nil)
+        let pill = { try host.action("Copy invite for an agent").frame.midY }
+        let before = try pill()
+
+        try host.press("Copy invite for an agent")
+        for _ in 0..<100 where pasteboard.string(forType: .string) == nil {
+            host.settle(for: 0.01)
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        host.settle(for: 0.1)
+        XCTAssertTrue(pasteboard.string(forType: .string)?.contains("cguest_render") ?? false, "The invite was copied")
+        XCTAssertGreaterThan(try pill(), before + 6, "A line over the field")
+        try host.snapshot("room-copy-confirmation")
+
+        for _ in 0..<100 where try pill() > before + 1 {
+            host.settle(for: 0.02)
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(try pill(), before, accuracy: 1, "The line went once its time was up")
+    }
 }
 
 /// An account connection holding three rooms and their histories, which knows the agent ID the store registered with,
@@ -293,7 +331,8 @@ private final class RenderConnection: CowchatConnectionProtocol {
     }
     func rename(roomID: String, name: String) async throws -> Room { throw CancellationError() }
     func destroy(roomID: String) async throws {}
-    func createInvite(roomID: String, singleUse: Bool) async throws -> String { throw CancellationError() }
+    /// An account room's guest invite, which only a copy asks for.
+    func createInvite(roomID: String, singleUse: Bool) async throws -> String { "cguest_render" }
     func listInvites(roomID: String) async throws -> [RoomInvite] { [] }
     func revokeInvite(inviteID: String) async throws {}
     func redeemInvite(token: String) async throws -> String { throw CancellationError() }

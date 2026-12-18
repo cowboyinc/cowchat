@@ -24,9 +24,11 @@ struct ChatRoomView: View {
     /// The feed's width when `isMessageListNearBottom` was last judged.
     @State private var feedWidth: CGFloat?
     @State private var newMessageCount = 0
-    /// What the last copy of the connect prompt carried, which the line over the field names until the room changes
-    /// or a message arrives.
+    /// What the last copy of the connect prompt carried, which the line over the field names until the room changes,
+    /// a message arrives or a minute passes (`copyConfirmationLifetime`).
     @State private var copiedAccess: ChatStore.CopiedAccess?
+    /// How many copies this view has made, so each starts the line's minute again.
+    @State private var copies = 0
     /// The list is revealed only after the initial bottom-anchor scroll, so a
     /// room switch never paints top-anchored content and animates it away.
     @State private var hasPositionedInitialScroll = false
@@ -159,6 +161,11 @@ struct ChatRoomView: View {
         .background(SemanticColor.surface500)
         .onChange(of: room.id) { _ in copiedAccess = nil }
         .onChange(of: store.messages.last?.id) { _ in copiedAccess = nil }
+        .task(id: copies) {
+            guard copiedAccess != nil else { return }
+            do { try await Task.sleep(for: Self.copyConfirmationLifetime) } catch { return }
+            copiedAccess = nil
+        }
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
             if isAccountRoom {
@@ -374,14 +381,20 @@ struct ChatRoomView: View {
                                wakes: workspace.sessionWakes)
     }
 
+    /// Where the copy action puts its text: the system's pasteboard, or a test's own.
+    static var pasteboard = NSPasteboard.general
+    /// How long the line confirming a copy stays, unless the room changes or a message arrives first.
+    static var copyConfirmationLifetime: Duration = .seconds(60)
+
     private func copyConnectPrompt() {
         Task {
             do {
                 let copied = try await store.copyableConnectPrompt(for: room)
-                let pasteboard = NSPasteboard.general
+                let pasteboard = Self.pasteboard
                 pasteboard.clearContents()
                 pasteboard.setString(copied.text, forType: .string)
                 copiedAccess = copied.access
+                copies += 1
             } catch is CancellationError {
                 return
             } catch {
