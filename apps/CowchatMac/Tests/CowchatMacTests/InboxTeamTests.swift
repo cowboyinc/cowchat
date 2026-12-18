@@ -89,7 +89,8 @@ final class InboxTeamTests: XCTestCase {
         let invitation = items[0]
         XCTAssertTrue(invitation.isOpenInvitation)
         XCTAssertEqual(invitation.title { _ in nil }, "Patrick Mandia")
-        XCTAssertEqual(invitation.message, "Invited you to join.")
+        XCTAssertEqual(invitation.roomColumn(rooms: []), "")
+        XCTAssertEqual(invitation.message, "Invited you to unread-counts.")
         XCTAssertEqual(invitation.invitationID, "invitation-1")
 
         XCTAssertEqual(items[1].title { _ in nil }, "Theo Park")

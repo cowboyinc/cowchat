@@ -167,12 +167,32 @@ final class SocialWireContractTests: XCTestCase {
         """#)
         XCTAssertEqual(contract.agents.map(\.name), ["Renzo_bot", "fix"])
         XCTAssertEqual(contract.agents.last?.discoverable, false)
+        XCTAssertNil(contract.sessionWakes)
         let today = try decode(SocialParticipants.self, #"""
         {"room_id":"r-live","name":"session-0b6f","owner_id":"renzo","history_policy":"full","encrypted":false,
          "slack_connected":false,"members":[\#(me),\#(renzo)],
          "agents":[{"id":"bot","owner_id":"renzo","name":"Renzo_bot","discoverable":true}]}
         """#)
         XCTAssertEqual(today.members.count, 2)
+        XCTAssertNil(today.sessionWakes)
+    }
+
+    func testParticipantsPreserveUnattributedAndUnrecognizedWakeChoices() throws {
+        let reply = try decode(SocialParticipants.self, #"""
+        {"room_id":"shared","name":"shared","owner_id":"me","history_policy":"full","encrypted":false,
+         "slack_connected":false,"members":[\#(me)],"agents":[
+           {"id":"session:old","owner_id":"me","name":"old","discoverable":false},
+           {"id":"session:new","owner_id":"me","name":"new","discoverable":false}],
+         "session_wakes":{
+           "session:old":{"harness":"claude","supported":false,
+             "wake":{"mode":"mentions","roundup_minutes":null,"set_by":null,"set_at":null}},
+           "session:new":{"harness":"codex","supported":true,"wake":{"mode":"future"}}}}
+        """#)
+        let wakes = try XCTUnwrap(reply.sessionWakes)
+        XCTAssertEqual(wakes["session:old"]?.wake, SocialWake(mode: "mentions"))
+        XCTAssertEqual(wakes["session:old"]?.supported, false)
+        XCTAssertEqual(wakes["session:new"]?.wake.mode, "future")
+        XCTAssertEqual(wakes["session:new"]?.supported, true)
     }
 
     // MARK: GET /social/v1/inbox
@@ -220,9 +240,9 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertEqual(try decode(InboxMarkReply.self, #"{"ids":[]}"#).ids, [])
     }
 
-    // MARK: GET /social/v1/team and /social/v1/setup, unchanged by the contract
+    // MARK: GET /social/v1/team and /social/v1/setup
 
-    func testTeamAsTheServerSendsIt() throws {
+    func testTeamBeforeSessionWakes() throws {
         let reply = try decode(TeamReply.self, #"""
         {"sharing":true,"people":[{"account":\#(renzo),"sessions":[
           {"id":"s-theirs","folder":"api","branch":"renzo/limits","state":"working",
@@ -237,6 +257,8 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertEqual(reply.people.first?.sessions.first?.room?.name, "limits")
         XCTAssertEqual(reply.people.first?.sessions.first?.repository, "cowboyinc/api")
         XCTAssertNotNil(reply.people.first?.sessions.first?.startedAt.cowchatDate)
+        let sessions = try XCTUnwrap(reply.people.first?.sessions)
+        XCTAssertTrue(sessions.allSatisfy { $0.wake == nil && $0.supported == nil })
     }
 
     func testSetupAsTheServerSendsIt() throws {
@@ -250,6 +272,11 @@ final class SocialWireContractTests: XCTestCase {
     }
 
     // MARK: GET /social/v1/capabilities
+
+    func testSessionWakeCapabilityIsOptional() throws {
+        XCTAssertEqual(try decode(SocialCapabilities.self, #"{"providers":[],"session_wake":1}"#).sessionWake, 1)
+        XCTAssertNil(try decode(SocialCapabilities.self, #"{"providers":[]}"#).sessionWake)
+    }
 
     /// `sender_stamps`: the server strips the `sender_account_id` and `sender_harness` a client sends and stamps its
     /// own. A server from before it sends none.
@@ -282,7 +309,18 @@ final class SocialWireContractTests: XCTestCase {
             XCTAssertNotNil(session.startedAt.cowchatDate, session.startedAt)
             XCTAssertTrue(session.endedAt.map { $0.cowchatDate != nil } ?? true)
         }
-        _ = try fixture("participants.json", as: SocialParticipants.self)
+        let participants = try fixture("participants.json", as: SocialParticipants.self)
+        let live = try XCTUnwrap(sessions.first { $0.endedAt == nil })
+        let entry = try XCTUnwrap(participants.sessionWakes?[live.agentId])
+        XCTAssertEqual(participants.sessionWakes?.count, 1)
+        XCTAssertTrue(participants.agents.contains { $0.id == live.agentId })
+        XCTAssertEqual(entry.harness, "claude", "Participants include the registered harness")
+        XCTAssertEqual(LiveSession.Harness(rawValue: entry.harness), LiveSession.Harness(rawValue: live.harness))
+        XCTAssertTrue(entry.supported)
+        XCTAssertEqual(entry.wake.mode, "roundup")
+        XCTAssertEqual(entry.wake.roundupMinutes, 60)
+        XCTAssertEqual(entry.wake.setBy, "owner")
+        XCTAssertNotNil(entry.wake.setAt?.cowchatDate)
         _ = try fixture("invitation-create.json", as: SocialRoomInvitation.self)
         XCTAssertTrue(try fixture("invitation-create.json", as: SocialAcknowledgement.self).ok)
         let inbox = try fixture("inbox.json", as: InboxReply.self)
@@ -299,7 +337,12 @@ final class SocialWireContractTests: XCTestCase {
         // `inbox/done` with `done: false`, Undo's request, answers with the same shape.
         XCTAssertEqual(try fixture("inbox-undone.json", as: InboxMarkReply.self).ids,
                        try fixture("inbox-done.json", as: InboxMarkReply.self).ids)
-        _ = try fixture("team.json", as: TeamReply.self)
+        let team = try fixture("team.json", as: TeamReply.self)
+        let session = try XCTUnwrap(team.people.first?.sessions.first)
+        XCTAssertEqual(session.id, live.agentId)
+        XCTAssertEqual(session.wake, entry.wake)
+        XCTAssertEqual(session.supported, entry.supported)
+        XCTAssertEqual(session.pullRequest?.number, 91)
         _ = try fixture("setup.json", as: SocialSetupReply.self)
         let credential = try fixture("credential-create.json", as: SocialCreatedAgent.self)
         XCTAssertNotNil(credential.expiresAt?.cowchatDate)

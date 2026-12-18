@@ -18,6 +18,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "hooks" / "session.py"
 spec = importlib.util.spec_from_file_location("cowchat_codex_hook", SCRIPT)
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
+# A test run started from a live session's COWCHAT_HOME would use its files.
+os.environ.pop("COWCHAT_HOME", None)
 
 
 class HookTests(unittest.TestCase):
@@ -97,6 +99,25 @@ class HookTests(unittest.TestCase):
                     hook.cowchat_binary()
                 config.unlink()
                 self.assertEqual(hook.cowchat_binary(), "cowchat")
+
+    def test_cowchat_home_takes_the_place_of_the_home_folders_cowchat(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root)
+            moved = home / "live/.cowchat"
+            moved.mkdir(parents=True)
+            cli = home / "Cowchat.app/Contents/Helpers/cowchat"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("#!/bin/sh\n")
+            cli.chmod(0o700)
+            (moved / "app-cli-binary").write_text(str(cli))
+            (moved / "app-cli-binary").chmod(0o600)
+            with patch.object(hook.Path, "home", return_value=home):
+                with patch.dict(os.environ, {"COWCHAT_HOME": str(moved)}):
+                    self.assertEqual(hook.cowchat_home(), moved)
+                    self.assertEqual(hook.cowchat_binary(), str(cli))
+                with patch.dict(os.environ, {"COWCHAT_HOME": ""}):
+                    self.assertEqual(hook.cowchat_home(), home / ".cowchat")
+                    self.assertEqual(hook.cowchat_binary(), "cowchat")
 
     def test_start_and_resume_keep_private_identity_out_of_context(self):
         with tempfile.TemporaryDirectory() as root:

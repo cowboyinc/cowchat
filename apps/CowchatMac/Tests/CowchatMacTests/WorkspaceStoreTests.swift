@@ -397,7 +397,7 @@ final class WorkspaceStoreTests: XCTestCase {
         preferences: ConnectionProfilePreferences,
         cleanup: () -> Void
     ) {
-        let suiteName = "WorkspaceStoreTests.\(UUID().uuidString)"
+        let suiteName = FileManager.default.temporaryDirectory.appendingPathComponent("WorkspaceStoreTests.\(UUID())").path
         let defaults = UserDefaults(suiteName: suiteName)!
         let preferences = ConnectionProfilePreferences(
             defaults: defaults,

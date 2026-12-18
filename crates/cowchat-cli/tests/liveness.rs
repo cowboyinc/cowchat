@@ -13,21 +13,13 @@ use tokio::io::copy_bidirectional;
 use tokio::process::Command;
 use tokio::time::sleep;
 
-/// Start a test server on a random TCP port; return (handle, tcp_addr, api_key, tmp).
-async fn start_test_server() -> (
-    tokio::task::JoinHandle<()>,
-    String,
-    String,
-    tempfile::TempDir,
-) {
-    let tmp_dir = tempfile::TempDir::new().unwrap();
-
-    let config = ServerConfig {
-        socket_path: tmp_dir.path().join("test.sock"),
-        tcp_addr: Some("127.0.0.1:0".into()),
+fn server_config(dir: &std::path::Path) -> ServerConfig {
+    ServerConfig {
+        socket_path: dir.join("test.sock"),
+        tcp_addr: None,
         http_addr: None,
-        db_path: tmp_dir.path().join("test.db"),
-        auth_key_path: tmp_dir.path().join("auth.key"),
+        db_path: dir.join("test.db"),
+        auth_key_path: dir.join("auth.key"),
         no_auth: false,
         allow_keyless_local: false,
         allow_private_webhooks: false,
@@ -37,7 +29,19 @@ async fn start_test_server() -> (
         trusted_proxy_ips: vec![],
         blob_idle_expiry_seconds: cowchat_server::server::DEFAULT_BLOB_IDLE_EXPIRY_SECS,
         max_rooms: None,
-    };
+    }
+}
+
+/// Start a test server on a random TCP port; return (handle, tcp_addr, api_key, tmp).
+async fn start_test_server() -> (
+    tokio::task::JoinHandle<()>,
+    String,
+    String,
+    tempfile::TempDir,
+) {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let mut config = server_config(tmp_dir.path());
+    config.tcp_addr = Some("127.0.0.1:0".into());
     let server = CowchatServer::new(config).unwrap();
     let tcp_addr = server.tcp_addr().unwrap().to_owned();
     let api_key = server.api_key().to_string();
@@ -1461,6 +1465,148 @@ async fn a_mention_wakes_a_mentions_only_wait_in_a_plain_room() {
         "{}",
         String::from_utf8_lossy(&woken.stderr)
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn junction_invite_wait_delivers_only_targeted_posts_once_across_restart() {
+    use std::process::Stdio;
+    use tokio::time::timeout;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut config = server_config(home.path());
+    config.http_addr = Some("127.0.0.1:0".into());
+    let server = CowchatServer::new(config).unwrap();
+    let url = format!("ws://{}/ws", server.http_addr().unwrap());
+    let key = server.api_key().to_owned();
+    let server = tokio::spawn(async move { server.run().await.unwrap() });
+    let owner = CowchatClient::connect_ws(&url, &key, "Owner", Some("owner"), vec![])
+        .await
+        .unwrap();
+    let room = owner
+        .create_room("cowboy-junction", None, None)
+        .await
+        .unwrap();
+    let invite = owner.create_invite(&room.room_id, true).await.unwrap();
+    let token = tempfile::NamedTempFile::new_in(home.path()).unwrap();
+    std::fs::write(token.path(), invite.token).unwrap();
+    let key_file = home.path().join("junction.key");
+    let cursor = home.path().join("junction.cursor");
+    std::fs::write(&cursor, "0\n").unwrap();
+
+    let cowchat = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cowchat"));
+        command
+            .env_clear()
+            .env("HOME", home.path())
+            .args(["--url", &url, "--key-file"])
+            .arg(&key_file)
+            .kill_on_drop(true);
+        command
+    };
+    let redeemed = cowchat()
+        .args(["invites", "redeem", "--token-file"])
+        .arg(token.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        redeemed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&redeemed.stderr)
+    );
+
+    let send = async |text: &str, flags: &[&str]| {
+        let sent = cowchat()
+            .args(["--name", "Author", "--agent-id", "author-17"])
+            .args(["send", &room.name, text])
+            .args(flags)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            sent.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sent.stderr)
+        );
+    };
+    let wait = || {
+        let mut command = cowchat();
+        command
+            .args(["--name", "Reviewer", "--agent-id", "review-42"])
+            .args(["wait", &room.name, "--loop", "--drain", "--mentions-only"])
+            .arg("--cursor-file")
+            .arg(&cursor)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let finish = async |child: tokio::process::Child, code: i32| {
+        let out = timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .expect("waiter did not exit")
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let expect_one = |stdout: &[u8], text: &str| {
+        // Parsing all of stdout as one message rejects duplicate or unrelated rows.
+        let message: cowchat_core::ChatMessage = serde_json::from_slice(stdout).unwrap();
+        assert_eq!(message.content, text);
+        assert_eq!(
+            std::fs::read_to_string(&cursor).unwrap().trim(),
+            message.seq.to_string()
+        );
+    };
+
+    let mut first = wait().spawn().unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let agents = owner.list_agents(Some(&room.room_id)).await.unwrap();
+            if agents
+                .iter()
+                .any(|a| a.agent_id == "review-42" && a.status.as_deref() == Some("waiting"))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("reviewer never started waiting in Junction");
+
+    for (text, flags) in [
+        ("Ordinary update", &[][..]),
+        ("FYI @Reviewer", &[]),
+        ("For the owner", &["--mention", "owner"]),
+    ] {
+        send(text, flags).await;
+        assert!(
+            timeout(Duration::from_millis(200), first.wait())
+                .await
+                .is_err(),
+            "{text:?} woke the reviewer"
+        );
+    }
+    send("Please check the change", &["--mention", "review-42"]).await;
+    expect_one(&finish(first, 0).await, "Please check the change");
+
+    // The correction lands while the agent handles the first post.
+    send(
+        "Correction",
+        &["--mention", "owner", "--mention", "review-42", "--end"],
+    )
+    .await;
+    let second = wait().spawn().unwrap();
+    expect_one(&finish(second, 3).await, "Correction");
+
+    let idle = wait().args(["--idle-timeout", "1"]).spawn().unwrap();
+    assert!(finish(idle, 2).await.is_empty());
     server.abort();
 }
 

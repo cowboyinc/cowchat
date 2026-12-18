@@ -55,6 +55,13 @@ struct SidebarCell<Menu: View>: View {
     let open: () -> Void
     /// Add person, on the cell of one of the person's live sessions' rooms.
     var addPerson: (() -> Void)?
+    /// The right-click menu's items a screen reader lists by name, as the session's wake choices.
+    var namedActions: [MacNamedAction] = []
+    /// Retry for a wake choice picked in this cell's menu that the server refused. It takes the end slot in Text/Error,
+    /// so the cell stays one line. Nil when nothing failed.
+    var retryFailed: (() -> Void)?
+    /// Called as the pointer comes over the cell, so a session's menu can read what it shows first.
+    var hovered: (() -> Void)?
     @ViewBuilder var menu: () -> Menu
     @State private var isHovering = false
 
@@ -67,16 +74,25 @@ struct SidebarCell<Menu: View>: View {
             }
             .buttonStyle(.plain)
             .contextMenu { menu() }
-            .macAccessibleAction(label: accessibilityLabel, value: accessibilityValue, action: open)
+            .macAccessibleAction(label: accessibilityLabel, value: accessibilityValue, namedActions: namedActions,
+                                 action: open)
 
-            if let addPerson {
+            if let retryFailed {
+                // Over the end slot, outside the cell's button, ending where the time does.
+                SidebarRetryButton(retry: retryFailed)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, 10)
+            } else if let addPerson {
                 // Its 28 press area ends 4 from the row's end, so its glyph is centred on the marks' 246.
                 AddPersonButton(name: name, isShown: isHovering, action: addPerson)
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .padding(.trailing, 4)
             }
         }
-        .onHover { isHovering = $0 }
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering { hovered?() }
+        }
     }
 
     /// The harness mark's size in the 18 place slot, level with the 16 glyphs the other kinds draw.
@@ -100,7 +116,7 @@ struct SidebarCell<Menu: View>: View {
                 .padding(.trailing, 8)
             endSlot
                 .frame(minWidth: 40, alignment: .trailing)
-                .opacity(addPerson != nil && isHovering ? 0 : 1)
+                .opacity(retryFailed != nil || (addPerson != nil && isHovering) ? 0 : 1)
         }
         .padding(.horizontal, 10)
         .frame(height: 36)
@@ -194,6 +210,27 @@ extension SidebarCell where Menu == EmptyView {
          isSelected: Bool, open: @escaping () -> Void) {
         self.init(name: name, placeIcon: placeIcon, connection: connection, time: time, isSelected: isSelected,
                   open: open, menu: { EmptyView() })
+    }
+}
+
+/// Retry in a cell's end slot, in Caption, Text/Error, after a wake choice picked in the cell's menu was refused. Its
+/// tooltip says what didn't change. Pressing it picks the same choice again.
+private struct SidebarRetryButton: View {
+    let retry: () -> Void
+
+    var body: some View {
+        Button(action: retry) {
+            // copy:
+            Text("Retry")
+                .gallopText(.caption, color: SemanticColor.textError)
+                .frame(height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // copy:
+        .help("\(SessionWakeWords.setting) didn't change. Retry.")
+        // copy:
+        .macAccessibleAction(label: "Retry", value: "\(SessionWakeWords.setting) didn't change", action: retry)
     }
 }
 

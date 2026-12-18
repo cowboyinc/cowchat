@@ -128,9 +128,13 @@ public struct TeamSession: Decodable, Equatable, Identifiable {
     /// The repository its folder's GitHub remote names, "owner/name" as `MessagePullRequest.repository` names one,
     /// when the hook sent it (navigation note, section 9.3, a question for Chad).
     public var repository: String?
+    public let wake: SocialWake?
+    /// A recent versioned heartbeat does not say which rooms the runner listens in.
+    public let supported: Bool?
 
     public init(id: String, folder: String, branch: String, state: String?, startedAt: String, room: RoomRef?,
-                pullRequest: MessagePullRequest?, pullRequestAt: String? = nil, repository: String? = nil) {
+                pullRequest: MessagePullRequest?, pullRequestAt: String? = nil, repository: String? = nil,
+                wake: SocialWake? = nil, supported: Bool? = nil) {
         self.id = id
         self.folder = folder
         self.branch = branch
@@ -140,5 +144,7 @@ public struct TeamSession: Decodable, Equatable, Identifiable {
         self.pullRequest = pullRequest
         self.pullRequestAt = pullRequestAt
         self.repository = repository
+        self.wake = wake
+        self.supported = supported
     }
 }

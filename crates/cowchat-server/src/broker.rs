@@ -127,8 +127,13 @@ impl Broker {
         };
         allowed.then(|| agent.api_key.clone())
     }
+    /// The lock holds no data, so a panic while it was held leaves nothing in
+    /// it to distrust. Recovering from the poison keeps that panic from
+    /// failing every later registration and disconnect.
     pub fn lock_agent_lifecycle(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.agent_lifecycle.lock().unwrap()
+        self.agent_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn is_hosted(&self) -> bool {
@@ -727,5 +732,22 @@ mod tests {
             JoinRoomError::Destroyed,
             "authoritative absence still rejects admission after cache eviction"
         );
+    }
+
+    #[test]
+    fn a_panic_under_the_agent_lifecycle_lock_does_not_block_later_callers() {
+        let broker = Arc::new(Broker::new(
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+        ));
+        let holder = broker.clone();
+        let panicked = std::thread::spawn(move || {
+            let _guard = holder.lock_agent_lifecycle();
+            panic!("a registration fails while holding the lock");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(broker.agent_lifecycle.is_poisoned());
+        drop(broker.lock_agent_lifecycle());
     }
 }

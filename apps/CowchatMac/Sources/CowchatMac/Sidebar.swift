@@ -518,12 +518,20 @@ private struct SidebarList: View {
             case .idle: return nil
             }
         }
+        let wakeIDs = room.isArchived ? [] : room.session.map { [$0.id] } ?? []
+        let wakeMenu = workspace.wakeMenu(for: wakeIDs)
+        let origin = SessionWakes.Origin.sidebar(room.session?.id ?? "")
+        let chooseWake: (SessionWakeChoice) -> Void = { workspace.chooseWake($0, for: wakeIDs, from: origin) }
         return SidebarCell(
             name: room.room.name, placeIcon: placeIcon, connection: connection, mark: mark,
             time: room.time(relativeTo: now), isUnread: room.isUnread,
             isSelected: workspace.highlightsInSidebar(room.room, on: room.server),
             open: { Task { await workspace.select(room: room.room, on: room.server) } },
-            addPerson: room.session.map { session in { workspace.presentAddPerson(to: session) } }
+            addPerson: room.session.map { session in { workspace.presentAddPerson(to: session) } },
+            namedActions: SessionWakeMenuItems.namedActions(wakeMenu, choose: chooseWake),
+            retryFailed: !wakeIDs.isEmpty && workspace.sessionWakes.failure(at: origin) != nil
+                ? { workspace.retryWake(at: origin) } : nil,
+            hovered: room.session.map { session in { workspace.refreshWake(of: session) } }
         ) {
             if room.isArchived {
                 Button("Unarchive") { store.unarchive(room.room) }
@@ -531,6 +539,9 @@ private struct SidebarList: View {
                 if let session = room.session {
                     // copy:
                     Button("Add person…") { workspace.presentAddPerson(to: session) }
+                }
+                if let wakeMenu {
+                    SessionWakeMenuItems(menu: wakeMenu, choose: chooseWake)
                 }
                 Button("Rename") { store.presentRename(room.room) }
                     .disabled(!store.canRename(room.room))
