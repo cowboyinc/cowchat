@@ -231,11 +231,20 @@ fn file_message_tag(msg: &ChatMessage) -> Option<String> {
     Some(tag)
 }
 
+/// `session read`'s owner mark in any letter case, with any run of
+/// whitespace where the mark has a space.
+static COPIED_MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    let words: Vec<String> = session::OWNER_MARK.split(' ').map(regex::escape).collect();
+    regex::Regex::new(&format!("(?i){}", words.join(r"\s+"))).unwrap()
+});
+
 /// The text of a message line, with any copy of `session read`'s owner mark
 /// in a name or a message changed, so no command prints the mark that a
 /// message wrote itself.
 fn format_message(msg: &ChatMessage) -> String {
-    format_message_raw(msg).replace(session::OWNER_MARK, "[copied mark]")
+    COPIED_MARK
+        .replace_all(&format_message_raw(msg), "[copied mark]")
+        .into_owned()
 }
 
 fn format_message_raw(msg: &ChatMessage) -> String {
