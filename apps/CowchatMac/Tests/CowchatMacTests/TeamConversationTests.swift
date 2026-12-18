@@ -137,6 +137,150 @@ final class TeamConversationTests: XCTestCase {
         XCTAssertNil(workspace.messagingSessionID)
     }
 
+    // MARK: The conversation room
+
+    /// The conversation room as the main card shows it, once its store has it selected.
+    private func roomHost(_ workspace: WorkspaceStore, _ store: ChatStore,
+                          people: Bool = false) async throws -> SheetHost<some View> {
+        workspace.showRoomPeople(people, keep: false)
+        let room = try XCTUnwrap(store.rooms.first { $0.id == "room-id" })
+        await workspace.select(room: room, on: .accountGlobal)
+        let host = SheetHost(ChatRoomView(room: room, isSidebarVisible: .constant(true))
+                                .environmentObject(store)
+                                .environmentObject(workspace)
+                                .environmentObject(workspace.liveSessions),
+                             size: CGSize(width: people ? 1100 : 800, height: 520))
+        try await until { workspace.participants["room-id"] != nil }
+        host.settle(for: 0.3)
+        return host
+    }
+
+    /// Return in the room's field, as the keyboard sends it.
+    private func pressReturn<Content: View>(in host: SheetHost<Content>) throws {
+        func fields(_ view: NSView) -> [ComposerTextView] {
+            ((view as? ComposerTextView).map { [$0] } ?? []) + view.subviews.flatMap(fields)
+        }
+        try XCTUnwrap(fields(host.view).first).doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        host.settle()
+    }
+
+    /// Until Nico approves, the room says it waits for him, Send is off, and neither Return nor a send from elsewhere
+    /// sends: the draft stays in the field.
+    func testTheRoomWaitsForTheOwnerWithSendOffAndTheDraftKept() async throws {
+        let (workspace, store, connection) = try await signedIn()
+        await workspace.message(try row("session:codex", in: workspace))
+        XCTAssertEqual(store.selectedRoomID, "room-id")
+        let host = try await roomHost(workspace, store)
+        store.draft = "Can you check the build on fee-ledger?"
+        host.settle()
+
+        XCTAssertEqual(workspace.conversationWaitingLine(roomID: "room-id"), "Waiting for Nico to approve")
+        XCTAssertFalse(try host.action("Send message").isEnabled)
+        try pressReturn(in: host)
+        await workspace.sendAccountDraft(in: store, roomID: "room-id")
+        XCTAssertTrue(connection.sent.isEmpty)
+        XCTAssertEqual(store.draft, "Can you check the build on fee-ledger?", "The draft stays")
+        try host.snapshot("conversation-waiting")
+
+        // The poll that finds the approval turns Send on.
+        state.value = "approved"
+        await workspace.social.refresh()
+        host.settle()
+        XCTAssertNil(workspace.conversationWaitingLine(roomID: "room-id"))
+        XCTAssertTrue(try host.action("Send message").isEnabled)
+        try pressReturn(in: host)
+        try await until { !connection.sent.isEmpty }
+        XCTAssertEqual(connection.sent.map(\.content), ["Can you check the build on fee-ledger?"])
+        XCTAssertEqual(connection.sent.first?.mentions, ["session:codex"])
+    }
+
+    /// Once Nico approves, Message's room sends `draft` with only `session`'s ID in its mentions, put there directly
+    /// rather than read from the text. Returns what was sent.
+    private func sendAfterApproval(sessions: [String], session: String, agentName: String,
+                                   draft: String) async throws -> (content: String, mentions: [String]) {
+        let (workspace, store, connection) = try await signedIn(sessions: sessions, session: session,
+                                                                agentName: agentName)
+        await workspace.message(try row(session, in: workspace))
+        state.value = "approved"
+        await workspace.social.refresh()
+        let host = try await roomHost(workspace, store)
+        store.draft = draft
+        host.settle()
+        try host.press("Send message")
+        try await until { !connection.sent.isEmpty }
+        return try XCTUnwrap(connection.sent.first.map { ($0.content, $0.mentions) })
+    }
+
+    /// Codex and Claude Code on one branch, both named fee-ledger: the Codex session pressed is the one mentioned,
+    /// though the draft names neither.
+    func testApprovalSendsToTheChosenSessionWhenClaudeAndCodexShareABranch() async throws {
+        let sent = try await sendAfterApproval(
+            sessions: [
+                teamSession("session:codex", harness: "codex", folder: "dashboard", branch: "nico/fee-ledger",
+                            started: "15:00"),
+                teamSession("session:claude", harness: "claude-code", folder: "dashboard", branch: "nico/fee-ledger",
+                            started: "15:05"),
+            ],
+            session: "session:codex", agentName: "fee-ledger", draft: "Please run the tests.")
+        XCTAssertEqual(sent.content, "Please run the tests.")
+        XCTAssertEqual(sent.mentions, ["session:codex"])
+    }
+
+    /// A session named nico, after its folder, in a room whose owner's handle is nico: typing @nico would name Nico by
+    /// his handle first. The session's ID goes instead.
+    func testApprovalSendsToTheSessionWhenItsNameIsAPersonsHandle() async throws {
+        let sent = try await sendAfterApproval(
+            sessions: [teamSession("session:nico", harness: "claude-code", folder: "nico", branch: "main",
+                                   started: "15:00")],
+            session: "session:nico", agentName: "nico", draft: "@nico can you look at the failing test?")
+        XCTAssertEqual(sent.mentions, ["session:nico"], "Not account:nico")
+    }
+
+    /// A session named after a folder with a space: typing @Demo Project would stop at the space. The session's ID
+    /// goes instead.
+    func testApprovalSendsToTheSessionWhenItsFolderHasASpace() async throws {
+        let sent = try await sendAfterApproval(
+            sessions: [teamSession("session:demo", harness: "codex", folder: "Demo Project", branch: "main",
+                                   started: "15:00")],
+            session: "session:demo", agentName: "Demo Project", draft: "@Demo Project run the build")
+        XCTAssertEqual(sent.mentions, ["session:demo"])
+    }
+
+    /// Nico's side of an approved conversation with his own session: People offers him Leave, as it does Patrick, and
+    /// neither Add sessions, a bot, nor removing the session; the room offers no guest link. Leave ends the room.
+    func testAConversationOffersLeaveToBothAndNoOtherManagement() async throws {
+        state.value = "approved"
+        server.routes["DELETE /social/v1/rooms/room-id/membership"] = { [state] _ in
+            state.value = nil
+            return (200, #"{"ok":true}"#)
+        }
+        let (workspace, store, _) = try await signedIn(as: nico)
+        try await until { store.rooms.contains { $0.id == "room-id" } }
+        XCTAssertTrue(workspace.isConversation("room-id", on: .accountGlobal))
+        XCTAssertFalse(workspace.offersConnectPrompt(roomID: "room-id", on: .accountGlobal),
+                       "Nico owns the room, and still it takes no guests")
+        let room = try await roomHost(workspace, store)
+        XCTAssertFalse(room.labels.contains { $0.hasPrefix("Copy") }, "\(room.labels)")
+
+        let ownSession = LiveSession(id: "session:other", harness: .codex, folder: "cowboy", branch: "nico/store-feed",
+                                     startedAt: Date())
+        let list = try XCTUnwrap(workspace.participants["room-id"])
+        let people = RoomPeopleList(room: list, viewerID: "nico", bots: [], isConversation: true)
+        XCTAssertTrue(people.canLeave, "The session's owner may leave")
+        XCTAssertFalse(people.canRemove(try XCTUnwrap(list.agents.first)), "Nor remove the session")
+        XCTAssertTrue(RoomPeopleList(room: list, viewerID: "patrick", bots: [], isConversation: true).canLeave)
+        let panel = SheetHost(RoomPeoplePanel(social: workspace.social, roomID: "room-id",
+                                              participants: workspace.participants, sessions: [ownSession],
+                                              isConversation: workspace.isConversation("room-id", on: .accountGlobal)),
+                              size: CGSize(width: RoomPeoplePanel.width, height: 480))
+        panel.settle(for: 0.3)
+        XCTAssertEqual(panel.labels, ["Leave"], "No Add sessions, no bots, no Remove from room…")
+        try panel.press("Leave")
+        try await until { !self.server.calls("DELETE", "/social/v1/rooms/room-id/membership").isEmpty }
+        try await until { workspace.social.rooms.isEmpty }
+        XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room-id/membership").map(\.key), ["csoc_device"])
+    }
+
     /// A refused Message, such as one for a session that ended since the page was read, says so and opens nothing.
     func testARefusedMessageSaysSoAndOpensNothing() async throws {
         let (workspace, store, _) = try await signedIn()

@@ -102,6 +102,16 @@ struct ChatRoomView: View {
         isAccountRoom && workspace.social.rooms.first { $0.roomId == room.id }?.session != nil
     }
 
+    /// Whether this is a teammate's conversation with one session (Google teams plan, T3), which offers both people
+    /// Leave in People and none of a room's management.
+    private var isConversation: Bool { workspace.isConversation(room.id, on: workspace.activeServer) }
+
+    /// The line over the field while a conversation waits for its owner's approval, when Send is off and the draft
+    /// stays.
+    private var conversationWaitingLine: String? {
+        isAccountRoom ? workspace.conversationWaitingLine(roomID: room.id) : nil
+    }
+
     /// The @names this room's messages and composer draw in the accent. In an account room they are its participants,
     /// the names a mention can resolve to, once they have loaded; before that, and in other rooms, the live sessions
     /// of the room's owner when that is the viewer, and the people the app knows.
@@ -260,7 +270,7 @@ struct ChatRoomView: View {
                     }
                     if !store.isLocalConnection {
                         Button("Artifact…") { isArtifactPresented = true }
-                        if !isAccountRoom || ownsRoom {
+                        if !isAccountRoom || (ownsRoom && !isConversation) {
                             Button("Invites…") { isInvitesPresented = true }
                         }
                         if !store.connectionProfile.apiKey.hasPrefix("csoc_") {
@@ -280,14 +290,14 @@ struct ChatRoomView: View {
                     // Rename and destroy are creator-only, so for other
                     // agents' rooms they are hidden rather than left as
                     // permanently disabled clutter.
-                    if store.canRename(room) {
+                    if store.canRename(room) && !isConversation {
                         Button("Rename room") { store.presentRename(room) }
                     }
                     Button("Archive room") { Task { await store.archive(room) } }
                     if !store.connectionStatus.isConnected {
                         Button("Reconnect") { store.start() }
                     }
-                    if store.canDestroy(room) {
+                    if store.canDestroy(room) && !isConversation {
                         Divider()
                         Button("Destroy room…", role: .destructive) {
                             isDestroyConfirmationPresented = true
@@ -378,7 +388,7 @@ struct ChatRoomView: View {
                                sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
                                roomSessionID: workspace.roomSession(of: room.id)?.id,
                                harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
-                               wakes: workspace.sessionWakes)
+                               wakes: workspace.sessionWakes, isConversation: isConversation)
     }
 
     /// Where the copy action puts its text: the system's pasteboard, or a test's own.
@@ -892,13 +902,22 @@ struct ChatRoomView: View {
                 }
                 .gallopText(.caption, color: SemanticColor.textTertiary)
                 .padding(.bottom, 8)
+            } else if let conversationWaitingLine {
+                Label {
+                    Text(conversationWaitingLine)
+                } icon: {
+                    GallopIconView(icon: .thinking, fallbackSystemName: "clock", size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
             }
 
             ComposerInputRow(
                 composer: store.composer,
                 placeholder: "Message \(title)",
                 isEnabled: isRoomWritable,
-                isSendable: store.connectionStatus.isConnected && isRoomWritable,
+                // A conversation's draft stays in the field until its owner approves.
+                isSendable: store.connectionStatus.isConnected && isRoomWritable && conversationWaitingLine == nil,
                 mentionMarks: mentionMarks,
                 onSubmit: sendDraft
             )
@@ -910,8 +929,13 @@ struct ChatRoomView: View {
     }
 
     /// Sends the draft. In an account room, its @ words become mentions of the room's people, sessions and bots
-    /// (`WorkspaceStore.sendAccountDraft`).
+    /// (`WorkspaceStore.sendAccountDraft`). A conversation's draft mentions its session, and stays until its owner
+    /// approves (`WorkspaceStore.sendConversationDraft`).
     private func sendDraft() {
+        if isAccountRoom, isConversation {
+            workspace.sendConversationDraft(in: store, roomID: room.id)
+            return
+        }
         guard isAccountRoom, store.draft.contains("@") else {
             store.sendDraft()
             return

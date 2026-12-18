@@ -258,6 +258,11 @@ final class WorkspaceStore: ObservableObject {
             guard let self else { return }
             self.liveSessions.update(from: rooms, viewerID: self.social.account?.id)
             self.scheduleSessionRoomArchive()
+            let conversations = Dictionary(
+                rooms.filter(\.isConversation).map { ($0.roomId, ConversationRoom(ownerID: $0.ownerId,
+                                                                                 conversation: $0.conversation)) },
+                uniquingKeysWith: { first, _ in first })
+            if conversations != self.conversations { self.conversations = conversations }
         }
         .store(in: &self.watchingSocial)
         return social
@@ -366,8 +371,13 @@ final class WorkspaceStore: ObservableObject {
 
     /// Sends the draft of an account room, with its @ words as mentions of the room's people, sessions and bots. When
     /// the room's participants haven't loaded and the draft has an @, it waits for them, then reads the mentions from
-    /// the draft as it is when sent, so an edit made meanwhile goes out with its own mentions.
+    /// the draft as it is when sent, so an edit made meanwhile goes out with its own mentions. A conversation room's
+    /// draft goes as `sendConversationDraft` sends it.
     func sendAccountDraft(in store: ChatStore, roomID: String) async {
+        if isConversation(roomID, on: .accountGlobal) {
+            sendConversationDraft(in: store, roomID: roomID)
+            return
+        }
         var list = participants[roomID]
         if list == nil, store.draft.contains("@") {
             list = await participants.load(roomID)
@@ -387,6 +397,54 @@ final class WorkspaceStore: ObservableObject {
         guard let room = social.rooms.first(where: { $0.roomId == roomID }), let session = room.session,
               !liveSessions.hasEnded(session) else { return nil }
         return SocialAgent(id: session.agentId, ownerId: room.ownerId, name: room.name, discoverable: false)
+    }
+
+    // MARK: Conversations with a teammate's session
+
+    /// An account room that is a teammate's conversation with one session (Google teams plan, T3): the session's owner,
+    /// and the conversation's record, as the account's room list last gave them.
+    struct ConversationRoom: Equatable {
+        let ownerID: String
+        let conversation: SocialRoom.Conversation?
+    }
+
+    /// The account's conversation rooms by room ID, published apart from the room list and only when one changes, so a
+    /// room view redraws when its owner approves.
+    @Published private(set) var conversations: [String: ConversationRoom] = [:]
+
+    /// The conversation an account room holds: who asked, the session, and whether its owner has approved. Nil for
+    /// any other room.
+    func conversation(inRoom roomID: String) -> SocialRoom.Conversation? {
+        conversations[roomID]?.conversation
+    }
+
+    /// Whether a room is a teammate's conversation with one session, which both people can only leave: the server
+    /// refuses invitations, guest links, renaming, deleting and removing either person or the session there.
+    func isConversation(_ roomID: String, on server: Server) -> Bool {
+        server == .accountGlobal && conversations[roomID] != nil
+    }
+
+    // copy:
+    /// What a conversation room says over its field until its owner approves, when the server refuses every message
+    /// in it: "Waiting for Nico to approve" to the person who asked, by the owner's first name once the room's people or
+    /// the Team page have named him, and to the owner where they answer. Nil once approved, and in any other room.
+    func conversationWaitingLine(roomID: String) -> String? {
+        guard let room = conversations[roomID], room.conversation?.isApproved != true else { return nil }
+        if room.ownerID == social.account?.id { return "Waiting for your approval in the Inbox" }
+        let owner = participants[roomID]?.members.first { $0.id == room.ownerID }
+            ?? team.people.first { $0.account.id == room.ownerID }?.account
+        return owner.map { "Waiting for \(InboxItem.firstName(of: $0.displayName)) to approve" } ?? "Waiting for approval"
+    }
+
+    /// Sends a conversation room's draft once its owner has approved, with the session's ID as its mention, put there
+    /// directly. The typed text is never resolved for it, since an @ word can name a person's handle before a session
+    /// and stops at a space. Until approval nothing goes and the draft stays. True when the draft went.
+    @discardableResult
+    func sendConversationDraft(in store: ChatStore, roomID: String) -> Bool {
+        guard store.selectedRoomID == roomID, let conversation = conversation(inRoom: roomID),
+              conversation.isApproved else { return false }
+        store.sendDraft(mentions: [conversation.sessionId])
+        return true
     }
 
     // MARK: Sessions and their rooms
@@ -1083,10 +1141,11 @@ final class WorkspaceStore: ObservableObject {
     var canRedeemInvite: Bool { true }
 
     /// Whether a room offers its copy action (`ChatStore.copyPromptTitle`): every room but an account room someone
-    /// else owns, since only an account room's owner can mint the guest invite the prompt carries.
+    /// else owns, since only an account room's owner can mint the guest invite the prompt carries, and a conversation
+    /// with a teammate's session, which takes no guests.
     func offersConnectPrompt(roomID: String, on server: Server) -> Bool {
         guard server == .accountGlobal else { return true }
-        guard let viewer = social.account?.id else { return false }
+        guard let viewer = social.account?.id, !isConversation(roomID, on: server) else { return false }
         return social.rooms.first { $0.roomId == roomID }?.ownerId == viewer
     }
 
