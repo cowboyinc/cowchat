@@ -219,8 +219,11 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
     providers.sort();
     // `sender_stamps`: this server removes `sender_account_id` and
     // `sender_harness` from what a client sends and stamps its own.
+    // `sender_stamps_every_start`: it also removes, at every start, a stored
+    // one it didn't stamp, which a server that only says `sender_stamps`
+    // did once.
     Json(
-        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true}),
+        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true,"sender_stamps_every_start":true}),
     )
 }
 fn escape_html(value: &str) -> String {

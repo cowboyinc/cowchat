@@ -712,8 +712,11 @@ fn session_line(message: &cowchat_core::ChatMessage, owner: Option<&str>) -> Str
 }
 
 /// Whether the server says it stamps senders: it replaces any sender a client
-/// writes in a message with its own. Without that a client could write the
-/// owner's account in its own message. Any failure counts as no.
+/// writes in a message with its own, and at every start removes a stored one
+/// it didn't stamp (`sender_stamps_every_start`). Without that a client could
+/// write the owner's account in its own message, or leave it in one an older
+/// server stored. A server that only says `sender_stamps` removed stored ones
+/// once. Any failure counts as no.
 async fn stamps_senders(url: &str) -> bool {
     let Ok(endpoint) = http_url(url, "/social/v1/capabilities") else {
         return false;
@@ -730,7 +733,10 @@ async fn stamps_senders(url: &str) -> bool {
     response
         .json::<serde_json::Value>()
         .await
-        .is_ok_and(|capabilities| capabilities["sender_stamps"] == true)
+        .is_ok_and(|capabilities| {
+            capabilities["sender_stamps"] == true
+                && capabilities["sender_stamps_every_start"] == true
+        })
 }
 
 /// `session read`: the room's messages after `since_seq`, one line each, over
@@ -1051,12 +1057,35 @@ mod tests {
         let says = |status, body| async move {
             super::stamps_senders(&capabilities_server(status, body).await).await
         };
-        assert!(says("200 OK", r#"{"sender_stamps":true}"#).await);
-        assert!(!says("200 OK", r#"{"sender_stamps":false}"#).await);
-        assert!(!says("200 OK", r#"{"providers":[]}"#).await);
-        assert!(!says("200 OK", r#"{"sender_stamps":"true"}"#).await);
-        assert!(!says("200 OK", "not json").await);
-        assert!(!says("500 Internal Server Error", r#"{"sender_stamps":true}"#).await);
+        assert!(
+            says(
+                "200 OK",
+                r#"{"sender_stamps":true,"sender_stamps_every_start":true}"#
+            )
+            .await
+        );
+        // A server from before the check at every start says only this.
+        assert!(!says("200 OK", r#"{"sender_stamps":true}"#).await);
+        assert!(!says("200 OK", r#"{"sender_stamps_every_start":true}"#).await);
+        for body in [
+            r#"{"sender_stamps":false,"sender_stamps_every_start":true}"#,
+            r#"{"sender_stamps":true,"sender_stamps_every_start":false}"#,
+            r#"{"sender_stamps":true,"sender_stamps_every_start":"true"}"#,
+            r#"{"sender_stamps":"true","sender_stamps_every_start":true}"#,
+            r#"{"sender_stamps":true,"sender_stamps_every_start":1}"#,
+            r#"{"sender_stamps":true,"sender_stamps_every_start":null}"#,
+            r#"{"providers":[]}"#,
+            "not json",
+        ] {
+            assert!(!says("200 OK", body).await, "{body}");
+        }
+        assert!(
+            !says(
+                "500 Internal Server Error",
+                r#"{"sender_stamps":true,"sender_stamps_every_start":true}"#
+            )
+            .await
+        );
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = closed.local_addr().unwrap();
         drop(closed);

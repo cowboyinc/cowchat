@@ -485,6 +485,10 @@ async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
         .await
         .unwrap();
     assert_eq!(capabilities["sender_stamps"], true, "{capabilities}");
+    assert_eq!(
+        capabilities["sender_stamps_every_start"], true,
+        "{capabilities}"
+    );
     let chad = login(&base, "github", "9001", None).await;
     let ryan = login(&base, "github", "9002", None).await;
     let chad_id = name(&base, &chad, "chad", "Chad DePue").await;
