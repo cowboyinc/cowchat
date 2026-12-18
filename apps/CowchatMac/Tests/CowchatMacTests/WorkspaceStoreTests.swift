@@ -191,6 +191,8 @@ final class WorkspaceStoreTests: XCTestCase {
         XCTAssertTrue(workspace.saveGlobalConfiguration(url: "wss://cloud.invalid/ws", apiKey: "replacement"))
         XCTAssertTrue(workspace.accountGlobal === accountStore)
         XCTAssertEqual(workspace.social.savedSession?.endpoint.absoluteString, "wss://cloud.invalid/ws")
+        XCTAssertFalse(workspace.switchNeedsSignOut(url: "wss://cloud.invalid/ws"))
+        XCTAssertTrue(workspace.switchNeedsSignOut(url: "wss://other.invalid/ws"))
         XCTAssertFalse(workspace.saveGlobalConfiguration(url: "wss://other.invalid/ws", apiKey: "other"))
         XCTAssertEqual(workspace.global?.connectionProfile.endpointURL?.absoluteString, "wss://cloud.invalid/ws")
         XCTAssertEqual(try fixture.preferences.loadConfiguredCloudProfile()?.apiKey, "replacement")

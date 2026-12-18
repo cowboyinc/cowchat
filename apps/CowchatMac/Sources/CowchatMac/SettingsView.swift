@@ -238,6 +238,11 @@ struct SettingsView: View {
                     CapsuleField(placeholder: "API key", text: $cloudAPIKey, isSecure: true,
                                  onSubmit: saveCloudConfiguration)
                     GlobalServerNotice(store: workspace.global ?? workspace.local, hasGlobal: workspace.global != nil)
+                    if switchNeedsSignOut {
+                        // copy:
+                        Text("Your account is on another server. Connecting here signs you out of it first.")
+                            .gallopText(.caption, color: SemanticColor.textSecondary)
+                    }
                     HStack(spacing: 10) {
                         Button(action: saveCloudConfiguration) {
                             HStack(spacing: 6) {
@@ -246,13 +251,13 @@ struct SettingsView: View {
                                         .frame(width: 16, height: 16)
                                 }
                                 // copy:
-                                Text("Connect")
+                                Text(switchNeedsSignOut ? "Sign out and connect" : "Connect")
                             }
                         }
                         .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: isConnectingGlobal))
                         .disabled(!canSaveCloudConfiguration)
-                        .macAccessibleAction(label: "Connect", isEnabled: canSaveCloudConfiguration,
-                                             action: saveCloudConfiguration)
+                        .macAccessibleAction(label: switchNeedsSignOut ? "Sign out and connect" : "Connect",
+                                             isEnabled: canSaveCloudConfiguration, action: saveCloudConfiguration)
                         if workspace.isGlobalEnabled {
                             // copy:
                             Button("Disconnect") { workspace.disableGlobalRooms() }
@@ -272,6 +277,8 @@ struct SettingsView: View {
         !cloudURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isConnectingGlobal
     }
 
+    private var switchNeedsSignOut: Bool { workspace.switchNeedsSignOut(url: cloudURL) }
+
     private func loadCloudConfiguration() {
         let configured = workspace.configuredGlobalValues()
         cloudURL = configured.url
@@ -282,6 +289,7 @@ struct SettingsView: View {
         guard canSaveCloudConfiguration else { return }
         isConnectingGlobal = true
         Task {
+            if switchNeedsSignOut { await workspace.signOut() }
             if await workspace.connectToGlobal(url: cloudURL, apiKey: cloudAPIKey) {
                 loadCloudConfiguration()
             }
