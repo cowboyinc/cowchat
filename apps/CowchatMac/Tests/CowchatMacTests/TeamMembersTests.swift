@@ -122,9 +122,10 @@ final class TeamMembersTests: XCTestCase {
         XCTAssertEqual(try namedActions("Adrian Kenny, @adrian", in: host), ["Make admin", "Remove"])
     }
 
-    /// Remove asks first, in one sentence that says it removes the person and ends their conversations. Cancel removes
-    /// no one. Once removed, the person is on the admin's Removed list, whose Readmit lets them back.
-    func testRemoveAsksFirstAndTheRemovedListReadmits() async throws {
+    /// Remove asks first, in the member's row, which opens to one sentence saying it removes the person and ends their
+    /// conversations, with Cancel and Remove. Cancel closes it and removes no one. Once removed, the person is on the
+    /// admin's Removed list, whose Readmit lets them back.
+    func testRemoveAsksFirstInTheRowAndTheRemovedListReadmits() async throws {
         roster.value = [("patrick", "admin"), ("nico", "member"), ("adrian", "member")]
         removed.value = ["theo"]
         server.routes["DELETE /social/v1/teams/team-id/members/adrian"] = { [roster, removed] _ in
@@ -145,15 +146,21 @@ final class TeamMembersTests: XCTestCase {
 
         try host.perform("Remove", on: "Adrian Kenny, @adrian")
         XCTAssertTrue(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").isEmpty, "It asks first")
-        let sheet = try XCTUnwrap(host.sheetTexts, "The confirmation")
-        XCTAssertTrue(sheet.contains("Remove Adrian Kenny?"), "\(sheet)")
-        XCTAssertTrue(sheet.contains("This removes Adrian Kenny from Cowboy and ends their conversations."), "\(sheet)")
-        try host.pressInSheet("Cancel")
+        XCTAssertNil(host.sheetTexts, "In the row, not an alert")
+        XCTAssertTrue(host.labels.contains("Remove Adrian Kenny"), "\(host.labels)")
+        let adrianMember = try XCTUnwrap(workspace.team.members?.first { $0.id == "adrian" })
+        XCTAssertEqual(TeamPage.removalLine(for: adrianMember, team: workspace.team.team),
+                       "This removes Adrian Kenny from Cowboy and ends their conversations.")
+        try host.press("Cancel")
+        host.settle()
         XCTAssertTrue(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").isEmpty)
-        try host.snapshotWithSheet("team-remove-confirm") { try host.perform("Remove", on: "Adrian Kenny, @adrian") }
+        XCTAssertEqual(workspace.team.members?.map(\.id), ["patrick", "nico", "adrian"], "Everyone stays")
+        XCTAssertFalse(host.labels.contains("Remove Adrian Kenny"), "The row is closed: \(host.labels)")
+        XCTAssertFalse(host.labels.contains("Cancel"))
 
         try host.perform("Remove", on: "Adrian Kenny, @adrian")
-        try host.pressInSheet("Remove")
+        try host.snapshot("team-remove-confirm")
+        try host.press("Remove Adrian Kenny")
         try await until { workspace.team.removed?.map(\.id) == ["theo", "adrian"] }
         XCTAssertEqual(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").map(\.key), ["csoc_device"])
         host.settle()

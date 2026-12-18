@@ -6,7 +6,7 @@ import CowchatKit
 /// row for the rest, in one column of 600 whose rows end where the search ends. A person on a team who doesn't share
 /// sees first that they've joined it, with the switch that shows their sessions. An admin also sees the team's
 /// Members, with Remove, Make admin and Remove admin, and the people removed, with Readmit (Google teams plan, T3 and
-/// fix round 1).
+/// fix round 1). Remove asks first in the member's row, which opens to say what it does (Patrick's 18 Dec notes).
 struct TeamPage: View {
     /// The column's width: narrower than the message column's 760, so a row's state sits near its session's name.
     static let columnWidth: CGFloat = 600
@@ -22,7 +22,7 @@ struct TeamPage: View {
     @FocusState private var isSearchFocused: Bool
     /// The rows' width with their insets, which the header takes.
     @State private var rowsWidth: CGFloat?
-    /// The member whose removal the confirmation asks about.
+    /// The member whose row is open to confirm their removal.
     @State private var removing: TeamReply.Member?
 
     var body: some View {
@@ -48,21 +48,6 @@ struct TeamPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onPreferenceChange(PageRowsWidthKey.self) { rowsWidth = $0 }
-        .alert(removing.map { "Remove \($0.account.displayName)?" } ?? "", isPresented: Binding(
-            get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            // copy:
-            Button("Cancel", role: .cancel) { removing = nil }
-            // copy:
-            Button("Remove", role: .destructive) {
-                if let member = removing {
-                    Task { await team.perform(.remove, on: member.account, social: workspace.social) }
-                }
-                removing = nil
-            }
-        } message: {
-            // copy:
-            Text(removing.map { Self.removalLine(for: $0, team: team.team) } ?? "")
-        }
     }
 
     // copy:
@@ -160,9 +145,15 @@ struct TeamPage: View {
             }
             ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
                 if index > 0 { PageRowSeam() }
-                TeamMemberRow(member: member, isViewer: member.id == social.account?.id,
-                              isEnabled: social.canPerform) { action in
-                    // Remove ends the person's conversations, so it asks first.
+                let confirming = removing?.id == member.id
+                TeamMemberRow(member: member, isViewer: member.id == social.account?.id, isEnabled: social.canPerform,
+                              removalLine: confirming ? Self.removalLine(for: member, team: team.team) : nil,
+                              cancelRemoval: { removing = nil },
+                              confirmRemoval: {
+                                  removing = nil
+                                  Task { await team.perform(.remove, on: member.account, social: social) }
+                              }) { action in
+                    // Remove ends the person's conversations, so the row opens to ask first.
                     if action == .remove {
                         removing = member
                     } else {
@@ -265,12 +256,17 @@ struct TeamPersonRow<End: View>: View {
 
 /// One member in an admin's Members list (`TeamPersonRow`): not a button and with no hover fill, with the 24 ⋯ at its
 /// end while the pointer is over the row, holding Make admin for a member and Remove for anyone but the person, the
-/// same items in its right-click menu. Its accessible element reads the name, handle and role, with the items as its
-/// actions.
+/// same items in its right-click menu. Remove opens the row to the sentence saying what it does, with Cancel and
+/// Remove, from the text's 51 to the row's end. Its accessible element reads the name, handle and role, with the items
+/// as its actions.
 struct TeamMemberRow: View {
     let member: TeamReply.Member
     let isViewer: Bool
     let isEnabled: Bool
+    /// Remove's sentence while the row is open to confirm it, or nil.
+    var removalLine: String?
+    var cancelRemoval: () -> Void = {}
+    var confirmRemoval: () -> Void = {}
     let act: (TeamStore.MemberAction) -> Void
     @State private var isHovering = false
 
@@ -282,21 +278,32 @@ struct TeamMemberRow: View {
     }
 
     var body: some View {
-        TeamPersonRow(person: member.account, isAdmin: member.isAdmin) {
-            if !actions.isEmpty {
+        VStack(alignment: .leading, spacing: 0) {
+            TeamPersonRow(person: member.account, isAdmin: member.isAdmin) {
+                if !actions.isEmpty {
+                    // copy:
+                    PageRowMoreMenu(isVisible: isHovering,
+                                    accessibilityLabel: "Actions for \(member.account.displayName)") { items }
+                }
+            }
+            .contentShape(Rectangle())
+            .contextMenu { if !actions.isEmpty { items } }
+            .onHover { isHovering = $0 }
+            // The row does nothing when pressed, so its element's press does nothing either.
+            .macAccessibleAction(label: Self.label(for: member),
+                                 namedActions: isEnabled ? actions.map { action in
+                                     MacNamedAction(name: Self.title(of: action)) { act(action) }
+                                 } : []) {}
+            if let removalLine {
                 // copy:
-                PageRowMoreMenu(isVisible: isHovering,
-                                accessibilityLabel: "Actions for \(member.account.displayName)") { items }
+                InlineConfirmation(text: removalLine, act: "Remove",
+                                   actAccessibilityLabel: "Remove \(member.account.displayName)", isEnabled: isEnabled,
+                                   cancel: cancelRemoval, confirm: confirmRemoval)
+                    .padding(.leading, TeamRow.leading)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 16)
             }
         }
-        .contentShape(Rectangle())
-        .contextMenu { if !actions.isEmpty { items } }
-        .onHover { isHovering = $0 }
-        // The row does nothing when pressed, so its element's press does nothing either.
-        .macAccessibleAction(label: Self.label(for: member),
-                             namedActions: isEnabled ? actions.map { action in
-                                 MacNamedAction(name: Self.title(of: action)) { act(action) }
-                             } : []) {}
     }
 
     @ViewBuilder private var items: some View {
@@ -625,7 +632,7 @@ struct TeamRow: View {
 
 /// The switch that shows the person's live sessions on their teammates' Team pages, a Settings switch row. It waits for
 /// the server to say where the person stands. Turning it off ends teammates' conversations with the person's sessions,
-/// so it asks first.
+/// so it asks first, under the switch, which stays on until Turn off is pressed and the server has answered.
 struct TeamSharingSwitch: View {
     @ObservedObject var team: TeamStore
     @ObservedObject var social: SocialStore
@@ -634,24 +641,24 @@ struct TeamSharingSwitch: View {
     // copy:
     static let title = "Show my live sessions on Team"
     // copy:
-    static let offQuestion = "Stop showing your live sessions?"
-    // copy:
     static let offLine = "This ends any conversations teammates have with your sessions."
 
     var body: some View {
-        SettingsSwitchRow(title: Self.title, isOn: Binding(
-            get: { team.sharing ?? false },
-            set: { on in
-                if on { Task { await team.setSharing(true, social: social) } } else { isConfirmingOff = true }
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsSwitchRow(title: Self.title, isOn: Binding(
+                get: { team.sharing ?? false },
+                set: { on in
+                    if on { Task { await team.setSharing(true, social: social) } } else { isConfirmingOff = true }
+                }
+            ), isEnabled: team.sharing != nil && !social.busy)
+            if isConfirmingOff {
+                // copy:
+                InlineConfirmation(text: Self.offLine, act: "Turn off", isEnabled: !social.busy,
+                                   cancel: { isConfirmingOff = false }) {
+                    isConfirmingOff = false
+                    Task { await team.setSharing(false, social: social) }
+                }
             }
-        ), isEnabled: team.sharing != nil && !social.busy)
-        .alert(Self.offQuestion, isPresented: $isConfirmingOff) {
-            // copy:
-            Button("Cancel", role: .cancel) {}
-            // copy:
-            Button("Turn off", role: .destructive) { Task { await team.setSharing(false, social: social) } }
-        } message: {
-            Text(Self.offLine)
         }
     }
 }

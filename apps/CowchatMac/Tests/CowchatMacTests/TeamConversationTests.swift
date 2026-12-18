@@ -283,22 +283,28 @@ final class TeamConversationTests: XCTestCase {
         panel.settle(for: 0.3)
         XCTAssertEqual(panel.labels, ["Leave"], "No Add sessions, no bots, no Remove from room…")
 
-        // Leave ends the conversation for both and deletes it, so it asks first, in the room as Nico sees it.
+        // Leave ends the conversation for both and deletes it, so it asks first, in the People panel's foot, in the
+        // room as Nico sees it: one sentence with Cancel and Leave in Leave's place.
         let withPeople = try await roomHost(workspace, store, people: true)
         try await until { withPeople.labels.contains("Leave") }
         try withPeople.press("Leave")
         withPeople.settle()
         XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room-id/membership").isEmpty, "It asks first")
-        let sheet = try XCTUnwrap(withPeople.sheetTexts, "The confirmation")
-        XCTAssertTrue(sheet.contains("Leave this conversation?"), "\(sheet)")
-        XCTAssertTrue(sheet.contains("This ends the conversation and deletes it for both of you."), "\(sheet)")
-        try withPeople.pressInSheet("Cancel")
+        XCTAssertNil(withPeople.sheetTexts, "In the panel, not an alert")
+        XCTAssertTrue(withPeople.labels.contains("Leave conversation"), "\(withPeople.labels)")
+        XCTAssertEqual(RoomPeoplePanel.leaveLine, "This ends the conversation and deletes it for both of you.")
+        try withPeople.press("Cancel")
+        withPeople.settle()
         XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room-id/membership").isEmpty)
-        try withPeople.snapshotWithSheet("conversation-leave-confirm") { try withPeople.press("Leave") }
+        XCTAssertFalse(withPeople.labels.contains("Leave conversation"), "Closed: \(withPeople.labels)")
+        XCTAssertTrue(workspace.social.rooms.contains { $0.roomId == "room-id" }, "The room stays")
+        try withPeople.press("Leave")
+        withPeople.settle()
+        try withPeople.snapshot("conversation-leave-confirm")
 
         try panel.press("Leave")
         panel.settle()
-        try panel.pressInSheet("Leave")
+        try panel.press("Leave conversation")
         try await until { !self.server.calls("DELETE", "/social/v1/rooms/room-id/membership").isEmpty }
         try await until { workspace.social.rooms.isEmpty }
         XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room-id/membership").map(\.key), ["csoc_device"])

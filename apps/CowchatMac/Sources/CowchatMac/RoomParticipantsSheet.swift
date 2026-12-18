@@ -90,6 +90,9 @@ struct RoomPeopleList {
 /// Each account and room has its own navigation, picks and request results. The composer keeps Return and Escape.
 struct RoomPeoplePanel: View {
     static let width: CGFloat = 300
+    // copy:
+    /// What Leave in a conversation asks about, in the panel's foot.
+    static let leaveLine = "This ends the conversation and deletes it for both of you."
 
     @ObservedObject var social: SocialStore
     let roomID: String
@@ -143,7 +146,7 @@ private struct RoomPeoplePanelBody: View {
     @State private var retry = 0
     /// The session whose removal the confirmation asks about.
     @State private var removing: SocialAgent?
-    /// Whether the confirmation asks about leaving a conversation, which ends it for both people.
+    /// Whether the foot is open to confirm leaving a conversation, which ends it for both people.
     @State private var isConfirmingLeave = false
     #if DEBUG
     @Environment(\.debugFeedScene) private var scene
@@ -182,14 +185,6 @@ private struct RoomPeoplePanelBody: View {
                             if let agent = removing { remove(agent) }
                             removing = nil
                         }
-                    }
-                    .alert(Self.leaveQuestion, isPresented: $isConfirmingLeave) {
-                        // copy:
-                        Button("Cancel", role: .cancel) {}
-                        // copy:
-                        Button("Leave", role: .destructive) { leave() }
-                    } message: {
-                        Text(Self.leaveLine)
                     }
                     #if DEBUG
                     .task { restoreCapture(list, available: available) }
@@ -408,11 +403,20 @@ private struct RoomPeoplePanelBody: View {
         }
     }
 
+    /// The panel's foot: the last request's error, then Leave and Add. Leave in a conversation opens the foot to the
+    /// sentence saying what it does, with Cancel and Leave, in their place.
     @ViewBuilder private func foot(_ list: RoomPeopleList) -> some View {
         if failure != nil || list.canLeave || !bots.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 errorLine(failure)
-                if list.canLeave || !bots.isEmpty {
+                if isConfirmingLeave && list.canLeave {
+                    // copy:
+                    InlineConfirmation(text: RoomPeoplePanel.leaveLine, act: "Leave", actAccessibilityLabel: "Leave conversation",
+                                       isEnabled: !busy, cancel: { isConfirmingLeave = false }) {
+                        isConfirmingLeave = false
+                        leave()
+                    }
+                } else if list.canLeave || !bots.isEmpty {
                     HStack(spacing: 10) {
                         if list.canLeave {
                             Button("Leave", action: askToLeave)
@@ -464,11 +468,6 @@ private struct RoomPeoplePanelBody: View {
         selection.beginRequest()
         start(.sessions, admitting: added) { try await $0.admit(ids, to: roomID) }
     }
-
-    // copy:
-    static let leaveQuestion = "Leave this conversation?"
-    // copy:
-    static let leaveLine = "This ends the conversation and deletes it for both of you."
 
     /// Leave: in a conversation, which ends for both people and takes its history with it, it asks first.
     private func askToLeave() {

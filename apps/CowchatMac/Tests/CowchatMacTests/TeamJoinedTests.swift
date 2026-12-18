@@ -106,6 +106,7 @@ final class TeamJoinedTests: XCTestCase {
         try host.press(TeamSharingSwitch.title)
         host.settle()
         XCTAssertNil(host.sheetTexts, "Turning it on asks nothing")
+        XCTAssertFalse(host.labels.contains("Turn off"), "Nor in place")
         try await until { workspace.team.sharing == true }
         XCTAssertEqual(server.calls("PUT", "/social/v1/team/sharing").map { $0.body["sharing"] as? Bool }, [true])
         XCTAssertNil(workspace.team.joinedTeam)
@@ -137,9 +138,10 @@ final class TeamJoinedTests: XCTestCase {
         try none.snapshot("team-no-team")
     }
 
-    /// Turning the switch off in Settings › Agents asks first, in one sentence saying it ends teammates' conversations
-    /// with Patrick's sessions. Cancel leaves it on.
-    func testTurningSharingOffAsksFirst() async throws {
+    /// Turning the switch off in Settings › Agents asks first, under the switch, in one sentence saying it ends
+    /// teammates' conversations with Patrick's sessions, with Cancel and Turn off. The switch stays on meanwhile. Cancel
+    /// leaves it on and asks the server nothing; Turn off turns it off.
+    func testTurningSharingOffAsksFirstUnderTheSwitch() async throws {
         sharing.value = true
         let workspace = try await signedIn()
         let host = SheetHost(SettingsView(isPresented: .constant(true))
@@ -150,19 +152,40 @@ final class TeamJoinedTests: XCTestCase {
         host.settle()
         try host.press(TeamSharingSwitch.title)
         host.settle()
-        let sheet = try XCTUnwrap(host.sheetTexts, "The confirmation")
-        XCTAssertTrue(sheet.contains("Stop showing your live sessions?"), "\(sheet)")
-        XCTAssertTrue(sheet.contains("This ends any conversations teammates have with your sessions."), "\(sheet)")
-        try host.pressInSheet("Cancel")
+        XCTAssertNil(host.sheetTexts, "Under the switch, not an alert")
+        XCTAssertTrue(host.labels.contains("Turn off"), "\(host.labels)")
+        XCTAssertEqual(TeamSharingSwitch.offLine, "This ends any conversations teammates have with your sessions.")
+        XCTAssertEqual(try switchValue(in: host), 1, "Still on while it asks")
+        try host.press("Cancel")
+        host.settle()
         XCTAssertTrue(server.calls("PUT", "/social/v1/team/sharing").isEmpty)
         XCTAssertEqual(workspace.team.sharing, true)
-        try host.snapshotWithSheet("settings-sharing-off-confirm") { try host.press(TeamSharingSwitch.title) }
+        XCTAssertEqual(try switchValue(in: host), 1)
+        XCTAssertFalse(host.labels.contains("Turn off"), "Closed: \(host.labels)")
 
         try host.press(TeamSharingSwitch.title)
-        host.settle()
-        try host.pressInSheet("Turn off")
+        host.settle(for: 0.2)
+        // It opens under the fold of the page's scroll view, and scrolls itself into sight.
+        func scrollViews(_ view: NSView) -> [NSScrollView] {
+            (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+        }
+        let scroll = try XCTUnwrap(scrollViews(host.view).first)
+        let document = try XCTUnwrap(scroll.documentView)
+        for label in ["Cancel", "Turn off"] {
+            let button = try XCTUnwrap(SheetHost<AnyView>.actionViews(in: host.view).first { $0.label == label })
+            XCTAssertTrue(scroll.documentVisibleRect.contains(button.convert(button.bounds, to: document)),
+                          "\(label) is below the fold")
+        }
+        try host.snapshot("settings-sharing-off-confirm")
+        try host.press("Turn off")
         try await until { workspace.team.sharing == false }
         XCTAssertEqual(server.calls("PUT", "/social/v1/team/sharing").map { $0.body["sharing"] as? Bool }, [false])
+    }
+
+    /// The sharing switch's value as a screen reader reads it: 1 while on.
+    private func switchValue<Content: View>(in host: SheetHost<Content>) throws -> NSNumber? {
+        let element = try XCTUnwrap(SheetHost<Content>.actionViews(in: host.view).first { $0.label == TeamSharingSwitch.title })
+        return element.accessibilityValue() as? NSNumber
     }
 
     // MARK: The team field

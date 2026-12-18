@@ -105,6 +105,75 @@ struct SheetButtons: View {
     }
 }
 
+/// A confirmation drawn in place, under what it asks about, in place of an alert: its one sentence in Body S,
+/// Text/Secondary, then 12 under it Cancel and the act at the end, 36 pills 10 apart, the act in the destructive style.
+/// Nothing happens until the act is pressed, and Cancel closes it with everything as it was. As it opens it scrolls
+/// itself into sight, since it can open under the fold, as it does under Settings' Team switch.
+struct InlineConfirmation: View {
+    let text: String
+    let act: String
+    /// What a screen reader calls the act, when it is more than `act`, as "Remove Adrian Kenny".
+    var actAccessibilityLabel: String?
+    var isEnabled = true
+    let cancel: () -> Void
+    let confirm: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(text)
+                .gallopText(.bodyS, color: SemanticColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Spacer(minLength: 0)
+                // copy:
+                Button("Cancel", action: cancel)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Cancel", action: cancel)
+                Button(act, role: .destructive, action: confirm)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(!isEnabled)
+                    .macAccessibleAction(label: actAccessibilityLabel ?? act, isEnabled: isEnabled, action: confirm)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ScrollsIntoSight())
+    }
+
+    /// Scrolls its scroll view, if it is in one, to show it whole, once, when it is first in a window with a size.
+    private struct ScrollsIntoSight: NSViewRepresentable {
+        final class Marker: NSView {
+            private var hasScrolled = false
+
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                scrollOnce()
+            }
+
+            override func setFrameSize(_ newSize: NSSize) {
+                super.setFrameSize(newSize)
+                scrollOnce()
+            }
+
+            private func scrollOnce() {
+                guard !hasScrolled, window != nil, bounds.height > 0 else { return }
+                hasScrolled = true
+                // On the run loop's next turn, once the scroll view has taken the content's new height.
+                RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.scrollToVisible(self.bounds)
+                    }
+                }
+            }
+        }
+
+        func makeNSView(context: Context) -> Marker { Marker() }
+        func updateNSView(_ nsView: Marker, context: Context) {}
+    }
+}
+
 /// Done, which ends a sheet that shows or changes things rather than starting one: Invites, Settings and the bot key
 /// sheet. It is a 36 pill at the sheet's bottom right, and Escape presses it. It is prominent when it is the
 /// sheet's only act, and secondary beside an act that is, as in Settings, whose pages hold Save, Connect and Allow.
