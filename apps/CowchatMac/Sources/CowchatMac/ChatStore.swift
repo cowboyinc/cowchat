@@ -491,27 +491,63 @@ final class ChatStore: ObservableObject {
         connectPrompt(for: room, inviteToken: promptInviteTokens[room.id])
     }
 
+    /// What a copy of the connect prompt carried, which its confirmation names.
+    enum CopiedAccess: Equatable {
+        /// An account room's one-time guest invite (`store/social.rs`): it must be redeemed within 15 minutes, and
+        /// the guest key it gives lasts up to 24 hours.
+        case accountInvite
+        /// A room's single-use invite, with no expiry, redeemed for an API key with the room's grant.
+        case invite
+        /// How to connect or sign up, with no access in it.
+        case instructions
+
+        // copy:
+        /// The line that confirms a copy.
+        var confirmation: String {
+            switch self {
+            case .accountInvite: return "Invite copied. It works once within 15 minutes and gives access to this room "
+                + "for up to 24 hours."
+            case .invite: return "Invite copied. It can be redeemed once."
+            case .instructions: return "Instructions copied. No access was included."
+            }
+        }
+    }
+
+    /// A copy of the connect prompt and what it carried.
+    struct CopiedPrompt: Equatable {
+        let text: String
+        let access: CopiedAccess
+    }
+
+    /// Whether a copy of the connect prompt can carry an invite, as a room on the account or on Cowchat Cloud can.
+    var copiesInvites: Bool { connectionProfile.kind == .cowchatCloud }
+
+    // copy:
+    /// The copy action's name in the empty room and the ⋯ menu.
+    var copyPromptTitle: String { copiesInvites ? "Copy invite for an agent" : "Copy connect prompt" }
+
     /// Prompt for the copy action. Every copy carries its own single-use
     /// invite: the cached one when it's ready, otherwise a mint awaited
     /// inline — so copying N times yields N distinct invitations. Only a
     /// failed mint falls back to self-serve wording.
-    func copyableConnectPrompt(for room: Room) async throws -> String {
+    func copyableConnectPrompt(for room: Room) async throws -> CopiedPrompt {
         if connectionProfile.apiKey.hasPrefix("csoc_") {
             let expectedProfileGeneration = profileGeneration
             let token = try await connection.createInvite(roomID: room.roomID, singleUse: true)
             guard expectedProfileGeneration == profileGeneration else { throw CancellationError() }
-            return connectPrompt(for: room, inviteToken: token)
+            return CopiedPrompt(text: connectPrompt(for: room, inviteToken: token), access: .accountInvite)
         }
         if let token = promptInviteTokens.removeValue(forKey: room.id) {
             ensurePromptInvite(for: room)
-            return connectPrompt(for: room, inviteToken: token)
+            return CopiedPrompt(text: connectPrompt(for: room, inviteToken: token), access: .invite)
         }
         guard connectionProfile.kind == .cowchatCloud, connectionStatus.isConnected else {
-            return connectPrompt(for: room, inviteToken: nil)
+            return CopiedPrompt(text: connectPrompt(for: room, inviteToken: nil), access: .instructions)
         }
         let token = try? await connection.createInvite(roomID: room.roomID, singleUse: true)
         ensurePromptInvite(for: room)
-        return connectPrompt(for: room, inviteToken: token)
+        return CopiedPrompt(text: connectPrompt(for: room, inviteToken: token),
+                            access: token == nil ? .instructions : .invite)
     }
 
     enum AttachmentError: LocalizedError {

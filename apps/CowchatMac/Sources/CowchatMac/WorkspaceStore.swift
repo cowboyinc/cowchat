@@ -1020,8 +1020,8 @@ final class WorkspaceStore: ObservableObject {
     /// no `.global` API key is configured yet.
     var canRedeemInvite: Bool { true }
 
-    /// Whether a room offers Copy connect prompt: every room but an account room someone else owns, since only an
-    /// account room's owner can mint the guest invite the prompt carries.
+    /// Whether a room offers its copy action (`ChatStore.copyPromptTitle`): every room but an account room someone
+    /// else owns, since only an account room's owner can mint the guest invite the prompt carries.
     func offersConnectPrompt(roomID: String, on server: Server) -> Bool {
         guard server == .accountGlobal else { return true }
         guard let viewer = social.account?.id else { return false }

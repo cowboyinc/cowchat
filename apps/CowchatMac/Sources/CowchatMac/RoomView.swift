@@ -23,7 +23,9 @@ struct ChatRoomView: View {
     /// The feed's width when `isMessageListNearBottom` was last judged.
     @State private var feedWidth: CGFloat?
     @State private var newMessageCount = 0
-    @State private var hasCopiedEmptyRoomPrompt = false
+    /// What the last copy of the connect prompt carried, which the line over the field names until the room changes
+    /// or a message arrives.
+    @State private var copiedAccess: ChatStore.CopiedAccess?
     /// The list is revealed only after the initial bottom-anchor scroll, so a
     /// room switch never paints top-anchored content and animates it away.
     @State private var hasPositionedInitialScroll = false
@@ -83,6 +85,12 @@ struct ChatRoomView: View {
 
     private var offersConnectPrompt: Bool { workspace.offersConnectPrompt(roomID: room.id, on: workspace.activeServer) }
 
+    /// Whether this is a session's own room, which the server admits the session to as it makes the room, so its empty
+    /// state has no copy button. Its ⋯ menu keeps one.
+    private var isSessionRoom: Bool {
+        isAccountRoom && workspace.social.rooms.first { $0.roomId == room.id }?.session != nil
+    }
+
     /// The @names this room's messages and composer draw in the accent. In an account room they are its participants,
     /// the names a mention can resolve to, once they have loaded; before that, and in other rooms, the live sessions
     /// of the room's owner when that is the viewer, and the people the app knows.
@@ -140,6 +148,8 @@ struct ChatRoomView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: showsPeople)
         .background(SemanticColor.surface500)
+        .onChange(of: room.id) { _ in copiedAccess = nil }
+        .onChange(of: store.messages.last?.id) { _ in copiedAccess = nil }
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
             if isAccountRoom {
@@ -230,7 +240,7 @@ struct ChatRoomView: View {
                     Divider()
                     Button("Leases…") { isLeasesPresented = true }
                     if offersConnectPrompt {
-                        Button("Copy connect prompt") { copyConnectPrompt() }
+                        Button(store.copyPromptTitle) { copyConnectPrompt() }
                     }
                     if !store.isLocalConnection {
                         Button("Artifact…") { isArtifactPresented = true }
@@ -358,11 +368,11 @@ struct ChatRoomView: View {
     private func copyConnectPrompt() {
         Task {
             do {
-                let prompt = try await store.copyableConnectPrompt(for: room)
+                let copied = try await store.copyableConnectPrompt(for: room)
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
-                pasteboard.setString(prompt, forType: .string)
-                hasCopiedEmptyRoomPrompt = true
+                pasteboard.setString(copied.text, forType: .string)
+                copiedAccess = copied.access
             } catch is CancellationError {
                 return
             } catch {
@@ -624,14 +634,14 @@ struct ChatRoomView: View {
     }
 
     /// A connected room with no messages: one quiet line, "No messages yet" in Body S and Text/Tertiary with no glyph
-    /// (Patrick, 8 Dec), centred in the feed above the field, with Copy connect prompt below it as the secondary pill,
-    /// so the button is no louder than the line.
+    /// (Patrick, 8 Dec), centred in the feed above the field, with the copy action below it as the secondary pill, so
+    /// the button is no louder than the line. A session's own room has no pill.
     private var emptyRoom: some View {
         VStack(spacing: 0) {
             // copy:
             Text("No messages yet")
                 .gallopText(.bodyS, color: SemanticColor.textTertiary)
-            if offersConnectPrompt {
+            if offersConnectPrompt && !isSessionRoom {
                 emptyRoomPromptButton
                     .padding(.top, 16)
             }
@@ -646,13 +656,13 @@ struct ChatRoomView: View {
         } label: {
             // Reserve the wider label's width, so the pill does not resize when its label turns to Copied.
             ZStack {
+                Text(store.copyPromptTitle).hidden()
                 // copy:
-                Text("Copy connect prompt").hidden()
-                Text(hasCopiedEmptyRoomPrompt ? "Copied" : "Copy connect prompt")
+                Text(copiedAccess != nil ? "Copied" : store.copyPromptTitle)
             }
         }
         .buttonStyle(CowchatPillButtonStyle())
-        .macAccessibleAction(label: "Copy connect prompt") {
+        .macAccessibleAction(label: store.copyPromptTitle) {
             copyConnectPrompt()
         }
     }
@@ -680,10 +690,19 @@ struct ChatRoomView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The message field and Send, under the feed, with the room key's or the connection's line above them when the
-    /// room needs one.
+    /// The message field and Send, under the feed, with the line confirming a copy of the connect prompt, and the room
+    /// key's or the connection's line, above them when the room needs one.
     private var composer: some View {
         VStack(spacing: 0) {
+            if let copiedAccess {
+                Label {
+                    Text(copiedAccess.confirmation)
+                } icon: {
+                    GallopIconView(icon: .copy, fallbackSystemName: "doc.on.doc", size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
+            }
             if room.encrypted {
                 Button {
                     roomKeyDraft = ""

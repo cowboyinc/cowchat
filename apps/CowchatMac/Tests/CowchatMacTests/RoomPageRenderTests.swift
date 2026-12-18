@@ -86,7 +86,9 @@ final class RoomPageRenderTests: XCTestCase {
 
     /// Chad signed in on a fake account server with three rooms: mac-launch, which he shares with Ryan and both their
     /// sessions; standup, empty; and inbox-badges, his Claude Code session's room, whose session is `session`.
-    private func signedIn(on server: AccountServer, session: String) async throws -> (WorkspaceStore, ChatStore) {
+    private func signedIn(on server: AccountServer, session: String,
+                          messages: @escaping (String, String) -> [[String: Any]] = messages) async throws
+        -> (WorkspaceStore, ChatStore) {
         let account = { (person: SocialAccount) in
             #"{"id":"\#(person.id)","handle":"\#(person.handle)","display_name":"\#(person.displayName)"}"#
         }
@@ -106,7 +108,7 @@ final class RoomPageRenderTests: XCTestCase {
         server.routes["GET /social/v1/rooms/inbox-badges/participants"] = { [chad] _ in
             (200, #"{"room_id":"inbox-badges","name":"inbox-badges","owner_id":"chad","history_policy":"full","encrypted":false,"slack_connected":false,"members":[\#(account(chad))],"agents":[{"id":"s-inbox","owner_id":"chad","name":"inbox-badges","discoverable":false}]}"#)
         }
-        let connection = RenderConnection(messages: Self.messages)
+        let connection = RenderConnection(messages: messages)
         let workspace = try AccountWorkspace.make(server: server, accountConnection: connection,
                                                   credentials: .signedIn(chad, endpoint: server.endpoint), test: self)
         workspace.useSocialSession(workspace.social.savedSession)
@@ -210,23 +212,38 @@ final class RoomPageRenderTests: XCTestCase {
         try await render("inbox-badges", in: endedWorkspace, store: endedStore, name: "room-session-ended")
     }
 
-    /// A room with no messages: its one line, and Copy connect prompt as the secondary pill, which is no louder than
-    /// the line (Fable, 9).
+    /// A room with no messages: its one line, and Copy invite for an agent as the secondary pill, which is no louder
+    /// than the line (Fable, 9).
     func testTheEmptyRoomsButtonIsTheSecondaryPill() async throws {
         let server = AccountServer()
         defer { server.close() }
         let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
         let (workspace, store) = try await signedIn(on: server, session: live)
         let empty = try await render("standup", in: workspace, store: store, name: "room-empty")
-        let secondary = SheetHost(Button("Copy connect prompt") {}
+        let secondary = SheetHost(Button("Copy invite for an agent") {}
                                     .buttonStyle(CowchatPillButtonStyle())
-                                    .macAccessibleAction(label: "Copy connect prompt") {},
+                                    .macAccessibleAction(label: "Copy invite for an agent") {},
                                   size: CGSize(width: 240, height: 60))
         for dark in [false, true] {
-            XCTAssertEqual(try empty.fill(of: empty.action("Copy connect prompt"), dark: dark),
-                           try secondary.fill(of: secondary.action("Copy connect prompt"), dark: dark),
+            XCTAssertEqual(try empty.fill(of: empty.action("Copy invite for an agent"), dark: dark),
+                           try secondary.fill(of: secondary.action("Copy invite for an agent"), dark: dark),
                            dark ? "Dark" : "Light")
         }
+    }
+
+    /// An empty ordinary room offers Copy invite for an agent. An empty session's room doesn't, since the server let
+    /// its session in as it made the room (Mac fixes, F4).
+    func testAnEmptySessionRoomHasNoCopyButton() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
+        let (workspace, store) = try await signedIn(on: server, session: live, messages: { _, _ in [] })
+        let ordinary = try await render("standup", in: workspace, store: store, name: "room-empty-ordinary")
+        XCTAssertTrue(ordinary.labels.contains("Copy invite for an agent"), "\(ordinary.labels)")
+        XCTAssertFalse(ordinary.labels.contains("Copy connect prompt"))
+        let session = try await render("inbox-badges", in: workspace, store: store, name: "room-empty-session")
+        XCTAssertTrue(store.messages.isEmpty)
+        XCTAssertFalse(session.labels.contains { $0.hasPrefix("Copy") }, "\(session.labels)")
     }
 }
 
