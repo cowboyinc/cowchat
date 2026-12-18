@@ -425,8 +425,9 @@ async fn bounded_history_sends_a_row_too_large_for_any_reply_in_brief() {
     assert_eq!(brief["content"], "This message is too large to show.");
     assert_eq!(
         brief["metadata"],
-        serde_json::json!({"sender_kind":"agent"})
+        serde_json::json!({"sender_kind":"agent","too_large":true})
     );
+    assert!(messages[0]["metadata"].get("too_large").is_none());
     assert_eq!(messages[2]["content"], "hello");
     assert_eq!(reply.payload["has_more"], false);
 }
