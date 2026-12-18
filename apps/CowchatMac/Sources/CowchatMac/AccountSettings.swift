@@ -150,9 +150,9 @@ private struct SignInRow<End: View>: View {
 struct BotSettings: View {
     @ObservedObject var social: SocialStore
     @State private var isCreating = false
-    /// The bot whose Connect waits for Switch bot, and the name of the bot it replaces, read as Connect was pressed,
+    /// The bot whose Connect waits for Switch bot, and what it does to the saved key, read as Connect was pressed,
     /// since Connect removes the key it is read from.
-    @State private var switching: (bot: SocialAgent, replacing: String?)?
+    @State private var switching: (bot: SocialAgent, change: SocialStore.HooksKeyChange)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -185,19 +185,25 @@ struct BotSettings: View {
             if let issued = social.issuedAgent {
                 BotCredentialSheet(issued: issued, endpoint: social.endpoint, unsaved: social.unsavedBotKey, done: close)
             } else if let switching {
-                SwitchBotSheet(social: social, bot: switching.bot, replacing: switching.replacing, cancel: close)
+                SwitchBotSheet(social: social, bot: switching.bot, warned: switching.change, cancel: close) {
+                    self.switching = (switching.bot, $0)
+                }
             } else {
                 NewBotSheet(social: social) { isCreating = false }
             }
         }
     }
 
-    /// Connect on `bot`: at once when it keeps this Mac's sessions, or after Switch bot when it disconnects them.
+    /// Connect on `bot`: at once when it keeps this Mac's sessions, or after Switch bot when it disconnects them. A key
+    /// saved before Connect's turn came, which it would replace, asks first after all.
     private func connect(_ bot: SocialAgent) {
-        if case .replaces(let replacing) = social.hooksKeyChange(connecting: bot.id) {
-            switching = (bot, replacing)
-        } else {
-            Task { await social.connectAgent(bot.id) }
+        let change = social.hooksKeyChange(connecting: bot.id)
+        if case .replaces = change {
+            switching = (bot, change)
+            return
+        }
+        Task {
+            if let unwarned = await social.connectAgent(bot.id, warned: change) { switching = (bot, unwarned) }
         }
     }
 
@@ -224,9 +230,17 @@ enum BotSwitch {
 struct SwitchBotSheet: View {
     @ObservedObject var social: SocialStore
     let bot: SocialAgent
-    /// The bot whose key Connect replaces, when its name is known.
-    let replacing: String?
+    /// What Connect does to the saved key, which the warning names.
+    let warned: SocialStore.HooksKeyChange
     let cancel: () -> Void
+    /// Connect found another key saved by its turn, which it would replace: the sheet warns about that one instead.
+    var refused: (SocialStore.HooksKeyChange) -> Void = { _ in }
+
+    /// The bot whose key Connect replaces, when its name is known.
+    private var replacing: String? {
+        if case .replaces(let bot, _) = warned { return bot }
+        return nil
+    }
 
     var body: some View {
         // copy:
@@ -259,7 +273,7 @@ struct SwitchBotSheet: View {
 
     private func connect() {
         guard !social.busy else { return }
-        Task { await social.connectAgent(bot.id) }
+        Task { if let unwarned = await social.connectAgent(bot.id, warned: warned) { refused(unwarned) } }
     }
 }
 
@@ -370,7 +384,8 @@ private struct BotSheetFrame<Content: View, Buttons: View>: View {
 
 /// New bot: its name in a 40 field, empty when it opens, then Cancel and Create at the right. Escape is Cancel and
 /// Return is Create. When a key is saved for this Mac's sessions, the new bot's key replaces it: the sheet says what
-/// that does to them, the button reads Switch bot, and Return does nothing, so switching takes a click.
+/// that does to them, the button reads Switch bot, and Return does nothing, so switching takes a click. A key saved
+/// while the sheet is open makes Create change nothing, and the sheet then shows the warning (`createAgent`).
 struct NewBotSheet: View {
     @ObservedObject var social: SocialStore
     let cancel: () -> Void
@@ -382,8 +397,9 @@ struct NewBotSheet: View {
         BotSheetFrame(title: "New bot") {
             VStack(alignment: .leading, spacing: 8) {
                 // copy:
-                CapsuleField(placeholder: "Bot name", text: $name, onSubmit: { if !Self.switches(change) { create() } })
-                if case .replaces(let bot) = change {
+                CapsuleField(placeholder: "Bot name", text: $name,
+                             onSubmit: { if !Self.switches(change) { create(warned: change) } })
+                if case .replaces(let bot, _) = change {
                     BotSwitchWarning(text: BotSwitch.warning(replacing: bot))
                 }
                 if let error = social.errorMessage {
@@ -397,7 +413,7 @@ struct NewBotSheet: View {
             Button("Cancel", action: cancel)
                 .keyboardShortcut(.cancelAction)
                 .macAccessibleAction(label: "Cancel", action: cancel)
-            Button(action: create) {
+            Button(action: { create(warned: change) }) {
                 HStack(spacing: 6) {
                     if social.busy { GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16) }
                     // copy:
@@ -409,7 +425,7 @@ struct NewBotSheet: View {
             .disabled(!canCreate)
             // copy:
             .macAccessibleAction(label: Self.switches(change) ? "Switch bot" : "Create bot", isEnabled: canCreate,
-                                 action: create)
+                                 action: { create(warned: change) })
         }
     }
 
@@ -420,9 +436,10 @@ struct NewBotSheet: View {
 
     private var canCreate: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !social.busy }
 
-    private func create() {
+    /// Makes the bot, as long as the key it replaces is the one `warned`, what the sheet showed, named.
+    private func create(warned: SocialStore.HooksKeyChange) {
         guard canCreate else { return }
-        Task { await social.createAgent(name: name.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        Task { await social.createAgent(name: name.trimmingCharacters(in: .whitespacesAndNewlines), warned: warned) }
     }
 }
 

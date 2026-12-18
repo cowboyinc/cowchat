@@ -130,7 +130,7 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(restored.setup?.agentId, store.setup?.agentId)
         XCTAssertEqual(fixture.setupPosts, 1)
         XCTAssertEqual(fixture.credentialPosts, 0)
-        await store.connectAgent("starter-agent")
+        await store.connectAgent("starter-agent", warned: store.hooksKeyChange(connecting: "starter-agent"))
         XCTAssertEqual(store.issuedAgent?.apiKey, "csoc_agent_fixture")
         XCTAssertEqual(fixture.credentialPosts, 1)
         let savedBot = try Data(contentsOf: fixture.credentialDirectory.appendingPathComponent("hosted-bot.json"))

@@ -292,7 +292,7 @@ final class HostedBotKeyTests: XCTestCase {
     func testSettingsConnectOnTheSavedBotHandsItsKeyOver() async throws {
         try save(key: "csoc_saved", expiresIn: 20)
         let social = try signedInStore()
-        await social.connectAgent("bot")
+        await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot"))
         XCTAssertEqual(mints.first?.body.keys.sorted(), ["mint_only"])
         XCTAssertEqual(handovers, [["csoc_saved", "csoc_new1"]])
         XCTAssertTrue(revocations.isEmpty, "Its sessions keep running")
@@ -305,7 +305,7 @@ final class HostedBotKeyTests: XCTestCase {
         try save(key: "csoc_saved", expiresIn: 20)
         server.routes["POST /social/v1/credentials/handover"] = { _ in (503, #"{"error":"unavailable"}"#) }
         let social = try signedInStore()
-        await social.connectAgent("bot")
+        await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot"))
         XCTAssertNil(social.errorMessage)
         XCTAssertTrue(revocations.isEmpty, "A failed handover never revokes the old key")
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1")
@@ -315,7 +315,7 @@ final class HostedBotKeyTests: XCTestCase {
     func testSettingsConnectOnAnotherBotRevokesTheSavedKeysFirst() async throws {
         try save(key: "csoc_other", bot: "other-bot", expiresIn: 20, previous: ["csoc_other_older"])
         let social = try signedInStore()
-        await social.connectAgent("bot")
+        await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot"))
         XCTAssertEqual(revocations.compactMap { $0.body["api_key"] as? String }, ["csoc_other_older", "csoc_other"])
         XCTAssertTrue(handovers.isEmpty)
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1")
@@ -326,7 +326,7 @@ final class HostedBotKeyTests: XCTestCase {
         try save(key: "csoc_forgotten", bot: "other-bot", expiresIn: 20)
         server.routes["DELETE /social/v1/credentials"] = { _ in (404, #"{"error":"not found"}"#) }
         let social = try signedInStore()
-        await social.connectAgent("bot")
+        await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot"))
         XCTAssertNil(social.errorMessage)
         XCTAssertEqual(try saved()["api_key"], "csoc_new1")
     }
@@ -336,7 +336,7 @@ final class HostedBotKeyTests: XCTestCase {
         try saveAKeyThatNamesNoAccount()
         let session = try saveASession()
         let social = try signedInStore()
-        await social.connectAgent("bot")
+        await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot"))
         XCTAssertNil(social.errorMessage)
         XCTAssertTrue(revocations.isEmpty, "Its key isn't sent to the server")
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1")
@@ -351,7 +351,7 @@ final class HostedBotKeyTests: XCTestCase {
         try saveThisAccountsKeyFromAnotherServer()
         let session = try saveASession()
         let social = try signedInStore()
-        await social.connectAgent("bot")
+        await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot"))
         XCTAssertNil(social.errorMessage)
         XCTAssertTrue(revocations.isEmpty, "Neither key is sent to this server")
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_new1")
@@ -392,7 +392,7 @@ final class HostedBotKeyTests: XCTestCase {
             return (200, #"{"ok":true}"#)
         }
         let social = try signedInStore()
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
 
         let order = server.calls.map { "\($0.method) \($0.path)" }
         XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: "POST /social/v1/agents")),
@@ -414,7 +414,7 @@ final class HostedBotKeyTests: XCTestCase {
         let session = try saveTheHooksKey()
         serveNewBot(refusal: (409, #"{"error":"agent name already exists"}"#))
         let social = try signedInStore()
-        await social.createAgent(name: "Chad_DePue_bot")
+        await social.createAgent(name: "Chad_DePue_bot", warned: social.hooksKeyChange())
 
         XCTAssertNotNil(social.errorMessage)
         XCTAssertNil(social.issuedAgent)
@@ -432,7 +432,7 @@ final class HostedBotKeyTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
         let social = try signedInStore()
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
 
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second", "The key sheet shows the key that wasn't saved")
         XCTAssertNotNil(social.errorMessage)
@@ -456,7 +456,7 @@ final class HostedBotKeyTests: XCTestCase {
         await social.refresh()
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
 
         let issued = try XCTUnwrap(social.issuedAgent)
         let unsaved = try XCTUnwrap(social.unsavedBotKey)
@@ -482,7 +482,7 @@ final class HostedBotKeyTests: XCTestCase {
         serveNewBot()
         server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
         let social = try signedInStore()
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
 
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
         XCTAssertEqual(try saved()["api_key"], "csoc_second", "The new key stays")
@@ -508,7 +508,7 @@ final class HostedBotKeyTests: XCTestCase {
             body["api_key"] as? String == "csoc_older" ? (404, #"{"error":"not found"}"#) : (503, #"{"error":"unavailable"}"#)
         }
         let social = try signedInStore()
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
         XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_saved"], "A key the server no longer knows counts as revoked")
         XCTAssertEqual(try saved()["api_key"], "csoc_second")
     }
@@ -522,7 +522,7 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertNil(try keyFile.load()?.accountID)
         serveNewBot()
         let social = try signedInStore()
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
 
         XCTAssertNil(social.errorMessage)
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
@@ -537,7 +537,7 @@ final class HostedBotKeyTests: XCTestCase {
         try save(key: "csoc_elsewhere", url: "wss://elsewhere.example/ws", expiresIn: 20, previous: ["csoc_elsewhere_old"])
         serveNewBot()
         let social = try signedInStore()
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
 
         XCTAssertNil(social.errorMessage)
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
@@ -566,7 +566,7 @@ final class HostedBotKeyTests: XCTestCase {
         try keyFile.save(apiKey: "csoc_second", endpoint: server.endpoint, accountID: "me", agentID: "second",
                          expiresAt: "2099-01-01T00:00:00+00:00", revoke: ["csoc_gone"])
         let social = try signedInStore()
-        await social.connectAgent("bot")
+        await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot"))
         XCTAssertEqual(revoked, ["csoc_gone", "csoc_second"])
         XCTAssertEqual(try saved()["api_key"], "csoc_new1")
         XCTAssertNil(try keyFile.load()?.revoke)
@@ -603,19 +603,21 @@ final class HostedBotKeyTests: XCTestCase {
 
         try save(key: "csoc_saved", expiresIn: 20)
         XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .keeps, "The same bot")
-        XCTAssertEqual(social.hooksKeyChange(connecting: "second"), .replaces(bot: nil), "Its name isn't known yet")
-        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil))
+        XCTAssertEqual(social.hooksKeyChange(connecting: "second"), .replaces(bot: nil, key: "csoc_saved"),
+                       "Its name isn't known yet")
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil, key: "csoc_saved"))
         await social.refresh()
-        XCTAssertEqual(social.hooksKeyChange(connecting: "second"), .replaces(bot: "Chad_DePue_bot"))
-        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: "Chad_DePue_bot"))
+        XCTAssertEqual(social.hooksKeyChange(connecting: "second"), .replaces(bot: "Chad_DePue_bot", key: "csoc_saved"))
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: "Chad_DePue_bot", key: "csoc_saved"))
         XCTAssertEqual(social.hooksBot, "Chad_DePue_bot", "The bot Settings › Bots names")
 
         try saveAKeyThatNamesNoAccount()
-        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .replaces(bot: nil), "Connect replaces it")
-        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil), "New bot replaces it")
+        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .replaces(bot: nil, key: "csoc_legacy"),
+                       "Connect replaces it")
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil, key: "csoc_legacy"), "New bot replaces it")
         XCTAssertNil(social.hooksBot)
         try saveThisAccountsKeyFromAnotherServer()
-        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .replaces(bot: nil))
+        XCTAssertEqual(social.hooksKeyChange(connecting: "bot"), .replaces(bot: nil, key: "csoc_elsewhere"))
         try save(key: "csoc_theirs", account: "someone-else", expiresIn: 20)
         XCTAssertEqual(social.hooksKeyChange(), .none, "Another account's key is refused, not replaced")
     }
@@ -666,7 +668,7 @@ final class HostedBotKeyTests: XCTestCase {
         let social = try signedInStore()
         var cancelled = 0
         let host = newBotSheet(social) { cancelled += 1 }
-        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil), "What the sheet's warning reads")
+        XCTAssertEqual(social.hooksKeyChange(), .replaces(bot: nil, key: "csoc_saved"), "What the sheet's warning reads")
         XCTAssertFalse(host.labels.contains("Create bot"))
         try type("Second", in: host)
         XCTAssertTrue(try host.action("Switch bot").isEnabled)
@@ -736,7 +738,8 @@ final class HostedBotKeyTests: XCTestCase {
         let (social, host) = try await botSettings()
         try host.snapshot("settings-bots")
         let second = try XCTUnwrap(social.listedBots.last)
-        try SheetHost(SwitchBotSheet(social: social, bot: second, replacing: "Chad_DePue_bot", cancel: {}),
+        try SheetHost(SwitchBotSheet(social: social, bot: second, warned: social.hooksKeyChange(connecting: second.id),
+                                     cancel: {}),
                       size: CGSize(width: 480, height: 220)).snapshot("connect-switch-bot")
         try SheetHost(NewBotSheet(social: social, cancel: {}), size: CGSize(width: 480, height: 260))
             .snapshot("new-bot-switch")
@@ -755,6 +758,85 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertEqual(revoked, ["csoc_saved"])
         XCTAssertEqual(social.issuedAgent?.apiKey, "csoc_second")
         try await waitForTheSheet(over: host, showing: "Copy key")
+    }
+
+    /// A key saved while New bot is open, as the launch's key check saves one, isn't replaced by Create, which the sheet
+    /// showed with no warning: nothing changes, and the sheet then warns and reads Switch bot, which goes ahead.
+    func testAKeySavedWhileNewBotIsOpenWaitsForTheWarning() async throws {
+        serveTheAccount()
+        serveNewBot()
+        let social = try signedInStore()
+        let host = newBotSheet(social)
+        try type("Second", in: host)
+        XCTAssertTrue(try host.action("Create bot").isEnabled, "Nothing to replace as the sheet opened")
+
+        try save(key: "csoc_saved", expiresIn: 20)
+        try host.press("Create bot")
+        for _ in 0..<200 where server.calls("GET", "/social/v1/me").isEmpty || social.busy {
+            host.settle(for: 0.01)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        host.settle()
+        XCTAssertEqual(server.calls("GET", "/social/v1/me").count, 1, "Create ran, then refreshed the account")
+        XCTAssertTrue(newBots.isEmpty, "Create made no bot")
+        XCTAssertTrue(revocations.isEmpty)
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_saved", "The saved key stays")
+        XCTAssertTrue(try host.action("Switch bot").isEnabled, "The sheet warns instead")
+
+        try host.press("Switch bot")
+        for _ in 0..<200 where social.issuedAgent == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(newBots.count, 1)
+        XCTAssertEqual(revoked, ["csoc_saved"])
+    }
+
+    /// Connect on the bot this Mac's sessions use waits for a key check under way. When that check finds another bot's
+    /// key saved meanwhile, Connect, which would replace it, changes nothing, and Settings asks first.
+    func testAConnectThatFindsAnotherBotsKeyByItsTurnAsksFirst() async throws {
+        let (social, host) = try await botSettings()
+        let lists = server.calls("GET", "/social/v1/agents").count
+        server.hold("GET /social/v1/agents")
+        let check = Task { try await social.ensureHostedBotKey() }
+        try await until { self.server.calls("GET", "/social/v1/agents").count > lists }
+        try host.press("Connect Chad_DePue_bot")
+        try await Task.sleep(for: .milliseconds(50))
+        try save(key: "csoc_other", bot: "second", expiresIn: 20)
+        server.release("GET /social/v1/agents")
+        _ = try await check.value
+
+        for _ in 0..<200 where !(sheetLabels(over: host)?.contains("Switch bot") ?? false) {
+            host.settle(for: 0.01)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(sheetLabels(over: host), ["Cancel", "Switch bot"], "Settings asks first")
+        XCTAssertTrue(mints.isEmpty, "Connect minted nothing")
+        XCTAssertTrue(revocations.isEmpty, "The other bot's key stays")
+        XCTAssertEqual(try keyFile.load()?.apiKey, "csoc_other")
+        XCTAssertNil(social.issuedAgent)
+    }
+
+    /// Switch bot warned about one key, and another was saved before Connect ran: Connect changes nothing and gives back
+    /// the change to warn about, which then goes ahead. New bot does the same.
+    func testConnectAndNewBotRefuseAKeyTheyDidntWarnAbout() async throws {
+        serveTheAccount()
+        serveNewBot()
+        try save(key: "csoc_saved", expiresIn: 20)
+        let social = try signedInStore()
+        let warned = social.hooksKeyChange(connecting: "second")
+        try save(key: "csoc_other", bot: "third", expiresIn: 20)
+        let refused = await social.connectAgent("second", warned: warned)
+        XCTAssertEqual(refused, .replaces(bot: nil, key: "csoc_other"))
+        XCTAssertTrue(server.calls("POST", "/social/v1/agents/second/credentials").isEmpty)
+        XCTAssertTrue(revocations.isEmpty)
+        XCTAssertNil(social.issuedAgent)
+
+        let made = await social.createAgent(name: "Second", warned: warned)
+        XCTAssertEqual(made, .replaces(bot: nil, key: "csoc_other"))
+        XCTAssertTrue(newBots.isEmpty)
+
+        let switched = await social.connectAgent("second", warned: try XCTUnwrap(refused))
+        XCTAssertNil(switched)
+        XCTAssertEqual(server.calls("POST", "/social/v1/agents/second/credentials").count, 1)
+        XCTAssertEqual(revoked, ["csoc_other"])
     }
 
     /// New bot opens with its name empty, where it offered the setup bot's name, which the server refuses.
@@ -807,7 +889,7 @@ final class HostedBotKeyTests: XCTestCase {
         server.hold("POST /social/v1/agents/bot/credentials")
         let renewal = Task { try await social.ensureHostedBotKey() }
         try await until { self.mints.count == 1 }
-        let connect = Task { await social.connectAgent("bot") }
+        let connect = Task { await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot")) }
         try await Task.sleep(for: .milliseconds(200))
         server.release("POST /social/v1/agents/bot/credentials")
         _ = try await renewal.value
@@ -820,7 +902,7 @@ final class HostedBotKeyTests: XCTestCase {
         try save(key: "csoc_saved", expiresIn: 3)
         let social = try signedInStore()
         server.hold("POST /social/v1/agents/bot/credentials")
-        let connect = Task { await social.connectAgent("bot") }
+        let connect = Task { await social.connectAgent("bot", warned: social.hooksKeyChange(connecting: "bot")) }
         try await until { self.mints.count == 1 }
         let renewal = Task { try await social.ensureHostedBotKey() }
         try await Task.sleep(for: .milliseconds(200))
@@ -953,7 +1035,7 @@ final class HostedBotKeyTests: XCTestCase {
         social.startMonitoring(interval: .milliseconds(10), handoverRetry: .seconds(600))
         defer { social.stopMonitoring() }
         try await until { self.server.calls("GET", "/social/v1/rooms").count >= 2 }
-        await social.createAgent(name: "Second")
+        await social.createAgent(name: "Second", warned: social.hooksKeyChange())
         XCTAssertNil(social.errorMessage)
         XCTAssertEqual(try keyFile.load()?.revoke, ["csoc_saved"], "The revoke alone failed")
 
@@ -1035,20 +1117,23 @@ final class HostedBotKeyTests: XCTestCase {
 
     func testAConnectQueuedBeforeASignOutLeavesTheNextAccountAlone() async throws {
         try save(key: "csoc_a", expiresIn: 3)
-        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { _ = try? await $0.ensureHostedBotKey() },
-                                                            queued: { await $0.connectAgent("other-bot") })
+        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { _ = try? await $0.ensureHostedBotKey() }, queued: {
+            await $0.connectAgent("other-bot", warned: $0.hooksKeyChange(connecting: "other-bot"))
+        })
     }
 
     func testANewBotQueuedBeforeASignOutLeavesTheNextAccountAlone() async throws {
         try save(key: "csoc_a", expiresIn: 3)
-        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { _ = try? await $0.ensureHostedBotKey() },
-                                                            queued: { await $0.createAgent(name: "Second") })
+        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { _ = try? await $0.ensureHostedBotKey() }, queued: {
+            await $0.createAgent(name: "Second", warned: $0.hooksKeyChange())
+        })
     }
 
     func testARenewalQueuedBeforeASignOutLeavesTheNextAccountAlone() async throws {
         try save(key: "csoc_a", expiresIn: 20)
-        try await assertQueuedWorkLeavesTheNextAccountAlone(first: { await $0.connectAgent("bot") },
-                                                            queued: { _ = try? await $0.ensureHostedBotKey() })
+        try await assertQueuedWorkLeavesTheNextAccountAlone(first: {
+            await $0.connectAgent("bot", warned: $0.hooksKeyChange(connecting: "bot"))
+        }, queued: { _ = try? await $0.ensureHostedBotKey() })
     }
 
     /// Account A starts `first`, whose mint is held on A's server, and queues `queued` behind it. A signs out, and
