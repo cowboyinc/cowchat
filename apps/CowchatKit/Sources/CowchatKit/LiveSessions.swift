@@ -130,6 +130,9 @@ public final class LiveSessions: ObservableObject {
     /// For each session a `session_state` said had ended: when the run that ended started, as the rooms list gave
     /// it, or when the app heard of the end if the list hadn't shown the session yet.
     private var endedRuns: [String: Date] = [:]
+    /// For each session a `session_state` brought back after an end: that end's `ended_at`, as the rooms list gave
+    /// it, or empty until a list gives it. A list still showing that end is older than the resume.
+    private var resumedAfter: [String: String] = [:]
     private var waitingSince: [String: Date] = [:]
 
     /// Takes the account's rooms as the server listed them. A session is live while it has not ended (`hasEnded`).
@@ -142,10 +145,19 @@ public final class LiveSessions: ObservableObject {
             // A reconnect can miss the end. Forget any earlier presence, but let a subsequent resume
             // event bring the session back before the next list arrives.
             if session.endedAt != nil || session.state == "ended" {
-                if states[session.agentId] != .ended { states[session.agentId] = nil }
+                if let state = states[session.agentId], state != .ended {
+                    // A resume heard since this end is newer than a list that still shows it.
+                    if let end = resumedAfter[session.agentId], end.isEmpty || end == session.endedAt ?? "" {
+                        resumedAfter[session.agentId] = session.endedAt ?? ""
+                        continue
+                    }
+                    states[session.agentId] = nil
+                }
+                resumedAfter[session.agentId] = nil
                 waitingSince[session.agentId] = nil
                 continue
             }
+            resumedAfter[session.agentId] = nil
             guard states[session.agentId] == .ended, let started = session.startedAt.cowchatDate,
                   let ended = endedRuns[session.agentId], started > ended else { continue }
             states[session.agentId] = nil
@@ -159,6 +171,12 @@ public final class LiveSessions: ObservableObject {
     @discardableResult
     public func apply(_ event: SessionStateEvent, at now: Date = Date()) -> Bool {
         let previous = states[event.agentID]
+        let session = listed.lazy.compactMap(\.session).first { $0.agentId == event.agentID }
+        if event.state == .ended {
+            resumedAfter[event.agentID] = nil
+        } else if previous == .ended || session.map({ hasEnded($0) }) == true {
+            resumedAfter[event.agentID] = session?.endedAt ?? ""
+        }
         states[event.agentID] = event.state
         endedRuns[event.agentID] = event.state == .ended ? listedStart(of: event.agentID) ?? now : nil
         // The app can tell when a session stops at a prompt only when it knew what the session did before.
@@ -173,6 +191,7 @@ public final class LiveSessions: ObservableObject {
         viewerID = nil
         states = [:]
         endedRuns = [:]
+        resumedAfter = [:]
         waitingSince = [:]
         sessions = []
         roomNames = [:]

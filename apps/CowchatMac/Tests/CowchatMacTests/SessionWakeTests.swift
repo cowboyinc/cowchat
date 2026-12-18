@@ -357,6 +357,43 @@ final class SessionWakeTests: XCTestCase {
                        SessionWakes.Menu(chosen: .roundup(.thirty), inEffect: true, isEnabled: true, count: 2))
     }
 
+    /// A Team row's failure keeps only the sessions a retry can still change: a pick made elsewhere takes its own
+    /// session out and leaves the rest, a session that ended goes, and a retry that fails again still counts from the
+    /// pick's sessions.
+    func testATeamFailureKeepsOnlyTheSessionsARetryCanStillChange() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let social = try await store(server)
+        let docs = "session:docs", search = "session:search"
+        let live = [own.id, docs, search].map {
+            LiveSession(id: $0, harness: .claudeCode, folder: "cowchat", branch: "chad/release-train",
+                        startedAt: .distantPast)
+        }
+        let wakes = SessionWakes()
+        let origin = SessionWakes.Origin.team("chad/cowchat/chad/release-train")
+        for id in [docs, search] {
+            server.routes["PUT /social/v1/sessions/\(id)/wake"] = { _ in (500, "{}") }
+        }
+        await wakes.choose(.all, for: [own.id, docs, search], from: origin, social: social)
+        XCTAssertEqual(wakes.failure(at: origin), .init(choice: .all, attempted: 3, failed: [docs, search]))
+        XCTAssertEqual(wakes.failure(at: origin)?.words, "Changed 1 of 3.")
+
+        await wakes.retry(origin, social: social)
+        XCTAssertEqual(wakes.failure(at: origin), .init(choice: .all, attempted: 3, failed: [docs, search]))
+        XCTAssertEqual(wakes.failure(at: origin)?.words, "Changed 1 of 3.", "Not \"Didn't change.\"")
+
+        // A pick of one of them in its own room leaves the other for the row's Retry.
+        routes(server, viewer: owner)
+        await wakes.choose(.mentions, for: [docs], from: .room(docs), social: social)
+        XCTAssertNil(wakes.failure(at: .room(docs)))
+        XCTAssertEqual(wakes.failure(at: origin), .init(choice: .all, attempted: 2, failed: [search]))
+
+        wakes.keepFailures(live: live)
+        XCTAssertNotNil(wakes.failure(at: origin), "Its session is still live")
+        wakes.keepFailures(live: live.filter { $0.id != search })
+        XCTAssertNil(wakes.failure(at: origin), "Retry has no session left to change")
+    }
+
     /// A saved choice the listener isn't honouring stays ticked for its owner, under a line saying the session gets
     /// mentions only for now, and the header says the same.
     func testAChoiceTheListenerIsNotHonouringIsTickedButNotShownAsActive() async throws {
