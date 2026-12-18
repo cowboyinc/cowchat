@@ -116,6 +116,47 @@ final class LiveSessionsTests: XCTestCase {
         XCTAssertFalse(live.hasEnded(room("r", agent: "s", ended: true).session!), "The event is newer")
     }
 
+    func testReconnectAfterMissingAnEndDropsEveryEarlierPresenceAndAllowsANewResume() {
+        for state in [SessionStateEvent.Value.idle, .working, .prompt] {
+            let live = sessions([room("r", agent: "s")])
+            live.apply(event("s", "r", .working))
+            live.apply(event("s", "r", state))
+            live.update(from: [room("r", agent: "s", ended: true)], viewerID: "patrick")
+            XCTAssertEqual(live.state(ofRoom: "r"), .ended)
+            XCTAssertTrue(live.sessions.isEmpty)
+            XCTAssertNil(live.roomNames["s"])
+            live.apply(event("s", "r", .working))
+            XCTAssertEqual(live.sessions.map(\.id), ["s"])
+            XCTAssertNil(live.sessions.first?.waitingSince)
+        }
+    }
+
+    func testAListFromBeforeAResumeDoesNotEndTheResumedSession() {
+        // The list already showed the end when the resume was heard.
+        let live = sessions([room("r", agent: "s", ended: true)])
+        live.apply(event("s", "r", .working))
+        live.update(from: [room("r", agent: "s", ended: true)], viewerID: "patrick")
+        XCTAssertEqual(live.sessions.map(\.id), ["s"], "The list was fetched before the resume")
+        XCTAssertEqual(live.state(ofRoom: "r"), .working)
+        live.apply(event("s", "r", .idle))
+        live.update(from: [room("r", agent: "s", ended: true)], viewerID: "patrick")
+        XCTAssertEqual(live.sessions.map(\.id), ["s"])
+        // A later end the app missed is news, so the list wins.
+        live.update(from: [room("r", agent: "s", minute: 45, ended: true)], viewerID: "patrick")
+        XCTAssertTrue(live.sessions.isEmpty)
+        XCTAssertEqual(live.state(ofRoom: "r"), .ended)
+
+        // The end and the resume were both heard before any list showed the end.
+        let heard = sessions([room("r", agent: "s")])
+        heard.apply(event("s", "r", .ended))
+        heard.apply(event("s", "r", .working))
+        heard.update(from: [room("r", agent: "s", ended: true)], viewerID: "patrick")
+        XCTAssertEqual(heard.sessions.map(\.id), ["s"], "The list shows the end the resume followed")
+        heard.update(from: [room("r", agent: "s", minute: 45)], viewerID: "patrick")
+        heard.update(from: [room("r", agent: "s", minute: 45, ended: true)], viewerID: "patrick")
+        XCTAssertTrue(heard.sessions.isEmpty, "An end after the list showed the session live is a missed one")
+    }
+
     func testAListShowingASessionResumedSinceItsEndWinsOverTheEnd() {
         let live = sessions([room("r", agent: "s", minute: 0)])
         live.apply(event("s", "r", .ended))

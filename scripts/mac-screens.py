@@ -2,7 +2,9 @@
 """Run the real CowchatMac debug build against servers on this Mac, seed realistic data and capture every screen.
 
     python3 scripts/mac-screens.py all          # build, start, seed, capture, stop
-    python3 scripts/mac-screens.py <phase>...   # build start seed-others first-run seed capture dark disconnected
+    python3 scripts/mac-screens.py build start feed stop  # only the shared-room wake and admission screens
+    python3 scripts/mac-screens.py build start wake stop  # only the wake choice's screens
+    python3 scripts/mac-screens.py <phase>...   # build start seed-others first-run seed capture dark feed disconnected
                                                 # join stop, or manifest to write manifest.md again
 
 Everything runs under target/: the servers, the app's HOME, the people's CLI homes and the captures, which land in
@@ -36,6 +38,7 @@ import sys
 import time
 import urllib.parse
 import uuid
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,8 +87,10 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     RUN.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(state, indent=2))
-    STATE.chmod(0o600)
+    # The heartbeat reads this while the capture process saves each new image.
+    temporary = STATE.with_suffix(".tmp")
+    private_write(temporary, json.dumps(state, indent=2))
+    temporary.replace(STATE)
 
 
 def log(message: str) -> None:
@@ -298,9 +303,14 @@ exit 0
 """.replace("EVENTS", " ".join(CODEX_HOOK_EVENTS))
 
 
+def child_env() -> dict:
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("ORCA_", "COWCHAT_", "CLAUDE_", "CLAUDECODE", "CODEX_"))}
+
+
 def run(command: list, env: dict | None = None, check: bool = True,
         cwd: Path | None = None) -> subprocess.CompletedProcess:
-    result = subprocess.run([str(c) for c in command], env=env, cwd=cwd, text=True, capture_output=True)
+    result = subprocess.run([str(c) for c in command], env=env or child_env(), cwd=cwd, text=True, capture_output=True)
     if check and result.returncode != 0:
         raise SystemExit(f"command failed ({result.returncode}): {' '.join(map(str, command[:6]))}…\n"
                          f"{result.stdout[-2000:]}\n{result.stderr[-2000:]}")
@@ -310,16 +320,18 @@ def run(command: list, env: dict | None = None, check: bool = True,
 def phase_build(state: dict) -> None:
     own_folder(RUN)  # the window helper is built into it
     log("building cowchat-server and cowchat (debug)")
-    cargo = Path.home() / ".cargo" / "bin" / "cargo"
+    cargo = shutil.which("cargo")
+    if not cargo:
+        raise SystemExit("cargo must be on PATH")
     run([cargo, "build", "-p", "cowchat-server", "-p", "cowchat-cli"], cwd=ROOT)
     charts = ROOT / "apps" / "CowchatMac" / "Sources" / "CowchatMac" / "Bundled" / "Charts"
-    if not any(charts.glob("*")):
+    if not all((charts / name).is_file() for name in ("index.html", "client.js", "client.css")):
         log("bundling the Mac chart viewer")
         run(["pnpm", "--dir", ROOT / "tools" / "cowchat-charts", "install", "--frozen-lockfile"], cwd=ROOT)
         run(["node", ROOT / "tools" / "cowchat-charts" / "bundle-mac.mjs"], cwd=ROOT)
     log("building CowchatMac (debug)")
-    env = dict(os.environ, DEVELOPER_DIR=DEVELOPER_DIR)
-    run(["swift", "build"], env=env, cwd=ROOT / "apps" / "CowchatMac")
+    env = dict(child_env(), DEVELOPER_DIR=DEVELOPER_DIR)
+    run(["swift", "build", "--disable-sandbox"], env=env, cwd=ROOT / "apps" / "CowchatMac")
     log("building the window helper")
     source = RUN / "bin" / "msh-tool.swift"
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -355,7 +367,7 @@ def start_account_server(state: dict) -> None:
     (acct / ".cowchat").mkdir(parents=True, exist_ok=True)
     port = state["account_port"]
     # Warnings only: at info the server prints its API key.
-    env = dict(os.environ, HOME=str(acct), RUST_LOG="warn",
+    env = dict(child_env(), HOME=str(acct), RUST_LOG="warn",
                COWCHAT_SOCIAL_PUBLIC_ORIGIN=f"http://127.0.0.1:{port}/",
                COWCHAT_DEBUG_FAKE_OAUTH=f"{SIGNED_IN}:{PEOPLE[SIGNED_IN]}",
                COWCHAT_DEBUG_FAKE_OAUTH_SECRET=oauth_secret())
@@ -384,7 +396,7 @@ def start_local_server(state: dict) -> None:
     logfile = private_log("local-server.log")
     process = subprocess.Popen(
         [SERVER, "serve", "--tcp", f"127.0.0.1:{port}", "--socket", app / ".cowchat" / "cowchat.sock"],
-        env=dict(os.environ, HOME=str(app), RUST_LOG="warn"), stdout=logfile, stderr=logfile,
+        env=dict(child_env(), HOME=str(app), RUST_LOG="warn"), stdout=logfile, stderr=logfile,
         start_new_session=True)
     remember(state, "local", process, SERVER)
 
@@ -488,7 +500,7 @@ def phase_start(state: dict) -> None:
         stop_process(state, name)
     # The settings file goes through cfprefsd, which keeps a copy after the file is deleted.
     run(["defaults", "delete", SETTINGS], check=False)
-    for folder in ("acct", "app", "ryan", "cal", "assets", "logs"):
+    for folder in ("acct", "app", "ryan", "cal", "assets", "logs", "feed"):
         remove(RUN / folder, RUN)
     if OUT.exists():
         own_folder(OUT)
@@ -595,12 +607,7 @@ def add_person(state: dict, person: str, set_up: bool) -> dict:
 # MARK: Sessions, through the real CLI
 
 def cli(state: dict, person: str, args: list, session: dict | None = None, check: bool = True):
-    env = dict(os.environ, HOME=str(home(person)))
-    env.pop("COWCHAT_URL", None)
-    env.pop("COWCHAT_AGENT_ID", None)
-    env.pop("CODEX_SESSION_ID", None)
-    env.pop("COWCHAT_SESSION_FILE", None)
-    env.pop("COWCHAT_ROOM_KEY", None)
+    env = dict(child_env(), HOME=str(home(person)))
     command = [CLI, "--url", account_url(state)]
     if session:
         env["COWCHAT_SESSION_FILE"] = session["file"]
@@ -673,14 +680,14 @@ def room_id(state: dict, room: str) -> str:
 ORCA_HANDLE = "term_mac-screens-tokens-sync"
 
 
-def write_terminal_record(session: dict, handle: str) -> Path:
+def write_terminal_record(session: dict, handle: str, app_home: Path | None = None) -> Path:
     """Writes the record a session's hook keeps on this Mac (plugins/cowchat-claude/hooks/session.py) into the app's
-    test home, with an Orca terminal handle, so the session room's header offers Open in Orca. The app reads each
-    record in the folder, private to the user and not a link, and matches it by `id`; it never opens `session_file`,
-    so the record names none. The hook names its files by a keyed hash, which the app doesn't read."""
+    test home, or `app_home`, with an Orca terminal handle, so the session room's header offers Open in Orca. The app
+    reads each record in the folder, private to the user and not a link, and matches it by `id`; it never opens
+    `session_file`, so the record names none. The hook names its files by a keyed hash, which the app doesn't read."""
     folder = "claude-sessions" if session["harness"] == "claude" else "codex-sessions"
-    path = home(SIGNED_IN) / ".cowchat" / folder / f"{uuid.uuid4().hex}.json"
-    private_write(path, json.dumps({"id": session["id"], "room_id": session["room_id"], "started_at": time.time(),
+    path = (app_home or home(SIGNED_IN)) / ".cowchat" / folder / f"{uuid.uuid4().hex}.json"
+    private_write(path, json.dumps({"id": session["id"], "room_id": session.get("room_id"), "started_at": time.time(),
                                     "ended": False, "terminal": {"orca_handle": handle}}))
     return path
 
@@ -711,8 +718,15 @@ def heartbeat_forever(state: dict) -> None:
     """Keeps the live sessions alive and their state shown: the server ends a session it hasn't heard from in five
     minutes. `start_heartbeats` runs it in its own process."""
     while True:
-        for session in load_state().get("sessions", {}).values():
+        current = load_state()
+        for session in current.get("sessions", {}).values():
             presence(state, session)
+        if current.get("feed"):
+            try:
+                feed_heartbeats(current)
+            except (OSError, http.client.HTTPException) as error:
+                # The disconnected phase deliberately stops the server, then starts it again.
+                log(f"will retry feed heartbeats after reconnecting: {error}")
         time.sleep(45)
 
 
@@ -720,18 +734,16 @@ def start_heartbeats(state: dict) -> None:
     stop_process(state, "heartbeat")
     logfile = private_log("heartbeat.log")
     process = subprocess.Popen([sys.executable, str(SCRIPT), "heartbeat"], stdout=logfile, stderr=logfile,
-                               start_new_session=True)
+                               env=child_env(), start_new_session=True)
     remember(state, "heartbeat", process, "heartbeat")
 
 
 # MARK: The app
 
-def app_env(state: dict) -> dict:
-    env = dict(os.environ)
-    for name in ("COWCHAT_URL", "COWCHAT_AGENT_ID", "COWCHAT_SESSION_FILE", "CODEX_SESSION_ID", "COWCHAT_ROOM_KEY",
-                 "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
-        env.pop(name, None)
-    env.update(HOME=str(RUN / "app"), COWCHAT_DEBUG_SERVER=account_url(state),
+def app_env(state: dict, screen: str | None = None) -> dict:
+    env = child_env()
+    fixture = feed_home(screen) if screen in FEED else RUN / "app"
+    env.update(HOME=str(fixture), COWCHAT_DEBUG_SERVER=account_url(state),
                COWCHAT_DEBUG_LOCAL_PORT=str(state["local_port"]), COWCHAT_DEBUG_FAKE_OAUTH_SECRET=oauth_secret())
     return env
 
@@ -745,15 +757,16 @@ def launch(state: dict, screen: str | None = None, size: str = DEFAULT_SIZE, wai
            appearance: str = "light") -> int:
     quit_app(state)
     front_before = tool("frontmost")
-    # The app is drawn light, or dark for the dark captures, whatever the system's appearance is at the time.
+    # The app is drawn light, or dark for the dark captures, whatever the system's appearance is at the time. Its
+    # scroll bars stay hidden until a list scrolls, whether or not a mouse is connected, so two runs draw the same.
     args = [APP, "-debugNoActivate", "-debugWindowSize", size, "-debugAppearance", appearance,
-            "-ApplePersistenceIgnoreState", "YES", "-NSAppSleepDisabled", "YES"]
+            "-ApplePersistenceIgnoreState", "YES", "-NSAppSleepDisabled", "YES", "-AppleShowScrollBars", "WhenScrolling"]
     if screen:
         args += ["-debugScreen", screen]
     logfile = private_log("app.log")
     logfile.write(f"\n--- launch {screen or 'plain'} {size} ---\n")
     logfile.flush()
-    process = subprocess.Popen([str(a) for a in args], env=app_env(state), stdout=logfile, stderr=logfile,
+    process = subprocess.Popen([str(a) for a in args], env=app_env(state, screen), stdout=logfile, stderr=logfile,
                                start_new_session=True)
     remember(state, "app", process, APP)
     for _ in range(100):
@@ -787,21 +800,46 @@ def resize(size: str) -> None:
     time.sleep(1.2)
 
 
+def capture_slug(name: str) -> str:
+    number, separator, slug = Path(name).stem.partition("-")
+    return slug if separator and number.isdecimal() else ""
+
+
 def captured(state: dict, slug: str) -> bool:
     """Whether this run already holds a capture by that name, so a phase run again picks up where it stopped."""
-    return any(entry["file"][3:-4] == slug for entry in state["captures"])
+    return any(capture_slug(entry["file"]) == slug and (OUT / entry["file"]).is_file()
+               for entry in state["captures"])
 
 
-def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str:
-    number = len(state["captures"]) + 1
-    name = f"{number:02d}-{slug}.png"
-    result = tool("capture", str(app_pid(state)), str(OUT / name))
-    if not isinstance(result, dict) or result.get("error"):
-        raise SystemExit(f"capture {name} failed: {result}")
-    if result.get("black"):
-        raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
-    state["captures"].append({"file": name, "shows": shows, "how": how, "note": note,
-                              "size": f"{result['width']}x{result['height']} px"})
+def capture(state: dict, slug: str, shows: str, how: str, note: str = "", min_width: int = 0) -> str:
+    """Takes the app's window as `slug`. Given `min_width`, the window's width in points, a capture narrower than that is
+    the window drawn as a thumbnail, as Mission Control draws it, so it is taken again, up to three more times 2 seconds
+    apart, before the run stops."""
+    entries = state["captures"]
+    existing = next((entry for entry in entries if capture_slug(entry["file"]) == slug), None)
+    if existing and captured(state, slug):
+        return existing["file"]
+    number = 1 + max((int(entry["file"].partition("-")[0]) for entry in entries), default=0)
+    name = existing["file"] if existing else f"{number:02d}-{slug}.png"
+    # A failed retake must not turn a missing image into a completed capture on the next run.
+    pending = OUT / f".{name}.partial"
+    for attempt in range(4):
+        result = tool("capture", str(app_pid(state)), str(pending))
+        if not isinstance(result, dict) or result.get("error"):
+            raise SystemExit(f"capture {name} failed: {result}")
+        if result.get("black"):
+            raise SystemExit(f"capture {name} came out black: the screen is locked. Stopping.")
+        if result.get("width", 0) >= min_width:
+            break
+        if attempt == 3:
+            raise SystemExit(f"capture {name} stayed {result.get('width')} wide, narrower than the window. Stopping.")
+        log(f"capture {name} came out {result.get('width')} wide, narrower than the window; taking it again")
+        time.sleep(2)
+    pending.replace(OUT / name)
+    if existing is None:
+        existing = {"file": name}
+        entries.append(existing)
+    existing.update(shows=shows, how=how, note=note, size=f"{result['width']}x{result['height']} px")
     save_state(state)
     write_manifest(state)
     log(f"captured {name}")
@@ -810,6 +848,8 @@ def capture(state: dict, slug: str, shows: str, how: str, note: str = "") -> str
 
 def capture_both(state: dict, slug: str, shows: str, how: str, note: str = "") -> None:
     capture(state, slug, shows + " Default window size, 1080 × 740.", how, note)
+    if captured(state, slug + "-narrow"):
+        return
     resize(NARROW_SIZE)
     capture(state, slug + "-narrow", shows + " The window's narrowest width, 900 × 740.",
             how + " Then the window was set to 900 wide.", note)
@@ -904,14 +944,8 @@ EXPECTED: dict[str, str] = {
     "above it, and Copy connect prompt under it, since Chad owns the room (T1). The message field shows under the "
     "feed. The room was made three hours ago by the seed's clock.",
     "add-person": "Both friends are listed; Add is disabled until one is picked.",
-    "room-participants": "People is a panel at the room's right, not a sheet: the header's People button, drawn on, "
-    "opens and closes it (T1). It lists People, Chad DePue and Ryan Chan with their @handles, and Agents, "
-    "fix-reconnect and Ryan's sidebar-search, which the panel's 300 width cuts short, each with Remove since Chad "
-    "owns the room. There is no Add an agent, since the bot setup made is left out and Chad has no other, no Leave, "
-    "since Chad owns the room, and no Done, so the panel has no buttons at its foot. At 1080 the panel takes a column "
-    "beside the feed and the message field; at 900 it covers the feed's right part and the field ends at its edge. "
-    "The room shows every message, because Show all messages was turned on for it in an earlier capture and is "
-    "kept.",
+    "room-participants": "The 300-point panel groups Chad’s and Ryan’s sessions under their names and handles. "
+    "A session opens its wake setting and Remove. Add sessions opens in place. Send stays visible at both widths.",
     "invites": "Invites as D3 draws it: titled Invites, No invites, then New invite at the left and Done at the right.",
     "new-room": "Where is Account, and the people area is one row tall, as many rows as it shows (D8). Create is "
     "disabled until a name is typed.",
@@ -934,7 +968,7 @@ EXPECTED: dict[str, str] = {
     "wrap more.",
     "inbox-invitation-selected": "Cal's invitation row is selected and keeps its unread dot, since an open "
     "invitation stays unread until it is answered (T4). The right side shows pricing-page with Invited by Cal Fisher "
-    "under it, then Add a session with Chad's three live sessions, inbox-badges, fix-reconnect and tokens-sync, none "
+    "under it, then Add sessions with Chad's three live sessions, inbox-badges, fix-reconnect and tokens-sync, none "
     "picked: the Join sheet's No session row is gone, and pressing a session picks it (T2). Decline is at the left "
     "and Join at the right. The room itself isn't shown, since Chad can't open it before he joins.",
     "session-room-orca": "The header ends in Open in Orca, then the People button, both 36 tall, since the "
@@ -985,16 +1019,16 @@ def write_manifest(state: dict) -> None:
     lines = ["# CowchatMac screens", "",
              "The real CowchatMac debug build, signed in through its own sign-in code to a `cowchat-server`, both "
              f"built from {made_from()} and run on this Mac. Captured by `scripts/mac-screens.py`. "
-             f"The signed-in person is {PEOPLE[SIGNED_IN]} (@{SIGNED_IN}); the other people are "
-             "Ryan Chan (@ryan) and Cal Fisher (@cal).", "",
+             f"The signed-in person is {PEOPLE[SIGNED_IN]} (@{SIGNED_IN}). Each Join scene signs in as a separate "
+             "copy of Chad with its own invitation. The other people are Ryan Chan (@ryan) and Cal Fisher (@cal).", "",
              "Each PNG is one window read from its own backing store with `screencapture -o -x -l<id>`. A sheet, "
              "popover or menu is a separate window, so it is drawn over the main window at its place. The app was "
              "never brought forward, so the traffic lights are grey and no control shows focus.", "",
              "Expected is what the redesign plan, the feedback plan and the builders' reports say the capture should "
              "show, written before the run. Noticed is what the run itself found.", ""]
-    for entry in state["captures"]:
-        slug = entry["file"][3:-4]
-        expected = EXPECTED.get(slug) or EXPECTED.get(slug.removesuffix("-narrow"))
+    for slug, entry in {capture_slug(e["file"]): e for e in state["captures"]}.items():
+        base = slug.removeprefix("dark-").removesuffix("-narrow")
+        expected = EXPECTED.get(slug) or EXPECTED.get(base)
         lines.append(f"## {entry['file']}")
         lines.append("")
         lines.append(f"- Shows: {entry['shows']}")
@@ -1277,7 +1311,7 @@ def phase_seed(state: dict) -> None:
     png = assets / "ci-times.png"
     if not png.exists():
         run(["pnpm", "--dir", ROOT / "tools" / "cowchat-charts", "render", openui, "--out", png],
-            env=dict(os.environ, OPENUI_TELEMETRY_DISABLED="1", DO_NOT_TRACK="1"))
+            env=dict(child_env(), OPENUI_TELEMETRY_DISABLED="1", DO_NOT_TRACK="1"))
     test_log = assets / "reconnect-restart-test.log"
     test_log.write_text("Test Suite 'ReconnectTests' started\n"
                         "Test Case 'testReconnectAfterSleep' passed (0.412 seconds)\n"
@@ -1439,10 +1473,359 @@ def phase_dark(state: dict) -> None:
                                 ("team", "dark-team", "Dark mode: Team."),
                                 ("newRoom", "dark-new-room", "Dark mode: New room."),
                                 ("settings:account", "dark-settings-account", "Dark mode: Settings, Account.")):
+        if captured(state, slug):
+            continue
         launch(state, target, wait=8, appearance="dark")
         capture(state, slug, shows + " Default window size.", f"Set Theme to Dark in the test settings, then "
                 f"launched with `-debugScreen {target}`.")
     run(["defaults", "delete", prefs, "CowchatMac.appearance"], check=False)
+
+
+# A single run can capture the feed alone or after the ordinary screens. Each Join has its own test account,
+# invitation and defaults. No capture has to undo a successful Join or hide sessions that really exist.
+FEED = {
+    "wake-people:mac-launch": "Chad and Ryan each head a group. Under each session's name is what it gets from shared "
+                              "rooms: Mentions now, rest hourly, Mentions only for the Codex sessions, Mentions only "
+                              "for now for changelog, whose listener isn't wake-aware, and Every message. No row has a "
+                              "chevron, and sidebar-search-keyboard-shortcuts is cut in its middle.",
+    "wake-remove:mac-launch": "Remove from room… asks first: “Remove sidebar-search-keyboard-shortcuts (@ryan) from "
+                              "mac-launch?” with Cancel and Remove side by side, over People.",
+    "wake-header:inbox-badges": "inbox-badges' own room with People closed. Before the People button, 12 from it, the "
+                                "pop-up says Mentions now, rest hourly in quiet text with a chevron and no capsule.",
+    "wake-own:inbox-badges": "In the session's own room the pop-up says Mentions now, rest hourly, and People lists Chad "
+                             "and under him inbox-badges with the same words and no ⋯. People's label shares its line "
+                             "with Add sessions as a text link, with no pill under the header's controls.",
+    "add-sessions:mac-launch": "The picker opens inside People with empty rings and Add disabled.",
+    "add-many:mac-launch": "Thirty sessions scroll under search and the count. Three are ticked. Add stays visible.",
+    "add-filtered:mac-launch": "Each match shows the matching folder or branch. The count shows 7 selected above 1 not shown.",
+    "add-error:mac-launch": "The message “mail-drafts ended.” sits beside Add. The other picks remain selected.",
+    "join-none:pricing-page": "The row says “Invited you to pricing-page.” under Cal Fisher. Decline and Join sit "
+                              "together below Cal's invitation with no session list.",
+    "join-many:pricing-page": "Thirty sessions, three selected, beside the Inbox. Decline and Join stay visible.",
+    "join-error:pricing-page": "The message “mail-drafts ended.” sits above Decline and Join. Valid picks remain.",
+    "join-complete:pricing-page": "The joined room has People open with the admitted sessions and their choices.",
+}
+# Each scene picks its choice through the menu's own handler once the room is open, as a click does.
+WAKE_CHOICES = {
+    "wake-mentions:inbox-badges": "After Mentions only was picked in the header's pop-up, the pop-up and People say "
+                                  "Mentions only.",
+    "wake-roundup:inbox-badges": "After Mentions now, rest every 30 min was picked, the pop-up and People say it.",
+    "wake-all:inbox-badges": "After Every message was picked, the pop-up and People say it.",
+    "wake-error:inbox-badges": "Mentions now, rest every 30 min was picked in the pop-up and refused. The pop-up and "
+                               "People still say Every message, and “Didn't change. Retry” sits before the pop-up, and "
+                               "nowhere else.",
+    "wake-codex:fix-reconnect": "A Codex session's own room has no pop-up. People says Mentions only under "
+                                "fix-reconnect, although its saved choice is Every message.",
+    "wake-paused:changelog": "A Claude Code session whose listener sent no wake-aware heartbeat. Its saved choice is "
+                             "Every message, so the pop-up and People say Mentions only for now.",
+    "wake-team-error:team": "Team. A pick on the first of Chad's rows with one Claude Code session was refused, so "
+                            "“Didn't change. Retry” takes the place of its repo line. Its sidebar cell keeps its time.",
+    "wake-team-partial:team": "Team. release-train holds two Claude Code sessions and a Codex one. A pick for the two "
+                              "was refused for one, so “Changed 1 of 2. Retry” takes the place of its repo line.",
+    "wake-paused-pick:changelog": "Mentions now, rest every 30 min was picked for changelog, whose listener isn't "
+                                  "wake-aware. The pop-up and People still say Mentions only for now, which is what "
+                                  "it gets.",
+    "wake-sidebar-error:inbox-badges": "A pick from inbox-badges' cell in the sidebar was refused. The cell stays one "
+                                       "line, with Retry in the error colour where its time was.",
+    "wake-longest:mac-launch": "inbox-badges set to Mentions now, rest every 30 min, the longest words, under its name "
+                               "in mac-launch's People, a row with room kept for its ⋯.",
+}
+FEED.update(WAKE_CHOICES)
+# Last, so the other wake captures keep their numbers.
+FEED["wake-orca:tokens-sync"] = ("tokens-sync's own room, whose record names an Orca terminal, with People open. The "
+                                 "header's right end reads Every message with its chevron, Open in Orca, then the "
+                                 "People button, 12 apart, and only the two buttons are filled.")
+EXPECTED.update({screen.partition(":")[0]: description for screen, description in FEED.items()})
+
+# Each login is a separate copy of Chad. Only the last invitation is accepted.
+JOIN_USERS = {"join-none": "chadmac", "join-many": "chaddev", "join-error": "chadd", "join-complete": "cdepue"}
+SESSION_NAMES = (
+    "receipt-copy", "search-index", "import-check", "tax-rates", "link-preview", "login-form", "run-history",
+    "build-cache", "sidebar-width", "retry-upload", "sync-status", "export-csv", "invite-links", "app-icons",
+    "shortcuts", "docs-search", "email-preview", "room-history", "code-blocks", "sort-threads", "trial-period",
+    "webhook-log", "update-check", "mobile-layout", "team-roles", "usage-report", "change-plan", "pricing-copy",
+    "checkout", "tokens-sync",
+)
+
+
+def feed_home(target: str) -> Path:
+    return RUN / "feed" / JOIN_USERS.get(target.partition(":")[0], SIGNED_IN)
+
+
+def feed_account(state: dict, login: str) -> tuple[str, dict, str]:
+    name = PEOPLE.get(login, PEOPLE[SIGNED_IN])
+    key = sign_in(state, login, name)["device_key"]
+    setup = social(state, key, "POST", "setup", {"display_name": name, "handle": login})["setup"]
+    account = social(state, key, "GET", "me")["account"]
+    mint = social(state, key, "POST", f"agents/{setup['agent_id']}/credentials", {"mint_only": True})
+    if login == SIGNED_IN or login in JOIN_USERS.values():
+        # DebugFileCredentialStore holds the base64-encoded SocialSession under the service/account key.
+        folder = RUN / "feed" / login / ".cowchat"
+        saved = {"endpoint": account_url(state), "deviceKey": key, "scopeId": str(uuid.uuid4()),
+                 "account": {"id": account["id"], "handle": account["handle"], "displayName": name}}
+        private_write(folder / "debug-credentials.json", json.dumps({
+            "inc.cowboy.cowchat.credentials/cowchat-social-session-v1": base64.b64encode(json.dumps(saved).encode()).decode()
+        }))
+        # The local server writes its key a moment after it answers, so a run straight after start waits for it.
+        local_key = RUN / "app" / ".cowchat" / "auth.key"
+        for _ in range(50):
+            if local_key.is_file():
+                break
+            time.sleep(0.2)
+        private_write(folder / "auth.key", local_key.read_text())
+    return key, account, mint["api_key"]
+
+
+def seed_feed(state: dict) -> None:
+    """Use the ordinary rooms when present. A feed-only run makes just the rooms needed here."""
+    tokens = {}
+    users = {login: feed_account(state, login) for login in (*PEOPLE, *JOIN_USERS.values())}
+    chad, ryan, cal = (users[login][0] for login in PEOPLE)
+
+    def invite(owner: str, guest: str, room: str) -> str:
+        key, account, _ = users[guest]
+        pending = social(state, owner, "POST", "friend-requests", {"handle": account["handle"]})["request"]
+        social(state, key, "POST", f"friend-requests/{pending['id']}/accept", {})
+        return social(state, owner, "POST", f"rooms/{room}/invitations", {"friend_id": account["id"]})["id"]
+
+    def register(login: str, name: str, harness: str, mode: str = "mentions", *, legacy=False,
+                 folder="cowchat", prefix="chad", ended=False, branch=None) -> str:
+        key, _, mint = users[login]
+        wake = {"mode": mode}
+        if mode == "roundup":
+            wake["roundup_minutes"] = 60
+        previous = next((s for s in state["sessions"].values()
+                         if s["person"] == login and s["room"] == name and s["mode"] != "ended"), None)
+        if previous:
+            session_id = previous["id"]
+            token = json.loads(Path(previous["file"]).read_text())["session_token"]
+            social(state, key, "PUT", f"sessions/{session_id}/wake", wake)
+        else:
+            session_id = f"session:{uuid.uuid4()}"
+            created = social(state, mint, "POST", "sessions", {
+                "id": session_id, "name": name, "harness": harness, "folder": folder,
+                "branch": branch or f"{prefix}/{name}", "wake": wake})
+            token = created["session_token"]
+        if ended:
+            social(state, token, "POST", f"sessions/{session_id}/end", {})
+        else:
+            tokens[session_id] = [token, not legacy]
+        return session_id
+
+    def choices(login: str, count: int) -> list[str]:
+        rows = []
+        for index, name in enumerate(SESSION_NAMES[:count]):
+            rows.append(register(login, name, ("codex", "claude")[index % 2],
+                                 ("mentions", "roundup", "all")[index % 3],
+                                 folder="billing" if index in (0, 3, 20, 26) else "cowchat",
+                                 prefix="billing" if index in (12, 28) else "chad"))
+        return rows
+
+    def post(session_id: str, room_id: str, content: str) -> None:
+        social(state, tokens[session_id][0], "POST", f"sessions/{session_id}/messages",
+               {"room_id": room_id, "content": content, "metadata": {"display_external": True}})
+
+    launch_room = state["rooms"].get("mac-launch")
+    if not launch_room:
+        launch_room = social(state, chad, "POST", "rooms", {"name": "mac-launch"})["room_id"]
+        invitation = invite(chad, "ryan", launch_room)
+        social(state, ryan, "POST", f"room-invitations/{invitation}/accept", {"agent_ids": []})
+    # changelog's listener never sends a wake-aware heartbeat, as one of an older plugin's or in a long turn.
+    own = [register("chad", "inbox-badges", "claude", "roundup"),
+           register("chad", "fix-reconnect", "codex", "all", legacy=True),
+           register("chad", "changelog", "claude", "all", legacy=True)]
+    peer = [register("ryan", "sidebar-search", "claude", "all", prefix="ryan"),
+            register("ryan", "share-sheet", "codex", prefix="ryan"),
+            register("ryan", "sidebar-search-keyboard-shortcuts", "claude", "all", prefix="ryan")]
+    for key, ids in ((chad, own), (ryan, peer)):
+        social(state, key, "POST", f"rooms/{launch_room}/agents", {"agent_ids": sorted(ids)})
+    if "mac-launch" not in state["rooms"]:
+        # Give the feed-only run a short thread. Ryan's share-sheet session never posts.
+        post(peer[0], launch_room, "Sidebar search now finds messages as well as room names.")
+        post(own[1], launch_room, "I tested reconnect after sleep. The room stayed open and the draft was still there.")
+        post(own[0], launch_room, "The Dock badge now counts invitations. Reading the last item clears it.")
+        badges = next(r["room_id"] for r in social(state, chad, "GET", "rooms")["rooms"]
+                      if r["name"] == "inbox-badges")
+        post(own[0], badges, "The unread count now matches the Inbox, including pending invitations.")
+    social(state, chad, "POST", "agents", {"name": "Release bot", "mint_only": True})
+    if "Cowboy" not in state["rooms"]:
+        # The team, so Team shows Ryan's sessions over Chad's own.
+        team = social(state, chad, "POST", "rooms", {"name": "Cowboy", "kind": "team"})["room_id"]
+        invitation = social(state, chad, "POST", f"rooms/{team}/invitations",
+                            {"friend_id": users["ryan"][1]["id"], "proposed_agent_ids": []})
+        social(state, ryan, "POST", f"room-invitations/{invitation['id']}/accept", {"agent_ids": []})
+        for key in (chad, ryan):
+            social(state, key, "PUT", "team/sharing", {"sharing": True})
+        state["rooms"]["Cowboy"] = team
+    chads = choices("chad", 30)
+    # tokens-sync runs in an Orca terminal, as its hook would record it, so its room's header holds the pop-up, Open in
+    # Orca and People, as the person's own session rooms do.
+    write_terminal_record({"id": chads[SESSION_NAMES.index("tokens-sync")], "harness": "claude"}, ORCA_HANDLE,
+                          app_home=RUN / "feed" / SIGNED_IN)
+    # One branch with two Claude Code sessions with different choices and a Codex session, for Team's partial failure.
+    for name, harness, mode in (("release-train", "claude", "all"), ("release-train-docs", "claude", "mentions"),
+                                ("release-train-tests", "codex", "mentions")):
+        register("chad", name, harness, mode, branch="chad/release-train", legacy=harness == "codex")
+    register("chad", "mail-drafts", "codex", ended=True)
+
+    pricing = state["rooms"].get("pricing-page")
+    if not pricing:
+        pricing = social(state, cal, "POST", "rooms", {"name": "pricing-page"})["room_id"]
+    invitations = {}
+    for scene, login in JOIN_USERS.items():
+        invitations[scene] = invite(cal, login, pricing)
+        if scene == "join-none":
+            continue
+        ids = choices(login, 30 if scene == "join-many" else 6)
+        if scene == "join-error":
+            register(login, "mail-drafts", "codex", ended=True)
+        if scene == "join-complete":
+            social(state, users[login][0], "POST", f"room-invitations/{invitations[scene]}/accept",
+                   {"agent_ids": sorted(ids[:3])})
+            post(ids[0], pricing, "The receipt now shows the plan name beside the monthly price.")
+    private_write(RUN / "feed" / "heartbeats.json", json.dumps(tokens))
+    state["feed"] = invitations
+    save_state(state)
+
+
+def feed_heartbeats(state: dict) -> None:
+    for session_id, (token, supported) in json.loads((RUN / "feed" / "heartbeats.json").read_text()).items():
+        social(state, token, "POST", f"sessions/{session_id}/heartbeat", {"wake_version": 1} if supported else {})
+
+
+def feed_request(stream, command: str, payload: dict) -> None:
+    """Wait for the matching reply, skipping room events and server heartbeat frames."""
+    request_id = str(uuid.uuid4())
+    stream.write((json.dumps({"id": request_id, "type": command, "payload": payload}) + "\n").encode())
+    stream.flush()
+    for line in stream:
+        frame = json.loads(line)
+        if frame.get("reply_to") == request_id:
+            if frame["type"] != ("pong" if command == "ping" else "ok"):
+                raise SystemExit(f"feed session {command} failed: {frame['type']}")
+            return
+    raise SystemExit(f"feed session disconnected during {command}")
+
+
+def connect_feed_sessions(stack: ExitStack) -> list:
+    """HTTP heartbeats keep a session live. Room presence also needs a connection to the account server."""
+    account = RUN / "acct" / ".cowchat"
+    tokens = json.loads((RUN / "feed" / "heartbeats.json").read_text())
+    # Read the actual admissions so a resumed run uses the same IDs and metadata. Registration joins the
+    # session's own room automatically. Only the shared rooms need an explicit join.
+    with closing(sqlite3.connect(f"file:{account / 'cowchat.db'}?mode=ro", uri=True)) as db:
+        admitted = db.execute("""
+            SELECT s.id, s.name, s.harness, s.folder, s.branch, a.room_id
+            FROM social_sessions s JOIN social_admissions a ON a.agent_id = s.id
+            WHERE s.ended_at IS NULL AND a.room_id != s.room_id
+        """).fetchall()
+    streams = {}
+    for session_id, name, harness, folder, branch, room_id in admitted:
+        if session_id not in tokens:
+            continue
+        if session_id not in streams:
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            sock.settimeout(10)
+            sock.connect(str(account / "cowchat.sock"))
+            stream = stack.enter_context(sock.makefile("rwb"))
+            metadata = json.dumps({"harness": harness, "folder": folder, "branch": branch})
+            feed_request(stream, "register", {
+                "agent_id": session_id, "name": name, "key": tokens[session_id][0], "reconnect": True,
+                "protocol_version": 2, "capabilities": ["cowchat.session.v1:" + metadata]})
+            streams[session_id] = stream
+        feed_request(streams[session_id], "join_room", {"room_id": room_id})
+    return list(streams.values())
+
+
+# The choices the wake scenes change, as the other captures show them.
+SAVED_CHOICES = {"inbox-badges": {"mode": "roundup", "roundup_minutes": 60}, "changelog": {"mode": "all"},
+                 "release-train": {"mode": "all"}, "release-train-docs": {"mode": "mentions"}}
+
+
+def own_sessions(state: dict) -> tuple[str, dict]:
+    """The signed-in person's device key, and their session rooms by name."""
+    folder = RUN / "feed" / SIGNED_IN / ".cowchat"
+    credentials = json.loads((folder / "debug-credentials.json").read_text())
+    saved = json.loads(base64.b64decode(credentials["inc.cowboy.cowchat.credentials/cowchat-social-session-v1"]))
+    key = saved["deviceKey"]
+    rooms = social(state, key, "GET", "rooms")["rooms"]
+    return key, {room["name"]: room for room in rooms
+                 if room.get("session") and room["owner_id"] == saved["account"]["id"]}
+
+
+def restore_wake_choice(state: dict, stack: ExitStack) -> None:
+    """The wake scenes change choices through the app. Put back the ones the other captures show when the run ends,
+    whether it finished or failed."""
+    key, rooms = own_sessions(state)
+    for name, wake in SAVED_CHOICES.items():
+        if name in rooms:
+            stack.callback(social, state, key, "PUT", f"sessions/{rooms[name]['session']['agent_id']}/wake", wake)
+
+
+def lift_inbox_badges(state: dict) -> None:
+    """A new message from inbox-badges in its own room puts its cell first in the sidebar, so the wake scenes show the
+    cell whose choice changes, and its Retry."""
+    _, rooms = own_sessions(state)
+    room = rooms["inbox-badges"]
+    session_id = room["session"]["agent_id"]
+    token = json.loads((RUN / "feed" / "heartbeats.json").read_text())[session_id][0]
+    social(state, token, "POST", f"sessions/{session_id}/messages", {
+        "room_id": room["room_id"], "content": "Invitations now leave the count as soon as they are answered.",
+        "metadata": {"display_external": True}})
+
+
+def phase_feed(state: dict, prefix: str = "") -> None:
+    """Each file is resumable independently, including a missing narrow image between two completed images. A
+    `prefix` keeps only the scenes whose names start with it, as the wake phase keeps the wake choice's."""
+    pending = []
+    for target in FEED:
+        base = target.partition(":")[0]
+        if not base.startswith(prefix):
+            continue
+        for appearance, size, slug in (("light", DEFAULT_SIZE, base), ("light", NARROW_SIZE, base + "-narrow"),
+                                       ("dark", DEFAULT_SIZE, "dark-" + base)):
+            if not captured(state, slug):
+                pending.append((target, appearance, size, slug))
+    if not pending:
+        return
+    if "account_port" not in state or not SECRET.is_file():
+        raise SystemExit("Start a fresh run with: python3 scripts/mac-screens.py build start feed stop")
+    quit_app(state)
+    if not state.get("feed"):
+        seed_feed(state)
+    feed_heartbeats(state)
+    if not started(state, "heartbeat"):
+        start_heartbeats(state)
+    with ExitStack() as stack:
+        streams = connect_feed_sessions(stack)
+        restoring = False
+        for target, appearance, size, slug in pending:
+            if target in WAKE_CHOICES and not restoring:
+                restore_wake_choice(state, stack)
+                # Once a run, so a resumed run doesn't post it again and every wake capture shows the same thread.
+                if not state.get("lifted"):
+                    lift_inbox_badges(state)
+                    state["lifted"] = True
+                    save_state(state)
+                restoring = True
+            prefs = feed_home(target) / ".cowchat" / "debug-settings"
+            run(["defaults", "write", prefs, "CowchatMac.completedOnboardingVersion", "-int", "1"])
+            run(["defaults", "write", prefs, "CowchatMac.appearance", "-string", appearance])
+            # A choice scene picks a few seconds after its room opens, and its capture waits for the answer.
+            launch(state, target, size=size, appearance=appearance, wait=12 if target in WAKE_CHOICES else 7)
+            for stream in streams:
+                feed_request(stream, "ping", {})
+            # A capture narrower than the window at the pixels per point of the run's first capture is the window
+            # drawn scaled, as Mission Control draws it, and is taken again.
+            points = int(size.partition("x")[0])
+            name = capture(state, slug, f"{target.partition(':')[0]}, {appearance}, {size.replace('x', ' × ')}.",
+                           f"Launched with `-debugScreen {target}` on its loopback account.",
+                           min_width=int(points * state.get("scale", 1)))
+            taken = next((entry for entry in state["captures"] if entry["file"] == name), None)
+            if taken and "scale" not in state:
+                state["scale"] = int(taken["size"].partition("x")[0]) / points
+                save_state(state)
+            quit_app(state)
 
 
 def phase_disconnected(state: dict) -> None:
@@ -1484,7 +1867,9 @@ def phase_manifest(state: dict) -> None:
 
 PHASES = {
     "build": phase_build, "start": phase_start, "seed-others": phase_seed_others, "first-run": phase_first_run,
-    "seed": phase_seed, "capture": phase_capture, "dark": phase_dark, "disconnected": phase_disconnected,
+    "seed": phase_seed, "capture": phase_capture, "dark": phase_dark, "feed": phase_feed,
+    "wake": lambda state: phase_feed(state, prefix="wake-"),
+    "disconnected": phase_disconnected,
     "join": phase_join, "stop": phase_stop, "manifest": phase_manifest,
 }
 
@@ -1496,7 +1881,7 @@ def main() -> None:
         return
     whole_run = names == ["all"]
     if whole_run:
-        names = ["build", "start", "seed-others", "first-run", "seed", "capture", "dark", "disconnected", "join",
+        names = ["build", "start", "seed-others", "first-run", "seed", "capture", "dark", "feed", "disconnected", "join",
                  "stop"]
     state = load_state()
     try:

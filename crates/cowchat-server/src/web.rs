@@ -19,7 +19,7 @@ use crate::rate_limit::RateLimiter;
 use crate::reconnect::ReconnectManager;
 use crate::server::connection_loop;
 use crate::session_auth::SessionAuth;
-use crate::store::Store;
+use crate::store::{HistoryRange, RoomHistory, Store};
 use crate::tasks::TaskManager;
 use crate::voting::VoteManager;
 use cowchat_core::SessionChallengeRequest;
@@ -650,51 +650,82 @@ async fn api_list_agents(
     Json(serde_json::json!({"agents": agents})).into_response()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryParams {
+    since_seq: Option<i64>,
+    before_seq: Option<i64>,
+    limit: Option<u32>,
+}
+
+#[derive(serde::Serialize)]
+struct HistoryReply {
+    messages: Vec<cowchat_core::ChatMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_more: Option<bool>,
+}
+
 async fn api_room_history(
     State(state): State<AppState>,
     Path(room_id): Path<String>,
+    Query(params): Query<HistoryParams>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let supplied_key = headers
+    let key = headers
         .get(API_KEY_HEADER)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let authenticated = authenticated_key(&state, &headers);
-    if supplied_key.starts_with(crate::store::social::PREFIX) && authenticated.is_none() {
+    let limit = params.limit.unwrap_or(100);
+    if !(1..=100).contains(&limit) {
+        return json_error(StatusCode::BAD_REQUEST, "limit must be between 1 and 100");
+    }
+    let range = match (params.since_seq, params.before_seq) {
+        (Some(seq), None) if seq >= 0 => HistoryRange::Since(seq),
+        (None, Some(seq)) if seq > 0 => HistoryRange::Before(seq),
+        (None, None) if params.limit.is_some() => HistoryRange::LatestBySeq,
+        (None, None) => HistoryRange::LatestByTime,
+        _ => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Invalid or combined sequence bounds",
+            )
+        }
+    };
+    // A public preview is anonymous. Walking the full history needs a key.
+    let bounded = matches!(range, HistoryRange::Since(_) | HistoryRange::Before(_));
+    if (bounded || key.starts_with(crate::store::social::PREFIX))
+        && authenticated_key(&state, &headers).is_none()
+    {
         return json_error(StatusCode::UNAUTHORIZED, "Invalid credential");
     }
-    let key = authenticated.as_deref().unwrap_or(supplied_key);
-    if state.store.social_room_access(&room_id, key) == Some(false) {
-        return json_error(StatusCode::NOT_FOUND, "Room not found");
-    }
-    // Only allow history for public rooms via REST API
-    let room = state.store.get_room(&room_id).ok().flatten();
-    match room {
-        Some(r)
-            if r.visibility == "public"
-                || state.store.social_room_access(&room_id, key) == Some(true) =>
-        {
-            let messages = state
-                .store
-                .get_history(&room_id, 100, None)
-                .unwrap_or_default();
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({"messages": messages})),
-            )
-                .into_response()
+    let legacy = matches!(range, HistoryRange::LatestByTime);
+    let fetch = if legacy { limit } else { limit + 1 };
+    let mut messages = match state.store.room_history(&room_id, key, range, fetch) {
+        Ok(RoomHistory::Messages(messages)) => messages,
+        Ok(RoomHistory::NotFound) => return json_error(StatusCode::NOT_FOUND, "Room not found"),
+        Ok(RoomHistory::Private) => return json_error(StatusCode::FORBIDDEN, "Room is private"),
+        Err(error) => {
+            log::error!("Room history query failed: {error}");
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not read room history",
+            );
         }
-        Some(_) => (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({"error": "Room is private"})),
-        )
-            .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Room not found"})),
-        )
-            .into_response(),
+    };
+    // The store returns both directions in ascending order.
+    let has_more = messages.len() > limit as usize;
+    if has_more {
+        if matches!(range, HistoryRange::Since(_)) {
+            messages.pop();
+        } else {
+            messages.remove(0);
+        }
     }
+    Json(HistoryReply {
+        messages,
+        has_more: (!legacy).then_some(has_more),
+    })
+    .into_response()
 }
 
 // --- Explicitly published room artifacts ---
@@ -1170,6 +1201,159 @@ mod tests {
             session_auth: Some(Arc::new(
                 SessionAuth::new([0xab; 32], "wss://chat.example/ws".into()).unwrap(),
             )),
+        }
+    }
+
+    #[tokio::test]
+    async fn public_history_requires_a_valid_key_for_sequence_bounds() {
+        let state = test_state();
+        state.store.create_api_key("reader", None).unwrap();
+        let (server, addr) = start_test_web_server(state).await;
+        let http = reqwest::Client::new();
+        let url = format!("http://{addr}/api/rooms/lobby/history");
+        let original: serde_json::Value = http
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(original["messages"].is_array());
+        assert!(original.get("has_more").is_none());
+        for query in ["?since_seq=0", "?before_seq=3&limit=1"] {
+            for (key, status) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some("unknown"), StatusCode::UNAUTHORIZED),
+                (Some("reader"), StatusCode::OK),
+                (Some("master"), StatusCode::OK),
+            ] {
+                let mut request = http.get(format!("{url}{query}"));
+                if let Some(key) = key {
+                    request = request.header(API_KEY_HEADER, key);
+                }
+                assert_eq!(
+                    request.send().await.unwrap().status(),
+                    status,
+                    "{query} {key:?}"
+                );
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn history_pages_use_exclusive_sequence_bounds_in_both_directions() {
+        use serde_json::{json, Value};
+
+        let state = test_state();
+        for seq in 1..=105 {
+            state
+                .store
+                .insert_message(
+                    &format!("msg-{seq}"),
+                    "lobby",
+                    "id",
+                    "Sender",
+                    "text",
+                    None,
+                    &json!({}),
+                )
+                .unwrap();
+        }
+        // A gap and a timestamp out of sequence distinguish the two orderings.
+        state.store.execute_batch_for_test(
+            "DELETE FROM messages WHERE seq=3;
+             UPDATE messages SET created_at='2000-01-01T00:00:00Z' WHERE seq=105;",
+        );
+        let (server, addr) = start_test_web_server(state).await;
+        let http = reqwest::Client::new();
+        let get = |query: &str| {
+            http.get(format!("http://{addr}/api/rooms/lobby/history{query}"))
+                .header(API_KEY_HEADER, "master")
+                .send()
+        };
+        let sequences = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["seq"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let original: Value = get("").await.unwrap().json().await.unwrap();
+        assert!(original.get("has_more").is_none());
+        assert_eq!(sequences(&original), (5..=104).collect::<Vec<_>>());
+        for (query, expected, more) in [
+            ("?since_seq=0&limit=3", vec![1, 2, 4], true),
+            ("?since_seq=102&limit=3", vec![103, 104, 105], false),
+            ("?since_seq=105", vec![], false),
+            ("?before_seq=6&limit=3", vec![2, 4, 5], true),
+            ("?before_seq=5&limit=3", vec![1, 2, 4], false),
+            ("?before_seq=1", vec![], false),
+            ("?limit=2", vec![104, 105], true),
+            ("?before_seq=106", (6..=105).collect(), true),
+            ("?since_seq=5&limit=100", (6..=105).collect(), false),
+        ] {
+            let page: Value = get(query)
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(sequences(&page), expected, "{query}");
+            assert_eq!(page["has_more"], more, "{query}");
+        }
+        for query in [
+            "?since_seq=-1",
+            "?before_seq=0",
+            "?before_seq=-1",
+            "?since_seq=bad",
+            "?before_seq=9223372036854775808",
+            "?limit=0",
+            "?limit=101",
+            "?limit=",
+            "?since_seq=0&before_seq=1",
+            "?since_seq=1&since_seq=2",
+            "?limit=1&limit=2",
+        ] {
+            assert_eq!(
+                get(query).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn history_returns_server_errors_for_failed_queries() {
+        for table in ["rooms", "social_rooms", "messages"] {
+            let state = test_state();
+            state
+                .store
+                .execute_batch_for_test(&format!("ALTER TABLE {table} RENAME TO unavailable"));
+            let (server, addr) = start_test_web_server(state).await;
+            for query in ["", "?limit=1", "?before_seq=3", "?since_seq=0"] {
+                let response = reqwest::Client::new()
+                    .get(format!("http://{addr}/api/rooms/lobby/history{query}"))
+                    .header(API_KEY_HEADER, "master")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "{table} {query}"
+                );
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert!(body.get("messages").is_none());
+            }
+            server.abort();
         }
     }
 

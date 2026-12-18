@@ -179,14 +179,20 @@ final class FixtureAgentHookInstaller: AgentHookInstaller {
 /// community store is `global`, when given. The workspace keeps its settings in `defaults` when given.
 @MainActor
 enum AccountWorkspace {
+    /// Profile saves synchronize their settings. Keep even the persisted suite inside this test's temporary folder.
+    static func defaults(for test: XCTestCase) throws -> UserDefaults {
+        let suite = FileManager.default.temporaryDirectory.appendingPathComponent("AccountWorkspace.\(UUID())").path
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        test.addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
     static func make(server: AccountServer, keyFile: HostedAgentCredentialFile = .temporary(),
                      installer: (any AgentHookInstaller)? = nil,
                      accountConnection: (any CowchatConnectionProtocol)? = nil, global: ChatStore? = nil,
                      defaults: UserDefaults? = nil,
                      credentials: AccountCredentials, test: XCTestCase) throws -> WorkspaceStore {
-        let suite = "AccountWorkspace.\(UUID().uuidString)"
-        let defaults = try defaults ?? XCTUnwrap(UserDefaults(suiteName: suite))
-        test.addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let defaults = try defaults ?? Self.defaults(for: test)
         let preferences = ConnectionProfilePreferences(defaults: defaults, credentialStore: AccountCredentials())
         let profile = try ConnectionProfile.cowchatCloud(urlString: server.endpoint.absoluteString, apiKey: "cagt_shared")
         _ = try preferences.save(profile)

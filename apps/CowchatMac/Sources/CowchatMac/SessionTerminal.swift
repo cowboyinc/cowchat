@@ -255,10 +255,13 @@ extension EnvironmentValues {
 }
 
 /// The session room header's Open in button: for one of the person's own live sessions, its Orca tab, or the app it
-/// started in. It shows nothing in any other room, or for a session with no record that passes the checks.
+/// started in. It shows nothing in any other room, or for a session with no record that passes the checks, and then
+/// takes no width, so the controls beside it keep their gap.
 struct SessionTerminalButton: View {
     /// The room's session, when the room is one of the person's own live session rooms.
     let session: LiveSession?
+    /// The space before the button while it shows.
+    var leadingGap: CGFloat = 0
     @EnvironmentObject private var store: ChatStore
     @Environment(\.sessionTerminals) private var terminals
     /// What the last read of the records found, and for which session.
@@ -279,6 +282,7 @@ struct SessionTerminalButton: View {
                     .lineLimit(1)
                     .fixedSize()
                     .macAccessibleAction(label: target.title) { open() }
+                    .padding(.leading, leadingGap)
             }
         }
         // A session's state and start change as it works and resumes, and a resume writes its record again, perhaps

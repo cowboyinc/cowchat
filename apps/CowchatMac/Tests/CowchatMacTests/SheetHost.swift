@@ -130,6 +130,42 @@ final class SheetHost<Content: View> {
                       Int(round(color.blueComponent * 255)))
     }
 
+    /// Performs the named action `name` of the element labelled `label`, as a screen reader's actions menu does, which
+    /// offers what the element's right-click menu holds.
+    func perform(_ name: String, on label: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let found = try XCTUnwrap(Self.actionViews(in: view).first { $0.label == label }, "No \(label) in \(labels)",
+                                  file: file, line: line)
+        let action = try XCTUnwrap(found.accessibilityCustomActions()?.first { $0.name == name },
+                                   "\(label) has no \(name)", file: file, line: line)
+        XCTAssertTrue(action.handler?() ?? false, file: file, line: line)
+        settle()
+    }
+
+    /// The sheet over the window, such as an alert asking to confirm, with its text and buttons, or nil.
+    var sheetTexts: [String]? {
+        guard let sheet = window.attachedSheet, let content = sheet.contentView else { return nil }
+        func texts(_ view: NSView) -> [String] {
+            let own: [String]
+            if let field = view as? NSTextField { own = [field.stringValue] }
+            else if let button = view as? NSButton { own = [button.title] }
+            else { own = [] }
+            return own + view.subviews.flatMap(texts)
+        }
+        return texts(content).filter { !$0.isEmpty }
+    }
+
+    /// Clicks the button titled `title` in the sheet over the window.
+    func pressInSheet(_ title: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let sheet = try XCTUnwrap(window.attachedSheet, "No sheet", file: file, line: line)
+        func buttons(_ view: NSView) -> [NSButton] {
+            ((view as? NSButton).map { [$0] } ?? []) + view.subviews.flatMap(buttons)
+        }
+        let button = try XCTUnwrap(buttons(try XCTUnwrap(sheet.contentView)).first { $0.title == title },
+                                   "No \(title) in the sheet", file: file, line: line)
+        button.performClick(nil)
+        settle()
+    }
+
     private static func actionViews(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
         (view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? view.subviews.flatMap(actionViews(in:))
     }
