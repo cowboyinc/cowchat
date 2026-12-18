@@ -164,12 +164,9 @@ extension WorkspaceStore {
     }
 
     /// Sign out from the account menu: the account goes, and the window shows the signed-out page, which is first
-    /// run's sign-in step.
+    /// run's sign-in step (`social.onSessionChanged`). A sign-out that could not finish keeps the person signed in, and
+    /// in the app.
     func signOut() async {
         await social.signOut()
-        // A sign-out that could not finish keeps the person signed in, and in the app.
-        guard social.phase == .signedOut else { return }
-        firstRun.reset()
-        firstRun.recordOnboarding(done: false)
     }
 }

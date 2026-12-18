@@ -14,6 +14,9 @@ struct RoomPeopleList {
     var ownAgentNames: [String: String] = [:]
     var harnesses: [String: LiveSession.Harness] = [:]
     var roomSessionID: String?
+    /// Whether the room is a teammate's conversation with one session (Google teams plan, T3), where both people may
+    /// only leave: no one adds or removes a session or a bot.
+    var isConversation = false
 
     var people: [SocialAccount] {
         room.members.filter { $0.id == viewerID } + room.members.filter { $0.id != viewerID }
@@ -67,7 +70,7 @@ struct RoomPeopleList {
     }
 
     func canRemove(_ agent: SocialAgent) -> Bool {
-        guard let viewerID, agent.id != roomSessionID else { return false }
+        guard let viewerID, agent.id != roomSessionID, !isConversation else { return false }
         return agent.ownerId == viewerID || room.ownerId == viewerID
     }
 
@@ -76,10 +79,12 @@ struct RoomPeopleList {
     }
 
     var addable: [SocialAgent] {
+        guard !isConversation else { return [] }
         let present = admitted
         return bots.filter { !present.contains($0.id) }
     }
-    var canLeave: Bool { viewerID != nil && room.ownerId != viewerID }
+    /// A member may leave a room someone else owns. Both people may leave a conversation, which ends it for both.
+    var canLeave: Bool { viewerID != nil && (isConversation || room.ownerId != viewerID) }
 }
 
 /// Each account and room has its own navigation, picks and request results. The composer keeps Return and Escape.
@@ -95,12 +100,15 @@ struct RoomPeoplePanel: View {
     var harnesses: [String: LiveSession.Harness] = [:]
     /// The person's own sessions' choices while one changes, and the sessions whose change failed.
     var wakes = SessionWakes()
+    /// Whether the room is a teammate's conversation with one session, which both people can only leave.
+    var isConversation = false
     var refreshInterval: Duration = .seconds(30)
 
     var body: some View {
         RoomPeoplePanelBody(social: social, roomID: roomID, participants: participants,
                             sessions: sessions, ownAgentNames: ownAgentNames, roomSessionID: roomSessionID,
-                            harnesses: harnesses, wakes: wakes, refreshInterval: refreshInterval)
+                            harnesses: harnesses, wakes: wakes, isConversation: isConversation,
+                            refreshInterval: refreshInterval)
             .id([social.savedSession?.scopeId, social.account?.id, roomID])
             .frame(width: Self.width)
             .frame(maxHeight: .infinity)
@@ -120,6 +128,7 @@ private struct RoomPeoplePanelBody: View {
     let roomSessionID: String?
     let harnesses: [String: LiveSession.Harness]
     @ObservedObject var wakes: SessionWakes
+    let isConversation: Bool
     let refreshInterval: Duration
 
     private enum Page: Equatable { case people, add }
@@ -145,9 +154,11 @@ private struct RoomPeoplePanelBody: View {
         VStack(alignment: .leading, spacing: 0) {
             if let room = participants[roomID] {
                 let list = RoomPeopleList(room: room, viewerID: social.account?.id, bots: social.listedBots,
-                                          ownAgentNames: ownAgentNames, harnesses: harnesses, roomSessionID: roomSessionID)
+                                          ownAgentNames: ownAgentNames, harnesses: harnesses, roomSessionID: roomSessionID,
+                                          isConversation: isConversation)
                 let admitted = list.admitted
-                let available = sessions.filter { !admitted.contains($0.id) }
+                // No one adds a session to a conversation.
+                let available = isConversation ? [] : sessions.filter { !admitted.contains($0.id) }
                 content(list, available: available)
                     .onChange(of: liveIDs) { selection.reconcile(live: $0, admitted: admitted) }
                     .onChange(of: failure) { message in

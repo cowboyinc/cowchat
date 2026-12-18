@@ -447,7 +447,7 @@ final class HostedBotKeyTests: XCTestCase {
     func testNewBotWhoseKeyCanNotBeSavedSaysSoBesideTheKeyAndNamesTheHooksBot() async throws {
         _ = try saveTheHooksKey()
         serveNewBot()
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         server.routes["GET /social/v1/me"] = { _ in
             (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
         }
@@ -581,7 +581,7 @@ final class HostedBotKeyTests: XCTestCase {
         server.routes["GET /social/v1/agents"] = { [second] _ in
             (200, #"{"agents":[{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true},\#(second)]}"#)
         }
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         server.routes["GET /social/v1/me"] = { _ in
             (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
         }
@@ -946,7 +946,7 @@ final class HostedBotKeyTests: XCTestCase {
         let bot = #"{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true}"#
         let mine = #"{"id":"mine","owner_id":"me","name":"Release bot","discoverable":true}"#
         server.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[\#(bot),\#(mine)]}"#) }
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"],"setup_version":1}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"],"setup_version":1}"#) }
         server.routes["GET /social/v1/me"] = { _ in
             (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
         }
@@ -1115,7 +1115,7 @@ final class HostedBotKeyTests: XCTestCase {
     func testAKeyNewBotCouldNotRevokeIsRevokedAtTheNextSuccessfulRefresh() async throws {
         try save(key: "csoc_saved", expiresIn: 20)
         serveNewBot()
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         server.routes["GET /social/v1/me"] = { _ in
             (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
         }
@@ -1149,7 +1149,7 @@ final class HostedBotKeyTests: XCTestCase {
     // MARK: Another account
 
     func testARunFromBeforeAnAccountSwitchDoesNotHoldUpTheNextAccountsKey() async throws {
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         let social = try signedInStore()
         await social.loadSetup()
         server.hold("GET /social/v1/agents")
@@ -1186,7 +1186,7 @@ final class HostedBotKeyTests: XCTestCase {
         var port = 0
         server.routes["POST /auth/social/start"] = { body in
             port = body["callback_port"] as? Int ?? 0
-            return (200, #"{"request_id":"request","authorization_url":"https://github.com/login/oauth/authorize","expires_in":600}"#)
+            return (200, #"{"request_id":"request","authorization_url":"https://accounts.google.com/o/oauth2/v2/auth","expires_in":600}"#)
         }
         server.routes["POST /auth/social/exchange"] = { _ in
             (200, #"{"status":"complete","device_key":"csoc_other_device","account":\#(json)}"#)
@@ -1196,7 +1196,7 @@ final class HostedBotKeyTests: XCTestCase {
             server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
         }
         let code = String(repeating: "b", count: 64)
-        let login = social.signIn(provider: "github", open: { _ in
+        let login = social.signIn(open: { _ in
             Task {
                 let callback = URL(string: "http://127.0.0.1:\(port)/cowchat/oauth?request_id=request&completion_code=\(code)")!
                 _ = try await URLSession.shared.data(from: callback)
@@ -1246,7 +1246,7 @@ final class HostedBotKeyTests: XCTestCase {
         await social.signOut()
         let other = AccountServer()
         defer { other.close() }
-        other.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        other.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         other.routes["GET /social/v1/agents"] = { _ in (200, #"{"agents":[]}"#) }
         social.configureEndpoint(other.endpoint)
         await social.loadSetup()
@@ -1272,7 +1272,7 @@ final class HostedBotKeyTests: XCTestCase {
 
     func testASignOutForgetsWhenTheLastAccountTriedAHandover() async throws {
         try save(key: "csoc_a", expiresIn: 20, previous: ["csoc_a_old"])
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         server.routes["POST /social/v1/credentials/handover"] = { _ in (503, #"{"error":"unavailable"}"#) }
         let social = try signedInStore()
         await social.loadSetup()
@@ -1414,7 +1414,7 @@ final class HostedBotKeyTests: XCTestCase {
                          expiresAt: "2099-01-01T00:00:00+00:00", previous: ["csoc_older"], revoke: ["csoc_gone"])
         let sessions = folder.appendingPathComponent("sessions")
         try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         server.routes["DELETE /social/v1/credentials"] = { _ in (503, #"{"error":"unavailable"}"#) }
         let social = try signedInStore()
         await social.loadSetup()

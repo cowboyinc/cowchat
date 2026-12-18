@@ -248,10 +248,10 @@ final class SessionWakeTests: XCTestCase {
         let teamSession = TeamSession(id: session.id, folder: session.folder, branch: session.branch,
                                       state: "idle", startedAt: "", room: nil, pullRequest: nil)
         workspace.team.receive(TeamReply(sharing: true, people: [TeamPerson(account: owner, sessions: [teamSession])]))
-        let branch = try XCTUnwrap(workspace.team.groups.first?.branches.first)
+        let teamRow = try XCTUnwrap(workspace.team.groups.first?.sessions.first)
         let team = SheetHost(TeamPage(team: workspace.team, account: try XCTUnwrap(workspace.accountGlobal))
             .environmentObject(workspace), size: CGSize(width: 800, height: 420))
-        try team.perform("Messages from shared rooms: Every message", on: TeamList.accessibilityLabel(for: branch))
+        try team.perform("Messages from shared rooms: Every message", on: TeamList.accessibilityLabel(for: teamRow))
         try await until { workspace.sessionWakes.readings[session.id]?.wake.mode == "all" }
         XCTAssertEqual(workspace.sessionWakes.shown(session.id), .mentionsForNow)
         XCTAssertEqual(server.calls("PUT", path).map { $0.body as NSDictionary },
@@ -369,8 +369,9 @@ final class SessionWakeTests: XCTestCase {
         XCTAssertNil(wakes.failure(at: .room(own.id)))
     }
 
-    /// A Team row changes every live session on its branch. Its menu says how many, ticks nothing when they
-    /// differ and says so, and a pick refused for some says how many changed and retries only the others.
+    /// A pick for several sessions at once, as a Team row made before each session had its own row: its menu says how
+    /// many, ticks nothing when they differ and says so, and a pick refused for some says how many changed and retries
+    /// only the others.
     func testATeamPickNamesItsSessionsAndRetriesOnlyTheOnesThatFailed() async throws {
         let server = AccountServer()
         defer { server.close() }
@@ -559,26 +560,25 @@ final class SessionWakeTests: XCTestCase {
     func testOwnRowsAndCellsOfferTheChoicesAndShowTheirOwnFailureInPlace() throws {
         let menu = SessionWakes.Menu(chosen: .roundup(.hour), inEffect: true, isEnabled: true)
         var picked: [SessionWakeChoice] = []
-        let branch = TeamBranch(id: "chad/cowchat/chad/inbox-badges", name: "inbox-badges", folder: "cowchat",
-                                branch: "chad/inbox-badges", state: .idle, latestStart: .distantPast, room: nil,
-                                pullRequest: nil, sessionIDs: [own.id])
-        let row = SheetHost(TeamRow(branch: branch, opens: false, wakeMenu: menu, chooseWake: { picked.append($0) }) {}
+        let session = TeamSessionRow(id: own.id, name: "inbox-badges", folder: "cowchat", branch: "chad/inbox-badges",
+                                     state: .idle, startedAt: .distantPast, room: nil, pullRequest: nil)
+        let row = SheetHost(TeamRow(row: session, opens: false, wakeMenu: menu, chooseWake: { picked.append($0) }) {}
             .frame(width: TeamPage.columnWidth), size: CGSize(width: TeamPage.columnWidth, height: TeamRow.height))
-        let label = TeamList.accessibilityLabel(for: branch)
+        let label = TeamList.accessibilityLabel(for: session)
         let names = SessionWakeChoice.menuOrder.map { "Messages from shared rooms: \($0.title)" }
         XCTAssertEqual(try namedActions(of: label, in: row),
                        names.map { $0.hasSuffix("Mentions now, rest hourly") ? $0 + ", chosen" : $0 })
         let every = try XCTUnwrap(try element(label, in: row).accessibilityCustomActions()?.last)
         XCTAssertTrue(every.handler?() ?? false)
         XCTAssertEqual(picked, [.all])
-        let teammate = SheetHost(TeamRow(branch: branch, opens: false) {}, size: CGSize(width: 600, height: 70))
+        let teammate = SheetHost(TeamRow(row: session, opens: false) {}, size: CGSize(width: 600, height: 70))
         XCTAssertTrue(teammate.labels.isEmpty, "A teammate's row that opens nothing is not a button")
         let saving = SessionWakes.Menu(chosen: .all, inEffect: true, isEnabled: false)
         XCTAssertTrue(SessionWakeMenuItems.namedActions(saving) { _ in }.isEmpty, "No pick while one saves")
 
         var retries = 0
         let failure = SessionWakes.Failure(choice: .all, attempted: 3, failed: ["a"])
-        let failed = SheetHost(TeamRow(branch: branch, opens: true, wakeMenu: menu, wakeFailure: failure,
+        let failed = SheetHost(TeamRow(row: session, opens: true, wakeMenu: menu, wakeFailure: failure,
                                        retryWake: { retries += 1 }) {}
             .frame(width: TeamPage.columnWidth), size: CGSize(width: TeamPage.columnWidth, height: TeamRow.height))
         XCTAssertEqual(failed.labels.filter { $0 == "Retry" }.count, 1, "One Retry, over the repo line")
@@ -587,7 +587,7 @@ final class SessionWakeTests: XCTestCase {
         try failed.perform("Retry: Changed 2 of 3.", on: label)
         XCTAssertEqual(retries, 2, "A screen reader reaches Retry through the row")
         retries = 1
-        XCTAssertEqual(NSHostingView(rootView: TeamRow(branch: branch, opens: true, wakeFailure: failure) {}
+        XCTAssertEqual(NSHostingView(rootView: TeamRow(row: session, opens: true, wakeFailure: failure) {}
             .frame(width: TeamPage.columnWidth)).fittingSize.height, TeamRow.height, accuracy: 1)
 
         let cell = SheetHost(SidebarCell(name: "inbox-badges", placeIcon: .session(.claudeCode), time: "1m",

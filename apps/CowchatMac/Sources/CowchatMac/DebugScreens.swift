@@ -331,8 +331,8 @@ struct DebugScreenOpener: ViewModifier {
     }
 
     /// A wake scene opens the session's room or Team and uses the same handler as the menu for any pick.
-    /// Team uses the person's first branch with one live session, or several for the partial failure.
-    /// The longest choice is picked for inbox-badges from mac-launch.
+    /// Team uses the person's first row whose session is live. A Team row holds one session, so the partial failure
+    /// shows as the whole one there. The longest choice is picked for inbox-badges from mac-launch.
     private func open(_ scene: DebugScreens.FeedScene) async {
         var failed = false
         workspace.sessionWakes.beforeSave = { _ in
@@ -345,15 +345,15 @@ struct DebugScreenOpener: ViewModifier {
         if scene.room == "team" {
             workspace.show(.team)
             for _ in 0..<240 {
-                let rows = workspace.team.groups.first(where: \.isViewer)?.branches ?? []
-                let found = rows.lazy.map { branch in
-                    (branch, SessionWakes.editable(branch.sessionIDs, live: self.workspace.liveSessions.sessions))
-                }.first { scene == .teamPartial ? $0.1.count > 1 : $0.1.count == 1 }
-                if let (branch, editable) = found {
+                let rows = workspace.team.groups.first(where: \.isViewer)?.sessions ?? []
+                let found = rows.lazy.map { row in
+                    (row, SessionWakes.editable([row.id], live: self.workspace.liveSessions.sessions))
+                }.first { !$0.1.isEmpty }
+                if let (row, editable) = found {
                     ids = editable
-                    origin = .team(branch.id)
+                    origin = .team(row.id)
                     // The row may be past the person's first five, so the search shows it.
-                    workspace.team.query = branch.name
+                    workspace.team.query = row.name
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(250))

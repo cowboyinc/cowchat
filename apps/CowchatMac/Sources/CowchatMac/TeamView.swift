@@ -3,9 +3,10 @@ import CowchatKit
 
 /// The Team page: the header with the count under the title and the team field and the search at its end, then one
 /// group per person who shares their work, 32 apart, each with a head, up to five rows with the Inbox's seams between
-/// them and a row for the rest, in one column of 600.
+/// them and a row for the rest, in one column of 600. An admin also sees the team's Members last, with Remove and Make
+/// admin (Google teams plan, T3).
 struct TeamPage: View {
-    /// The column's width: narrower than the message column's 760, so a row's state sits near its branch's name.
+    /// The column's width: narrower than the message column's 760, so a row's state sits near its session's name.
     static let columnWidth: CGFloat = 600
 
     @EnvironmentObject private var workspace: WorkspaceStore
@@ -15,6 +16,8 @@ struct TeamPage: View {
     @FocusState private var isSearchFocused: Bool
     /// The rows' width with their insets, which the header takes.
     @State private var rowsWidth: CGFloat?
+    /// The widest end of the Members list's rows, which every row takes so the handles line up.
+    @State private var memberEndWidth: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -29,10 +32,10 @@ struct TeamPage: View {
                 }
             }
             if team.isLoaded {
-                if team.groups.isEmpty {
+                if team.groups.isEmpty && team.members == nil {
                     // copy:
                     emptyLine("No one on your team is sharing live sessions.")
-                } else if team.shownGroups.isEmpty {
+                } else if team.shownGroups.isEmpty && (team.shownMembers ?? []).isEmpty {
                     // copy:
                     emptyLine("Nothing matches.")
                 } else {
@@ -43,11 +46,13 @@ struct TeamPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onPreferenceChange(PageRowsWidthKey.self) { rowsWidth = $0 }
+        .onPreferenceChange(FriendsEndWidthKey.self) { memberEndWidth = $0 }
     }
 
-    /// The count once the server has answered and someone shares their work; an empty page says so in its line.
+    /// The count once the server has answered and someone shares their work, or the person is an admin, whose page
+    /// lists the members; an empty page says so in its line.
     private var caption: String? {
-        team.isLoaded && !team.groups.isEmpty ? team.countLine : nil
+        team.isLoaded && (!team.groups.isEmpty || team.members != nil) ? team.countLine : nil
     }
 
     private func emptyLine(_ text: String) -> some View {
@@ -64,18 +69,21 @@ struct TeamPage: View {
                 ForEach(team.shownGroups) { group in
                     VStack(alignment: .leading, spacing: 0) {
                         TeamGroupHead(person: group.person)
-                        ForEach(Array(team.rows(of: group).enumerated()), id: \.element.id) { index, branch in
+                        ForEach(Array(team.rows(of: group).enumerated()), id: \.element.id) { index, row in
                             if index > 0 { PageRowSeam() }
                             // Only the person's own rows take a wake choice, for their live sessions.
-                            let wakeIDs = group.isViewer ? branch.sessionIDs : []
-                            let origin = SessionWakes.Origin.team(branch.id)
-                            TeamRow(branch: branch,
-                                    opens: TeamList.opensRoom(branch, accountRoomIDs: roomIDs),
+                            let wakeIDs = group.isViewer ? [row.id] : []
+                            let origin = SessionWakes.Origin.team(row.id)
+                            TeamRow(row: row,
+                                    opens: TeamList.opensRoom(row, accountRoomIDs: roomIDs),
                                     wakeMenu: workspace.wakeMenu(for: wakeIDs),
                                     chooseWake: { workspace.chooseWake($0, for: wakeIDs, from: origin) },
                                     wakeFailure: wakeIDs.isEmpty ? nil : workspace.sessionWakes.failure(at: origin),
-                                    retryWake: { workspace.retryWake(at: origin) }) {
-                                Task { await workspace.open(branch) }
+                                    retryWake: { workspace.retryWake(at: origin) },
+                                    message: TeamList.offersMessage(row, in: group)
+                                        ? { Task { await workspace.message(row) } } : nil,
+                                    canMessage: workspace.messagingSessionID == nil && workspace.social.canPerform) {
+                                Task { await workspace.open(row) }
                             }
                         }
                         if team.hiddenCount(of: group) > 0 {
@@ -85,6 +93,9 @@ struct TeamPage: View {
                             }
                         }
                     }
+                }
+                if let members = team.shownMembers, !members.isEmpty || team.memberFailure != nil {
+                    membersList(members)
                 }
             }
             .frame(maxWidth: Self.columnWidth, alignment: .leading)
@@ -97,6 +108,96 @@ struct TeamPage: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.automatic)
+    }
+
+    /// An admin's Members list: its head, the line saying why the last Remove or Make admin failed, and each member as
+    /// a Friends row, with Admin at its end for an admin and the ⋯ for what the person may do to them.
+    private func membersList(_ members: [TeamReply.Member]) -> some View {
+        let social = workspace.social
+        return VStack(alignment: .leading, spacing: 0) {
+            // copy:
+            TeamGroupHead(title: "Members")
+            if let failure = team.memberFailure {
+                Text(failure)
+                    .gallopText(.bodyS, color: SemanticColor.textError)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+            ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
+                if index > 0 { PageRowSeam() }
+                TeamMemberRow(member: member, isViewer: member.id == social.account?.id, endWidth: memberEndWidth,
+                              isEnabled: social.canPerform) { action in
+                    Task { await team.perform(action, on: member, social: social) }
+                }
+            }
+        }
+    }
+}
+
+/// One member in an admin's Members list, as a friend's row is drawn (`FriendRow`): not a button and with no hover fill,
+/// "Admin" at its end for an admin, and the 24 ⋯ while the pointer is over the row, with Make admin for a member and
+/// Remove for anyone but the person, the same items in its right-click menu. Its accessible element reads the name,
+/// handle and role, with the items as its actions.
+struct TeamMemberRow: View {
+    let member: TeamReply.Member
+    let isViewer: Bool
+    let endWidth: CGFloat
+    let isEnabled: Bool
+    let act: (TeamStore.MemberAction) -> Void
+    @State private var isHovering = false
+
+    private var actions: [TeamStore.MemberAction] {
+        (member.isAdmin ? [] : [.makeAdmin]) + (isViewer ? [] : [.remove])
+    }
+
+    var body: some View {
+        FriendRow(person: member.account, endWidth: endWidth) {
+            HStack(spacing: 8) {
+                if member.isAdmin {
+                    // copy:
+                    Text("Admin").gallopText(.bodyS, color: SemanticColor.textTertiary).lineLimit(1)
+                }
+                // Every row keeps the ⋯'s place, so the roles line up.
+                ZStack {
+                    if !actions.isEmpty {
+                        // copy:
+                        PageRowMoreMenu(isVisible: isHovering,
+                                        accessibilityLabel: "Actions for \(member.account.displayName)") { items }
+                    }
+                }
+                .frame(width: 24, height: 24)
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu { if !actions.isEmpty { items } }
+        .onHover { isHovering = $0 }
+        // The row does nothing when pressed, so its element's press does nothing either.
+        .macAccessibleAction(label: Self.label(for: member),
+                             namedActions: isEnabled ? actions.map { action in
+                                 MacNamedAction(name: Self.title(of: action)) { act(action) }
+                             } : []) {}
+    }
+
+    @ViewBuilder private var items: some View {
+        ForEach(actions, id: \.self) { action in
+            Button(Self.title(of: action), role: action == .remove ? .destructive : nil) { act(action) }
+                .disabled(!isEnabled)
+        }
+    }
+
+    // copy:
+    static func title(of action: TeamStore.MemberAction) -> String {
+        switch action {
+        case .makeAdmin: return "Make admin"
+        case .remove: return "Remove"
+        }
+    }
+
+    // copy:
+    /// "Nico Park, @nico", with ", admin" for an admin.
+    static func label(for member: TeamReply.Member) -> String {
+        "\(member.account.displayName), @\(member.account.handle)" + (member.isAdmin ? ", admin" : "")
     }
 }
 
@@ -136,33 +237,39 @@ struct TeamGroupHead: View {
     }
 }
 
-/// One branch on the Team page, drawn as an Inbox row is: the branch's name in Body M, Text/Primary, starting under its
-/// person's name at 51, over its repo and pull request in Caption, Text/Tertiary, with the pull request's checks mark
-/// after them. A branch with neither centres its name. At the end, centred on the row's height, the state as a 7 dot
-/// and its word in Body S, then the chevron, 16 from the row's end as the Inbox's last column is. The text keeps the
-/// Inbox row's 16 above and below it, so the row is 70 tall.
+/// One session on the Team page, drawn as an Inbox row is: its harness's 16 mark under its person's avatar, then the
+/// session's name in Body M, Text/Primary, starting under its person's name at 51, over its repo and pull request in
+/// Caption, Text/Tertiary, with the pull request's checks mark after them. A session with neither centres its name. At
+/// the end, centred on the row's height, a teammate's session that takes conversations has Message, then the state as
+/// a 7 dot and its word in Body S, then the chevron, 16 from the row's end as the Inbox's last column is. The text
+/// keeps the Inbox row's 16 above and below it, so the row is 70 tall.
 ///
 /// Only a row that opens a room (`TeamList.opensRoom`) is a button, with the page row's hover and press and the
 /// chevron. Another row has neither, and keeps the chevron's place empty so every state starts on one edge. The name
-/// links to GitHub when the branch has somewhere to go there, and a press on the rest of the row still opens the room.
+/// links to GitHub when the session has somewhere to go there, and a press on the rest of the row still opens the room.
 ///
-/// The person's own row whose branch has a live session takes the wake choice in its right-click menu, as
-/// the session's cell in the sidebar does (`SessionWakeMenuItems`), titled with the count of sessions when there is
-/// more than one. When a pick made here doesn't save, its words and Retry take the place of the repo and pull request
-/// line until a retry succeeds or another pick is made. Retry, like the name's link, lies over the row outside its
-/// button.
+/// The person's own row takes the session's wake choice in its right-click menu, as the session's cell in the sidebar
+/// does (`SessionWakeMenuItems`). When a pick made here doesn't save, its words and Retry take the place of the repo
+/// and pull request line until a retry succeeds or another pick is made. Retry, Message and the name's link lie over
+/// the row outside its button.
 struct TeamRow: View {
-    let branch: TeamBranch
+    let row: TeamSessionRow
     let opens: Bool
     var wakeMenu: SessionWakes.Menu?
     var chooseWake: (SessionWakeChoice) -> Void = { _ in }
-    /// A pick made on this row that the server refused for some or all of its sessions.
+    /// A pick made on this row that the server refused.
     var wakeFailure: SessionWakes.Failure?
     var retryWake: () -> Void = {}
+    /// Message, on a teammate's session that takes conversations (`TeamList.offersMessage`).
+    var message: (() -> Void)?
+    /// Whether Message can be pressed now: no other Message is waiting for the server, and the account is free.
+    var canMessage = true
     let press: () -> Void
 
     /// The head's 16, its 24 avatar and the 11 after it.
     static let leading: CGFloat = 16 + 24 + 11
+    /// The harness mark's size, in the 24 column under the person's avatar.
+    static let markSize: CGFloat = 16
     /// The name's line of 20, 2, and the caption's line of 16, with 16 above and below.
     static let height: CGFloat = 16 + 20 + 2 + 16 + 16
     /// The dot's 7, 6, and the longest word, "Working", in Body S, so every row's dot sits on one edge. A longer word
@@ -178,28 +285,30 @@ struct TeamRow: View {
     }
 
     @ViewBuilder private var rowBody: some View {
-        if opens, let room = branch.room {
+        if opens, let room = row.room {
             Button(action: press) { label }
                 .buttonStyle(PageRowButtonStyle())
                 // copy:
                 .help("Open \(room.name)")
                 .overlay { nameLink }
                 .overlay { retryLink }
-                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: namedActions,
+                .overlay { messageLink }
+                .macAccessibleAction(label: TeamList.accessibilityLabel(for: row), namedActions: namedActions,
                                      action: press)
-        } else if wakeMenu != nil || wakeFailure != nil {
+        } else if wakeMenu != nil || wakeFailure != nil || message != nil {
             label
                 .overlay { nameLink }
                 .overlay { retryLink }
+                .overlay { messageLink }
                 // The row does nothing when pressed, so its element's press does nothing either.
-                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: namedActions) {}
+                .macAccessibleAction(label: TeamList.accessibilityLabel(for: row), namedActions: namedActions) {}
         } else {
             label
                 .overlay { nameLink }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(TeamList.accessibilityLabel(for: branch))
+                .accessibilityLabel(TeamList.accessibilityLabel(for: row))
                 .accessibilityActions {
-                    if let url = branch.gitHubURL {
+                    if let url = row.gitHubURL {
                         // copy:
                         Button("Open on GitHub") { MessageLinks.open(url) }
                     }
@@ -209,23 +318,25 @@ struct TeamRow: View {
 
     private var namedActions: [MacNamedAction] {
         // copy:
-        (branch.gitHubURL.map { url in [MacNamedAction(name: "Open on GitHub") { MessageLinks.open(url) }] } ?? [])
+        (row.gitHubURL.map { url in [MacNamedAction(name: "Open on GitHub") { MessageLinks.open(url) }] } ?? [])
+            // copy:
+            + (message.flatMap { message in canMessage ? [MacNamedAction(name: "Message", action: message)] : nil } ?? [])
             + SessionWakeMenuItems.namedActions(wakeMenu, choose: chooseWake)
             // copy:
             + (wakeFailure.map { [MacNamedAction(name: "Retry: \($0.words)", action: retryWake)] } ?? [])
     }
 
     private var label: some View {
-        layout {
-            Text(branch.name)
+        layout(showsMark: true) {
+            Text(row.name)
                 .gallopText(.bodyM, color: SemanticColor.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .opacity(branch.gitHubURL == nil ? 1 : 0)
+                .opacity(row.gitHubURL == nil ? 1 : 0)
         } detail: {
             detail
         } end: {
-            end
+            end()
         }
         .contentShape(Rectangle())
     }
@@ -233,14 +344,14 @@ struct TeamRow: View {
     /// The name as a link over the row, outside its button, pressed only on the text itself. The rest of the row is
     /// laid out again unseen, so the link sits on the name, and lets presses through to the row.
     @ViewBuilder private var nameLink: some View {
-        if let url = branch.gitHubURL {
+        if let url = row.gitHubURL {
             layout {
-                TextLink(title: branch.name, style: .bodyM, color: SemanticColor.textPrimary) { MessageLinks.open(url) }
-                    .help(TeamList.gitHubHelp(for: branch))
+                TextLink(title: row.name, style: .bodyM, color: SemanticColor.textPrimary) { MessageLinks.open(url) }
+                    .help(TeamList.gitHubHelp(for: row))
             } detail: {
                 detail.hidden().allowsHitTesting(false)
             } end: {
-                end.hidden().allowsHitTesting(false)
+                end().hidden().allowsHitTesting(false)
             }
         }
     }
@@ -253,25 +364,50 @@ struct TeamRow: View {
             } detail: {
                 SessionWakeFailureLine(failure: wakeFailure, retry: retryWake)
             } end: {
-                end.hidden().allowsHitTesting(false)
+                end().hidden().allowsHitTesting(false)
             }
         }
     }
 
-    /// The row's line: the name over the detail at 51, then 16, and the end, 16 from the row's end.
-    private func layout<Name: View, Detail: View, End: View>(@ViewBuilder name: () -> Name,
+    /// Message, live over the row, the rest laid out again unseen, as `nameLink` is.
+    @ViewBuilder private var messageLink: some View {
+        if message != nil {
+            layout {
+                Color.clear.allowsHitTesting(false)
+            } detail: {
+                detail.hidden().allowsHitTesting(false)
+            } end: {
+                end(liveMessage: true)
+            }
+        }
+    }
+
+    /// The row's line: the harness's mark in the 24 column under the person's avatar, 11, the name over the detail at
+    /// 51, then 16, and the end, 16 from the row's end. The mark sits level with the name.
+    private func layout<Name: View, Detail: View, End: View>(showsMark: Bool = false,
+                                                             @ViewBuilder name: () -> Name,
                                                              @ViewBuilder detail: () -> Detail,
                                                              @ViewBuilder end: () -> End) -> some View {
         HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 2) {
-                name()
-                    .frame(height: 20)
-                detail()
+            HStack(alignment: .top, spacing: Self.leading - 16 - 24) {
+                ZStack {
+                    if showsMark {
+                        HarnessMark(harness: row.harness, size: Self.markSize)
+                            .help(row.harness.appName)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(width: 24, height: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    name()
+                        .frame(height: 20)
+                    detail()
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             end()
         }
-        .padding(.leading, Self.leading)
+        .padding(.leading, 16)
         .padding(.trailing, 16)
         .frame(height: Self.height)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -283,18 +419,18 @@ struct TeamRow: View {
         if wakeFailure != nil {
             // `retryLink` draws the line over the row, where its Retry can be pressed.
             Color.clear.frame(height: 16)
-        } else if let line = TeamList.detail(of: branch) {
+        } else if let line = TeamList.detail(of: row) {
             let text = HStack(spacing: 4) {
                 Text(line)
                     .gallopText(.caption, color: SemanticColor.textTertiary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                if let pullRequest = branch.pullRequest {
+                if let pullRequest = row.pullRequest {
                     PullRequestChecksMark(checks: pullRequest.checks, showsRunning: false)
                 }
             }
             .frame(height: 16)
-            if let pullRequest = branch.pullRequest {
+            if let pullRequest = row.pullRequest {
                 text.help(TeamList.help(for: pullRequest))
             } else {
                 text
@@ -302,27 +438,48 @@ struct TeamRow: View {
         }
     }
 
-    /// The state, then 16 and the chevron's 16 place, empty on a row that opens nothing.
-    private var end: some View {
+    /// Message's place, then 16, the state, then 16 and the chevron's 16 place, empty on a row that opens nothing.
+    /// `liveMessage` draws Message alone, live, with the rest unseen, for `messageLink`; otherwise Message's place is
+    /// kept empty, so `messageLink` can lie over it.
+    private func end(liveMessage: Bool = false) -> some View {
         HStack(spacing: 16) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(Self.dotColor(branch.state))
-                    .frame(width: 7, height: 7)
-                Text(TeamList.stateWord(branch.state))
-                    .gallopText(.bodyS, color: branch.state == .idle ? SemanticColor.textTertiary
-                                : SemanticColor.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .frame(minWidth: Self.stateWidth, alignment: .leading)
-            ZStack {
-                if opens {
-                    GallopIconView(icon: .chevronRightSmall, fallbackSystemName: "chevron.right", size: 16)
-                        .foregroundStyle(SemanticColor.iconTertiary)
+            if let message {
+                if liveMessage {
+                    // copy:
+                    Button("Message", action: message)
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .disabled(!canMessage)
+                        .macAccessibleAction(label: TeamList.messageLabel(for: row), isEnabled: canMessage,
+                                             action: message)
+                } else {
+                    Button("Message") {}
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .hidden()
+                        .allowsHitTesting(false)
                 }
             }
-            .frame(width: 16, height: 16)
+            HStack(spacing: 16) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Self.dotColor(row.state))
+                        .frame(width: 7, height: 7)
+                    Text(TeamList.stateWord(row.state))
+                        .gallopText(.bodyS, color: row.state == .idle ? SemanticColor.textTertiary
+                                    : SemanticColor.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .frame(minWidth: Self.stateWidth, alignment: .leading)
+                ZStack {
+                    if opens {
+                        GallopIconView(icon: .chevronRightSmall, fallbackSystemName: "chevron.right", size: 16)
+                            .foregroundStyle(SemanticColor.iconTertiary)
+                    }
+                }
+                .frame(width: 16, height: 16)
+            }
+            .opacity(liveMessage ? 0 : 1)
+            .allowsHitTesting(!liveMessage)
         }
     }
 

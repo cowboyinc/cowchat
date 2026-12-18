@@ -103,24 +103,51 @@ public struct SocialRoom: Decodable, Identifiable {
         }
     }
 
+    /// A teammate's conversation with one session (Google teams plan, T3): who asked, the session, with its full
+    /// `session:` prefix, and whether its owner has approved. Until then the server refuses messages in the room.
+    public struct Conversation: Decodable, Equatable {
+        public let requesterId: String
+        public let sessionId: String
+        /// `requested` or `approved`.
+        public let state: String
+        public let teamId: String?
+
+        public init(requesterId: String, sessionId: String, state: String, teamId: String? = nil) {
+            self.requesterId = requesterId
+            self.sessionId = sessionId
+            self.state = state
+            self.teamId = teamId
+        }
+
+        public var isApproved: Bool { state == "approved" }
+    }
+
     public let roomId: String
     public let name: String
+    /// The room's owner. In a conversation room, the session's owner.
     public let ownerId: String
-    /// "session" or "company" (Chad's task 4), or nil for any other room.
+    /// "session", "company", "chat" or "conversation" (Chad's task 4; Google teams plan, T3), or nil for any other
+    /// room.
     public var kind: String?
     public var session: Session?
+    public var conversation: Conversation?
     public var id: String { roomId }
 
-    public init(roomId: String, name: String, ownerId: String, kind: String? = nil, session: Session? = nil) {
+    public init(roomId: String, name: String, ownerId: String, kind: String? = nil, session: Session? = nil,
+                conversation: Conversation? = nil) {
         self.roomId = roomId
         self.name = name
         self.ownerId = ownerId
         self.kind = kind
         self.session = session
+        self.conversation = conversation
     }
 
     /// Whether the room was made for one session, which is what makes an agent's marked message count in the Inbox.
     public var isSessionRoom: Bool { kind == "session" }
+
+    /// Whether the room is a teammate's conversation with one session, which both people can only leave.
+    public var isConversation: Bool { kind == "conversation" }
 }
 public struct SocialRoomInvitation: Decodable, Identifiable {
     public let id: String
@@ -209,7 +236,21 @@ public struct SocialParticipants: Decodable {
     }
 }
 public struct SocialMe: Decodable {
-    public struct Identity: Decodable, Equatable { public let provider: String; public let subject: String; public let label: String }
+    public struct Identity: Decodable, Equatable {
+        public let provider: String
+        public let subject: String
+        public let label: String
+        /// The identity's email, from a server that records it (Google teams plan, T1), which tells two Google accounts
+        /// with the same name apart. Nil from an older server, and for an identity that hasn't signed in since.
+        public let email: String?
+
+        public init(provider: String, subject: String, label: String, email: String? = nil) {
+            self.provider = provider
+            self.subject = subject
+            self.label = label
+            self.email = email
+        }
+    }
     public let account: SocialAccount
     public let identities: [Identity]
 

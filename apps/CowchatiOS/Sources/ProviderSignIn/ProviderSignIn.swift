@@ -33,7 +33,7 @@ struct SocialAPIBackend: ProviderSignInBackend {
     }
 }
 
-/// The Mac app's loopback sign-in, run while the app stays in the foreground under an in-app web sheet:
+/// The Mac app's loopback sign-in with Google, run while the app stays in the foreground under an in-app web sheet:
 /// the server's last redirect goes to `http://127.0.0.1:<port>/cowchat/oauth`, which this process is listening on.
 @MainActor
 struct ProviderSignIn {
@@ -42,14 +42,15 @@ struct ProviderSignIn {
 
     private struct BrowserClosed: Error {}
 
-    func run(provider: String) async -> ProviderSignInResult {
+    func run() async -> ProviderSignInResult {
         let callback = SocialOAuthCallback()
         defer { callback.cancel() }
         do {
             let port = try await callback.start()
             let verifier = try SocialAPI.verifier()
-            let start = try await backend.start(provider: provider, challenge: SocialAPI.challenge(verifier), port: port)
-            guard Self.isProviderPage(start.authorizationUrl, provider: provider) else {
+            let start = try await backend.start(provider: SocialSignIn.provider, challenge: SocialAPI.challenge(verifier),
+                                                port: port)
+            guard SocialSignIn.isProviderPage(start.authorizationUrl) else {
                 throw CowchatConnectionError.transport("Could not open secure browser sign-in.")
             }
             callback.expect(requestID: start.requestId)
@@ -74,11 +75,5 @@ struct ProviderSignIn {
         } catch {
             return .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }
-    }
-
-    private static func isProviderPage(_ url: URL, provider: String) -> Bool {
-        url.scheme == "https" && url.user == nil && url.password == nil
-            && url.host == (provider == "github" ? "github.com" : "accounts.google.com")
-            && (url.port == nil || url.port == 443)
     }
 }

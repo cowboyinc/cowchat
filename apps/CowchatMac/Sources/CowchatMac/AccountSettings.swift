@@ -2,8 +2,9 @@ import AppKit
 import SwiftUI
 import CowchatKit
 
-/// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the sign-ins the
-/// account is linked to with Link for the rest, and Sign out. Every button is 36.
+/// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the account's Google
+/// sign-ins, each by its email, with Link another Google account under them, then Verify with Google and Sign out. Once the device key has
+/// expired, a line says so and Sign in with Google takes Verify's place. Every button is 36.
 struct AccountSettings: View {
     @ObservedObject var social: SocialStore
     let signOut: () -> Void
@@ -31,65 +32,106 @@ struct AccountSettings: View {
                     .macAccessibleAction(label: "Save", isEnabled: canSave, action: save)
             }
             VStack(alignment: .leading, spacing: 4) {
-                // copy:
-                SettingsListHead(title: "Signed in with")
-                VStack(spacing: 0) {
-                    ForEach(Array(social.identities.enumerated()), id: \.element.provider) { index, identity in
-                        if index > 0 { AgentHookSeparator() }
-                        SignInRow(provider: identity.provider) {
-                            Text(identity.label)
-                                .gallopText(.bodyS, color: SemanticColor.textTertiary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                // A link needs a device key that still works. With nothing to list, the list and its head go.
+                let offersLink = social.signInSupported && !social.signInExpired
+                let listed = !social.identities.isEmpty || offersLink
+                if listed {
+                    // copy:
+                    SettingsListHead(title: "Signed in with")
+                    VStack(spacing: 0) {
+                        ForEach(Array(social.identities.enumerated()), id: \.element.subject) { index, identity in
+                            if index > 0 { AgentHookSeparator() }
+                            SignInRow {
+                                Text(Self.detail(of: identity))
+                                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        if offersLink {
+                            if !social.identities.isEmpty { AgentHookSeparator() }
+                            LinkGoogleRow(social: social, another: !social.identities.isEmpty)
                         }
                     }
-                    ForEach(Array(social.availableLinkProviders.enumerated()), id: \.element) { index, provider in
-                        if index > 0 || !social.identities.isEmpty { AgentHookSeparator() }
-                        SignInRow(provider: provider) { linkEnd(provider) }
-                    }
+                    .gallopCard(cornerRadius: 14)
                 }
-                .gallopCard(cornerRadius: 14)
+                // copy:
+                if let failure = social.googleFailure ?? (social.signInExpired ? "Your sign-in has expired." : nil) {
+                    Text(failure)
+                        .gallopText(.bodyS, color: SemanticColor.textError)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, listed ? 8 : 0)
+                }
             }
-            // copy:
-            Button("Sign out", action: signOut)
-                .buttonStyle(CowchatPillButtonStyle())
-                .macAccessibleAction(label: "Sign out", action: signOut)
+            HStack(spacing: 10) {
+                if social.signInSupported, social.signInExpired { signInAgain }
+                // Verify needs a Google sign-in the account has.
+                else if social.signInSupported, !social.identities.isEmpty { verify }
+                // copy:
+                Button("Sign out", action: signOut)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Sign out", action: signOut)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear(perform: fill)
         .onChange(of: social.account) { _ in fill() }
         .onChange(of: name) { _ in saveError = nil }
         .onChange(of: handle) { _ in saveError = nil }
-        .onDisappear { if social.linkingProvider != nil { social.cancelLink() } }
+        .onDisappear { if social.isLinking || social.isVerifying || social.isSigningInAgain { social.cancelLink() } }
     }
 
-    /// Link on a provider the account isn't linked to, or the wait for the browser with Cancel.
-    @ViewBuilder private func linkEnd(_ provider: String) -> some View {
-        if social.linkingProvider == provider {
+    /// Sign in with Google over an expired sign-in, or while the browser is out a spinner and Cancel.
+    @ViewBuilder private var signInAgain: some View {
+        if social.isSigningInAgain {
             HStack(spacing: 8) {
                 GallopSpinner().frame(width: 16, height: 16)
                 // copy:
                 Button("Cancel") { social.cancelLink() }
                     .buttonStyle(CowchatPillButtonStyle())
-                    .macAccessibleAction(label: "Cancel linking") { social.cancelLink() }
+                    .macAccessibleAction(label: "Cancel signing in") { social.cancelLink() }
             }
         } else {
+            let enabled = !social.busy && social.oauthFlow == nil
             // copy:
-            Button("Link") { social.linkProvider(provider) }
-                .buttonStyle(CowchatPillButtonStyle())
-                .disabled(social.busy || social.linkingProvider != nil)
-                .macAccessibleAction(label: "Link \(SignInProvider.name(of: provider))",
-                                     isEnabled: !social.busy && social.linkingProvider == nil) {
-                    social.linkProvider(provider)
-                }
+            Button("Sign in with Google") { social.signIn() }
+                .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                .disabled(!enabled)
+                .macAccessibleAction(label: "Sign in with Google", isEnabled: enabled) { social.signIn() }
         }
+    }
+
+    /// Verify with Google, or while the browser is out a spinner and Cancel.
+    @ViewBuilder private var verify: some View {
+        if social.isVerifying {
+            HStack(spacing: 8) {
+                GallopSpinner().frame(width: 16, height: 16)
+                // copy:
+                Button("Cancel") { social.cancelLink() }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Cancel verifying") { social.cancelLink() }
+            }
+        } else {
+            let enabled = !social.busy && social.oauthFlow == nil
+            // copy:
+            Button("Verify with Google") { social.verifyGoogle() }
+                .buttonStyle(CowchatPillButtonStyle())
+                .disabled(!enabled)
+                .macAccessibleAction(label: "Verify with Google", isEnabled: enabled) { social.verifyGoogle() }
+        }
+    }
+
+    /// What a sign-in's row says at its end: its email, which tells two Google accounts with the same name apart, or
+    /// its name from a server that doesn't send emails, or for an identity that hasn't signed in since it began to.
+    static func detail(of identity: SocialMe.Identity) -> String {
+        identity.email.flatMap { $0.isEmpty ? nil : $0 } ?? identity.label
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedHandle: String { SocialAPI.normalizedHandle(handle) }
 
     private var canSave: Bool {
-        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && social.linkingProvider == nil
+        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && social.oauthFlow == nil
             && (trimmedName != social.account?.displayName || trimmedHandle != social.account?.handle)
     }
 
@@ -119,27 +161,66 @@ struct SettingsListHead: View {
     }
 }
 
-/// A sign-in provider's name as the Account page writes it.
-enum SignInProvider {
-    // copy:
-    static func name(of provider: String) -> String { provider == "github" ? "GitHub" : "Google" }
-}
-
-/// One sign-in on the Account page, drawn as the agents rows are: 12 above and below a 36 line holding the provider's
-/// mark in a 24 box, 12, its name in Body M, and the row's end.
+/// One Google sign-in on the Account page, drawn as the agents rows are: 12 above and below a 36 line holding Google's
+/// mark in a 24 box, 12, Google in Body M, and the row's end.
 private struct SignInRow<End: View>: View {
-    let provider: String
     @ViewBuilder let end: () -> End
 
     var body: some View {
         HStack(spacing: 12) {
-            ProviderMark(provider: provider).frame(width: 24, height: 24)
-            Text(SignInProvider.name(of: provider)).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1)
+            GoogleMark().frame(width: 24, height: 24)
+            // copy:
+            Text("Google").gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1)
             Spacer(minLength: 12)
             end()
         }
         .frame(height: 36)
         .padding(.vertical, 12)
+    }
+}
+
+/// The sign-in list's last row, drawn as New bot's is: the 20 add mark in a 24 box, 12, then "Link another Google
+/// account" in Body M, pressed as a whole. With no Google sign-in yet it reads "Link a Google account". While the
+/// browser is out the row ends in a spinner and Cancel.
+private struct LinkGoogleRow: View {
+    @ObservedObject var social: SocialStore
+    /// Whether the account has a Google sign-in already.
+    let another: Bool
+
+    var body: some View {
+        // copy:
+        let title = another ? "Link another Google account" : "Link a Google account"
+        if social.isLinking {
+            row(title) {
+                HStack(spacing: 8) {
+                    GallopSpinner().frame(width: 16, height: 16)
+                    // copy:
+                    Button("Cancel") { social.cancelLink() }
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .macAccessibleAction(label: "Cancel linking") { social.cancelLink() }
+                }
+            }
+        } else {
+            let enabled = !social.busy && social.oauthFlow == nil
+            Button { social.linkGoogle() } label: { row(title) { EmptyView() } }
+                .buttonStyle(.plain)
+                .disabled(!enabled)
+                .macAccessibleAction(label: title, isEnabled: enabled) { social.linkGoogle() }
+        }
+    }
+
+    private func row<End: View>(_ title: String, @ViewBuilder end: () -> End) -> some View {
+        HStack(spacing: 12) {
+            GallopIconView(icon: .add, fallbackSystemName: "plus", size: 20)
+                .foregroundStyle(SemanticColor.iconSecondary)
+                .frame(width: 24, height: 24)
+            Text(title).gallopText(.bodyM, color: SemanticColor.textSecondary).lineLimit(1)
+            Spacer(minLength: 12)
+            end()
+        }
+        .frame(height: 36)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
     }
 }
 

@@ -543,8 +543,11 @@ private struct SidebarList: View {
                 if let wakeMenu {
                     SessionWakeMenuItems(menu: wakeMenu, choose: chooseWake)
                 }
-                Button("Rename") { store.presentRename(room.room) }
-                    .disabled(!store.canRename(room.room))
+                // A conversation with a teammate's session takes no rename.
+                if !workspace.isConversation(room.room.id, on: room.server) {
+                    Button("Rename") { store.presentRename(room.room) }
+                        .disabled(!store.canRename(room.room))
+                }
                 if room.room.name.localizedCaseInsensitiveCompare("lobby") != .orderedSame {
                     Button("Archive") {
                         Task { await store.archive(room.room) }
