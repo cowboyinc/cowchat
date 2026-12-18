@@ -491,15 +491,19 @@ struct ChatRoomView: View {
     }
 
     /// A focus that changed under a feed already shown: the feed scrolls to its message, and whether it is on screen
-    /// is checked then, since a feed already at the message doesn't move. One that arrives before the feed has a place
-    /// gives it one.
+    /// is checked then, since a feed already at the message doesn't move. One that can't be shown takes the feed to its
+    /// end, where opening the room puts it, rather than where the pages read for it pushed it. One that arrives before
+    /// the feed has a place gives it one.
     private func follow(_ focus: ChatStore.MessageFocus?, _ proxy: ScrollViewProxy, viewportHeight: CGFloat) {
         guard let focus, focus.state != .searching else { return }
         guard hasPositionedInitialScroll else {
             if !store.messages.isEmpty { positionFeed(proxy, viewportHeight: viewportHeight) }
             return
         }
-        guard focus.state == .found else { return }
+        guard focus.state == .found else {
+            DispatchQueue.main.async { proxy.scrollTo("message-list-bottom", anchor: .bottom) }
+            return
+        }
         openFocusedRun()
         DispatchQueue.main.async {
             proxy.scrollTo(focus.messageID, anchor: .center)

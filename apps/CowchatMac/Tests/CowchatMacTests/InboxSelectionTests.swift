@@ -1552,13 +1552,15 @@ final class InboxSelectionTests: XCTestCase {
         }
     }
 
-    /// The Inbox page in a 1000 by 700 window, ordered in far off any screen.
+    /// The Inbox page in a 1000 by 700 window, ordered in far off any screen, on the card's Surface/500 as the main
+    /// window draws it, so a dark render's list isn't on the test window's white.
     private func inboxPage(_ setup: Setup) -> SheetHost<some View> {
         let host = SheetHost(InboxPage(inbox: setup.workspace.inbox, sessions: setup.workspace.liveSessions,
                                        social: setup.workspace.social, isSidebarVisible: .constant(true))
                                 .environmentObject(setup.workspace)
                                 .environmentObject(setup.workspace.local)
-                                .environmentObject(setup.workspace.liveSessions),
+                                .environmentObject(setup.workspace.liveSessions)
+                                .background(SemanticColor.surface500),
                              size: CGSize(width: 1000, height: 700))
         host.orderIn()
         return host
@@ -1845,7 +1847,9 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertEqual(setup.account.messages.count, 600, "f101 to f700")
         host.settle(for: 0.3)
         XCTAssertGreaterThan(try feedBottom(in: host), plain + 10, "A line over the field says it can't be found")
+        try await until(host, "the feed went back to its end") { (try? distanceFromTheEnd(feed(in: host))) ?? 1_000 < 120 }
         XCTAssertTrue(isUnread("message.f10", in: inbox))
+        try host.snapshot("inbox-message-not-found")
 
         setup.accountConnection.historyBySequenceError = CowchatConnectionError.transport("History unavailable")
         await setup.workspace.selectInInbox(try item("message.f50", in: inbox))
