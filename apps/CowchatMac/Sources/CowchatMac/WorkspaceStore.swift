@@ -971,7 +971,11 @@ final class WorkspaceStore: ObservableObject {
     func accept(_ item: InboxItem, with ids: Set<String>) async -> Bool {
         guard page == .inbox, inbox.selectedID == item.id, let invitationID = item.invitationID,
               let invitation = inbox.invitation(for: item), invitation.to.id == social.account?.id,
-              invitation.roomId == item.roomID, let store = accountGlobal else { return false }
+              invitation.roomId == item.roomID else { return false }
+        guard let store = accountGlobal else {
+            activeStore.errorMessage = "Reconnect before opening this room."
+            return false
+        }
         let context = invitationContext
         let accepted = await answer(item, with: ids) { api in
             try await api.admit(ids, to: item.roomID, invitationID: invitationID)
