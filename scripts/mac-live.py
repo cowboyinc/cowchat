@@ -7,9 +7,9 @@
     python3 scripts/mac-live.py stop                           # stop what start started; the data stays
 
 It reuses scripts/mac-screens.py. Everything is under target/live/: the two servers' data, the app's test HOME (app/),
-Chad's CLI home (chad/), the folders the sessions run in and the logs. The first start signs Patrick Mandia (@patrick)
+Chad's CLI home (chad/), the folders the sessions run in and the logs. The first start signs in a made-up Test Patrick (@patrick)
 in through the account server's stand-in for GitHub, mints his bot's key into the app's app/.cowchat/hosted-bot.json,
-and adds Chad DePue (@chad) with one session, a team room both share and the shared room live-test. A later start uses
+and adds a made-up Test Chad (@chad) with one session, a team room both share and the shared room live-test. A later start uses
 the same data and ports.
 
 The Claude Code sessions run with the person's own HOME, so they keep their login, and with COWCHAT_HOME set to the
@@ -66,7 +66,8 @@ screens.SECRET = RUN / "acct" / ".cowchat" / "debug-oauth-secret"
 screens.SETTINGS = COWCHAT_HOME / "debug-settings"
 screens.TOOL = RUN / "bin" / "msh-tool"
 screens.SCRIPT = Path(__file__).resolve()
-screens.PEOPLE = {"patrick": "Patrick Mandia", "chad": "Chad DePue"}
+# Made-up people, so a copy of the app never looks signed in to a real person's account.
+screens.PEOPLE = {"patrick": "Test Patrick", "chad": "Test Chad"}
 screens.SIGNED_IN = "patrick"
 
 
@@ -161,7 +162,7 @@ def seed(state: dict) -> None:
     screens.social(state, chad_key, "POST", f"room-invitations/{invitation}/accept", {"agent_ids": [session["id"]]})
     state["seeded"] = True
     screens.save_state(state)
-    log(f"signed in Patrick Mandia (@patrick); Chad DePue (@chad) and his session are in {ROOM}")
+    log(f"signed in Test Patrick (@patrick); Test Chad (@chad) and his session are in {ROOM}")
 
 
 def launch_app(state: dict, extra: tuple = ()) -> None:
@@ -360,8 +361,9 @@ Start Codex in its own repository. Add --no-daemon at the end to run the thread 
 """)
     print(f"""
 Cowchat is running from this branch: the account server on 127.0.0.1:{state['account_port']} and the local server on
-127.0.0.1:{state['local_port']}, and {app} Patrick Mandia (@patrick). The shared room {ROOM}
-({state['rooms'][ROOM]}) holds Patrick, Chad DePue (@chad) and Chad's session.
+127.0.0.1:{state['local_port']}, and {app} Test Patrick (@patrick). The shared room {ROOM}
+({state['rooms'][ROOM]}) holds Test Patrick, Test Chad (@chad) and his session. Both are made-up
+people on throwaway servers on this Mac; nothing here touches a real Cowchat account, GitHub or Google.
 
 Start each Claude Code session by pasting one of these into a terminal. Each folder is a small repository of its own,
 so the trust prompt the first time trusts only that folder. The session's hooks use this branch's CLI
