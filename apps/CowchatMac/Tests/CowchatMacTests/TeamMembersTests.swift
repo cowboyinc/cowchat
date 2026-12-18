@@ -168,6 +168,29 @@ final class TeamMembersTests: XCTestCase {
         try host.snapshot("team-removed")
     }
 
+    /// Every row ends where the search field ends, 16 in from the end of the column of 600: Message and the state on a
+    /// session row, and Readmit on a removed person's, whose row a member's is, with its ⋯ in Readmit's place. A
+    /// section's last line of text sits 32 over the next head's title, as the header's sits over the list's.
+    func testTheRowsEndWhereTheSearchEndsAndSectionsAreSpacedAsTheHeaderIs() async throws {
+        removed.value = ["theo"]
+        let workspace = try await signedIn()
+        let host = try page(workspace)
+        let end = PageLayout.listInset + TeamPage.columnWidth - 16
+        // The header spans the rows and their insets, and its search ends 20 in from that.
+        XCTAssertEqual(end, PageLayout.listInset * 2 + TeamPage.columnWidth - 20)
+        XCTAssertEqual(try host.action("Readmit Theo Lane").frame.maxX, end, accuracy: 0.5)
+        // Nico's one session is idle, so the state is as wide as its own word, and Message sits 16 before it.
+        let idle = NSHostingView(rootView: Text("Idle").gallopText(.bodyS, color: SemanticColor.textTertiary))
+            .fittingSize.width
+        XCTAssertEqual(try host.action("Message fee-ledger, Codex").frame.maxX, end - (7 + 6 + idle) - 16, accuracy: 1)
+
+        let session = try host.action("fee-ledger, Codex, repo dashboard, idle").frame
+        let firstMember = try host.action("Patrick Mandia, @patrick, admin").frame
+        XCTAssertEqual(firstMember.height, TeamRow.height, "Drawn as a session row is")
+        XCTAssertEqual(TeamPage.sectionSpacing, 32 - 16 - TeamGroupHead.textInset)
+        XCTAssertEqual(session.minY - firstMember.maxY, TeamPage.sectionSpacing + TeamGroupHead.height, accuracy: 0.5)
+    }
+
     /// An ordinary member's page has no Members list, since the server sends no members. An admin whose role went
     /// meanwhile has Remove refused: the line says why, and the list goes with the next read.
     func testAMemberSeesNoMembersListAndARefusedActionSaysWhy() async throws {

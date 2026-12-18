@@ -138,7 +138,8 @@ final class TeamPageTests: XCTestCase {
         XCTAssertEqual(presses, 1, "The empty middle")
         host.click(at: CGPoint(x: TeamRow.leading + 20, y: TeamRow.height - 46))
         XCTAssertEqual(presses, 2, "The repo and pull request")
-        host.click(at: CGPoint(x: TeamPage.columnWidth - 16 - 16 - 16 - TeamRow.stateWidth + 24, y: 35))
+        // The state's word ends 16 before the chevron, which ends 16 from the row's end.
+        host.click(at: CGPoint(x: TeamPage.columnWidth - 16 - 16 - 16 - 10, y: 35))
         XCTAssertEqual(presses, 3, "The state's word")
     }
 

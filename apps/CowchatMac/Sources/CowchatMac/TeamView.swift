@@ -2,13 +2,18 @@ import SwiftUI
 import CowchatKit
 
 /// The Team page: the header with the count under the title and the team field and the search at its end, then one
-/// group per person who shares their work, 32 apart, each with a head, up to five rows with the Inbox's seams between
-/// them and a row for the rest, in one column of 600. A person on a team who doesn't share sees first that they've
-/// joined it, with the switch that shows their sessions. An admin also sees the team's Members, with Remove, Make admin
-/// and Remove admin, and the people removed, with Readmit (Google teams plan, T3 and fix round 1).
+/// group per person who shares their work, each with a head, up to five rows with the Inbox's seams between them and a
+/// row for the rest, in one column of 600 whose rows end where the search ends. A person on a team who doesn't share
+/// sees first that they've joined it, with the switch that shows their sessions. An admin also sees the team's
+/// Members, with Remove, Make admin and Remove admin, and the people removed, with Readmit (Google teams plan, T3 and
+/// fix round 1).
 struct TeamPage: View {
     /// The column's width: narrower than the message column's 760, so a row's state sits near its session's name.
     static let columnWidth: CGFloat = 600
+    /// The space between two sections, such as two people's groups or Members and Removed: a section's last line of
+    /// text sits 32 over the next head's title, as the header's sits over the list's (`PageLayout.headerGap`). So it is
+    /// the 32 less a row's 16 under its text and the head's inset above its title.
+    static var sectionSpacing: CGFloat { PageLayout.headerGap - 16 - TeamGroupHead.textInset }
 
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var team: TeamStore
@@ -17,8 +22,6 @@ struct TeamPage: View {
     @FocusState private var isSearchFocused: Bool
     /// The rows' width with their insets, which the header takes.
     @State private var rowsWidth: CGFloat?
-    /// The widest end of the Members list's rows, which every row takes so the handles line up.
-    @State private var memberEndWidth: CGFloat = 0
     /// The member whose removal the confirmation asks about.
     @State private var removing: TeamReply.Member?
 
@@ -45,7 +48,6 @@ struct TeamPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onPreferenceChange(PageRowsWidthKey.self) { rowsWidth = $0 }
-        .onPreferenceChange(FriendsEndWidthKey.self) { memberEndWidth = $0 }
         .alert(removing.map { "Remove \($0.account.displayName)?" } ?? "", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             // copy:
@@ -85,8 +87,9 @@ struct TeamPage: View {
 
     private var list: some View {
         let roomIDs = Set(account.rooms.map(\.id))
+        let states = Set(team.shownGroups.flatMap { team.rows(of: $0) }.map(\.state))
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: 32) {
+            LazyVStack(alignment: .leading, spacing: Self.sectionSpacing) {
                 if let joined = team.joinedTeam, !team.isSearching {
                     TeamJoinedHead(team: joined, store: team, social: workspace.social)
                 }
@@ -100,6 +103,7 @@ struct TeamPage: View {
                             let origin = SessionWakes.Origin.team(row.id)
                             TeamRow(row: row,
                                     opens: TeamList.opensRoom(row, accountRoomIDs: roomIDs),
+                                    shownStates: states,
                                     wakeMenu: workspace.wakeMenu(for: wakeIDs),
                                     chooseWake: { workspace.chooseWake($0, for: wakeIDs, from: origin) },
                                     wakeFailure: wakeIDs.isEmpty ? nil : workspace.sessionWakes.failure(at: origin),
@@ -115,6 +119,9 @@ struct TeamPage: View {
                                             surface: .page) {
                                 team.toggleMore(of: group)
                             }
+                            // The more row's text sits 6 over its end, where a session row's sits 16, so the next
+                            // section keeps its 32 (`sectionSpacing`).
+                            .padding(.bottom, 10)
                         }
                     }
                 }
@@ -137,8 +144,8 @@ struct TeamPage: View {
         .scrollIndicators(.automatic)
     }
 
-    /// An admin's Members list: its head, the line saying why the last Remove or Make admin failed, and each member as
-    /// a Friends row, with Admin at its end for an admin and the ⋯ for what the person may do to them.
+    /// An admin's Members list: its head, the line saying why the last Remove or Make admin failed, and each member's
+    /// row, with the ⋯ for what the person may do to them.
     private func membersList(_ members: [TeamReply.Member]) -> some View {
         let social = workspace.social
         return VStack(alignment: .leading, spacing: 0) {
@@ -153,7 +160,7 @@ struct TeamPage: View {
             }
             ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
                 if index > 0 { PageRowSeam() }
-                TeamMemberRow(member: member, isViewer: member.id == social.account?.id, endWidth: memberEndWidth,
+                TeamMemberRow(member: member, isViewer: member.id == social.account?.id,
                               isEnabled: social.canPerform) { action in
                     // Remove ends the person's conversations, so it asks first.
                     if action == .remove {
@@ -166,8 +173,7 @@ struct TeamPage: View {
         }
     }
 
-    /// An admin's Removed list: its head, and each person removed as a Friends row with Readmit at its end, which lets
-    /// them back.
+    /// An admin's Removed list: its head, and each person removed with Readmit at the row's end, which lets them back.
     private func removedList(_ removed: [SocialAccount]) -> some View {
         let social = workspace.social
         return VStack(alignment: .leading, spacing: 0) {
@@ -175,7 +181,7 @@ struct TeamPage: View {
             TeamGroupHead(title: "Removed")
             ForEach(Array(removed.enumerated()), id: \.element.id) { index, person in
                 if index > 0 { PageRowSeam() }
-                FriendRow(person: person, endWidth: memberEndWidth) {
+                TeamPersonRow(person: person) {
                     // copy:
                     Button("Readmit") { readmit(person) }
                         .buttonStyle(CowchatPillButtonStyle())
@@ -212,14 +218,58 @@ struct TeamJoinedHead: View {
     }
 }
 
-/// One member in an admin's Members list, as a friend's row is drawn (`FriendRow`): not a button and with no hover fill,
-/// "Admin" at its end for an admin, and the 24 ⋯ while the pointer is over the row, with Make admin for a member and
-/// Remove for anyone but the person, the same items in its right-click menu. Its accessible element reads the name,
-/// handle and role, with the items as its actions.
+/// A person in an admin's Members or Removed list, drawn as a session row is (`TeamRow`): their 24 avatar in the column
+/// under the heads' avatars, level with their name, then at 51 the name in Body M, Text/Primary, with "Admin" 8 after
+/// it in Caption, Text/Tertiary, for an admin, over the @handle in Caption, Text/Tertiary. The end, centred on the
+/// row's 70, ends 16 from the row's end, where the search field ends.
+struct TeamPersonRow<End: View>: View {
+    let person: SocialAccount
+    var isAdmin = false
+    @ViewBuilder let end: () -> End
+
+    var body: some View {
+        HStack(spacing: 16) {
+            HStack(alignment: .top, spacing: TeamRow.leading - 16 - 24) {
+                SocialPersonAvatar(name: person.displayName, size: 24, letters: 1)
+                    .frame(width: 24, height: 20)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(person.displayName)
+                            .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if isAdmin {
+                            // copy:
+                            Text("Admin")
+                                .gallopText(.caption, color: SemanticColor.textTertiary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                    .frame(height: 20)
+                    Text(verbatim: "@\(person.handle)")
+                        .gallopText(.caption, color: SemanticColor.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(height: 16)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            end()
+        }
+        .padding(.horizontal, 16)
+        .frame(height: TeamRow.height)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// One member in an admin's Members list (`TeamPersonRow`): not a button and with no hover fill, with the 24 ⋯ at its
+/// end while the pointer is over the row, holding Make admin for a member and Remove for anyone but the person, the
+/// same items in its right-click menu. Its accessible element reads the name, handle and role, with the items as its
+/// actions.
 struct TeamMemberRow: View {
     let member: TeamReply.Member
     let isViewer: Bool
-    let endWidth: CGFloat
     let isEnabled: Bool
     let act: (TeamStore.MemberAction) -> Void
     @State private var isHovering = false
@@ -232,21 +282,11 @@ struct TeamMemberRow: View {
     }
 
     var body: some View {
-        FriendRow(person: member.account, endWidth: endWidth) {
-            HStack(spacing: 8) {
-                if member.isAdmin {
-                    // copy:
-                    Text("Admin").gallopText(.bodyS, color: SemanticColor.textTertiary).lineLimit(1)
-                }
-                // Every row keeps the ⋯'s place, so the roles line up.
-                ZStack {
-                    if !actions.isEmpty {
-                        // copy:
-                        PageRowMoreMenu(isVisible: isHovering,
-                                        accessibilityLabel: "Actions for \(member.account.displayName)") { items }
-                    }
-                }
-                .frame(width: 24, height: 24)
+        TeamPersonRow(person: member.account, isAdmin: member.isAdmin) {
+            if !actions.isEmpty {
+                // copy:
+                PageRowMoreMenu(isVisible: isHovering,
+                                accessibilityLabel: "Actions for \(member.account.displayName)") { items }
             }
         }
         .contentShape(Rectangle())
@@ -323,12 +363,13 @@ struct TeamGroupHead: View {
 /// session's name in Body M, Text/Primary, starting under its person's name at 51, over its repo and pull request in
 /// Caption, Text/Tertiary, with the pull request's checks mark after them. A session with neither centres its name. At
 /// the end, centred on the row's height, a teammate's session that takes conversations has Message, then the state as
-/// a 7 dot and its word in Body S, then the chevron, 16 from the row's end as the Inbox's last column is. The text
-/// keeps the Inbox row's 16 above and below it, so the row is 70 tall.
+/// a 7 dot and its word in Body S, as wide as the widest word on the page so every dot sits on one edge, then on a row
+/// that opens a room the chevron. The last of them ends 16 from the row's end, as the Inbox's last column does, which
+/// is where the search field ends. The text keeps the Inbox row's 16 above and below it, so the row is 70 tall.
 ///
 /// Only a row that opens a room (`TeamList.opensRoom`) is a button, with the page row's hover and press and the
-/// chevron. Another row has neither, and keeps the chevron's place empty so every state starts on one edge. The name
-/// links to GitHub when the session has somewhere to go there, and a press on the rest of the row still opens the room.
+/// chevron. The name links to GitHub when the session has somewhere to go there, and a press on the rest of the row
+/// still opens the room.
 ///
 /// The person's own row takes the session's wake choice in its right-click menu, as the session's cell in the sidebar
 /// does (`SessionWakeMenuItems`). When a pick made here doesn't save, its words and Retry take the place of the repo
@@ -337,6 +378,8 @@ struct TeamGroupHead: View {
 struct TeamRow: View {
     let row: TeamSessionRow
     let opens: Bool
+    /// The states of the rows the page shows, whose widest word the state takes.
+    var shownStates: Set<LiveSession.State> = []
     var wakeMenu: SessionWakes.Menu?
     var chooseWake: (SessionWakeChoice) -> Void = { _ in }
     /// A pick made on this row that the server refused.
@@ -354,9 +397,6 @@ struct TeamRow: View {
     static let markSize: CGFloat = 16
     /// The name's line of 20, 2, and the caption's line of 16, with 16 above and below.
     static let height: CGFloat = 16 + 20 + 2 + 16 + 16
-    /// The dot's 7, 6, and the longest word, "Working", in Body S, so every row's dot sits on one edge. A longer word
-    /// widens its own row's state rather than running into the chevron.
-    static let stateWidth: CGFloat = 72
 
     var body: some View {
         if let wakeMenu {
@@ -520,9 +560,9 @@ struct TeamRow: View {
         }
     }
 
-    /// Message's place, then 16, the state, then 16 and the chevron's 16 place, empty on a row that opens nothing.
-    /// `liveMessage` draws Message alone, live, with the rest unseen, for `messageLink`; otherwise Message's place is
-    /// kept empty, so `messageLink` can lie over it.
+    /// Message's place, then 16, the state, then on a row that opens a room 16 and the chevron. `liveMessage` draws
+    /// Message alone, live, with the rest unseen, for `messageLink`; otherwise Message's place is kept empty, so
+    /// `messageLink` can lie over it.
     private func end(liveMessage: Bool = false) -> some View {
         HStack(spacing: 16) {
             if let message {
@@ -541,27 +581,35 @@ struct TeamRow: View {
                 }
             }
             HStack(spacing: 16) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Self.dotColor(row.state))
-                        .frame(width: 7, height: 7)
-                    Text(TeamList.stateWord(row.state))
-                        .gallopText(.bodyS, color: row.state == .idle ? SemanticColor.textTertiary
-                                    : SemanticColor.textSecondary)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-                .frame(minWidth: Self.stateWidth, alignment: .leading)
-                ZStack {
-                    if opens {
-                        GallopIconView(icon: .chevronRightSmall, fallbackSystemName: "chevron.right", size: 16)
-                            .foregroundStyle(SemanticColor.iconTertiary)
+                // The widest word the page shows holds the width, unseen, so the dots line up and the widest ends at
+                // the row's end.
+                ZStack(alignment: .leading) {
+                    ForEach(Array(shownStates.subtracting([row.state])), id: \.self) { state in
+                        stateLabel(state).hidden()
                     }
+                    stateLabel(row.state)
                 }
-                .frame(width: 16, height: 16)
+                if opens {
+                    GallopIconView(icon: .chevronRightSmall, fallbackSystemName: "chevron.right", size: 16)
+                        .foregroundStyle(SemanticColor.iconTertiary)
+                        .frame(width: 16, height: 16)
+                }
             }
             .opacity(liveMessage ? 0 : 1)
             .allowsHitTesting(!liveMessage)
+        }
+    }
+
+    /// A state's 7 dot, 6, and its word in Body S.
+    private func stateLabel(_ state: LiveSession.State) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(Self.dotColor(state))
+                .frame(width: 7, height: 7)
+            Text(TeamList.stateWord(state))
+                .gallopText(.bodyS, color: state == .idle ? SemanticColor.textTertiary : SemanticColor.textSecondary)
+                .lineLimit(1)
+                .fixedSize()
         }
     }
 
