@@ -1370,7 +1370,7 @@ pub(crate) async fn handle_send_message(
             req_id,
             ErrorPayload::new(
                 ErrorCode::InvalidPayload,
-                "message metadata, with its mentions, exceeds 16 KiB",
+                "message metadata, as it is stored, exceeds 16 KiB",
             ),
         );
     }
