@@ -2,7 +2,7 @@
 //! (`docs/plans/cowchat-wire-contract.md`), checked over HTTP and WebSocket.
 use super::tests::{call, connect, fixture, frame, login, Socket};
 use super::*;
-use futures::SinkExt;
+use futures::{SinkExt, StreamExt};
 
 fn key(login: &Value) -> &str {
     login["device_key"].as_str().unwrap()
@@ -975,6 +975,168 @@ async fn inbox_lists_invitations_mentions_and_marked_session_messages() {
     }
 }
 
+/// A session that ends while its reconnect registers, right after the
+/// reconnect claimed its stash, gets neither its rooms nor its connection
+/// back, and its bot's connection slot is returned.
+#[tokio::test]
+async fn a_session_ended_while_its_reconnect_registers_leaves_nothing_behind() {
+    let (state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7671", None).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "main").await;
+    let session_room = room(&session).to_owned();
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap().to_owned();
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/agents"),
+        json!({"agent_ids":[session_id]}),
+    )
+    .await;
+    let bot_slots = state.store.social_rate_limit_key(token(&session));
+    let mut one_connection = crate::rate_limit::TierLimits::for_tier("free");
+    one_connection.max_agents = 1;
+    assert!(state
+        .rate_limiter
+        .check_agent_limit(&bot_slots, &one_connection));
+    // The stash the session's last connection left.
+    state.reconnect_mgr.stash_with_identity(
+        session_id.clone(),
+        "worker".into(),
+        token(&session).into(),
+        state.store.social_reconnect_identity(token(&session)),
+        std::collections::HashSet::from([session_room.clone(), shared_id.clone()]),
+    );
+    // Alice ends the session, as `sessions/{id}/end` does, right after the
+    // reconnect claims the stash.
+    let (store, owner) = (state.store.clone(), key(&alice).to_owned());
+    state
+        .reconnect_mgr
+        .set_after_claim(move |manager, agent_id| {
+            store.social_end_session(&owner, agent_id).unwrap();
+            manager.forget_agent(agent_id);
+        });
+
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("{}/ws", base.replacen("http", "ws", 1)))
+            .await
+            .unwrap();
+    let register = Frame {
+        id: Some("register".into()),
+        reply_to: None,
+        frame_type: FrameType::Register,
+        payload: json!({
+            "name":"worker","agent_id":session_id,"key":token(&session),"reconnect":true,
+            "protocol_version":cowchat_core::PROTOCOL_VERSION,
+            "capabilities":[format!("cowchat.session.v1:{}", json!({"harness":"claude","folder":"repo","branch":"main"}))],
+        }),
+    };
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            register.to_line().unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    // The registration is refused: the connection closes without a reply.
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+            .await
+            .expect("the connection closes");
+        match next {
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                panic!("the registration was answered: {text}")
+            }
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | Some(Err(_)) | None => {
+                break
+            }
+            Some(Ok(_)) => {}
+        }
+    }
+
+    assert!(state.broker.agents.get(&session_id).is_none());
+    for room_id in [&session_room, &shared_id] {
+        assert!(!state.broker.is_agent_in_room(&session_id, room_id));
+    }
+    assert!(state
+        .rate_limiter
+        .check_agent_limit(&bot_slots, &one_connection));
+    assert!(!state.reconnect_mgr.is_stashed(&session_id));
+    for task in tasks {
+        task.abort();
+    }
+}
+
+/// Renaming a session's room renames its Inbox items only for the session's
+/// owner. Anyone else keeps the name the session sent with.
+#[tokio::test]
+async fn a_renamed_session_keeps_its_sent_name_in_other_peoples_inbox() {
+    let (_state, base, tasks) = fixture().await;
+    let alice = login(&base, "github", "7651", None).await;
+    let bob = login(&base, "github", "7652", None).await;
+    befriend(&base, &alice, &bob).await;
+    let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
+    let (session_id, session) = start(&base, &mint, "pmandia/review").await;
+    assert_eq!(session["room_name"], "review");
+    let shared = call(
+        &base,
+        key(&alice),
+        "POST",
+        "rooms",
+        json!({"name":"shared"}),
+    )
+    .await;
+    let shared_id = shared["room_id"].as_str().unwrap();
+    add_person(&base, &alice, shared_id, &bob, json!([])).await;
+    call(
+        &base,
+        key(&alice),
+        "POST",
+        &format!("rooms/{shared_id}/agents"),
+        json!({"agent_ids":[session_id]}),
+    )
+    .await;
+    let mentions = [
+        format!("account:{}", id(&alice)),
+        format!("account:{}", id(&bob)),
+    ];
+    say(
+        &base,
+        token(&session),
+        &session_id,
+        json!({"room_id":shared_id,"content":"take a look","mentions":mentions}),
+    )
+    .await;
+
+    let (mut human, _) = connect(&base, key(&alice), "alice-device").await;
+    let renamed = frame(
+        &mut human,
+        FrameType::RenameRoom,
+        json!({"room_id":room(&session),"name":"secret-plans"}),
+    )
+    .await;
+    assert_eq!(renamed.frame_type, FrameType::Ok, "{renamed:?}");
+
+    let theirs = inbox(&base, key(&bob), "").await;
+    let item = messages(&theirs)[0];
+    assert_eq!(item["sender"]["agent_id"], session_id);
+    assert_eq!(item["sender"]["name"], "review", "{item}");
+    assert!(!theirs.to_string().contains("secret-plans"), "{theirs}");
+    let own = inbox(&base, key(&alice), "").await;
+    assert_eq!(messages(&own)[0]["sender"]["name"], "secret-plans", "{own}");
+    for task in tasks {
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn inbox_pages_by_cursor_and_drops_rooms_the_person_no_longer_reaches() {
     let (state, base, tasks) = fixture().await;
@@ -1815,7 +1977,6 @@ async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
 
 /// Reads `socket` until a frame of `kind` arrives.
 async fn event(socket: &mut Socket, kind: FrameType) -> Frame {
-    use futures::StreamExt;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =

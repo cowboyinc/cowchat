@@ -73,7 +73,14 @@ pub struct StashedAgent {
 pub struct ReconnectManager {
     stashed: Arc<DashMap<String, StashedAgent>>,
     destroyed_rooms: Arc<Mutex<DestroyedRoomCache>>,
+    /// Runs when `begin_reclaim` has taken a claim and released the stash, so
+    /// a test can put other work at exactly that point.
+    #[cfg(test)]
+    after_claim: Arc<Mutex<Option<ClaimHook>>>,
 }
+
+#[cfg(test)]
+type ClaimHook = Box<dyn Fn(&ReconnectManager, &str) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReclaimError {
@@ -134,6 +141,8 @@ impl ReconnectManager {
         let mgr = Self {
             stashed: Arc::new(DashMap::new()),
             destroyed_rooms: Arc::new(Mutex::new(DestroyedRoomCache::new())),
+            #[cfg(test)]
+            after_claim: Arc::new(Mutex::new(None)),
         };
 
         // Spawn background cleanup task
@@ -206,12 +215,17 @@ impl ReconnectManager {
     /// Begin an exclusive reconnect claim without removing the stash. This
     /// closes the interval where the agent was neither live nor bufferable.
     /// `owner_identity` is the connecting key's, as `AgentConnection` holds it.
+    ///
+    /// Returns the lease with a copy of the stash taken under the same entry
+    /// lock as the claim. `forget_agent` and the expiry sweep can remove the
+    /// stash as soon as that lock is released, so a later `snapshot` or
+    /// `commit` may find nothing.
     pub fn begin_reclaim(
         &self,
         agent_id: &str,
         owner_identity: &str,
         no_auth: bool,
-    ) -> Result<Option<ReclaimLease>, ReclaimError> {
+    ) -> Result<Option<(ReclaimLease, StashedAgent)>, ReclaimError> {
         let Some(mut stashed) = self.stashed.get_mut(agent_id) else {
             return Ok(None);
         };
@@ -228,13 +242,19 @@ impl ReconnectManager {
         }
         let token = uuid::Uuid::new_v4().to_string();
         stashed.reclaim_token = Some(token.clone());
+        let claimed = stashed.clone();
         drop(stashed);
-        Ok(Some(ReclaimLease {
+        #[cfg(test)]
+        if let Some(hook) = self.after_claim.lock().unwrap().as_ref() {
+            hook(self, agent_id);
+        }
+        let lease = ReclaimLease {
             manager: self.clone(),
             agent_id: agent_id.to_string(),
             token,
             active: true,
-        }))
+        };
+        Ok(Some((lease, claimed)))
     }
 
     /// Try to reclaim a stashed agent. A stable identity is owned by the API
@@ -245,7 +265,7 @@ impl ReconnectManager {
         api_key: &str,
         no_auth: bool,
     ) -> Result<Option<StashedAgent>, ReclaimError> {
-        let Some(lease) = self.begin_reclaim(agent_id, api_key, no_auth)? else {
+        let Some((lease, _)) = self.begin_reclaim(agent_id, api_key, no_auth)? else {
             return Ok(None);
         };
         let stashed = lease.commit();
@@ -328,6 +348,14 @@ impl ReconnectManager {
                 .missed_messages
                 .retain(|frame| frame_room_id(frame) != Some(room_id));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_claim(
+        &self,
+        hook: impl Fn(&ReconnectManager, &str) + Send + Sync + 'static,
+    ) {
+        *self.after_claim.lock().unwrap() = Some(Box::new(hook));
     }
 
     #[cfg(test)]
@@ -503,7 +531,7 @@ mod tests {
             HashSet::from(["room".into()]),
         );
 
-        let first = manager
+        let (first, _) = manager
             .begin_reclaim("stable", "owner-key", false)
             .unwrap()
             .unwrap();
@@ -526,7 +554,7 @@ mod tests {
 
         // A failed handshake drops the lease without consuming state.
         drop(first);
-        let retry = manager
+        let (retry, _) = manager
             .begin_reclaim("stable", "owner-key", false)
             .unwrap()
             .unwrap();
@@ -548,10 +576,11 @@ mod tests {
             "owner-key".into(),
             HashSet::from(["destroyed".into()]),
         );
-        let lease = manager
+        let (lease, claimed) = manager
             .begin_reclaim("stable", "owner-key", false)
             .unwrap()
             .unwrap();
+        assert!(claimed.rooms.contains("destroyed"));
         assert!(lease.snapshot().unwrap().rooms.contains("destroyed"));
 
         manager.forget_room("destroyed");

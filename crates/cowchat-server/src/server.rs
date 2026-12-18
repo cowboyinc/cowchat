@@ -33,6 +33,12 @@ const HEARTBEAT_TIMEOUT_SECS: u64 = 90;
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 pub(crate) const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const REGISTER_TIMEOUT_SECS: u64 = 10;
+/// The longest name an agent registers with. The name is copied into every
+/// message it sends, so it gets the same 100 characters as other names.
+const MAX_AGENT_NAME_CHARS: usize = 100;
+/// The longest ID an agent registers with. The ID is copied into every
+/// message it sends. A session's ID, the longest the server makes, is 44.
+const MAX_AGENT_ID_CHARS: usize = 100;
 /// How often the background task purges messages past their tier's retention.
 const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
 /// How often the background task sweeps expired blob attachments.
@@ -769,6 +775,36 @@ async fn wait_for_transport_disconnect(disconnect: Option<&Arc<tokio::sync::Noti
     }
 }
 
+/// Undoes a registration that installed its connection but cannot finish. It
+/// removes the connection, if it is still this registration's, with its room
+/// memberships, gives back its agent slot and ends its session record. The
+/// caller holds the agent lifecycle lock.
+fn undo_registration(
+    broker: &Broker,
+    store: &Store,
+    rate_limiter: &RateLimiter,
+    agent_id: &str,
+    session_id: &str,
+    agent_api_key: &str,
+    rate_limit_key: &str,
+) {
+    let removed_own_connection = broker
+        .agents
+        .remove_if(agent_id, |_, connection| {
+            connection.session_id == session_id
+        })
+        .is_some();
+    if removed_own_connection {
+        for room_id in broker.rooms_for_agent(agent_id) {
+            broker.leave_room(agent_id, &room_id);
+        }
+    }
+    if !agent_api_key.is_empty() {
+        rate_limiter.remove_agent(rate_limit_key);
+    }
+    let _ = store.record_session_end(session_id);
+}
+
 /// Main per-connection loop. Handles registration then dispatches frames.
 #[allow(clippy::too_many_arguments)]
 pub async fn connection_loop<R, W>(
@@ -889,6 +925,33 @@ where
             );
             write_half.write_all(err.to_line()?.as_bytes()).await?;
             return Ok(());
+        }
+
+        if payload.name.chars().count() > MAX_AGENT_NAME_CHARS {
+            let err = Frame::error(
+                frame.id.as_deref(),
+                ErrorPayload::new(
+                    ErrorCode::InvalidPayload,
+                    format!("Agent name cannot exceed {MAX_AGENT_NAME_CHARS} characters"),
+                ),
+            );
+            write_half.write_all(err.to_line()?.as_bytes()).await?;
+            continue;
+        }
+        if payload
+            .agent_id
+            .as_deref()
+            .is_some_and(|id| id.chars().count() > MAX_AGENT_ID_CHARS)
+        {
+            let err = Frame::error(
+                frame.id.as_deref(),
+                ErrorPayload::new(
+                    ErrorCode::InvalidPayload,
+                    format!("Agent ID cannot exceed {MAX_AGENT_ID_CHARS} characters"),
+                ),
+            );
+            write_half.write_all(err.to_line()?.as_bytes()).await?;
+            continue;
         }
 
         let member_principal = if let Some(proof) = payload.session.as_ref() {
@@ -1141,10 +1204,7 @@ where
 
         if payload.reconnect {
             match reconnect_mgr.begin_reclaim(&agent_id, &owner_identity, no_auth) {
-                Ok(Some(lease)) => {
-                    let stashed = lease
-                        .snapshot()
-                        .expect("a newly acquired reconnect lease has a stash");
+                Ok(Some((lease, stashed))) => {
                     let mut rooms = stashed.rooms;
                     rooms.retain(|room_id| {
                         accessible_room(
@@ -1417,19 +1477,31 @@ where
     conn.owner_identity = agent_owner_identity.clone();
     broker.agents.insert(agent_id.clone(), conn);
     if let Some(room) = social_session_room.as_ref() {
-        broker
-            .join_room(&agent_id, &room.room_id, || {
-                accessible_room(
-                    &room.room_id,
-                    &agent_api_key,
-                    member_address.as_deref(),
-                    no_auth,
-                    &store,
-                    &broker,
-                )
-                .is_some()
-            })
-            .map_err(|error| io::Error::other(format!("session room join failed: {error:?}")))?;
+        let joined = broker.join_room(&agent_id, &room.room_id, || {
+            accessible_room(
+                &room.room_id,
+                &agent_api_key,
+                member_address.as_deref(),
+                no_auth,
+                &store,
+                &broker,
+            )
+            .is_some()
+        });
+        if let Err(error) = joined {
+            // The session ended after it authenticated, so its credential no
+            // longer reaches its room. Nothing of this registration may stay.
+            undo_registration(
+                &broker,
+                &store,
+                &rate_limiter,
+                &agent_id,
+                &session_id,
+                &agent_api_key,
+                &rate_limit_key,
+            );
+            return Err(io::Error::other(format!("session room join failed: {error:?}")).into());
+        }
         if let Ok(event) = store.social_session_state_by_id(&agent_id) {
             crate::social::broadcast_session_state(&broker, &store, &event);
         }
@@ -1584,22 +1656,16 @@ where
     if !initial_written {
         log::warn!("Registration writer ended before acknowledging {agent_id}");
         let failed_registration_guard = broker.lock_agent_lifecycle();
-        let removed_own_connection = broker
-            .agents
-            .remove_if(&agent_id, |_, connection| {
-                connection.session_id == session_id
-            })
-            .is_some();
-        if removed_own_connection {
-            for room_id in broker.rooms_for_agent(&agent_id) {
-                broker.leave_room(&agent_id, &room_id);
-            }
-        }
+        undo_registration(
+            &broker,
+            &store,
+            &rate_limiter,
+            &agent_id,
+            &session_id,
+            &agent_api_key,
+            &rate_limit_key,
+        );
         drop(failed_registration_guard);
-        if !agent_api_key.is_empty() {
-            rate_limiter.remove_agent(&rate_limit_key);
-        }
-        let _ = store.record_session_end(&session_id);
         return Ok(());
     }
 
@@ -2327,5 +2393,170 @@ mod local_auth_tests {
             "new-session",
             "newer takeover must survive old-session cleanup"
         );
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    type Shared = (Arc<Broker>, Arc<Store>, Arc<ReconnectManager>);
+
+    /// Runs one connection over an in-memory pipe in `--no-auth` mode, sends
+    /// `register` with `payload`, and returns the first reply, or `None` when
+    /// the connection ended without one. The pipe is returned to keep the
+    /// connection open.
+    async fn register(
+        shared: &Shared,
+        mut payload: serde_json::Value,
+    ) -> (Option<Frame>, BufReader<tokio::io::DuplexStream>) {
+        payload["protocol_version"] = serde_json::json!(PROTOCOL_VERSION);
+        let (server, client) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(server);
+        let (broker, store, reconnect_mgr) = shared.clone();
+        tokio::spawn(async move {
+            let _ = connection_loop(
+                read,
+                write,
+                broker.clone(),
+                store.clone(),
+                Arc::new(VoteManager::new(store.clone(), broker)),
+                String::new(),
+                true,
+                true,
+                Arc::new(RateLimiter::new(None)),
+                reconnect_mgr,
+                Arc::new(TaskManager::new(store.clone())),
+                Arc::new(crate::webhooks::WebhookManager::new(store, true)),
+                None,
+                None,
+                None,
+            )
+            .await;
+        });
+        let mut client = BufReader::new(client);
+        let request = Frame {
+            id: Some("register".into()),
+            reply_to: None,
+            frame_type: FrameType::Register,
+            payload,
+        };
+        client
+            .get_mut()
+            .write_all(request.to_line().unwrap().as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_line(&mut line))
+            .await
+            .expect("the connection answers or closes")
+            .unwrap_or(0);
+        ((read > 0).then(|| Frame::from_line(&line).unwrap()), client)
+    }
+
+    #[tokio::test]
+    async fn an_agent_name_is_at_most_100_characters() {
+        let shared = (
+            Arc::new(Broker::new(
+                Arc::new(DashMap::new()),
+                Arc::new(DashMap::new()),
+            )),
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::new(ReconnectManager::new()),
+        );
+        let (reply, _longest) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"longest","name":"é".repeat(100)}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
+        let (reply, _longer) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"longer","name":"é".repeat(101)}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Error);
+        assert_eq!(reply.payload["code"], "invalid_payload", "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn an_agent_id_is_at_most_100_characters() {
+        let shared = (
+            Arc::new(Broker::new(
+                Arc::new(DashMap::new()),
+                Arc::new(DashMap::new()),
+            )),
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::new(ReconnectManager::new()),
+        );
+        let (reply, _longest) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"é".repeat(100),"name":"Longest"}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
+        let (reply, _longer) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"é".repeat(101),"name":"Longer"}),
+        )
+        .await;
+        let reply = reply.expect("a reply");
+        assert_eq!(reply.frame_type, FrameType::Error);
+        assert_eq!(reply.payload["code"], "invalid_payload", "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stash_forgotten_right_after_its_claim_leaves_registration_working() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store
+            .create_room_with_visibility(
+                "keep",
+                "Keep",
+                None,
+                None,
+                Some("stable"),
+                "public",
+                None,
+                false,
+            )
+            .unwrap();
+        let broker = Arc::new(Broker::new(
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+        ));
+        let reconnect_mgr = Arc::new(ReconnectManager::new());
+        reconnect_mgr.stash(
+            "stable".into(),
+            "Stable".into(),
+            String::new(),
+            HashSet::from(["keep".into()]),
+        );
+        // The agent's session ends, which forgets its stash, right after the
+        // reconnect claims the stash and before registration has read it.
+        reconnect_mgr.set_after_claim(|manager, agent_id| manager.forget_agent(agent_id));
+        let shared = (broker, store, reconnect_mgr.clone());
+
+        let (reply, _stable) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"stable","name":"Stable","reconnect":true}),
+        )
+        .await;
+        let reply = reply.expect("the reconnect is answered");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
+        assert_eq!(reply.payload["reconnected"], true);
+        assert_eq!(reply.payload["rooms"], serde_json::json!(["keep"]));
+        assert!(!reconnect_mgr.is_stashed("stable"));
+
+        // The agent lifecycle lock still works for the next registration.
+        let (reply, _other) = register(
+            &shared,
+            serde_json::json!({"key":"","agent_id":"other","name":"Other"}),
+        )
+        .await;
+        let reply = reply.expect("a later registration is answered");
+        assert_eq!(reply.frame_type, FrameType::Ok, "{reply:?}");
     }
 }
