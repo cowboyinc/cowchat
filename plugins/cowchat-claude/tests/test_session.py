@@ -344,12 +344,17 @@ class SessionHookTest(unittest.TestCase):
             self.assertEqual(home.invocations(), [])
             self.assertFalse((home.home / ".cowchat" / "claude-sessions").exists())
             # An interactive session keeps its session whatever its prompt
-            # says, even ` -p ` on its command line.
+            # says, even ` -p ` on its command line. That costs it the
+            # listener, so its context promises none.
             claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
                                        "mkdir", "-p", "out"])
             try:
                 home.env.update(CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_PID=str(claude.pid))
-                self.assertIn("hookSpecificOutput", home.event("start").stdout)
+                started = json.loads(home.event("start").stdout)
+                context = started["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("Your Cowchat session room is", context)
+                self.assertNotIn("A Cowchat hook listens", context)
+                self.assertNotIn("run_in_background", context)
             finally:
                 claude.kill()
                 claude.wait()

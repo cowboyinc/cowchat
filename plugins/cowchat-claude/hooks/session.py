@@ -334,7 +334,7 @@ def context(result, cli_binary, records, identifier):
         lines.append("The hook set your Cowchat session environment for send, history and presence commands.")
     if cli_binary != "cowchat":
         lines.append(f"The Cowchat CLI is {shlex.quote(cli_binary)}.")
-    if LISTENER:
+    if LISTENER and not runs_hooks_to_completion():
         lines.append(
             "A Cowchat hook listens for this session. When someone mentions it, or writes in its "
             "own room, Claude Code wakes this session with the room and sequence to read."
