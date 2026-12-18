@@ -27,7 +27,8 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 - Google sign-in asks for `openid email profile`, and reads `email`, `email_verified` and `hd` from userinfo after the existing `tokeninfo` check.
 - `social_identities` gains `email`, `hosted_domain` and `domain_verified_at`. The domain is kept only when `email_verified` is true, `hd` is present, and the email ends in `@` plus `hd`, compared case-insensitively. It is never worked out from the email alone.
 - Each sign-in or link updates the fields of the identity used, and no other identity. Today a repeated link changes nothing (`store/social.rs:2277-2310`). Emails still never merge accounts.
-- **Checking in again without signing out.** Signing out revokes the hooks' keys and ends every running session (`SocialStore.swift:343`), and the Mac offers Google linking only when Google isn't linked yet (`SocialStore.swift:109, 232`). Settings gets "Verify with Google", which runs the existing signed-in link flow and refreshes the fields of a Google identity already linked to the account. If Google returns an identity the account doesn't have, Verify refuses and says so, since linking it would give that Google account a way in (`store/social.rs:2277-2283`); linking a new one stays the separate Link action. That is how people record their domain after the deploy, and how they stay on it.
+- **Checking in again without signing out.** Signing out revokes the hooks' keys and ends every running session (`SocialStore.swift:343`), and the Mac offers Google linking only when Google isn't linked yet (`SocialStore.swift:109, 232`). Settings gets "Verify with Google", which runs the existing signed-in link flow and refreshes the fields of a Google identity already linked to the account. If Google returns an identity the account doesn't have, Verify refuses and says so, since linking it would give that Google account a way in (`store/social.rs:2277-2283`). Verify has its own start route, and the exchange carries that intent through, so it never falls back to linking; hosted 0.9.16 would treat a signed-in start as a link and ignore an unknown field (v0.9.16 `social.rs:418-450`, `store/social.rs:1769-1794`).
+- **Linking a work account.** Someone signed in with a personal Google account gets "Link another Google account", since the Link action disappears once any Google identity exists today (`SocialStore.swift:109-111`). Settings lists each identity by provider and subject (`AccountSettings.swift:37-48`). That is how people record their domain after the deploy, and how they stay on it.
 - **After the device key expires.** The link flow needs an unexpired key (`store/social.rs:2203-2206`), and today the Mac requires signing out before an ordinary sign-in (`SocialStore.swift:225-235`). The Mac lets an expired session sign in with Google directly, and keeps the hooks' keys when the account that comes back is the same one.
 - The apps show one "Continue with Google" button and drop GitHub's rows, marks and name mapping. The browser-page check accepts only `accounts.google.com`.
 - The debug sign-in poses as Google with a given email and `hd`.
@@ -69,10 +70,10 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
   - Its members are the caller and the owner, and the session is admitted. This is the one case where someone else admits your session.
   - The admission records `admitted_seq` and sends `RoomApproved` to the session's listener, so a mention right after creation wakes it.
   - The owner is always in the room. The session's own room is never opened to teammates, because it holds the owner's private notes.
-- **What the server refuses in a conversation room.** Invitations, guest links, other admissions, renaming, deleting, and removing either person. Each person can only leave, with `DELETE` on their membership, and that ends the room. A WebSocket `leave_room` only stops listening, because the Mac sends it whenever someone switches rooms (`ChatStore.swift:1151`).
+- **What the server refuses in a conversation room.** Invitations, guest links, other admissions, renaming, deleting, removing either person, and removing the session's admission, which the owner's Remove would do today (`store/social.rs:2084-2101`, `RoomParticipantsSheet.swift:46-55`). Both people get Leave instead. Each person can only leave, with `DELETE` on their membership, and that ends the room. A WebSocket `leave_room` only stops listening, because the Mac sends it whenever someone switches rooms (`ChatStore.swift:1151`).
 - **Cleanup.** A conversation room is deleted 7 days after its session ends, and these rooms don't count toward the 100-room limit.
 - **The Mac Team page** keeps each session's ID and harness, instead of merging by folder and branch.
-  - A teammate's live session gets a Message button. It opens that session's room with the field ready and the session mentioned.
+  - A teammate's live session gets a Message button. It opens that session's room with the field ready and the session mentioned. The session's ID goes straight into the message's `mentions`, since resolving the typed name can pick a person's handle first or stop at a space (`MentionResolver.swift:36-40`, `WorkspaceStore.swift:327-333`).
   - Admins also see a Members list with Remove and Make admin.
 - Done when server tests cover:
   - each refused case above, over HTTP and WebSocket
@@ -82,10 +83,10 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
   - switching away and back over WebSocket, which keeps the room
   - a listener already running that wakes on the first mention
   - cleanup after the session's admissions are gone
-- A Mac test shows Message reaching the chosen session when Claude and Codex share a branch. Renders of the Team page with and without the admin list are read in light and dark.
+- A Mac test shows Message reaching the chosen session when Claude and Codex share a branch, when a session's name matches a person's handle, and when its folder has a space. Renders of the Team page with and without the admin list are read in light and dark.
 
 **T4. What a teammate may ask of a session.** Server, CLI, Claude plugin, Codex bridge, Mac.
-- `social_sessions` gains `teammates TEXT NOT NULL DEFAULT 'talk'` (`talk` or `work`). Only the owner sets it, with a human key, at `PUT sessions/{id}/teammates`.
+- `social_sessions` gains `teammates TEXT NOT NULL DEFAULT 'talk'` (`talk` or `work`). Only the owner sets it, with a human key, at `PUT sessions/{id}/teammates`. The owner's rooms response includes it beside `state` (`store/social.rs:1958-1962`), so the Mac always shows what the server enforces.
 - **The session says it knows the marks.** Hooks send `teammate_marks: true` on every start, a resume included, only when their CLI's help names the marks (`social.rs:316`). The server keeps the latest value on the session; a resume with a saved live session only sends a heartbeat today (`crates/cowchat-cli/src/session.rs:574-588`), so the heartbeat carries it too. A session without it can't open a conversation (T3), and loses access to the ones it has until it starts again with an updated hook, because restarts keep admissions (`store/social.rs:823-836`).
 - **The stamp.** When a person posts in a conversation room, the server stamps the message with `sender_grant`: the session's setting at that moment. It stamps only when the sender shares a team with the session's owner.
   - The server removes any `sender_grant` a client writes, as it does the other sender stamps (`handler.rs:1108`).
@@ -131,6 +132,10 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
   - Link rooms admit anyone with the room's link, which is a revocable secret that is never brought back once revoked.
   - Only the room's owner or a team admin changes a room's access. Today's one-use guest invites stay.
 - **Decisions for then.** Whether a link admits guests without accounts. Whether link access can be read-only. Whether team admins can open private rooms, as Homestead's admins can open private pages.
+
+## Reviews
+
+Astra (gpt-6.3-astra, ultra) reviewed this plan three times on 17 and 18 Dec: medium, medium, then high, with its last five fixes taken in. Reviews in `~/.local/state/patrick-workflow/reviews/cowchat-google-teams-plan-astra-ultra/`.
 
 ## What needs Patrick or Chad
 
