@@ -433,8 +433,20 @@ final class MockRoomConnection: CowchatConnectionProtocol {
         if let joinError { throw joinError }
     }
     func leave(roomID: String) async throws { operations.append("leave:\(roomID)") }
+    /// What every history request throws while it is set, as a server that can't answer does.
+    var historyError: Error?
+    /// Each history-by-sequence request: its room and the sequence it pages below.
+    var historyBySequenceRequests: [(roomID: String, beforeSeq: Int?)] = []
+    /// A page of a room's messages below `beforeSeq`, oldest first, as the server pages by sequence.
+    func history(roomID: String, limit: Int, beforeSeq: Int?, kinds: [String]) async throws -> [ChatMessage] {
+        historyBySequenceRequests.append((roomID, beforeSeq))
+        if let historyError { throw historyError }
+        let messages = (historiesByRoom[roomID] ?? []).filter { message in beforeSeq.map { message.seq < $0 } ?? true }
+        return Array(messages.suffix(limit))
+    }
     func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] {
         historyRequests.append((roomID, limit, before))
+        if let historyError { throw historyError }
         let requestNumber = historyRequests.count
         if capturesHistoryRequests {
             return try await withTaskCancellationHandler {

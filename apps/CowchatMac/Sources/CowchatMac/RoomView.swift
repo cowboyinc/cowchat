@@ -33,6 +33,12 @@ struct ChatRoomView: View {
     @State private var actedOnArrival: MessageArrivalIdentity?
     /// The runs of hidden agent messages opened in place, by their first message.
     @State private var openRuns: Set<String> = []
+    /// The focused message's row, in the feed's visible area, while it is laid out.
+    @State private var focusFrame: CGRect?
+    /// The focus whose message the feed last told the workspace was on screen, so it tells it once.
+    @State private var shownFocusTicket: Int?
+    /// The focused message while its row is tinted, for a moment after the feed scrolls to it.
+    @State private var highlightedMessageID: String?
 
     /// The Destroy alert's line, naming what goes with the room: the server deletes its messages, files, tasks and
     /// votes with it (`delete_room_artifacts_in_transaction` in `crates/cowchat-server/src/store.rs`).
@@ -394,8 +400,82 @@ struct ChatRoomView: View {
     /// Whether the feed draws the message as its own row, outside a closed fold.
     private func isOwnRow(_ message: ChatMessage) -> Bool {
         MessageFeed.items(store.messages, showsAll: store.showsAllMessages(in: room.id), openRuns: openRuns,
-                          tag: store.tagFilter(in: room.id))
+                          tag: tagFilter)
             .contains { if case .message(let shown, _) = $0 { return shown.id == message.id } else { return false } }
+    }
+
+    // MARK: The message an Inbox item opens at
+
+    /// The store's focus when it is this room's (`ChatStore.MessageFocus`).
+    private var focus: ChatStore.MessageFocus? {
+        store.focus.flatMap { $0.roomID == room.id ? $0 : nil }
+    }
+
+    /// The room's tag filter, set aside while the focused message is one it would hide.
+    private var tagFilter: String? {
+        guard let tag = store.tagFilter(in: room.id) else { return nil }
+        guard let focus, let message = store.messages.first(where: { $0.id == focus.messageID }),
+              !message.metadata.tags.contains(where: { $0.matches(tag) }) else { return tag }
+        return nil
+    }
+
+    /// Opens the run of hidden messages holding the focused message, so its row is drawn.
+    private func openFocusedRun() {
+        guard let focus, focus.state == .found else { return }
+        let feed = MessageFeed.items(store.messages, showsAll: store.showsAllMessages(in: room.id), openRuns: openRuns,
+                                     tag: tagFilter)
+        for case .run(let run) in feed where !run.isOpen && run.messages.contains(where: { $0.id == focus.messageID }) {
+            openRuns.insert(run.id)
+        }
+    }
+
+    /// The feed's first place, while it is still hidden: at the focused message, at its end with no focus or one that
+    /// wasn't found, or nowhere yet while earlier pages are read for the focus. Then the feed shows.
+    private func positionFeed(_ proxy: ScrollViewProxy) {
+        if let focus, focus.state == .searching { return }
+        if let focus, focus.state == .found {
+            openFocusedRun()
+            DispatchQueue.main.async {
+                proxy.scrollTo(focus.messageID, anchor: .center)
+                hasPositionedInitialScroll = true
+                highlight(focus.messageID)
+            }
+            return
+        }
+        proxy.scrollTo("message-list-bottom", anchor: .bottom)
+        hasPositionedInitialScroll = true
+    }
+
+    /// A focus that changed under a feed already shown: the feed scrolls to its message. One that arrives before the
+    /// feed has a place gives it one.
+    private func follow(_ focus: ChatStore.MessageFocus?, _ proxy: ScrollViewProxy) {
+        guard let focus, focus.state != .searching else { return }
+        guard hasPositionedInitialScroll else {
+            if !store.messages.isEmpty { positionFeed(proxy) }
+            return
+        }
+        guard focus.state == .found else { return }
+        openFocusedRun()
+        DispatchQueue.main.async {
+            proxy.scrollTo(focus.messageID, anchor: .center)
+            highlight(focus.messageID)
+        }
+    }
+
+    private func highlight(_ messageID: String) {
+        highlightedMessageID = messageID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            guard highlightedMessageID == messageID else { return }
+            withAnimation(.easeOut(duration: 0.4)) { highlightedMessageID = nil }
+        }
+    }
+
+    /// Tells the workspace the focused message is on screen, once a shown feed has some of its row in view.
+    private func reportFocusShown(viewportHeight: CGFloat) {
+        guard let focus, focus.state == .found, hasPositionedInitialScroll, shownFocusTicket != focus.ticket,
+              let frame = focusFrame, frame.maxY > 0, frame.minY < viewportHeight else { return }
+        shownFocusTicket = focus.ticket
+        workspace.focusedMessageShown(focus, in: store)
     }
 
     private func toggleRun(_ run: HiddenMessageRun) {
@@ -459,7 +539,7 @@ struct ChatRoomView: View {
                             store.messages,
                             showsAll: store.showsAllMessages(in: room.id),
                             openRuns: openRuns,
-                            tag: store.tagFilter(in: room.id)
+                            tag: tagFilter
                         )
 
                         ForEach(feed) { item in
@@ -482,6 +562,22 @@ struct ChatRoomView: View {
                                         id: \.agentID
                                     ) { pulse in
                                         ThinkingPulsePill(pulse: pulse)
+                                    }
+                                }
+                                .background {
+                                    if message.id == focus?.messageID {
+                                        GeometryReader { row in
+                                            Color.clear.preference(key: FocusedRowFrameKey.self,
+                                                                   value: row.frame(in: .named("cowchatFeed")))
+                                        }
+                                    }
+                                }
+                                .background {
+                                    if highlightedMessageID == message.id {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(SemanticColor.buttonGhostPressed)
+                                            .padding(.horizontal, -10)
+                                            .padding(.vertical, -6)
                                     }
                                 }
                                 .id(message.id)
@@ -532,6 +628,10 @@ struct ChatRoomView: View {
                         .padding(.bottom, 12)
                     }
                     .coordinateSpace(name: "cowchatFeed")
+                    .onPreferenceChange(FocusedRowFrameKey.self) { frame in
+                        focusFrame = frame
+                        reportFocusShown(viewportHeight: viewport.size.height)
+                    }
                     .onPreferenceChange(FeedBottomOffsetKey.self) { marker in
                         // A new width rewraps every row, which can push the end out of view before anything else
                         // runs. A feed that was at its end, as judged at the old width, goes back to it.
@@ -588,12 +688,10 @@ struct ChatRoomView: View {
                                               isOwnRow: { isOwnRow(latest) }) {
                     case .position:
                         // First population after a room switch: jump to the
-                        // bottom unanimated while the list is still hidden,
-                        // then fade it in already in place.
-                        DispatchQueue.main.async {
-                            proxy.scrollTo("message-list-bottom", anchor: .bottom)
-                            hasPositionedInitialScroll = true
-                        }
+                        // bottom, or to the focused message, unanimated while
+                        // the list is still hidden, then fade it in already in
+                        // place.
+                        DispatchQueue.main.async { positionFeed(proxy) }
                     case .follow:
                         newMessageCount = 0
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -619,11 +717,15 @@ struct ChatRoomView: View {
                         hasPositionedInitialScroll = true
                     }
                 }
+                .onChange(of: focus) { follow($0, proxy) }
+                // Whether the focused message is on screen is judged only once the feed shows.
+                .onChange(of: hasPositionedInitialScroll) { _ in
+                    reportFocusShown(viewportHeight: viewport.size.height)
+                }
                 .onAppear {
                     actedOnArrival = MessageArrivalIdentity.latest(in: store.messages)
                     if !store.messages.isEmpty {
-                        proxy.scrollTo("message-list-bottom", anchor: .bottom)
-                        hasPositionedInitialScroll = true
+                        positionFeed(proxy)
                     } else if !store.isLoadingMessages {
                         hasPositionedInitialScroll = true
                     }
@@ -819,6 +921,14 @@ private struct ComposerInputRow: View {
 private struct FeedBottomMarker: Equatable {
     var minY: CGFloat = .infinity
     var width: CGFloat = 0
+}
+
+/// The focused message's row in the feed's visible area, while it is laid out.
+private struct FocusedRowFrameKey: PreferenceKey {
+    static var defaultValue: CGRect?
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        value = nextValue() ?? value
+    }
 }
 
 private struct FeedBottomOffsetKey: PreferenceKey {
