@@ -111,15 +111,30 @@ public struct SocialRoom: Decodable, Identifiable {
         /// `requested` or `approved`.
         public let state: String
         public let teamId: String?
+        /// The session's folder, branch and harness (`claude-code` or `codex`), from a server that sends them. An
+        /// older server sends none.
+        public let sessionFolder: String?
+        public let sessionBranch: String?
+        public let sessionHarness: String?
+        /// Whether the session has ended, after which the server refuses a message that mentions it. Missing reads as
+        /// false.
+        public let sessionEnded: Bool?
 
-        public init(requesterId: String, sessionId: String, state: String, teamId: String? = nil) {
+        public init(requesterId: String, sessionId: String, state: String, teamId: String? = nil,
+                    sessionFolder: String? = nil, sessionBranch: String? = nil, sessionHarness: String? = nil,
+                    sessionEnded: Bool? = nil) {
             self.requesterId = requesterId
             self.sessionId = sessionId
             self.state = state
             self.teamId = teamId
+            self.sessionFolder = sessionFolder
+            self.sessionBranch = sessionBranch
+            self.sessionHarness = sessionHarness
+            self.sessionEnded = sessionEnded
         }
 
         public var isApproved: Bool { state == "approved" }
+        public var hasEnded: Bool { sessionEnded == true }
     }
 
     public let roomId: String

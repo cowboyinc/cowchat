@@ -330,6 +330,47 @@ final class SocialWireContractTests: XCTestCase {
                                                              count: 2))
         XCTAssertEqual(inbox.items.map(\.sessionName), ["Build agent", "Build agent"])
         XCTAssertEqual(inbox.items.map(\.read), [nil, false], "A pending request has no read")
+        XCTAssertTrue(inbox.items.allSatisfy { $0.sessionFolder == nil && $0.sessionEnded == nil }, "An older server")
+        XCTAssertFalse(try XCTUnwrap(rooms[0].conversation).hasEnded)
+    }
+
+    /// Fix round 1's fields: the request and the conversation name the session's folder, branch and harness, since the
+    /// hooks name every session after its folder alone, and say whether it has ended. An admin's Team reply lists the
+    /// people removed, and a server with teams sends `team` even when it is null.
+    func testTheRequestAndTheConversationNameTheSessionExactly() throws {
+        let place = #""session_folder":"dashboard","session_branch":"nico/fee-ledger","session_harness":"codex""#
+        let rooms = try decode(SocialRooms.self, #"""
+        {"rooms":[{"room_id":"room-id","name":"@patrick with Codex · dashboard","owner_id":"nico",
+          "kind":"conversation","session":null,
+          "conversation":{"requester_id":"patrick","session_id":"session:codex","state":"approved",
+            "team_id":"team-id",\#(place),"session_ended":true}}]}
+        """#).rooms
+        XCTAssertEqual(rooms[0].conversation, SocialRoom.Conversation(
+            requesterId: "patrick", sessionId: "session:codex", state: "approved", teamId: "team-id",
+            sessionFolder: "dashboard", sessionBranch: "nico/fee-ledger", sessionHarness: "codex", sessionEnded: true))
+        XCTAssertTrue(try XCTUnwrap(rooms[0].conversation).hasEnded)
+
+        let inbox = try decode(InboxReply.self, #"""
+        {"items":[{"id":"conversation_request.room-id","kind":"conversation_request","room_id":"room-id",
+          "room_name":"@patrick with Codex · dashboard","at":"2026-12-18T15:01:00Z","session_id":"session:codex",
+          "session_name":"Codex · dashboard",\#(place),"session_ended":false,
+          "content":"@patrick wants to talk to Codex · dashboard","sender":null,"invitation":null}],"next_cursor":null}
+        """#)
+        let item = try XCTUnwrap(inbox.items.first)
+        XCTAssertEqual([item.sessionFolder, item.sessionBranch, item.sessionHarness],
+                       ["dashboard", "nico/fee-ledger", "codex"])
+        XCTAssertEqual(item.sessionEnded, false)
+
+        let admin = try decode(TeamReply.self, #"""
+        {"team":{"id":"team-id","name":"Cowboy","domain":"example.test","role":"admin"},"sharing":false,"people":[],
+         "members":[{"account":\#(me),"role":"admin"}],"removed":[\#(renzo)]}
+        """#)
+        XCTAssertEqual(admin.removed?.map(\.id), ["renzo"])
+        XCTAssertTrue(admin.hasTeams)
+        XCTAssertTrue(try decode(TeamReply.self, #"{"team":null,"sharing":false,"people":[]}"#).hasTeams, "On no team")
+        let older = try decode(TeamReply.self, #"{"sharing":true,"people":[]}"#)
+        XCTAssertFalse(older.hasTeams)
+        XCTAssertNil(older.removed)
     }
 
     /// The account's own identities carry each one's email, so Settings can tell same-named Google accounts apart. An
