@@ -42,6 +42,9 @@ TAKEOVER_WAIT = 30
 # `cowchat wait` and `session heartbeat` exit 4 once the session is over: the
 # server refused to restart it, or its session file is gone.
 OVER_EXIT = 4
+# `cowchat wait --session-wake` exits 5 when the server answers as one without
+# session wake, such as 0.9.16. Only the mentions-only waiter works there.
+NO_WAKE_EXIT = 5
 CURSOR_BUSY = "another cowchat wait is using this cursor"
 # The 0.9.16 CLI's words for a refused session token. That CLI can't restart a
 # session in place, so the listener restarts it as session.py start does.
@@ -602,6 +605,13 @@ class Listener:
                 # `wait`'s own exit 2 is its idle timeout, never a wake.
                 backoff = 1
                 self.probe()
+                continue
+            if code == NO_WAKE_EXIT and self.batches:
+                # Probe again now, and use the plain waiter whatever a
+                # capability reply says. The next idle exit asks again.
+                self.probe()
+                self.batches = False
+                backoff = 1
                 continue
             if over(code, err):
                 # Polls may already have adopted the new launch. Compare

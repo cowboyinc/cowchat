@@ -1594,10 +1594,10 @@ async fn an_approved_room_starts_where_the_session_was_admitted() {
     assert!(!stdout.contains("before approval"), "{stdout}");
 }
 
-/// Stands in for a 0.9.16 server, which never sent `admitted_seq`: it relays
-/// every connection to `social`'s server, except that the reply listing a
-/// session's approved rooms loses that field and HTTP history ignores
-/// sequence bounds and limits. WebSocket reads still reach the real server.
+/// Stands in for a 0.9.16 server, which never sent `admitted_seq` or a wake
+/// setting: it relays every connection to `social`'s server, except that the
+/// reply listing a session's approved rooms loses those fields and HTTP
+/// history ignores sequence bounds and limits. WebSocket reads still reach the real server.
 struct WithoutAdmittedSeq(tokio::task::JoinHandle<()>);
 
 impl Drop for WithoutAdmittedSeq {
@@ -1656,6 +1656,10 @@ async fn relay_without_admitted_seq(mut inbound: tokio::net::TcpStream, upstream
         let mut body: serde_json::Value = reply.json().await.unwrap();
         for room in body["rooms"].as_array_mut().into_iter().flatten() {
             room.as_object_mut().unwrap().remove("admitted_seq");
+        }
+        if let Some(reply) = body.as_object_mut().filter(|_| rooms) {
+            reply.remove("wake");
+            reply.remove("supported");
         }
         let body = body.to_string();
         let response = format!(
@@ -2960,6 +2964,28 @@ listener.seed_cursor(saved)
     }
 
     #[tokio::test]
+    async fn a_server_without_session_wake_ends_the_wait_with_exit_5() {
+        let mut social = social().await;
+        let _older = without_admitted_seq(&mut social).await;
+        let session = social.start("older").await;
+        let folder = social.home.join(".cowchat/claude-sessions");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let f = Feed {
+            social,
+            session,
+            file: folder.join("test.wake.sqlite"),
+            cursor: folder.join("test.cursor"),
+        };
+        // Even with --loop: no retry can give this server session wake.
+        let waiter = finished(f.wait(), 10).await;
+        assert_eq!(waiter.status.code(), Some(5), "{}", stderr(&waiter));
+        assert!(waiter.stdout.is_empty());
+        assert!(stderr(&waiter).contains("this server has no session wake"));
+        assert_eq!(f.command(&["wake"]).await.status.code(), Some(5));
+    }
+
+    #[tokio::test]
     async fn own_room_and_another_sessions_room_follow_different_rules() {
         let f = Feed::new(&["--wake", "all"]).await;
         let other = f.social.start("different").await;
@@ -3319,12 +3345,7 @@ sys.exit(listener.main(dict(session_id=identifier, hook_event_name="Stop")))
     async fn killing_the_listener(script: &str) {
         let f = Feed::new(&[]).await;
         let mut parent = tokio::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                script,
-                "parent",
-                env!("CARGO_BIN_EXE_cowchat"),
-            ])
+            .args(["-c", script, "parent", env!("CARGO_BIN_EXE_cowchat")])
             .args([
                 "--url",
                 &f.social.url,

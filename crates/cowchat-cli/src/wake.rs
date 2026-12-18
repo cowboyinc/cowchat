@@ -73,6 +73,11 @@ struct Access {
 
 async fn access(record: &SessionRecord) -> Result<Access> {
     let mut body = session::session_rooms(&record.id, &record.url, &record.session_token).await?;
+    if body.get("wake").is_none() || body.get("supported").is_none() {
+        return Err(Box::new(session::NoSessionWake(
+            "approved rooms carry no wake setting",
+        )));
+    }
     let wake = body["wake"].take();
     let choice: Choice = serde_json::from_value(wake.clone())?;
     if Choice::new(choice.mode, choice.roundup_minutes)? != choice {
@@ -957,6 +962,9 @@ pub(crate) async fn wait(
                     return commit(tx, &state);
                 }
                 Err(error) if !loop_ => return Err(error),
+                Err(error) if error.downcast_ref::<session::NoSessionWake>().is_some() => {
+                    return Err(error)
+                }
                 Err(error) => {
                     match crate::revive_session(cli).await {
                         Ok(true) => {

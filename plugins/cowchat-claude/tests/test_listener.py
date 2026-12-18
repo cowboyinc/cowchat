@@ -243,6 +243,22 @@ class BatchListenerTest(unittest.TestCase):
         self.assertIn("--session-wake", second["args"])
         self.assertGreaterEqual(second["at"] - first["at"], 5)
 
+    def test_a_server_without_session_wake_falls_back_to_the_plain_waiter_at_once(self):
+        self.fixture.waits.write_text(json.dumps([{"code": 5, "stderr": "Error: this server has no session wake\n"},
+                                                  {"stdout": message()}]))
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", return_value=True) as probe, \
+                patch.object(listener.Listener, "transfer"):
+            started = time.time()
+            self.assertEqual(self.fixture.main(), (2, listener.wake_line(ROOM, 42, self.fixture.cli)))
+            self.assertLess(time.time() - started, 5)
+            self.assertEqual(probe.call_count, 2)
+        first, second = self.fixture.waits_run()
+        self.assertIn("--session-wake", first["args"])
+        self.assertIn("--mentions-only", second["args"])
+        self.assertIn(self.saved["cursor"], second["args"])
+
     def test_modern_plain_waiter_starts_without_an_own_room_only_cursor(self):
         self.fixture.waits.write_text(json.dumps([{"code": 4}, {"stdout": message()}]))
         self.assertEqual(self.run_listener(False), (0, ""))

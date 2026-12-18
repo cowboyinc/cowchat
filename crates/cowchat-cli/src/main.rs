@@ -3589,6 +3589,9 @@ async fn main() {
         if e.downcast_ref::<session::SessionOver>().is_some() {
             std::process::exit(session::OVER_EXIT_CODE);
         }
+        if e.downcast_ref::<session::NoSessionWake>().is_some() {
+            std::process::exit(session::NO_WAKE_EXIT_CODE);
+        }
         std::process::exit(1);
     }
 }

@@ -52,6 +52,23 @@ pub(crate) fn over(error: &dyn std::fmt::Display) -> Box<dyn std::error::Error> 
     Box::new(SessionOver(error.to_string()))
 }
 
+/// The exit code of a session-wake command against a server without session
+/// wake, such as 0.9.16. A listener runs the mentions-only waiter instead.
+pub(crate) const NO_WAKE_EXIT_CODE: i32 = 5;
+
+/// The server answered, but as one without session wake. Trying again
+/// can't change that, so a waiter stops instead of backing off.
+#[derive(Debug)]
+pub(crate) struct NoSessionWake(pub &'static str);
+
+impl std::fmt::Display for NoSessionWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this server has no session wake: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoSessionWake {}
+
 /// A 401 or 404 from a session route means the server no longer knows this
 /// session's token.
 fn gone_status(status: reqwest::StatusCode) -> bool {
@@ -814,7 +831,7 @@ pub(crate) async fn visit_history(
         }
         let Some(has_more) = page.has_more else {
             if through.is_some() {
-                return Err("wake reads require paged room history".into());
+                return Err(Box::new(NoSessionWake("room history is not paged")));
             }
             if seen != 0 {
                 return Err("server stopped supporting history pages during read".into());
