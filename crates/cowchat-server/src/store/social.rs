@@ -2002,8 +2002,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                         params![handle, name, a],
                     )?;
                 }
-                let mut s=tx.prepare("SELECT provider,subject,label FROM social_identities WHERE account_id=?1 ORDER BY provider")?;
-                let identities=s.query_map([a],|r|Ok(json!({"provider":r.get::<_,String>(0)?,"subject":r.get::<_,String>(1)?,"label":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
+                // The account's own email and verified domain per identity, so Settings can tell two
+                // Google accounts with the same name apart. Only the account itself reads these here.
+                let mut s=tx.prepare("SELECT provider,subject,label,email,hosted_domain FROM social_identities WHERE account_id=?1 ORDER BY provider,subject")?;
+                let identities=s.query_map([a],|r|Ok(json!({"provider":r.get::<_,String>(0)?,"subject":r.get::<_,String>(1)?,"label":r.get::<_,String>(2)?,"email":r.get::<_,Option<String>>(3)?,"hosted_domain":r.get::<_,Option<String>>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
                 json!({"account":account(&tx,a)?,"identities":identities})
             }
             ("POST", ["logout"]) => {
@@ -3355,6 +3357,10 @@ mod tests {
         assert_eq!(me["identities"].as_array().unwrap().len(), 2);
         assert_eq!(me["identities"][0]["provider"], "github");
         assert_eq!(me["identities"][1]["provider"], "google");
+        // Settings tells same-named Google accounts apart by their email.
+        assert_eq!(me["identities"][1]["email"], "a@work.test");
+        assert_eq!(me["identities"][1]["hosted_domain"], "work.test");
+        assert!(me["identities"][0]["email"].is_null());
     }
 
     #[test]
