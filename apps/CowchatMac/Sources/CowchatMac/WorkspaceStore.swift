@@ -195,7 +195,7 @@ final class WorkspaceStore: ObservableObject {
         case nil:
             return true
         case .inbox:
-            guard let item = inbox.selected, !item.isOpenInvitation, item.server == server else { return false }
+            guard let item = inbox.selected, item.opensRoom, item.server == server else { return false }
             return store(for: server)?.selectedRoomID == item.roomID
         case .team, .friends:
             return false
@@ -856,7 +856,7 @@ final class WorkspaceStore: ObservableObject {
     func show(_ page: Page) {
         self.page = page
         scheduleSessionRoomArchive()
-        if page == .inbox, let item = inbox.selected, !item.isOpenInvitation,
+        if page == .inbox, let item = inbox.selected, item.opensRoom,
            !showsSelectedRoom(of: item.server) || !focuses(item) {
             let selection = inbox.selectionCount
             Task { [weak self] in
@@ -881,6 +881,10 @@ final class WorkspaceStore: ObservableObject {
         /// An open invitation: who invited, the sessions to join with, Join and Decline. Not the room, which the person
         /// may not be able to open yet.
         case invitation(InboxItem)
+        /// A teammate's request to talk to one of the person's sessions, with Approve and Decline.
+        case conversationRequest(InboxItem)
+        /// The owner's decline of the person's request, said on its own, since its room is gone.
+        case notice(InboxItem)
         /// A message's room, selected in the store of its server, whose feed, field and Send the right side uses.
         case room(InboxItem, Server, roomID: String)
         /// The room while its store selects it.
@@ -900,6 +904,8 @@ final class WorkspaceStore: ObservableObject {
     var inboxDetail: InboxDetail {
         guard let item = inbox.selected else { return .nothing }
         if item.isOpenInvitation { return .invitation(item) }
+        if item.conversationRequest != nil { return .conversationRequest(item) }
+        if item.isDeclineNotice { return .notice(item) }
         if let problem = inboxRoomProblem, problem.itemID == item.id { return .unavailable(item, problem.message) }
         guard showsSelectedRoom(of: item.server) else { return .loading(item) }
         return .room(item, item.server, roomID: item.roomID)
@@ -916,8 +922,10 @@ final class WorkspaceStore: ObservableObject {
         inbox.select(item)
         inboxRoomProblem = nil
         awaitingRead = nil
-        guard let item, !item.isOpenInvitation else { return }
+        guard let item, !item.awaitsAnswer else { return }
         if item.messageID == nil { inbox.markRead(item) }
+        // A decline notice's room is gone, so there is nothing to open.
+        guard !item.isDeclineNotice else { return }
         guard let store = store(for: item.server) else {
             // copy:
             inboxRoomProblem = InboxRoomProblem(itemID: item.id, message: "Reconnect before opening this room.")
@@ -946,7 +954,7 @@ final class WorkspaceStore: ObservableObject {
 
     /// Return in the Inbox's list: the selected message's room opens in the main window.
     func openInboxSelection() async {
-        guard let item = inbox.selected, !item.isOpenInvitation else { return }
+        guard let item = inbox.selected, item.opensRoom else { return }
         await open(item)
     }
 
@@ -954,7 +962,7 @@ final class WorkspaceStore: ObservableObject {
     /// selected, or the one before it at the end.
     func markInboxDone(_ items: [InboxItem]) async {
         let next = inbox.selection(afterDone: items)
-        let selectedGoes = items.contains { $0.id == inbox.selectedID && !$0.isOpenInvitation }
+        let selectedGoes = items.contains { $0.id == inbox.selectedID && !$0.awaitsAnswer }
         inbox.markDone(items)
         if selectedGoes { await selectInInbox(next) }
     }
@@ -962,7 +970,7 @@ final class WorkspaceStore: ObservableObject {
     /// Clear all: every item on screen is done, except the open invitations, which wait for an answer. A selected
     /// message goes with the rest, and nothing is selected after it.
     func clearInbox() async {
-        let selectedGoes = inbox.selected.map { !$0.isOpenInvitation } ?? false
+        let selectedGoes = inbox.selected.map { !$0.awaitsAnswer } ?? false
         inbox.markDone(inbox.items)
         if selectedGoes { await selectInInbox(nil) }
     }
@@ -1038,10 +1046,11 @@ final class WorkspaceStore: ObservableObject {
         inbox.markRead(item)
     }
 
-    /// A click on an Inbox message's notification: the message's room opens in the main window. An open invitation
-    /// opens the Inbox with it selected, and an item the Inbox no longer holds opens the Inbox.
+    /// A click on an Inbox message's notification: the message's room opens in the main window. An open invitation, a
+    /// conversation request or a decline notice opens the Inbox with it selected, and an item the Inbox no longer
+    /// holds opens the Inbox.
     func openInboxItem(id: String) async {
-        guard let item = inbox.items.first(where: { $0.id == id }), !item.isOpenInvitation else {
+        guard let item = inbox.items.first(where: { $0.id == id }), item.opensRoom else {
             show(.inbox)
             if let item = inbox.items.first(where: { $0.id == id }) { await selectInInbox(item) }
             return
@@ -1068,7 +1077,7 @@ final class WorkspaceStore: ObservableObject {
     /// A selection can move away and back while the request is out. A new visit has its own picks and error.
     private func answer(_ item: InboxItem, with ids: Set<String> = [],
                         _ request: (SocialAPI) async throws -> Void) async -> Bool {
-        guard let scope = social.savedSession?.scopeId, item.isOpenInvitation, social.canPerform else { return false }
+        guard let scope = social.savedSession?.scopeId, item.awaitsAnswer, social.canPerform else { return false }
         let context = invitationContext
         invitationFailure = nil
         var failure: String?
@@ -1106,9 +1115,33 @@ final class WorkspaceStore: ObservableObject {
         return true
     }
 
-    /// Decline, beside the list or in the row's menu: the invitation is declined and its row leaves the Inbox.
+    /// Approve on a teammate's conversation request (Google teams plan, T3): the requested session is admitted to the
+    /// conversation room through `POST rooms/{id}/agents`, as adding a session to a room is, which marks the request
+    /// approved. The request leaves the Inbox.
+    @discardableResult
+    func approve(_ item: InboxItem) async -> Bool {
+        guard let request = item.conversationRequest else { return false }
+        let approved = await answer(item) { api in try await api.admit([request.sessionID], to: item.roomID) }
+        guard approved else { return false }
+        inbox.remove(item)
+        await refreshPages()
+        return true
+    }
+
+    /// Decline, beside the list or in the row's menu: the invitation is declined, or a conversation request with
+    /// `POST rooms/{id}/conversation/decline`, which ends that room, and the row leaves the Inbox.
     @discardableResult
     func decline(_ item: InboxItem) async -> Bool {
+        if item.conversationRequest != nil {
+            let declined = await answer(item) { api in
+                let _: SocialAcknowledgement = try await api.social(["rooms", item.roomID, "conversation", "decline"],
+                                                                    method: "POST", body: [:])
+            }
+            guard declined else { return false }
+            inbox.remove(item)
+            await refreshPages()
+            return true
+        }
         guard let invitationID = item.invitationID, let invitation = inbox.invitation(for: item),
               invitation.to.id == social.account?.id, invitation.roomId == item.roomID else { return false }
         let declined = await answer(item) { api in

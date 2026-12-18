@@ -194,12 +194,14 @@ final class InboxSelectionTests: XCTestCase {
         try XCTUnwrap(inbox.items.first { $0.id == id }, "\(id) is not in \(inbox.items.map(\.id))")
     }
 
-    /// What the right side shows, by IDs: "nothing", "invitation <item>", "room <item> <server> <room>",
-    /// "loading <item>" or "unavailable <item>".
+    /// What the right side shows, by IDs: "nothing", "invitation <item>", "request <item>", "notice <item>",
+    /// "room <item> <server> <room>", "loading <item>" or "unavailable <item>".
     private func shown(_ workspace: WorkspaceStore) -> String {
         switch workspace.inboxDetail {
         case .nothing: return "nothing"
         case let .invitation(item): return "invitation \(item.id)"
+        case let .conversationRequest(item): return "request \(item.id)"
+        case let .notice(item): return "notice \(item.id)"
         case let .room(item, server, roomID): return "room \(item.id) \(server.rawValue) \(roomID)"
         case let .loading(item): return "loading \(item.id)"
         case let .unavailable(item, _): return "unavailable \(item.id)"

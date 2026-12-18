@@ -127,8 +127,8 @@ struct InboxPage: View {
                  isUnread: inbox.isUnread(item), isSelected: inbox.selectedID == item.id, now: now,
                  select: { select(item) },
                  toggleRead: { toggleRead(item) },
-                 done: item.isOpenInvitation ? nil : { done(item) },
-                 decline: item.isOpenInvitation && social.canPerform ? { decline(item) } : nil)
+                 done: item.awaitsAnswer ? nil : { done(item) },
+                 decline: item.awaitsAnswer && social.canPerform ? { decline(item) } : nil)
     }
 
     private func title(of item: InboxItem) -> String {
@@ -149,7 +149,7 @@ struct InboxPage: View {
         case .open:
             Task { await workspace.openInboxSelection() }
         case .done:
-            guard let item = inbox.selected, !item.isOpenInvitation else { return }
+            guard let item = inbox.selected, !item.awaitsAnswer else { return }
             Task { await workspace.markInboxDone([item]) }
         case .undo:
             inbox.undoDone()
@@ -201,7 +201,7 @@ struct InboxRow: View {
                     case .decline: decline?()
                     }
                 }
-                .disabled(item.isOpenInvitation && decline == nil)
+                .disabled(item.awaitsAnswer && decline == nil)
             }
             .macAccessibleAction(label: accessibilityLabel, value: isUnread ? "Unread" : nil,
                                  namedActions: done.map { [MacNamedAction(name: "Done", action: $0)] } ?? [],
@@ -294,9 +294,9 @@ struct InboxItemMenu: View {
     let perform: (Action) -> Void
 
     /// What an item's menu offers: Mark as read or Mark as unread and Mark as done on a message, and Decline alone on an
-    /// open invitation, which counts as unread until it is answered.
+    /// open invitation or a conversation request, which counts as unread until it is answered.
     static func actions(for item: InboxItem, isUnread: Bool) -> [Action] {
-        item.isOpenInvitation ? [.decline] : [isUnread ? .markRead : .markUnread, .done]
+        item.awaitsAnswer ? [.decline] : [isUnread ? .markRead : .markUnread, .done]
     }
 
     var body: some View {
@@ -426,8 +426,8 @@ enum InboxTime {
 
 // MARK: The right side
 
-/// The Inbox's right side (`WorkspaceStore.InboxDetail`): the selected message's room, or an open invitation's Join and
-/// Decline, or one quiet line.
+/// The Inbox's right side (`WorkspaceStore.InboxDetail`): the selected message's room, an open invitation's Join and
+/// Decline, a conversation request's Approve and Decline, or one quiet line, which a decline notice is.
 struct InboxDetailPane: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     @ObservedObject var inbox: InboxStore
@@ -446,6 +446,11 @@ struct InboxDetailPane: View {
             } else {
                 quietLine("")
             }
+        case let .conversationRequest(item):
+            InboxConversationRequestPane(item: item, social: workspace.social)
+                .id([workspace.social.savedSession?.scopeId, item.id])
+        case let .notice(item):
+            quietLine(item.message)
         case let .room(item, _, _), let .loading(item):
             if let store = workspace.store(for: item.server) {
                 InboxRoomPane(item: item, store: store, isSidebarVisible: $isSidebarVisible)
@@ -597,6 +602,76 @@ struct InboxInvitationPane: View {
                   workspace.page == .inbox else { return }
             await perform()
             selection.reconcile(live: liveIDs)
+            running = nil
+        }
+    }
+}
+
+/// A teammate's request to talk to one of the person's sessions, beside the Inbox list, as an invitation is drawn: the
+/// session's name over the request's line, then Decline and Approve (Google teams plan, T3).
+struct InboxConversationRequestPane: View {
+    @EnvironmentObject private var workspace: WorkspaceStore
+    let item: InboxItem
+    @ObservedObject var social: SocialStore
+    @State private var running: Request?
+
+    private enum Request { case approve, decline }
+
+    private var busy: Bool { !social.canPerform || running != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.conversationRequest?.sessionName ?? item.roomName)
+                    .gallopText(.h4, color: SemanticColor.textPrimary)
+                    .lineLimit(1)
+                Text(item.message)
+                    .gallopText(.bodyM, color: SemanticColor.textTertiary)
+                    .lineLimit(2)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                if let failure = workspace.invitationFailure, failure.itemID == item.id {
+                    Text(failure.message)
+                        .gallopText(.caption, color: SemanticColor.textError)
+                        .lineLimit(1)
+                }
+                HStack(spacing: 10) {
+                    // copy:
+                    Button("Decline", action: decline)
+                        .buttonStyle(CowchatPillButtonStyle())
+                        .disabled(busy)
+                        .macAccessibleAction(label: "Decline", isEnabled: !busy, action: decline)
+                    // copy:
+                    SessionSubmitButton(title: "Approve", enabled: !busy, running: running == .approve, submit: approve)
+                }
+            }
+        }
+        .frame(maxWidth: InboxInvitationPane.width, alignment: .leading)
+        .padding(.top, PageLayout.titleTop)
+        .padding(.bottom, 20)
+        .padding(.leading, 18)
+        .padding(.trailing, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func approve() {
+        start(.approve) { _ = await workspace.approve(item) }
+    }
+
+    private func decline() {
+        start(.decline) { _ = await workspace.decline(item) }
+    }
+
+    private func start(_ request: Request, _ perform: @escaping () async -> Void) {
+        guard !busy, let scope = social.savedSession?.scopeId else { return }
+        running = request
+        Task {
+            guard scope == social.savedSession?.scopeId, workspace.inbox.selectedID == item.id,
+                  workspace.page == .inbox else {
+                running = nil
+                return
+            }
+            await perform()
             running = nil
         }
     }
