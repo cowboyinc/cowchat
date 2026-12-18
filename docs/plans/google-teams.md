@@ -52,7 +52,7 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 - **Losing team access.** A person loses team access when they are removed, leave, or drop off the domain. The server then does all of the following in one step, through the same code that removes a room member today, which also ends their live connections:
   - It takes them out of the team room.
   - It ends every conversation room (T3) where they are the asking teammate or the session's owner.
-- **Sharing.** Joining a team turns `team_sharing` on, and the app says so once, with the switch beside the message. Turning sharing off ends every conversation room of that person's sessions.
+- **Sharing.** Joining a team leaves `team_sharing` off, as Patrick decided on 17 Dec. The Team page says the person has joined and offers the switch. Until they turn it on, teammates don't see their sessions and can't open a conversation with them. Turning sharing off ends every conversation room of that person's sessions.
 - Done when server tests cover:
   - the domain setting
   - creating a team, and the existing accounts it adds
@@ -128,7 +128,7 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 
 ## What needs Patrick or Chad
 
-- **Patrick.** Whether joining a team turns Team sharing on (recommended) or leaves it off. Also whether the talk-only limit above is right, given it rests on the agent following its instructions.
+- **Patrick.** Whether the talk-only limit above is right, given it rests on the agent following its instructions. He decided on 17 Dec that joining a team leaves Team sharing off, and that phase 1 can be built once the plan is confirmed.
 - **Chad.** The Google client's `email` scope and External type, the domain list, and the hosted deploy after #133, #131 and this work merge.
 - **Build order.** This branch starts from `pmandia/viewer-kit` (#133), since T4 builds on its owner mark, and is rebased onto main when #133 merges.
 
