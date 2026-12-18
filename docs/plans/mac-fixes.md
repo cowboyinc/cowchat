@@ -1,43 +1,46 @@
 # Mac app: five behaviour fixes from the audit
 
-Patrick, 17 Dec 2026: "We should fix those Mac app bugs!" The bugs are items 1, 2, 4, 6 and 8 of Astra's design audit (`agent-feed/.superpowers/sdd/mac-audit/audit.md`), each checked against the code on 14 Dec. The audit's other findings are design changes and stay for later.
+Patrick, 17 Dec 2026: "We should fix those Mac app bugs!" The bugs are items 1, 2, 4, 6 and 8 of Astra's design audit (`agent-feed/.superpowers/sdd/mac-audit/audit.md`). The audit's other findings are design changes and stay for later. Astra reviewed the first draft of this plan (`~/.local/state/patrick-workflow/reviews/cowchat-mac-fixes-plan-astra/astra.md`); this version takes in its findings.
 
-Branch `pmandia/mac-fixes`, worktree `mac-fixes`, on top of `pmandia/codex-wake` (which sits on #132), because those branches already change the same Mac files. Line numbers below are at d566624.
+Branch `pmandia/mac-fixes`, worktree `mac-fixes`, on top of `pmandia/codex-wake` (which sits on #132), because those branches already change the same Mac files. Line numbers are at d566624.
 
 ## Tasks
 
-**F1. New bot says it will disconnect sessions.** Creating a bot replaces this Mac's hooks key and revokes the old keys (`SocialStore.swift:279-294`, `:365-401`), which ends every Cowchat session using them. Today the sheet only asks for a name.
+**F1. New bot and connecting another bot warn before they disconnect sessions.** Connecting a different bot revokes this Mac's old hooks keys before it gets the new one (`SocialStore.swift:640-685`), which ends every Cowchat session using them. Connecting the same bot keeps them.
+- Whether to warn comes from the saved hooks credential, so it works even when the bot's name isn't known.
+- Before `connectAgent` runs, the sheet says: "Sessions using <name, or 'this Mac's current bot'> will disconnect from Cowchat. Restarting a session gives it a new Cowchat session, and you'll need to add it to shared rooms again." The second sentence follows the server (`store/social.rs:954-971, 2029-2031`). The button reads Switch bot. With nothing to replace, it stays Create.
 - Settings, Bots names the bot this Mac's sessions use.
-- When a new bot will replace it, the sheet says so before the decision: "Sessions using <name> will disconnect from Cowchat." It adds what they need to reconnect, after the builder checks that in the hooks' code. The button reads Switch bot. When nothing is replaced, it stays Create. Connecting a different existing bot gets the same treatment.
-- Done when Mac tests cover both sheet states, and a capture shows the warning.
+- Done when `HostedBotKeyTests` and a `SheetHost` test cover: no saved credential (Create), the same bot (no warning), a different bot with and without a known name (warning, Switch bot), and that `connectAgent` isn't called before the confirmation.
 
-**F2. The Inbox shows the message before marking it read.** `selectInInbox` marks the item read before the room opens (`WorkspaceStore.swift:829-852`, the call at `:835`), and the room then scrolls to its latest message.
-- Mark read only once the item's own message is on screen. If the room can't open, the item stays unread.
-- The room scrolls to the item's message, opening a collapsed group if it's inside one, and highlights it briefly. Opening a room from the sidebar still shows the latest message.
-- Done when tests cover the older of two requests in one room, a request inside a collapsed group, a room that can't open, and a sidebar open.
+**F2. The Inbox shows the message before marking it read.** Clicking an item marks it read before the room opens (`WorkspaceStore.swift:829-852`). Return and a notification click mark it read once the room is selected (`WorkspaceStore.swift:905-929`), even when history fails to load (`ChatStore.swift:1132-1139, 1204-1214`).
+- All three paths and the Inbox detail pane use one rule: the item is marked read only once its own message is on screen. If the room can't open or the message can't be found, it stays unread.
+- The room scrolls to the item's message, opens a collapsed group if needed, and highlights it briefly. If the message is older than the 100 loaded (`ChatStore.swift:1226`), it loads earlier pages with the existing history-by-sequence call until it finds it. A tag filter that would hide it (`MessagesForPeople.swift:211-215`) is set aside while it's shown.
+- Opening a room from the sidebar still shows the latest message.
+- Done when tests cover: the older of two requests in one room (with the fixture in `InboxSelectionTests.swift:150, 196-217` fixed so request and message IDs match), a request inside a collapsed group, a request older than the first page, a filtered-out request, a room that can't open, a failed history load, Return, a notification click, changing selection before the message appears, and a sidebar open. Visibility is checked against the scroll area with the helpers in `MessageFeedScrollTests.swift:42-95`, since `onAppear` can't show it (`RoomView.swift:501-506`).
 
-**F3. The message field keeps pasted line breaks.** `ComposerTextField.swift:151-154` replaces them with spaces, which breaks pasted code and lists.
-- The field grows to about five lines, then scrolls. Return sends. Shift-Return and Option-Return add a line break. Pasted text keeps its line breaks. The field stays visible at every window size.
-- Done when tests cover a multi-line paste, Return, and both line-break keys, and captures show a three-line draft wide and narrow, light and dark.
+**F3. The message field keeps pasted text as it is.** `ComposerTextField.swift:151-154` turns line breaks into spaces, `ChatStore.swift:1667` strips leading indentation and outer line breaks on send, and `RoomView.swift:765-767` fixes the field's height.
+- The field grows to about five lines, then scrolls. Return sends. Shift-Return and Option-Return add a line break. Pasted text keeps its line breaks and indentation.
+- On send, the trimmed text only decides whether the draft is empty. The original text is what's sent.
+- The field stays visible at every window size.
+- Done when the flattening test in `ComposerTextFieldTests.swift:37-48` is replaced by one for a multi-line, indented paste, and tests send through Return and add lines through both modified keys with the event helper in `InboxSelectionTests.swift:756-765`.
 
-**F4. Copy connect prompt says when it is an invite.** In an account room, `ChatStore.copyableConnectPrompt` (`ChatStore.swift:498`) mints a one-time guest invite with each copy. Patrick decided on 6 Nov that every room offers the prompt, so it stays in every room.
-- Where the copy mints an invite, the button and the ⋯ menu say "Copy invite for an agent". After copying, it says how long the invite and the guest's access last; the builder takes both from the server code.
-- In a session's own room, once that session is in the room, the empty state no longer shows the button. The ⋯ menu keeps it.
-- Rooms where no invite is minted keep "Copy connect prompt".
-- Done when tests cover the label for each kind of room and the session's own room, and captures show the empty state before and after.
+**F4. The copy action says what it copied.** `ChatStore.copyableConnectPrompt` (`ChatStore.swift:498-514`) copies a one-time account-room invite (15 minutes to use, then guest access for up to 24 hours, `store/social.rs:736-755`), an ordinary room invite with no expiry (`store.rs:1632-1672`), sometimes from a cache, or sign-up instructions. Patrick decided on 6 Nov that every room offers it. Account rooms owned by someone else keep not offering it (`WorkspaceStore.swift:1023-1029`; the server refuses them too, `handler.rs:3262-3273`).
+- The copy returns which of the three it produced. Where it can produce an invite, the button and the ⋯ menu say "Copy invite for an agent". After copying, the confirmation names what was copied: for an account-room invite, that it works once within 15 minutes and lets one agent in for up to 24 hours; for an ordinary invite, that it lets one agent in; for instructions, that no access was included.
+- A session's own room never shows the button in its empty state, because the server admits the session when it creates the room (`store/social.rs:1049-1076`). Its ⋯ menu keeps it.
+- Done when `ConnectPromptTests` cover each kind of copy and its confirmation, and `RoomPageRenderTests` cover an empty ordinary room and an empty session room.
 
-**F5. Team shows Waiting first, and opens the session it describes.** `TeamStore.swift:53-60` shows Working when any session on a branch works, even if another waits for a person, and the row opens the newest session's room whatever its state.
-- Waiting comes before Working, which comes before idle. The row opens the room of the session whose state it shows. Waiting rows count first under the five-row limit for each person.
-- The teams plan later shows one row per session; this fix doesn't block that.
-- Done when tests cover a branch with one waiting and one working session, and the row limit.
+**F5. Team shows Waiting first, and opens a session it describes.** A branch shows Working when any session works, even if another waits (`TeamStore.swift:53-60`), and the row opens the newest room it can find (`TeamStore.swift:108-114`). The server leaves out rooms the viewer can't enter (`store/social.rs:1291`).
+- Waiting comes before Working, which comes before idle. The row opens the room of a session in the state it shows that the viewer can enter. If there's none, the row can't be clicked.
+- Waiting rows count first under the five-row limit for each person.
+- Done when the old expectations in `InboxTeamTests.swift:309, 323, 420` are updated, and tests cover a branch with one waiting and one working session, a waiting session whose room the viewer can't enter, and an older waiting branch that would otherwise be sixth.
 
 ## Testing
 
 - `swift test` for CowchatMac and CowchatKit, with DEVELOPER_DIR set to Xcode.
-- `scripts/mac-screens.py` captures for each fix, light and dark, wide and narrow, with `-debugAppearance` and `caffeinate`, and no open menus.
+- New scenes in `scripts/mac-screens.py` (`:1427-1448, 1465-1481` today pick only the newest request and capture New bot at one size): the older request selected, a three-line draft, a Team branch with waiting and working sessions, the New bot warning wide and narrow, and an empty ordinary room beside an empty session room. Each in light and dark, with `-debugAppearance` and `caffeinate`, and no open menus.
 - One Fable and Astra review of the branch and its captures, then one fix round.
 - Off limits: the real `~/.cowchat`, `~/.claude`, `~/.codex`, the Keychain, the CowchatMac defaults domain and Patrick's Codex daemon. Launches drop every `ORCA_*` variable. Commits use `git -c user.name=Patrick -c user.email=pmandia@me.com`.
 
 ## Needs Patrick
 
-- F4's wording, since it narrows his 6 Nov decision: the empty state of a session's own room loses the button once the session is there.
+- F4 narrows his 6 Nov decision: a session's own room no longer shows the copy button when it's empty; the ⋯ menu keeps it.
