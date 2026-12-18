@@ -1169,6 +1169,7 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::social::OAuthIntent;
     use cowchat_core::{ErrorCode, ErrorPayload, Frame, FrameType, RegisterPayload, SessionProof};
     use dashmap::DashMap;
     use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
@@ -1368,11 +1369,15 @@ mod tests {
             let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(sha2::Sha256::digest(verifier.as_bytes()));
             let (request, state) = store
-                .social_oauth_start("github", &challenge, None, 49233, subject)
+                .social_oauth_start("google", &challenge, OAuthIntent::SignIn, 49233, subject)
                 .unwrap();
-            store.social_oauth_claim("github", &state).unwrap();
+            store.social_oauth_claim("google", &state).unwrap();
             let (_, code) = store
-                .social_oauth_complete("github", &state, subject, subject)
+                .social_oauth_complete(
+                    "google",
+                    &state,
+                    &serde_json::json!({"sub":subject,"name":subject}),
+                )
                 .unwrap();
             store
                 .social_oauth_exchange(&request, &verifier, &code)
@@ -1659,15 +1664,25 @@ mod tests {
             .encode(sha2::Sha256::digest(verifier.as_bytes()));
         let (request, oauth_state) = state
             .store
-            .social_oauth_start("github", &challenge, None, 49233, "test-source")
+            .social_oauth_start(
+                "google",
+                &challenge,
+                OAuthIntent::SignIn,
+                49233,
+                "test-source",
+            )
             .unwrap();
         state
             .store
-            .social_oauth_claim("github", &oauth_state)
+            .social_oauth_claim("google", &oauth_state)
             .unwrap();
         let (_, code) = state
             .store
-            .social_oauth_complete("github", &oauth_state, "owner", "Owner")
+            .social_oauth_complete(
+                "google",
+                &oauth_state,
+                &serde_json::json!({"sub":"owner","name":"Owner"}),
+            )
             .unwrap();
         let account = state
             .store

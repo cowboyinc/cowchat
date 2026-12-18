@@ -16,6 +16,12 @@ pub struct Principal {
     pub mint_only: bool,
 }
 
+pub enum OAuthIntent<'a> {
+    SignIn,
+    Link(&'a str),
+    Verify(&'a str),
+}
+
 /// What `Store::social_inbox_mark` changes: whether rows are read, or that
 /// they are done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,6 +667,14 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 [],
             )?;
         }
+        // A callback records Google's claims on the pending request. Only a
+        // successful exchange can apply them to the identity.
+        for table in ["social_identities", "social_oauth"] {
+            super::ensure_column_exists(&conn, table, "email", "TEXT")?;
+            super::ensure_column_exists(&conn, table, "hosted_domain", "TEXT")?;
+        }
+        super::ensure_column_exists(&conn, "social_identities", "domain_verified_at", "INTEGER")?;
+        super::ensure_column_exists(&conn, "social_oauth", "verify_challenge", "TEXT")?;
         super::ensure_column_exists(&conn, "social_sessions", "minted_by", "TEXT")?;
         super::ensure_column_exists(
             &conn,
@@ -2369,16 +2383,26 @@ fn credential_mint_only(conn: &Connection, account: &str, agent: &str) -> anyhow
     )?;
     Ok(token)
 }
+
+// A link or Verify needs the original device key at every step, including
+// after the call to Google. Only an ordinary sign-in can run without a key.
+const OAUTH_KEY_VALID: &str =
+    "((link_digest IS NULL AND link_account IS NULL AND verify_challenge IS NULL)
+       OR EXISTS(SELECT 1 FROM social_credentials c WHERE c.digest=social_oauth.link_digest
+                   AND c.account_id=social_oauth.link_account AND c.agent_id IS NULL
+                   AND c.revoked=0 AND c.expires>=unixepoch()))";
+
 impl Store {
     pub fn social_oauth_start(
         &self,
         provider: &str,
         challenge: &str,
-        key: Option<&str>,
+        intent: OAuthIntent<'_>,
         callback_port: u16,
         source: &str,
     ) -> anyhow::Result<(String, String)> {
         use base64::Engine;
+        anyhow::ensure!(provider == "google", "invalid provider");
         anyhow::ensure!(callback_port >= 1024, "invalid callback_port");
         anyhow::ensure!(
             base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -2398,12 +2422,19 @@ impl Store {
             |r| r.get(0),
         )?;
         anyhow::ensure!(per_source < 20, "too many sign-in attempts");
-        let link = if let Some(key) = key {
-            let p = principal(&tx, key)?.ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
-            anyhow::ensure!(p.agent_id.is_none(), "human approval required");
-            Some(p.account_id)
-        } else {
-            None
+        // An older server sees every authenticated start as a link. Leave its
+        // required challenge empty for Verify so a rollback can't complete one.
+        let (challenge, verify_challenge) = match intent {
+            OAuthIntent::Verify(_) => ("", Some(challenge)),
+            _ => (challenge, None),
+        };
+        let (account, digest) = match intent {
+            OAuthIntent::SignIn => (None, None),
+            OAuthIntent::Link(key) | OAuthIntent::Verify(key) => {
+                let p = principal(&tx, key)?.ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
+                anyhow::ensure!(p.agent_id.is_none(), "human approval required");
+                (Some(p.account_id), Some(hash(key)))
+            }
         };
         let request = uuid::Uuid::new_v4().to_string();
         let state = format!(
@@ -2411,12 +2442,35 @@ impl Store {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        tx.execute("INSERT INTO social_oauth(request_hash,state_hash,provider,challenge,link_account,link_digest,callback_port,source_hash,expires) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,unixepoch()+600)",params![hash(&request),hash(&state),provider,challenge,link,key.map(hash),callback_port,hash(source)])?;
+        tx.execute(
+            "INSERT INTO social_oauth(request_hash,state_hash,provider,challenge,link_account,
+                                      link_digest,callback_port,source_hash,verify_challenge,expires)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,unixepoch()+600)",
+            params![
+                hash(&request),
+                hash(&state),
+                provider,
+                challenge,
+                account,
+                digest,
+                callback_port,
+                hash(source),
+                verify_challenge
+            ],
+        )?;
         tx.commit()?;
         Ok((request, state))
     }
     pub fn social_oauth_claim(&self, provider: &str, state: &str) -> anyhow::Result<()> {
-        let n=self.conn.lock().unwrap().execute("UPDATE social_oauth SET claimed=1 WHERE state_hash=?1 AND provider=?2 AND expires>=unixepoch() AND claimed=0 AND (link_digest IS NULL OR EXISTS(SELECT 1 FROM social_credentials c WHERE c.digest=social_oauth.link_digest AND c.revoked=0 AND c.expires>=unixepoch()))",params![hash(state),provider])?;
+        anyhow::ensure!(provider == "google", "invalid provider");
+        let n = self.conn.lock().unwrap().execute(
+            &format!(
+                "UPDATE social_oauth SET claimed=1
+                 WHERE state_hash=?1 AND provider=?2 AND expires>=unixepoch()
+                   AND claimed=0 AND {OAUTH_KEY_VALID}"
+            ),
+            params![hash(state), provider],
+        )?;
         anyhow::ensure!(n == 1, "invalid or expired sign-in");
         Ok(())
     }
@@ -2424,23 +2478,59 @@ impl Store {
         &self,
         provider: &str,
         state: &str,
-        subject: &str,
-        label: &str,
+        user: &Value,
     ) -> anyhow::Result<(u16, String)> {
+        anyhow::ensure!(provider == "google", "invalid provider");
+        let subject = string(user, "sub")?;
         anyhow::ensure!(
             !subject.is_empty() && subject.len() <= 256,
             "invalid provider identity"
         );
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        let port:u16=tx.query_row("SELECT callback_port FROM social_oauth WHERE state_hash=?1 AND provider=?2 AND expires>=unixepoch() AND claimed=1 AND completion_hash IS NULL AND (link_digest IS NULL OR EXISTS(SELECT 1 FROM social_credentials c WHERE c.digest=social_oauth.link_digest AND c.revoked=0 AND c.expires>=unixepoch()))",params![hash(state),provider],|r|r.get(0))?;
+        let label: String = user["name"]
+            .as_str()
+            .unwrap_or("Cowchat user")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        let email = user["email"].as_str();
+        // Google must assert the Workspace domain itself, even for a verified email.
+        let domain = user["hd"]
+            .as_str()
+            .filter(|hd| {
+                user["email_verified"] == true
+                    && !hd.is_empty()
+                    && email
+                        .and_then(|s| s.rsplit_once('@'))
+                        .is_some_and(|(local, host)| {
+                            !local.is_empty() && host.eq_ignore_ascii_case(hd)
+                        })
+            })
+            .map(str::to_ascii_lowercase);
         let completion = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        tx.execute("UPDATE social_oauth SET provider_subject=?1,provider_label=?2,completion_hash=?3 WHERE state_hash=?4",params![subject,label.chars().filter(|c|!c.is_control()).take(100).collect::<String>(),hash(&completion),hash(state)])?;
-        tx.commit()?;
+        let port = self.conn.lock().unwrap().query_row(
+            &format!(
+                "UPDATE social_oauth SET provider_subject=?1,provider_label=?2,completion_hash=?3,
+                                         email=?4,hosted_domain=?5
+                 WHERE state_hash=?6 AND provider=?7 AND expires>=unixepoch()
+                   AND claimed=1 AND completion_hash IS NULL AND {OAUTH_KEY_VALID}
+                 RETURNING callback_port"
+            ),
+            params![
+                subject,
+                label,
+                hash(&completion),
+                email,
+                domain,
+                hash(state),
+                provider
+            ],
+            |r| r.get(0),
+        )?;
         Ok((port, completion))
     }
     pub fn social_oauth_exchange(
@@ -2461,17 +2551,43 @@ impl Store {
             .encode(Sha256::digest(verifier.as_bytes()));
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        let (provider,subject,label,link):(String,String,String,Option<String>)=tx.query_row("SELECT provider,provider_subject,provider_label,link_account FROM social_oauth WHERE request_hash=?1 AND challenge=?2 AND completion_hash=?3 AND expires>=unixepoch() AND provider_subject IS NOT NULL AND (link_digest IS NULL OR EXISTS(SELECT 1 FROM social_credentials c WHERE c.digest=social_oauth.link_digest AND c.revoked=0 AND c.expires>=unixepoch()))",params![hash(request),challenge,hash(completion)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|anyhow::anyhow!("invalid or expired sign-in"))?;
-        let provider = provider.as_str();
-        let subject = subject.as_str();
-        let label = label.as_str();
+        let (subject, label, link, verify, email, domain) = tx
+            .query_row(
+                &format!(
+                    "DELETE FROM social_oauth
+                     WHERE request_hash=?1 AND COALESCE(verify_challenge,challenge)=?2
+                       AND completion_hash=?3 AND provider='google' AND expires>=unixepoch()
+                       AND provider_subject IS NOT NULL AND {OAUTH_KEY_VALID}
+                     RETURNING provider_subject,provider_label,link_account,
+                               verify_challenge IS NOT NULL,email,hosted_domain"
+                ),
+                params![hash(request), challenge, hash(completion)],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("invalid or expired sign-in"))?;
         let existing: Option<String> = tx
             .query_row(
-                "SELECT account_id FROM social_identities WHERE provider=?1 AND subject=?2",
-                params![provider, subject],
+                "SELECT account_id FROM social_identities WHERE provider='google' AND subject=?1",
+                [&subject],
                 |r| r.get(0),
             )
             .optional()?;
+        let new_identity = existing.is_none();
+        if verify && (new_identity || existing != link) {
+            // Consume the one-use request without revealing who owns the identity.
+            tx.commit()?;
+            anyhow::bail!("identity_not_linked");
+        }
         let id = match (link, existing) {
             (Some(link), Some(existing)) => {
                 anyhow::ensure!(link == existing, "identity already linked");
@@ -2481,7 +2597,7 @@ impl Store {
             (None, Some(existing)) => existing,
             (None, None) => {
                 let id = uuid::Uuid::new_v4().to_string();
-                let handle = default_handle(&tx, label)?;
+                let handle = default_handle(&tx, &label)?;
                 // A display name can't read as an agent's, so a leading "@" goes,
                 // with anything before it that doesn't show.
                 let shown = label
@@ -2505,13 +2621,22 @@ impl Store {
                 id
             }
         };
-        tx.execute("INSERT OR IGNORE INTO social_identities(provider,subject,account_id,label) VALUES(?1,?2,?3,?4)",params![provider,subject,id,label.chars().filter(|c|!c.is_control()).take(100).collect::<String>()])?;
-        let key = credential(&tx, &id, None)?;
+        if new_identity {
+            tx.execute(
+                "INSERT INTO social_identities(provider,subject,account_id,label) VALUES('google',?1,?2,?3)",
+                params![subject, id, label],
+            )?;
+        }
         tx.execute(
-            "DELETE FROM social_oauth WHERE request_hash=?1",
-            [hash(request)],
+            "UPDATE social_identities SET email=?1,hosted_domain=?2,
+                    domain_verified_at=CASE WHEN ?2 IS NOT NULL THEN unixepoch() END
+             WHERE provider='google' AND subject=?3 AND account_id=?4",
+            params![email, domain, subject, id],
         )?;
-        let response = json!({"status":"complete","device_key":key,"account":account(&tx,&id)?});
+        let mut response = json!({"status":"complete","account":account(&tx,&id)?});
+        if !verify {
+            response["device_key"] = json!(credential(&tx, &id, None)?);
+        }
         tx.commit()?;
         Ok(response)
     }
@@ -2645,6 +2770,34 @@ impl Store {
                 [hash(key)],
             )
             .unwrap();
+    }
+    pub(crate) fn social_google_identity_for_test(&self, subject: &str) -> Value {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT account_id,email,hosted_domain,domain_verified_at FROM social_identities
+                 WHERE provider='google' AND subject=?1",
+                [subject],
+                |r| {
+                    Ok(json!({
+                        "account_id":r.get::<_,String>(0)?,
+                        "email":r.get::<_,Option<String>>(1)?,
+                        "hosted_domain":r.get::<_,Option<String>>(2)?,
+                        "domain_verified_at":r.get::<_,Option<i64>>(3)?,
+                    }))
+                },
+            )
+            .optional()
+            .unwrap()
+            .unwrap_or(Value::Null)
+    }
+    pub(crate) fn social_credential_count_for_test(&self) -> i64 {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM social_credentials", [], |r| r.get(0))
+            .unwrap()
     }
     pub(crate) fn social_clear_admitted_seq_for_test(&self, room: &str) {
         self.conn
@@ -2804,24 +2957,256 @@ mod tests {
         assert_eq!(store.social_room_access(room, guest), Some(false));
     }
 
-    fn login_named(store: &Store, subject: &str, name: &str) -> (String, Value) {
+    fn google_exchange(store: &Store, intent: OAuthIntent<'_>, user: &Value) -> Value {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
         let (request, state) = store
-            .social_oauth_start("github", &challenge, None, 49233, "test-source")
+            .social_oauth_start("google", &challenge, intent, 49233, "test-source")
             .unwrap();
-        store.social_oauth_claim("github", &state).unwrap();
-        let (_, code) = store
-            .social_oauth_complete("github", &state, subject, name)
-            .unwrap();
-        let response = store
+        store.social_oauth_claim("google", &state).unwrap();
+        let (_, code) = store.social_oauth_complete("google", &state, user).unwrap();
+        store
             .social_oauth_exchange(&request, &verifier, &code)
-            .unwrap();
+            .unwrap()
+    }
+
+    fn login_named(store: &Store, subject: &str, name: &str) -> (String, Value) {
+        let response = google_exchange(
+            store,
+            OAuthIntent::SignIn,
+            &json!({"sub":subject,"name":name}),
+        );
         (
             response["device_key"].as_str().unwrap().to_owned(),
             response["account"].clone(),
         )
+    }
+
+    #[test]
+    fn google_requires_a_verified_email_matching_the_hosted_domain() {
+        let store = Store::open_in_memory().unwrap();
+        let valid =
+            json!({"sub":"work","email":"Sam@Work.TEST","email_verified":true,"hd":"WoRk.test"});
+        for invalid in [
+            json!({"sub":"work","email":"a@work.test","email_verified":false,"hd":"work.test"}),
+            json!({"sub":"work","email":"a@work.test","email_verified":"true","hd":"work.test"}),
+            json!({"sub":"work","email":"a@work.test","email_verified":true}),
+            json!({"sub":"work","email":"a@otherwork.test","email_verified":true,"hd":"work.test"}),
+            json!({"sub":"work","email":"a@work.test","email_verified":true,"hd":""}),
+            json!({"sub":"work","email_verified":true,"hd":"work.test"}),
+        ] {
+            let signed_in = google_exchange(&store, OAuthIntent::SignIn, &valid);
+            let work = store.social_google_identity_for_test("work");
+            assert_eq!(work["email"], "Sam@Work.TEST");
+            assert_eq!(work["hosted_domain"], "work.test");
+            assert!(work["domain_verified_at"].is_i64());
+
+            let again = google_exchange(&store, OAuthIntent::SignIn, &invalid);
+            assert_eq!(again["account"], signed_in["account"]);
+            let work = store.social_google_identity_for_test("work");
+            assert_eq!(work["email"], invalid["email"]);
+            assert_eq!(work["hosted_domain"], Value::Null, "{invalid}");
+            assert_eq!(work["domain_verified_at"], Value::Null, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn google_refreshes_only_the_subject_used_to_sign_in_link_or_verify() {
+        let store = Store::open_in_memory().unwrap();
+        let mut personal =
+            json!({"sub":"personal","email":"sam@personal.test","email_verified":true});
+        let signed_in = google_exchange(&store, OAuthIntent::SignIn, &personal);
+        let key = signed_in["device_key"].as_str().unwrap();
+        let id = &signed_in["account"]["id"];
+        let mut work =
+            json!({"sub":"work","email":"sam@work.test","email_verified":true,"hd":"work.test"});
+        let linked = google_exchange(&store, OAuthIntent::Link(key), &work);
+        assert_eq!(&linked["account"]["id"], id);
+        let original = store.social_google_identity_for_test("work");
+        assert_eq!(original["hosted_domain"], "work.test");
+        assert!(original["domain_verified_at"].is_i64());
+
+        let age_work = || {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE social_identities SET domain_verified_at=1 WHERE subject='work'",
+                    [],
+                )
+                .unwrap();
+        };
+        age_work();
+        let old_work = store.social_google_identity_for_test("work");
+        personal["email"] = json!("new@personal.test");
+        let again = google_exchange(&store, OAuthIntent::SignIn, &personal);
+        assert_eq!(&again["account"]["id"], id);
+        assert_eq!(store.social_google_identity_for_test("work"), old_work);
+        let saved_personal = store.social_google_identity_for_test("personal");
+        assert_eq!(saved_personal["email"], "new@personal.test");
+        assert!(saved_personal["hosted_domain"].is_null());
+        assert!(saved_personal["domain_verified_at"].is_null());
+
+        for (intent, domain) in [
+            (OAuthIntent::SignIn, "first.test"),
+            (OAuthIntent::Link(key), "second.test"),
+            (OAuthIntent::Verify(key), "third.test"),
+        ] {
+            age_work();
+            work["email"] = json!(format!("sam@{domain}"));
+            work["hd"] = json!(domain);
+            let before = chrono::Utc::now().timestamp();
+            let reply = google_exchange(&store, intent, &work);
+            assert_eq!(&reply["account"]["id"], id);
+            let refreshed = store.social_google_identity_for_test("work");
+            assert_eq!(refreshed["email"], work["email"]);
+            assert_eq!(refreshed["hosted_domain"], domain);
+            assert!((before..=chrono::Utc::now().timestamp())
+                .contains(&refreshed["domain_verified_at"].as_i64().unwrap()));
+            assert_eq!(
+                store.social_google_identity_for_test("personal"),
+                saved_personal
+            );
+        }
+        work["email_verified"] = json!(false);
+        google_exchange(&store, OAuthIntent::Verify(key), &work);
+        let cleared = store.social_google_identity_for_test("work");
+        assert!(cleared["hosted_domain"].is_null());
+        assert!(cleared["domain_verified_at"].is_null());
+    }
+
+    #[test]
+    fn google_subjects_with_the_same_verified_email_stay_separate() {
+        let store = Store::open_in_memory().unwrap();
+        let mut user =
+            json!({"sub":"one","email":"sam@work.test","email_verified":true,"hd":"work.test"});
+        let first = google_exchange(&store, OAuthIntent::SignIn, &user);
+        user["sub"] = json!("two");
+        let second = google_exchange(&store, OAuthIntent::SignIn, &user);
+        assert_ne!(first["account"]["id"], second["account"]["id"]);
+    }
+
+    #[test]
+    fn existing_identities_have_no_domain_until_google_confirms_it() {
+        let store = Store::open_in_memory().unwrap();
+        let (key, account) = login(&store, "old");
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE social_identities DROP COLUMN email;
+                 ALTER TABLE social_identities DROP COLUMN hosted_domain;
+                 ALTER TABLE social_identities DROP COLUMN domain_verified_at;
+                 ALTER TABLE social_oauth DROP COLUMN email;
+                 ALTER TABLE social_oauth DROP COLUMN hosted_domain;
+                 ALTER TABLE social_oauth DROP COLUMN verify_challenge;",
+            )
+            .unwrap();
+        }
+        store.initialize_social().unwrap();
+        let old = store.social_google_identity_for_test("old");
+        assert_eq!(
+            old,
+            json!({"account_id":account["id"],"email":null,
+                              "hosted_domain":null,"domain_verified_at":null})
+        );
+        let user =
+            json!({"sub":"old","email":"a@work.test","email_verified":true,"hd":"work.test"});
+        google_exchange(&store, OAuthIntent::Verify(&key), &user);
+        store.initialize_social().unwrap();
+        let refreshed = store.social_google_identity_for_test("old");
+        assert_eq!(refreshed["hosted_domain"], "work.test");
+        assert!(refreshed["domain_verified_at"].is_i64());
+    }
+
+    #[test]
+    fn only_an_explicit_link_can_add_google_to_a_legacy_account() {
+        let store = Store::open_in_memory().unwrap();
+        let (key, account) = login(&store, "123");
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_identities SET provider='github' WHERE subject='123'",
+                [],
+            )
+            .unwrap();
+        let verifier = "v".repeat(64);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(verifier.as_bytes()));
+        let (request, state) = store
+            .social_oauth_start(
+                "google",
+                &challenge,
+                OAuthIntent::Verify(&key),
+                49233,
+                "test",
+            )
+            .unwrap();
+        store.social_oauth_claim("google", &state).unwrap();
+        let user =
+            json!({"sub":"123","email":"a@work.test","email_verified":true,"hd":"work.test"});
+        let (_, code) = store
+            .social_oauth_complete("google", &state, &user)
+            .unwrap();
+        // A server rolled back to 0.9.16 would link any row it could exchange.
+        let legacy_match: bool = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM social_oauth
+                           WHERE request_hash=?1 AND challenge=?2 AND completion_hash=?3)",
+                params![hash(&request), challenge, hash(&code)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!legacy_match);
+        let error = store
+            .social_oauth_exchange(&request, &verifier, &code)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "identity_not_linked");
+        assert!(store.social_google_identity_for_test("123").is_null());
+        let linked = google_exchange(&store, OAuthIntent::Link(&key), &user);
+        assert_eq!(linked["account"], account);
+        let me = store.social_action(&key, "GET", "me", &json!({})).unwrap();
+        assert_eq!(me["identities"].as_array().unwrap().len(), 2);
+        assert_eq!(me["identities"][0]["provider"], "github");
+        assert_eq!(me["identities"][1]["provider"], "google");
+    }
+
+    #[test]
+    fn verify_requires_the_same_live_device_key_through_exchange() {
+        let store = Store::open_in_memory().unwrap();
+        let (key, _) = login(&store, "owner");
+        let original = store.social_google_identity_for_test("owner");
+        let verifier = "v".repeat(64);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(verifier.as_bytes()));
+        let (request, state) = store
+            .social_oauth_start(
+                "google",
+                &challenge,
+                OAuthIntent::Verify(&key),
+                49233,
+                "test",
+            )
+            .unwrap();
+        store.social_oauth_claim("google", &state).unwrap();
+        let user =
+            json!({"sub":"owner","email":"a@work.test","email_verified":true,"hd":"work.test"});
+        let (_, code) = store
+            .social_oauth_complete("google", &state, &user)
+            .unwrap();
+        assert_eq!(store.social_google_identity_for_test("owner"), original);
+        store.social_expire_credential_for_test(&key);
+        assert!(store
+            .social_oauth_exchange(&request, &verifier, &code)
+            .is_err());
+        assert_eq!(store.social_google_identity_for_test("owner"), original);
+        assert_eq!(store.social_credential_count_for_test(), 1);
     }
     #[test]
     fn existing_room_can_invite_three_friends_and_keep_history() {
@@ -4801,12 +5186,18 @@ mod tests {
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
         let (_, state) = store
-            .social_oauth_start("github", &challenge, Some(&ak), 49233, "test-source")
+            .social_oauth_start(
+                "google",
+                &challenge,
+                OAuthIntent::Link(&ak),
+                49233,
+                "test-source",
+            )
             .unwrap();
         store
             .social_action(&ak, "POST", "logout", &json!({}))
             .unwrap();
-        assert!(store.social_oauth_claim("github", &state).is_err());
+        assert!(store.social_oauth_claim("google", &state).is_err());
     }
 
     #[test]

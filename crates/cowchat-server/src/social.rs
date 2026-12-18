@@ -1,6 +1,6 @@
-use crate::web::AppState;
+use crate::{store::social::OAuthIntent, web::AppState};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -9,6 +9,7 @@ use axum::{
 use cowchat_core::{Frame, FrameType};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 
 pub(crate) fn broadcast_session_state(
     broker: &crate::broker::Broker,
@@ -63,13 +64,13 @@ struct Provider {
     authorize: String,
     token: String,
     user: String,
-    tokeninfo: Option<String>,
+    tokeninfo: String,
 }
 #[derive(Clone)]
 pub(crate) struct Configuration {
     origin: String,
     providers: std::collections::HashMap<String, Provider>,
-    /// Debug builds only: the loopback stand-in for GitHub, when it runs.
+    /// Debug builds only: the loopback stand-in for Google, when it runs.
     #[cfg(debug_assertions)]
     debug_stand_in: Option<debug_oauth::StandIn>,
 }
@@ -96,40 +97,21 @@ impl Configuration {
             return None;
         }
         let mut providers = std::collections::HashMap::new();
-        for (name, authorize, token, user, tokeninfo) in [
-            (
-                "github",
-                "https://github.com/login/oauth/authorize",
-                "https://github.com/login/oauth/access_token",
-                "https://api.github.com/user",
-                None,
-            ),
-            (
-                "google",
-                "https://accounts.google.com/o/oauth2/v2/auth",
-                "https://oauth2.googleapis.com/token",
-                "https://openidconnect.googleapis.com/v1/userinfo",
-                Some("https://oauth2.googleapis.com/tokeninfo"),
-            ),
-        ] {
-            if let (Some(id), Some(secret)) = (
-                var(&format!("COWCHAT_{}_CLIENT_ID", name.to_uppercase())),
-                var(&format!("COWCHAT_{}_CLIENT_SECRET", name.to_uppercase())),
-            ) {
-                if !id.is_empty() && !secret.is_empty() {
-                    providers.insert(
-                        name.into(),
-                        Provider {
-                            id,
-                            secret,
-                            authorize: authorize.into(),
-                            token: token.into(),
-                            user: user.into(),
-                            tokeninfo: tokeninfo.map(str::to_owned),
-                        },
-                    );
-                }
-            }
+        if let (Some(id), Some(secret)) = (
+            var("COWCHAT_GOOGLE_CLIENT_ID").filter(|v| !v.is_empty()),
+            var("COWCHAT_GOOGLE_CLIENT_SECRET").filter(|v| !v.is_empty()),
+        ) {
+            providers.insert(
+                "google".into(),
+                Provider {
+                    id,
+                    secret,
+                    authorize: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+                    token: "https://oauth2.googleapis.com/token".into(),
+                    user: "https://openidconnect.googleapis.com/v1/userinfo".into(),
+                    tokeninfo: "https://oauth2.googleapis.com/tokeninfo".into(),
+                },
+            );
         }
         Some(Self {
             origin: origin.trim_end_matches('/').into(),
@@ -140,7 +122,7 @@ impl Configuration {
     }
 }
 /// Debug builds only: the address the HTTP listener is bound to, which the
-/// loopback stand-in for GitHub needs on loopback.
+/// loopback stand-in for Google needs on loopback.
 #[cfg(debug_assertions)]
 pub(crate) fn record_debug_http_listener(address: std::net::SocketAddr) {
     debug_oauth::record_http_listener(address);
@@ -169,6 +151,7 @@ pub fn routes() -> Router<AppState> {
                 .delete(action),
         )
         .route("/auth/social/start", post(start))
+        .route("/auth/social/verify/start", post(verify_start))
         .route("/auth/social/exchange", post(exchange))
         .route("/auth/social/{provider}/callback", get(callback))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
@@ -192,6 +175,8 @@ fn fail(error: anyhow::Error) -> Response {
         (StatusCode::CONFLICT, "handle_unavailable")
     } else if msg == "incoming_pending" {
         (StatusCode::CONFLICT, "incoming_pending")
+    } else if msg == "identity_not_linked" {
+        (StatusCode::CONFLICT, "identity_not_linked")
     } else if msg == "not found" {
         (StatusCode::NOT_FOUND, "not found")
     } else if msg == "unauthorized" {
@@ -556,26 +541,55 @@ struct Start {
 }
 async fn start(
     State(state): State<AppState>,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<Start>,
 ) -> Response {
-    let Some(config) = configuration(&state) else {
+    let intent = match headers.get("x-cowchat-key") {
+        None => OAuthIntent::SignIn,
+        Some(key) => match key.to_str() {
+            Ok(key) => OAuthIntent::Link(key),
+            Err(_) => return fail(anyhow::anyhow!("unauthorized")),
+        },
+    };
+    start_oauth(&state, peer, &headers, body, intent)
+}
+
+async fn verify_start(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Start>,
+) -> Response {
+    let Some(key) = headers.get("x-cowchat-key").and_then(|h| h.to_str().ok()) else {
+        return fail(anyhow::anyhow!("unauthorized"));
+    };
+    start_oauth(&state, peer, &headers, body, OAuthIntent::Verify(key))
+}
+
+fn start_oauth(
+    state: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    body: Start,
+    intent: OAuthIntent<'_>,
+) -> Response {
+    let Some(config) = configuration(state) else {
         return disabled();
     };
     let Some(provider) = config.providers.get(&body.provider) else {
         return fail(anyhow::anyhow!("invalid provider"));
     };
-    // While the loopback stand-in for GitHub runs, only this Mac may sign in.
+    // While the loopback stand-in for Google runs, only this Mac may sign in.
     #[cfg(debug_assertions)]
-    if config.debug_stand_in.is_some() && !debug_oauth::caller_allowed(peer, &headers) {
+    if config.debug_stand_in.is_some() && !debug_oauth::caller_allowed(peer, headers) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error":"Sign-in is limited to this Mac"})),
         )
             .into_response();
     }
-    let source = crate::web::signup_bucket(peer, &headers, &state.trusted_proxy_ips);
+    let source = crate::web::signup_bucket(peer, headers, &state.trusted_proxy_ips);
     if !state.rate_limiter.try_register_session(&source) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -583,11 +597,10 @@ async fn start(
         )
             .into_response();
     }
-    let key = headers.get("x-cowchat-key").and_then(|h| h.to_str().ok());
     let (request_id, oauth_state) = match state.store.social_oauth_start(
         &body.provider,
         &body.code_challenge,
-        key,
+        intent,
         body.callback_port,
         &source,
     ) {
@@ -603,14 +616,7 @@ async fn start(
         )
         .append_pair("response_type", "code")
         .append_pair("state", &oauth_state)
-        .append_pair(
-            "scope",
-            if body.provider == "google" {
-                "openid profile"
-            } else {
-                "read:user"
-            },
-        );
+        .append_pair("scope", "openid email profile");
     Json(json!({"request_id":request_id,"authorization_url":url.to_string(),"expires_in":600}))
         .into_response()
 }
@@ -704,7 +710,7 @@ async fn complete(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("Cowchat");
-    // The loopback stand-in for GitHub gets the run's secret as its client
+    // The loopback stand-in for Google gets the run's secret as its client
     // secret, so that exchange always goes straight to it, never to a proxy.
     #[cfg(debug_assertions)]
     let builder = if config.debug_stand_in.is_some() {
@@ -735,22 +741,20 @@ async fn complete(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("no token"))?;
-    if let Some(tokeninfo) = &p.tokeninfo {
-        let info: Value = client
-            .get(tokeninfo)
-            .query(&[("access_token", access)])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        anyhow::ensure!(info["aud"].as_str() == Some(&p.id), "wrong audience");
-        let remaining = info["expires_in"]
-            .as_i64()
-            .or_else(|| info["expires_in"].as_str().and_then(|v| v.parse().ok()))
-            .unwrap_or(0);
-        anyhow::ensure!(remaining > 0, "expired token");
-    }
+    let info: Value = client
+        .get(&p.tokeninfo)
+        .query(&[("access_token", access)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    anyhow::ensure!(info["aud"].as_str() == Some(&p.id), "wrong audience");
+    let remaining = info["expires_in"]
+        .as_i64()
+        .or_else(|| info["expires_in"].as_str().and_then(|v| v.parse().ok()))
+        .unwrap_or(0);
+    anyhow::ensure!(remaining > 0, "expired token");
     let user: Value = client
         .get(&p.user)
         .bearer_auth(access)
@@ -759,19 +763,7 @@ async fn complete(
         .error_for_status()?
         .json()
         .await?;
-    let subject = if name == "github" {
-        user["id"].as_u64().map(|v| v.to_string())
-    } else {
-        user["sub"].as_str().map(str::to_owned)
-    }
-    .ok_or_else(|| anyhow::anyhow!("no subject"))?;
-    let label = user["name"]
-        .as_str()
-        .or_else(|| user["login"].as_str())
-        .unwrap_or("Cowchat user");
-    state
-        .store
-        .social_oauth_complete(name, &query.state, &subject, label)
+    state.store.social_oauth_complete(name, &query.state, &user)
 }
 
 #[cfg(test)]
@@ -831,31 +823,56 @@ mod tests {
         }
     }
     pub(super) async fn fixture() -> (AppState, String, Vec<tokio::task::JoinHandle<()>>) {
-        let mock=Router::new().route("/token",post(|axum::extract::Form(form):axum::extract::Form<HashMap<String,String>>|async move {Json(json!({"access_token":form["code"]}))})).route("/user",get(|headers:HeaderMap|async move {
-            let token=headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
-            Json(json!({"id":token.parse::<u64>().unwrap(),"login":format!("user-{token}"),"sub":token}))
-        })).route("/tokeninfo",get(|Query(q):Query<HashMap<String,String>>|async move {Json(json!({"aud":if q["access_token"]=="999"{"attacker-client"}else{"test-client"},"expires_in":3600}))}));
+        use axum::extract::Form;
+        let mock = Router::new()
+            .route(
+                "/token",
+                post(|Form(form): Form<HashMap<String, String>>| async move {
+                    Json(json!({"access_token":form["code"]}))
+                }),
+            )
+            .route(
+                "/user",
+                get(|headers: HeaderMap| async move {
+                    let token = headers["authorization"]
+                        .to_str()
+                        .unwrap()
+                        .strip_prefix("Bearer ")
+                        .unwrap();
+                    let (sub, hd) = token.split_once(':').unwrap_or((token, "example.test"));
+                    Json(json!({
+                        "sub":sub, "name":format!("user-{sub}"),
+                        "email":format!("{sub}@{hd}"), "email_verified":true, "hd":hd
+                    }))
+                }),
+            )
+            .route(
+                "/tokeninfo",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let aud = if q["access_token"] == "999" {
+                        "attacker-client"
+                    } else {
+                        "test-client"
+                    };
+                    Json(json!({"aud":aud,"expires_in":3600}))
+                }),
+            );
         let (mock_url, mock_task) = serve(mock).await;
         let state = state();
-        let mut config = Configuration {
+        let google = Provider {
+            id: "test-client".into(),
+            secret: "test-secret".into(),
+            authorize: format!("{mock_url}/authorize"),
+            token: format!("{mock_url}/token"),
+            user: format!("{mock_url}/user"),
+            tokeninfo: format!("{mock_url}/tokeninfo"),
+        };
+        let config = Configuration {
             origin: "https://chat.example".into(),
-            providers: HashMap::new(),
+            providers: HashMap::from([("google".into(), google)]),
             #[cfg(debug_assertions)]
             debug_stand_in: None,
         };
-        for name in ["github", "google"] {
-            config.providers.insert(
-                name.into(),
-                Provider {
-                    id: "test-client".into(),
-                    secret: "test-secret".into(),
-                    authorize: format!("{mock_url}/authorize"),
-                    token: format!("{mock_url}/token"),
-                    user: format!("{mock_url}/user"),
-                    tokeninfo: (name == "google").then(|| format!("{mock_url}/tokeninfo")),
-                },
-            );
-        }
         state
             .store
             .social_configuration
@@ -875,7 +892,7 @@ mod tests {
     #[tokio::test]
     async fn approved_session_receives_room_event_and_can_join() {
         let (_state, base, tasks) = fixture().await;
-        let owner = login(&base, "github", "51", None).await;
+        let owner = login(&base, "google", "51", None).await;
         let owner_key = owner["device_key"].as_str().unwrap();
         let bot = call(&base, owner_key, "POST", "agents", json!({"name":"Worker"})).await;
         let bot_key = bot["api_key"].as_str().unwrap();
@@ -974,8 +991,8 @@ mod tests {
     #[tokio::test]
     async fn team_rooms_require_explicit_kind_and_sharing_is_off_by_default() {
         let (_state, base, tasks) = fixture().await;
-        let owner = login(&base, "github", "9301", None).await;
-        let friend = login(&base, "github", "9302", None).await;
+        let owner = login(&base, "google", "9301", None).await;
+        let friend = login(&base, "google", "9302", None).await;
         let owner_key = owner["device_key"].as_str().unwrap();
         let friend_key = friend["device_key"].as_str().unwrap();
         let chat = call(
@@ -1171,7 +1188,7 @@ mod tests {
     #[tokio::test]
     async fn team_shows_the_newest_pull_request_not_the_highest_room_sequence() {
         let (_state, base, tasks) = fixture().await;
-        let owner = login(&base, "github", "9401", None).await;
+        let owner = login(&base, "google", "9401", None).await;
         let owner_key = owner["device_key"].as_str().unwrap();
         let team = call(
             &base,
@@ -1231,8 +1248,8 @@ mod tests {
     #[tokio::test]
     async fn team_shows_a_teammates_pull_request_from_a_shared_room() {
         let (_state, base, tasks) = fixture().await;
-        let chad = login(&base, "github", "9501", None).await;
-        let ryan = login(&base, "github", "9502", None).await;
+        let chad = login(&base, "google", "9501", None).await;
+        let ryan = login(&base, "google", "9502", None).await;
         let chad_key = chad["device_key"].as_str().unwrap();
         let ryan_key = ryan["device_key"].as_str().unwrap();
         let request = call(
@@ -1331,7 +1348,7 @@ mod tests {
     #[tokio::test]
     async fn owner_receives_session_lifecycle_without_joining_its_room() {
         let (state, base, tasks) = fixture().await;
-        let owner = login(&base, "github", "9201", None).await;
+        let owner = login(&base, "google", "9201", None).await;
         let owner_key = owner["device_key"].as_str().unwrap();
         let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
         let owner_client =
@@ -1464,7 +1481,7 @@ mod tests {
     #[tokio::test]
     async fn mint_only_credential_creates_session_over_http_but_cannot_operate_it() {
         let (state, base, tasks) = fixture().await;
-        let owner = login(&base, "github", "9101", None).await;
+        let owner = login(&base, "google", "9101", None).await;
         let owner_key = owner["device_key"].as_str().unwrap();
         let bot = call(
             &base,
@@ -1538,6 +1555,16 @@ mod tests {
         }
     }
     pub(super) async fn login(base: &str, provider: &str, code: &str, link: Option<&str>) -> Value {
+        oauth(base, "start", provider, code, link, StatusCode::OK).await
+    }
+    async fn oauth(
+        base: &str,
+        start_path: &str,
+        provider: &str,
+        code: &str,
+        key: Option<&str>,
+        expected: StatusCode,
+    ) -> Value {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
@@ -1546,13 +1573,16 @@ mod tests {
             .build()
             .unwrap();
         let mut request = client
-            .post(format!("{base}/auth/social/start"))
+            .post(format!("{base}/auth/social/{start_path}"))
             .json(&json!({"provider":provider,"code_challenge":challenge,"callback_port":49233}));
-        if let Some(link) = link {
-            request = request.header("x-cowchat-key", link);
+        if let Some(key) = key {
+            request = request.header("x-cowchat-key", key);
         }
         let start: Value = request.send().await.unwrap().json().await.unwrap();
         let auth = url::Url::parse(start["authorization_url"].as_str().unwrap()).unwrap();
+        assert!(auth
+            .query_pairs()
+            .any(|(k, v)| k == "scope" && v == "openid email profile"));
         let oauth_state = auth
             .query_pairs()
             .find(|(k, _)| k == "state")
@@ -1600,7 +1630,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), expected);
         let result: Value = response.json().await.unwrap();
         let replay = client
             .post(format!("{base}/auth/social/exchange"))
@@ -1668,8 +1698,8 @@ mod tests {
     #[tokio::test]
     async fn invitation_landing_and_handle_endpoints_are_safe() {
         let (_state, base, tasks) = fixture().await;
-        let alice = login(&base, "github", "801", None).await;
-        let bob = login(&base, "github", "802", None).await;
+        let alice = login(&base, "google", "801", None).await;
+        let bob = login(&base, "google", "802", None).await;
         let ak = alice["device_key"].as_str().unwrap();
         let bk = bob["device_key"].as_str().unwrap();
         let link = call(&base, ak, "POST", "me/friend-link", json!({})).await;
@@ -1790,7 +1820,7 @@ mod tests {
     #[tokio::test]
     async fn starter_setup_and_credentials_are_private_over_http_and_websocket() {
         let (state, base, tasks) = fixture().await;
-        let alice = login(&base, "github", "1", None).await;
+        let alice = login(&base, "google", "1", None).await;
         let bob = login(&base, "google", "2", None).await;
         let ak = alice["device_key"].as_str().unwrap();
         let bk = bob["device_key"].as_str().unwrap();
@@ -1943,7 +1973,7 @@ mod tests {
     #[tokio::test]
     async fn oauth_friends_room_consent_and_revocation_over_http_and_websocket() {
         let (state, base, tasks) = fixture().await;
-        let alice = login(&base, "github", "1", None).await;
+        let alice = login(&base, "google", "1", None).await;
         let bob = login(&base, "google", "2", None).await;
         let ak = alice["device_key"].as_str().unwrap();
         let bk = bob["device_key"].as_str().unwrap();
@@ -2349,6 +2379,165 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn github_settings_never_enable_sign_in() {
+        for google in [false, true] {
+            let config = Configuration::from_env(&|name| match name {
+                "COWCHAT_SOCIAL_PUBLIC_ORIGIN" => Some("https://chat.example".into()),
+                "COWCHAT_GITHUB_CLIENT_ID" | "COWCHAT_GITHUB_CLIENT_SECRET" => {
+                    Some("ignored".into())
+                }
+                "COWCHAT_GOOGLE_CLIENT_ID" | "COWCHAT_GOOGLE_CLIENT_SECRET" if google => {
+                    Some("configured".into())
+                }
+                _ => None,
+            });
+            let state = state();
+            state.store.social_configuration.set(config).ok().unwrap();
+            let (base, task) = serve(crate::web::router(state)).await;
+            let capabilities: Value = reqwest::get(format!("{base}/social/v1/capabilities"))
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                capabilities["providers"],
+                if google { json!(["google"]) } else { json!([]) }
+            );
+            let start = reqwest::Client::new().post(format!("{base}/auth/social/start"))
+                .json(&json!({"provider":"github","code_challenge":"A".repeat(43),"callback_port":49233}))
+                .send().await.unwrap();
+            assert_eq!(start.status(), StatusCode::BAD_REQUEST);
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_only_refreshes_a_linked_identity_and_keeps_every_key() {
+        let (state, base, tasks) = fixture().await;
+        let owner = login(&base, "google", "owner", None).await;
+        let key = owner["device_key"].as_str().unwrap();
+        let linked = login(&base, "google", "work", Some(key)).await;
+        let other = login(&base, "google", "other", None).await;
+        let bot = call(
+            &base,
+            key,
+            "POST",
+            "agents",
+            json!({"name":"Hook","mint_only":true}),
+        )
+        .await;
+        let hook = bot["api_key"].as_str().unwrap();
+        let session_id = format!("session:{}", uuid::Uuid::new_v4());
+        let session = call(&base, hook, "POST", "sessions",
+            json!({"id":session_id,"name":"worker","harness":"codex","folder":"repo","branch":"main"})).await;
+        let keys = [
+            key,
+            linked["device_key"].as_str().unwrap(),
+            other["device_key"].as_str().unwrap(),
+            hook,
+            session["session_token"].as_str().unwrap(),
+        ];
+        let before = state.store.social_credential_count_for_test();
+        let original = state.store.social_google_identity_for_test("owner");
+        let unrelated = state.store.social_google_identity_for_test("other");
+        let reply = oauth(
+            &base,
+            "verify/start",
+            "google",
+            "work:new.test",
+            Some(key),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            reply,
+            json!({"status":"complete","account":owner["account"]})
+        );
+        let work = state.store.social_google_identity_for_test("work");
+        assert_eq!(work["email"], "work@new.test");
+        assert_eq!(work["hosted_domain"], "new.test");
+        assert!(work["domain_verified_at"].is_i64());
+        for subject in ["unknown", "other:changed.test"] {
+            let refused = oauth(
+                &base,
+                "verify/start",
+                "google",
+                subject,
+                Some(key),
+                StatusCode::CONFLICT,
+            )
+            .await;
+            assert_eq!(refused, json!({"error":"identity_not_linked"}));
+            assert_eq!(
+                state.store.social_google_identity_for_test("owner"),
+                original
+            );
+            assert_eq!(
+                state.store.social_google_identity_for_test("other"),
+                unrelated
+            );
+            assert_eq!(state.store.social_google_identity_for_test("work"), work);
+            assert!(state
+                .store
+                .social_google_identity_for_test("unknown")
+                .is_null());
+            assert_eq!(state.store.social_credential_count_for_test(), before);
+            for credential in keys {
+                assert!(state.store.social_credential_valid(credential));
+            }
+        }
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_needs_a_live_human_key_and_sign_in_after_expiry_reports_the_account() {
+        let (state, base, tasks) = fixture().await;
+        let owner = login(&base, "google", "owner", None).await;
+        let key = owner["device_key"].as_str().unwrap();
+        let bot = call(
+            &base,
+            key,
+            "POST",
+            "agents",
+            json!({"name":"Hook","mint_only":true}),
+        )
+        .await;
+        let hook = bot["api_key"].as_str().unwrap();
+        state.store.social_expire_credential_for_test(key);
+        for (credential, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(key), StatusCode::UNAUTHORIZED),
+            (Some(hook), StatusCode::FORBIDDEN),
+        ] {
+            let mut start = reqwest::Client::new()
+                .post(format!("{base}/auth/social/verify/start"))
+                .json(&json!({"provider":"google","code_challenge":"A".repeat(43),"callback_port":49233}));
+            if let Some(k) = credential {
+                start = start.header("x-cowchat-key", k);
+            }
+            assert_eq!(start.send().await.unwrap().status(), status);
+        }
+        let same = login(&base, "google", "owner", None).await;
+        let other = login(&base, "google", "other", None).await;
+        assert_eq!(same["account"]["id"], owner["account"]["id"]);
+        assert_ne!(other["account"]["id"], owner["account"]["id"]);
+        assert!(state
+            .store
+            .social_credential_valid(same["device_key"].as_str().unwrap()));
+        assert!(!state.store.social_credential_valid(key));
+        assert_eq!(
+            state.store.social_principal(hook).unwrap().account_id,
+            same["account"]["id"]
+        );
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn oauth_rejects_wrong_audience_state_replay_and_rate_exhaustion() {
         let (state, base, tasks) = fixture().await;
         let verifier = "q".repeat(64);
@@ -2403,7 +2592,7 @@ mod tests {
                 .post(format!("{base}/auth/social/start"))
                 .header("x-forwarded-for", uuid::Uuid::new_v4().to_string())
                 .json(
-                    &json!({"provider":"github","code_challenge":challenge,"callback_port":49233}),
+                    &json!({"provider":"google","code_challenge":challenge,"callback_port":49233}),
                 )
                 .send()
                 .await
@@ -2429,8 +2618,8 @@ mod tests {
     #[tokio::test]
     async fn no_auth_master_public_and_logout_never_override_social_authority() {
         let (state, base, tasks) = fixture().await;
-        let alice = login(&base, "github", "11", None).await;
-        let bob = login(&base, "github", "12", None).await;
+        let alice = login(&base, "google", "11", None).await;
+        let bob = login(&base, "google", "12", None).await;
         let ak = alice["device_key"].as_str().unwrap();
         let bk = bob["device_key"].as_str().unwrap();
         let agent = call(&base, ak, "POST", "agents", json!({"name":"reserved"})).await;
@@ -2563,8 +2752,8 @@ mod tests {
     #[tokio::test]
     async fn managed_room_destroy_notifies_exact_previous_audience() {
         let (state, base, tasks) = fixture().await;
-        let alice = login(&base, "github", "31", None).await;
-        let bob = login(&base, "github", "32", None).await;
+        let alice = login(&base, "google", "31", None).await;
+        let bob = login(&base, "google", "32", None).await;
         let ak = alice["device_key"].as_str().unwrap();
         let bk = bob["device_key"].as_str().unwrap();
         let request = call(
@@ -2674,7 +2863,7 @@ mod tests {
     #[tokio::test]
     async fn bot_sessions_register_into_separate_rooms() {
         let (state, base, tasks) = fixture().await;
-        let owner = login(&base, "github", "9001", None).await;
+        let owner = login(&base, "google", "9001", None).await;
         let owner_key = owner["device_key"].as_str().unwrap();
         let bot = call(&base, owner_key, "POST", "agents", json!({"name":"Cowbot"})).await;
         let bot_key = bot["api_key"].as_str().unwrap();

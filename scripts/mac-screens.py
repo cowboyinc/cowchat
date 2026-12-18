@@ -10,13 +10,13 @@
 Everything runs under target/: the servers, the app's HOME, the people's CLI homes and the captures, which land in
 target/mac-screens/ with manifest.md. Nothing touches the person's own ~/.cowchat, ~/.claude, ~/.codex, Keychain or
 the released app's settings: the app runs with a test HOME and the debug-only settings described in
-apps/CowchatKit/Sources/CowchatKit/DebugLoopback.swift, and the account server with the loopback stand-in for GitHub
+apps/CowchatKit/Sources/CowchatKit/DebugLoopback.swift, and the account server with the loopback stand-in for Google
 in crates/cowchat-server/src/social/debug_oauth.rs. Port 9229 is never used.
 
 The app is never brought forward: it launches with -debugNoActivate, screens open through -debugScreen, first run is
 driven through `orca computer` in the background, and captures read each window with `screencapture -l`.
 
-Each run makes a random secret for the server's stand-in for GitHub, keeps it in a 0600 file in the run's folder and
+Each run makes a random secret for the server's stand-in for Google, keeps it in a 0600 file in the run's folder and
 hands it to the server and the app through the environment. The script signals only processes it started, after
 checking that each ID still runs what it launched. MAC_SCREENS_RUN and MAC_SCREENS_OUT, paths under the repository,
 move the run's folder (default target/msh) and the captures (default target/mac-screens).
@@ -64,7 +64,7 @@ def folder_in_target(value: str | None, name: str) -> Path:
 RUN = folder_in_target(os.environ.get("MAC_SCREENS_RUN", "target/msh"), "MAC_SCREENS_RUN")
 OUT = folder_in_target(os.environ.get("MAC_SCREENS_OUT", "target/mac-screens"), "MAC_SCREENS_OUT")
 STATE = RUN / "state.json"
-# The run's secret for the server's stand-in for GitHub, in the account server's own test home.
+# The run's secret for the server's stand-in for Google, in the account server's own test home.
 SECRET = RUN / "acct" / ".cowchat" / "debug-oauth-secret"
 SERVER = ROOT / "target" / "debug" / "cowchat-server"
 CLI = ROOT / "target" / "debug" / "cowchat"
@@ -384,7 +384,7 @@ def start_account_server(state: dict) -> None:
             status, body, _ = request(state, "GET", "/social/v1/capabilities")
         except OSError:
             return False
-        return status == 200 and isinstance(body, dict) and body.get("providers") == ["github"]
+        return status == 200 and isinstance(body, dict) and body.get("providers") == ["google"]
 
     await_server(state, "account", process, port, answers)
 
@@ -561,11 +561,11 @@ def social(state: dict, key: str, method: str, path: str, body=None):
 
 
 def sign_in(state: dict, login: str, name: str) -> dict:
-    """Signs in through the server's stand-in for GitHub as the app does, following the browser's redirects."""
+    """Signs in through the server's stand-in for Google as the app does, following the browser's redirects."""
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     status, start, _ = request(state, "POST", "/auth/social/start",
-                               body={"provider": "github", "code_challenge": challenge, "callback_port": 49233})
+                               body={"provider": "google", "code_challenge": challenge, "callback_port": 49233})
     assert status == 200, start
     authorize = urllib.parse.urlsplit(start["authorization_url"])
     query = authorize.query + "&" + urllib.parse.urlencode({"login": login, "name": name})
@@ -871,7 +871,7 @@ def screen(state: dict, target: str, slug: str, shows: str, note: str = "", wait
 NOT_CAPTURED = [
     "A bot's Connect sheet in Settings, Agents. It shows a newly minted key, and keys are kept out of files. The New "
     "bot sheet on the same page is captured instead.",
-    "GitHub's own consent page. The debug build opens no browser; the server's stand-in answers at once.",
+    "Google's own consent page. The debug build opens no browser; the server's stand-in answers at once.",
     "Mac notification banners. A bare `swift build` binary is not an app bundle, so the app turns its notification "
     "centre off (`SocialNotifications.swift`); Settings, Notifications shows Allow for that reason.",
     "First run in dark mode. The run draws the app light with `-debugAppearance light`, and first run follows that, "
@@ -892,10 +892,10 @@ NOT_CAPTURED = [
 # Written before the run, so it is what to check each image against, not what was seen. A narrow capture without its
 # own entry takes its default-size capture's.
 EXPECTED: dict[str, str] = {
-    "first-run-sign-in": "One door, GitHub, because the server lists only that provider.",
+    "first-run-sign-in": "The server offers only Google sign-in.",
     "first-run-waiting-for-browser": "The door shows a spinner and Waiting for your browser. No browser opens, "
     "because the debug build follows the stand-in's page itself.",
-    "first-run-name": "The username field holds Chad-DePue, which the server made from the GitHub name.",
+    "first-run-name": "The username field holds Chad-DePue, which the server made from the Google name.",
     "first-run-agents": "Claude Code and Codex each end in Connect, since stand-ins for both are in the test home. "
     'Codex has one meta line, "Approves Cowchat\'s hooks and starts a 400 MB service", and with nothing connected the '
     "button under the card is Skip (B3, B4).",
@@ -1149,18 +1149,18 @@ def phase_first_run(state: dict) -> None:
     """First run on a Mac that has never run Cowchat: sign-in through the app's own code, the name, the agents, and
     the wait for the first session, whose room opens when the script starts one."""
     pid = launch(state, None, wait=5)
-    wait_for(pid, "Continue with GitHub")
+    wait_for(pid, "Continue with Google")
     capture_both(state, "first-run-sign-in", "First run on a fresh Mac, before sign-in: the signed-out page with "
-                 "the server's one provider, GitHub.", "Launched with no saved account.")
-    click(pid, "Continue with GitHub")
+                 "the server's one provider, Google.", "Launched with no saved account.")
+    click(pid, "Continue with Google")
     time.sleep(1.0)
-    capture_both(state, "first-run-waiting-for-browser", "Sign-in under way: the GitHub door waits for the browser.",
-                 "Pressed Continue with GitHub in the background. The debug build follows the stand-in's page "
+    capture_both(state, "first-run-waiting-for-browser", "Cowchat is waiting for Google sign-in in the browser.",
+                 "Pressed Continue with Google in the background. The debug build follows the stand-in's page "
                  "after five seconds instead of opening a browser.")
     wait_for(pid, "What should we call you", 40)
     time.sleep(1.5)
     capture_both(state, "first-run-name", "Setup right after sign-in: the name and username step, filled from the "
-                 "GitHub account: the name, and a username the server made from it.", "Sign-in finished through the "
+                 "Google account: the name, and a username the server made from it.", "Sign-in finished through the "
                  "app's callback and the server's exchange. Continue was pressed with these values; the seed "
                  "later changes the username to @chad, as the person could in Settings.")
     click(pid, "Continue", "button")

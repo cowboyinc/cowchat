@@ -417,6 +417,11 @@ impl CowchatServer {
         if let Some(address) = http_listener.as_ref().and_then(|l| l.local_addr().ok()) {
             crate::social::record_debug_http_listener(address);
         }
+        if std::env::var_os("COWCHAT_GITHUB_CLIENT_ID").is_some()
+            || std::env::var_os("COWCHAT_GITHUB_CLIENT_SECRET").is_some()
+        {
+            log::warn!("Ignoring GitHub sign-in settings. Configure Google sign-in instead.");
+        }
 
         let store = Arc::new(Store::open(&config.db_path)?);
         let agents: Arc<DashMap<String, AgentConnection>> = Arc::new(DashMap::new());

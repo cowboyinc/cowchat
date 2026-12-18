@@ -1,6 +1,6 @@
 //! Signs in two people for a live run against a local server, as in task 5 of
 //! `docs/plans/cowchat-wire-contract.md`. The server creates accounts only
-//! through GitHub or Google sign-in, so this runs the store's sign-in steps
+//! through Google sign-in, so this runs the store's sign-in steps
 //! with a made-up provider identity, as `crates/cowchat-cli/tests/hosted_key.rs`
 //! does. Everything after sign-in (friends, bots, keys, rooms) goes through the
 //! running server's HTTP API.
@@ -12,6 +12,7 @@
 //! It opens `$COWCHAT_LIVE_DIR/server.db` and writes `<name>.json` beside it
 //! for each person, holding the account and its device key, mode 0600.
 use base64::Engine;
+use cowchat_server::store::social::OAuthIntent;
 use sha2::Digest;
 use std::os::unix::fs::PermissionsExt;
 
@@ -28,11 +29,15 @@ fn sign_in_live_accounts() {
         .encode(sha2::Sha256::digest(verifier.as_bytes()));
     for (subject, name) in [("live-patrick", "Patrick"), ("live-chad", "Chad")] {
         let (request, state) = store
-            .social_oauth_start("github", &challenge, None, 49233, "live-run")
+            .social_oauth_start("google", &challenge, OAuthIntent::SignIn, 49233, "live-run")
             .unwrap();
-        store.social_oauth_claim("github", &state).unwrap();
+        store.social_oauth_claim("google", &state).unwrap();
         let (_, code) = store
-            .social_oauth_complete("github", &state, subject, name)
+            .social_oauth_complete(
+                "google",
+                &state,
+                &serde_json::json!({"sub":subject,"name":name}),
+            )
             .unwrap();
         let login = store
             .social_oauth_exchange(&request, &verifier, &code)

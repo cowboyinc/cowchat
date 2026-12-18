@@ -182,7 +182,7 @@ async fn add_person(base: &str, owner: &Value, room: &str, friend: &Value, agent
 #[tokio::test]
 async fn session_rooms_use_their_display_name_in_every_reply() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7101", None).await;
+    let owner = login(&base, "google", "7101", None).await;
     let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let (session_id, session) = start(&base, &mint, "pmandia/fix-auth").await;
     assert_eq!(session["room_name"], "fix-auth");
@@ -264,7 +264,7 @@ async fn session_rooms_use_their_display_name_in_every_reply() {
 #[tokio::test]
 async fn two_session_rooms_cannot_be_renamed_to_one_name() {
     let (_state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7111", None).await;
+    let owner = login(&base, "google", "7111", None).await;
     let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let (_, first) = start(&base, &mint, "first").await;
     let (_, second) = start(&base, &mint, "second").await;
@@ -302,7 +302,7 @@ fn assert_wake(reply: &Value, choice: &Value, setter: &str, supported: bool) {
 #[tokio::test]
 async fn only_the_owner_can_increase_the_session_wake_rate() {
     let (_state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7251", None).await;
+    let owner = login(&base, "google", "7251", None).await;
     let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let (session_id, session) = start(&base, &mint, "main").await;
     let path = format!("sessions/{session_id}/wake");
@@ -354,7 +354,7 @@ async fn only_the_owner_can_increase_the_session_wake_rate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn competing_wake_writes_use_the_rate_at_the_time_of_the_write() {
     let (_state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7257", None).await;
+    let owner = login(&base, "google", "7257", None).await;
     let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let (id, session) = start(&base, &mint, "main").await;
     let path = format!("sessions/{id}/wake");
@@ -394,7 +394,7 @@ async fn competing_wake_writes_use_the_rate_at_the_time_of_the_write() {
 #[tokio::test]
 async fn invalid_wakes_are_rejected_at_launch_and_on_edit() {
     let (_state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7252", None).await;
+    let owner = login(&base, "google", "7252", None).await;
     let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let (session_id, session) = start(&base, &mint, "main").await;
     let path = format!("sessions/{session_id}/wake");
@@ -438,8 +438,8 @@ async fn invalid_wakes_are_rejected_at_launch_and_on_edit() {
 #[tokio::test]
 async fn session_wake_rejects_other_credentials_even_for_a_room_owner() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7253", None).await;
-    let peer = login(&base, "github", "7254", None).await;
+    let owner = login(&base, "google", "7253", None).await;
+    let peer = login(&base, "google", "7254", None).await;
     befriend(&base, &owner, &peer).await;
     let (bot, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let full = call(
@@ -498,7 +498,7 @@ async fn session_wake_rejects_other_credentials_even_for_a_room_owner() {
 #[tokio::test]
 async fn wake_support_expires_even_while_ordinary_renewals_keep_the_session_live() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7255", None).await;
+    let owner = login(&base, "google", "7255", None).await;
     let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let (id, session) = start(&base, &mint, "main").await;
     let (_, sibling) = start(&base, &mint, "other").await;
@@ -573,7 +573,7 @@ async fn wake_support_expires_even_while_ordinary_renewals_keep_the_session_live
 #[tokio::test]
 async fn wake_choice_survives_retry_rotation_expiry_and_resume() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "7256", None).await;
+    let owner = login(&base, "google", "7256", None).await;
     let (_, mint) = mint_bot(&base, key(&owner), "Worker").await;
     let id = format!("session:{}", uuid::Uuid::new_v4());
     let mut launch = registration(&id, "main");
@@ -663,8 +663,8 @@ async fn wake_choice_survives_retry_rotation_expiry_and_resume() {
 #[tokio::test]
 async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7201", None).await;
-    let bob = login(&base, "github", "7202", None).await;
+    let alice = login(&base, "google", "7201", None).await;
+    let bob = login(&base, "google", "7202", None).await;
     befriend(&base, &alice, &bob).await;
     let (alice_bot, alice_mint) = mint_bot(&base, key(&alice), "Alice bot").await;
     let (_, bob_mint) = mint_bot(&base, key(&bob), "Bob bot").await;
@@ -787,8 +787,8 @@ async fn participants_list_live_admitted_sessions_and_invitations_say_ok() {
 #[tokio::test]
 async fn rooms_send_rfc3339_session_times_and_state_only_to_the_owner() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7301", None).await;
-    let bob = login(&base, "github", "7302", None).await;
+    let alice = login(&base, "google", "7301", None).await;
+    let bob = login(&base, "google", "7302", None).await;
     befriend(&base, &alice, &bob).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (session_id, session) = start(&base, &mint, "main").await;
@@ -852,7 +852,7 @@ async fn handover(base: &str, owner_key: &str, from: &str, to: &str) -> StatusCo
 #[tokio::test]
 async fn a_handover_moves_a_mint_keys_sessions_without_ending_them() {
     let (state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7401", None).await;
+    let alice = login(&base, "google", "7401", None).await;
     let (bot, first_key) = mint_bot(&base, key(&alice), "Worker").await;
     let (live_id, live) = start(&base, &first_key, "live").await;
     let (ended_id, ended) = start(&base, &first_key, "ended").await;
@@ -976,8 +976,8 @@ async fn a_handover_moves_a_mint_keys_sessions_without_ending_them() {
 #[tokio::test]
 async fn a_handover_refuses_keys_of_another_bot_or_account_and_a_revoked_key() {
     let (state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7411", None).await;
-    let bob = login(&base, "github", "7412", None).await;
+    let alice = login(&base, "google", "7411", None).await;
+    let bob = login(&base, "google", "7412", None).await;
     let (bot, old) = mint_bot(&base, key(&alice), "Worker").await;
     let (_, other_bot) = mint_bot(&base, key(&alice), "Other").await;
     let (_, bobs) = mint_bot(&base, key(&bob), "Worker").await;
@@ -1084,8 +1084,8 @@ async fn a_handover_refuses_keys_of_another_bot_or_account_and_a_revoked_key() {
 #[tokio::test]
 async fn revoking_a_key_the_server_does_not_know_is_not_found() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7421", None).await;
-    let bob = login(&base, "github", "7422", None).await;
+    let alice = login(&base, "google", "7421", None).await;
+    let bob = login(&base, "google", "7422", None).await;
     let (_, bobs) = mint_bot(&base, key(&bob), "Worker").await;
     for unknown in ["csoc_unknown", bobs.as_str()] {
         let response = reqwest::Client::new()
@@ -1109,7 +1109,7 @@ async fn revoking_a_key_the_server_does_not_know_is_not_found() {
 #[tokio::test]
 async fn approvals_record_the_room_tip_and_room_approved_carries_it() {
     let (state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7501", None).await;
+    let alice = login(&base, "google", "7501", None).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (session_id, session) = start(&base, &mint, "main").await;
     let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
@@ -1232,8 +1232,8 @@ async fn approvals_record_the_room_tip_and_room_approved_carries_it() {
 #[tokio::test]
 async fn inbox_lists_invitations_mentions_and_marked_session_messages() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7601", None).await;
-    let bob = login(&base, "github", "7602", None).await;
+    let alice = login(&base, "google", "7601", None).await;
+    let bob = login(&base, "google", "7602", None).await;
     befriend(&base, &alice, &bob).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (session_id, session) = start(&base, &mint, "pmandia/inbox").await;
@@ -1399,7 +1399,7 @@ async fn inbox_lists_invitations_mentions_and_marked_session_messages() {
 #[tokio::test]
 async fn a_session_ended_while_its_reconnect_registers_leaves_nothing_behind() {
     let (state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7671", None).await;
+    let alice = login(&base, "google", "7671", None).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (session_id, session) = start(&base, &mint, "main").await;
     let session_room = room(&session).to_owned();
@@ -1498,8 +1498,8 @@ async fn a_session_ended_while_its_reconnect_registers_leaves_nothing_behind() {
 #[tokio::test]
 async fn a_renamed_session_keeps_its_sent_name_in_other_peoples_inbox() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7651", None).await;
-    let bob = login(&base, "github", "7652", None).await;
+    let alice = login(&base, "google", "7651", None).await;
+    let bob = login(&base, "google", "7652", None).await;
     befriend(&base, &alice, &bob).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (session_id, session) = start(&base, &mint, "pmandia/review").await;
@@ -1558,8 +1558,8 @@ async fn a_renamed_session_keeps_its_sent_name_in_other_peoples_inbox() {
 #[tokio::test]
 async fn inbox_pages_by_cursor_and_drops_rooms_the_person_no_longer_reaches() {
     let (state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7701", None).await;
-    let bob = login(&base, "github", "7702", None).await;
+    let alice = login(&base, "google", "7701", None).await;
+    let bob = login(&base, "google", "7702", None).await;
     befriend(&base, &alice, &bob).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (session_id, session) = start(&base, &mint, "main").await;
@@ -1704,8 +1704,8 @@ fn read_states(page: &Value) -> Vec<(String, bool)> {
 #[tokio::test]
 async fn only_the_person_marks_their_inbox_read_or_done() {
     let (state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7801", None).await;
-    let bob = login(&base, "github", "7802", None).await;
+    let alice = login(&base, "google", "7801", None).await;
+    let bob = login(&base, "google", "7802", None).await;
     befriend(&base, &alice, &bob).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (_, session) = start(&base, &mint, "main").await;
@@ -1816,8 +1816,8 @@ async fn only_the_person_marks_their_inbox_read_or_done() {
 #[tokio::test]
 async fn marking_an_item_changes_only_the_persons_own_row() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7811", None).await;
-    let bob = login(&base, "github", "7812", None).await;
+    let alice = login(&base, "google", "7811", None).await;
+    let bob = login(&base, "google", "7812", None).await;
     befriend(&base, &alice, &bob).await;
     let shared = call(
         &base,
@@ -1918,8 +1918,8 @@ async fn marking_an_item_changes_only_the_persons_own_row() {
 #[tokio::test]
 async fn done_rows_leave_the_list_while_the_cursor_still_pages() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7821", None).await;
-    let bob = login(&base, "github", "7822", None).await;
+    let alice = login(&base, "google", "7821", None).await;
+    let bob = login(&base, "google", "7822", None).await;
     befriend(&base, &alice, &bob).await;
     let (_, mint) = mint_bot(&base, key(&alice), "Worker").await;
     let (session_id, session) = start(&base, &mint, "main").await;
@@ -1982,8 +1982,8 @@ async fn done_rows_leave_the_list_while_the_cursor_still_pages() {
 #[tokio::test]
 async fn a_repeated_mark_changes_nothing_new() {
     let (_state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7831", None).await;
-    let bob = login(&base, "github", "7832", None).await;
+    let alice = login(&base, "google", "7831", None).await;
+    let bob = login(&base, "google", "7832", None).await;
     befriend(&base, &alice, &bob).await;
     let shared = call(
         &base,
@@ -2051,9 +2051,9 @@ async fn a_repeated_mark_changes_nothing_new() {
 #[tokio::test]
 async fn a_person_removes_their_own_session_from_a_room_they_do_not_own() {
     let (_state, base, tasks) = fixture().await;
-    let patrick = login(&base, "github", "7801", None).await;
-    let chad = login(&base, "github", "7802", None).await;
-    let dana = login(&base, "github", "7803", None).await;
+    let patrick = login(&base, "google", "7801", None).await;
+    let chad = login(&base, "google", "7802", None).await;
+    let dana = login(&base, "google", "7803", None).await;
     befriend(&base, &patrick, &chad).await;
     befriend(&base, &patrick, &dana).await;
     let (_, mint) = mint_bot(&base, key(&chad), "Chad bot").await;
@@ -2146,8 +2146,8 @@ async fn recorded(
 #[tokio::test]
 async fn the_routes_the_apps_call_reply_in_the_contract_shape() {
     let (state, base, tasks) = fixture().await;
-    let alice = login(&base, "github", "7901", None).await;
-    let bob = login(&base, "github", "7902", None).await;
+    let alice = login(&base, "google", "7901", None).await;
+    let bob = login(&base, "google", "7902", None).await;
     befriend(&base, &alice, &bob).await;
 
     // Setup, then the hooks' key for the setup's bot, as the Mac makes them.
@@ -2463,8 +2463,8 @@ async fn event(socket: &mut Socket, kind: FrameType) -> Frame {
 #[tokio::test]
 async fn another_persons_session_is_stamped_alike_on_messages_thinking_and_decisions() {
     let (state, base, tasks) = fixture().await;
-    let chad = login(&base, "github", "7701", None).await;
-    let ryan = login(&base, "github", "7702", None).await;
+    let chad = login(&base, "google", "7701", None).await;
+    let ryan = login(&base, "google", "7702", None).await;
     befriend(&base, &chad, &ryan).await;
     let (_, mint) = mint_bot(&base, key(&ryan), "Ryan bot").await;
     let (session_id, session) = start(&base, &mint, "sidebar-search").await;

@@ -4,7 +4,10 @@
 
 use base64::Engine;
 use cowchat_client::CowchatClient;
-use cowchat_server::{store::Store, CowchatServer, ServerConfig};
+use cowchat_server::{
+    store::{social::OAuthIntent, Store},
+    CowchatServer, ServerConfig,
+};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -275,11 +278,17 @@ impl Fixture {
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(sha2::Sha256::digest(verifier.as_bytes()));
         let (request, state) = store
-            .social_oauth_start("github", &challenge, None, 49233, "test-source")
+            .social_oauth_start(
+                "google",
+                &challenge,
+                OAuthIntent::SignIn,
+                49233,
+                "test-source",
+            )
             .unwrap();
-        store.social_oauth_claim("github", &state).unwrap();
+        store.social_oauth_claim("google", &state).unwrap();
         let (_, code) = store
-            .social_oauth_complete("github", &state, "owner", "Owner")
+            .social_oauth_complete("google", &state, &json!({"sub":"owner","name":"Owner"}))
             .unwrap();
         let owner = store
             .social_oauth_exchange(&request, &verifier, &code)
