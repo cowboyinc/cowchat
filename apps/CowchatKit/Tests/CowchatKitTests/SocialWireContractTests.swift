@@ -259,6 +259,90 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertNotNil(reply.people.first?.sessions.first?.startedAt.cowchatDate)
         let sessions = try XCTUnwrap(reply.people.first?.sessions)
         XCTAssertTrue(sessions.allSatisfy { $0.wake == nil && $0.supported == nil })
+        XCTAssertTrue(sessions.allSatisfy { $0.harness == nil && $0.readsAdmittedSeq == nil }, "An older server")
+        XCTAssertNil(reply.team)
+        XCTAssertNil(reply.members)
+    }
+
+    /// The Team page with Workspace teams (Google teams plan, T2 and T3a reports): the team shown, each session's
+    /// harness and whether a teammate may ask to talk to it, and every member for an admin.
+    func testTeamWithItsTeamSessionsAndAdminMembers() throws {
+        let reply = try decode(TeamReply.self, #"""
+        {"team":{"id":"team-id","name":"Cowboy","domain":"example.test","role":"admin"},"sharing":false,
+         "people":[{"account":\#(renzo),"sessions":[
+          {"id":"session:11111111-1111-4111-8111-111111111111","harness":"codex","reads_admitted_seq":true,
+           "folder":"Demo Project","branch":"main","state":"idle",
+           "wake":{"mode":"mentions","roundup_minutes":null,"set_by":"launcher","set_at":"2026-12-18T15:00:00Z"},
+           "supported":false,"started_at":"2026-12-18T15:00:00+00:00","room":null,"pull_request":null,
+           "pull_request_at":null,"repository":null},
+          {"id":"session:22222222-2222-4222-8222-222222222222","harness":"claude-code","folder":"Demo Project",
+           "branch":"main","state":"working","started_at":"2026-12-18T15:01:00+00:00","room":null,"pull_request":null,
+           "pull_request_at":null,"repository":null}]}],
+         "members":[{"account":\#(me),"role":"admin"},{"account":\#(renzo),"role":"member"}],
+         "removed":[]}
+        """#)
+        XCTAssertEqual(reply.team, TeamReply.Team(id: "team-id", name: "Cowboy", domain: "example.test", role: "admin"))
+        let sessions = try XCTUnwrap(reply.people.first?.sessions)
+        XCTAssertEqual(sessions.map(\.harness), ["codex", "claude-code"])
+        XCTAssertEqual(sessions.map(\.readsAdmittedSeq), [true, nil], "Missing reads as false")
+        XCTAssertEqual(reply.members?.map(\.id), ["me", "renzo"])
+        XCTAssertEqual(reply.members?.map(\.isAdmin), [true, false])
+        XCTAssertNil(try decode(TeamReply.self, #"{"team":null,"sharing":false,"people":[]}"#).team, "On no team")
+    }
+
+    // MARK: Conversations with a teammate's session (Google teams plan, T3a report)
+
+    func testAConversationRoomAndItsInboxItems() throws {
+        let rooms = try decode(SocialRooms.self, #"""
+        {"rooms":[{"room_id":"room-id","name":"@requester with Build agent","owner_id":"owner-id",
+          "kind":"conversation","session":null,
+          "conversation":{"requester_id":"requester-id","session_id":"session:11111111-1111-4111-8111-111111111111",
+            "state":"requested","team_id":"team-id"}},
+          {"room_id":"r-chat","name":"design","owner_id":"renzo","kind":"chat","session":null}]}
+        """#).rooms
+        XCTAssertTrue(rooms[0].isConversation)
+        XCTAssertEqual(rooms[0].conversation, SocialRoom.Conversation(
+            requesterId: "requester-id", sessionId: "session:11111111-1111-4111-8111-111111111111",
+            state: "requested", teamId: "team-id"))
+        XCTAssertFalse(try XCTUnwrap(rooms[0].conversation).isApproved)
+        XCTAssertFalse(rooms[1].isConversation)
+        XCTAssertNil(rooms[1].conversation)
+
+        let person = { (id: String, handle: String) in
+            #"{"kind":"person","account":{"id":"\#(id)","handle":"\#(handle)","display_name":"\#(handle.capitalized)"},"agent_id":null,"name":"\#(handle.capitalized)"}"#
+        }
+        let inbox = try decode(InboxReply.self, #"""
+        {"items":[
+          {"id":"conversation_request.room-id","kind":"conversation_request","room_id":"room-id",
+           "room_name":"@requester with Build agent","at":"2026-12-18T15:01:00Z",
+           "session_id":"session:11111111-1111-4111-8111-111111111111","session_name":"Build agent",
+           "content":"@requester wants to talk to Build agent","sender":\#(person("requester-id", "requester")),
+           "invitation":null},
+          {"id":"conversation_declined.room-id","kind":"conversation_declined","room_id":"room-id",
+           "room_name":"@requester with Build agent","at":"2026-12-18T15:02:00Z",
+           "session_id":"session:11111111-1111-4111-8111-111111111111","session_name":"Build agent",
+           "content":"@owner declined your request to talk to Build agent","sender":\#(person("owner-id", "owner")),
+           "invitation":null,"read":false}
+        ],"next_cursor":null}
+        """#)
+        XCTAssertEqual(inbox.items.map(\.kind), ["conversation_request", "conversation_declined"])
+        XCTAssertEqual(inbox.items.map(\.sessionId), Array(repeating: "session:11111111-1111-4111-8111-111111111111",
+                                                             count: 2))
+        XCTAssertEqual(inbox.items.map(\.sessionName), ["Build agent", "Build agent"])
+        XCTAssertEqual(inbox.items.map(\.read), [nil, false], "A pending request has no read")
+    }
+
+    /// The account's own identities carry each one's email, so Settings can tell same-named Google accounts apart. An
+    /// identity that hasn't signed in since sends null.
+    func testIdentityEmails() throws {
+        let me = try decode(SocialMe.self, #"""
+        {"account":\#(me),"identities":[
+          {"provider":"google","subject":"g-1","label":"Chad DePue","email":null,"hosted_domain":null},
+          {"provider":"google","subject":"g-2","label":"Chad DePue","email":"chad@cowboy.example",
+           "hosted_domain":"cowboy.example"},
+          {"provider":"google","subject":"g-3","label":"Chad DePue"}]}
+        """#)
+        XCTAssertEqual(me.identities.map(\.email), [nil, "chad@cowboy.example", nil])
     }
 
     func testSetupAsTheServerSendsIt() throws {
