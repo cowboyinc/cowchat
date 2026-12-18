@@ -67,6 +67,31 @@ final class ComposerTextFieldTests: XCTestCase {
                              "A long line wraps")
     }
 
+    /// Control-Return, which AppKit hands on as insertLineBreak:, adds a plain line break, as Shift-Return does, and
+    /// sends nothing. AppKit's own insertLineBreak: puts in U+2028, which agents and the CLI would read raw.
+    @MainActor
+    func testControlReturnAddsAPlainLineBreak() {
+        var draft = ""
+        var sent = false
+        let binding = Binding<String>(get: { draft }, set: { draft = $0 })
+        let coordinator = makeComposer(draft: binding, onSubmit: { sent = true }).makeCoordinator()
+        let textView = ComposerTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 40))
+        textView.delegate = coordinator
+        let window = NSWindow(contentRect: textView.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = textView
+        defer { window.close() }
+        XCTAssertTrue(window.makeFirstResponder(textView))
+
+        window.pressKey("a", code: 0)
+        window.pressKey("\r", code: 36, modifiers: .control)
+        window.pressKey("b", code: 11)
+        XCTAssertEqual(textView.string, "a\nb")
+        XCTAssertFalse(textView.string.contains("\u{2028}"))
+        XCTAssertEqual(draft, "a\nb")
+        XCTAssertFalse(sent, "Control-Return sends nothing")
+    }
+
     @MainActor
     func testReturnSubmitsTheCurrentText() {
         var draft = ""

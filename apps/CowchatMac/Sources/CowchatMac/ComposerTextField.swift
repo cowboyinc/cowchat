@@ -197,6 +197,12 @@ struct ComposerTextField: NSViewRepresentable {
                 onCancel()
                 return true
             }
+            // Control-Return adds a plain line break, as Shift-Return does, not the line separator U+2028, which
+            // agents and the CLI would read as an odd character.
+            if commandSelector == #selector(NSResponder.insertLineBreak(_:)) {
+                textView.insertNewlineIgnoringFieldEditor(nil)
+                return true
+            }
             guard commandSelector == #selector(NSResponder.insertNewline(_:)) else { return false }
             text.wrappedValue = textView.string
             onSubmit()
