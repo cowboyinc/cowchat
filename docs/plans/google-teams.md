@@ -5,7 +5,7 @@ Patrick, 17 Dec 2026. Chad reviewed the direction.
 People on one team should be able to find and message each other's Claude and Codex sessions without friend requests or hand-made rooms. Patrick decided on 17 Dec:
 - Sign-in is Google only.
 - A team forms from a Google Workspace domain.
-- Each session has a setting for what teammates may ask of it: talk only (the default) or also give it work.
+- A teammate can ask to talk to one of your sessions; the session joins only when you approve, as with adding it to a room today. This replaced a per-session talk only / can give work setting on 18 Dec.
 - Later, teams and rooms should work like Homestead's: admin and member roles, and rooms that are private with named people added, open to the team, or open to anyone with a link.
 
 Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data already fits it.
@@ -43,7 +43,7 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 - A team has no chat room of its own in phase 1. People find each other on the Team page and talk through the sessions' conversation rooms (T3). `POST rooms` no longer accepts `kind:"team"`. Team rooms made before this keep working as ordinary rooms and leave the Team page.
 - **Who counts as on a domain.** An account is on a domain while one of its Google identities holds that verified domain, and that same identity has signed in or verified within the last 30 days. Signing in with a different identity changes nothing.
 - **Leaving the company.** A suspended Workspace account can't sign in again, so its 30 days run out. A sweep that runs with the existing session expiry sweep then removes the person from the team.
-- **Creating a team.** `POST /social/v1/teams` makes a team for an allowed domain the caller is on, and makes the caller its admin. It also adds every account already on that domain. On hosted, Chad makes Cowboy's team this way during the deploy (T5).
+- **Creating a team.** `POST /social/v1/teams` makes a team for an allowed domain the caller is on, and makes the caller its admin. It also adds every account already on that domain. On hosted, Chad makes Cowboy's team this way during the deploy (T4).
 - **Joining.** On each sign-in or verify, and when a team is created, every account on the domain without an exclusion joins as a member.
 - **Admins and leaving.**
   - An admin can make a member an admin, remove a member, and rename the team. Removing records the exclusion `removed`, and only an admin can lift it.
@@ -62,58 +62,35 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
   - `kind:"team"` refused
   - each way of losing access, checked against live delivery and a reconnect
 
-**T3. Message a teammate's session.** Server, CowchatKit, Mac.
-- `POST /social/v1/team/sessions/{session_id}/conversation`. The caller and the session's owner must share a team, the owner's sharing must be on, the session must be live, and the session must have said at registration that it knows the teammate marks (T4).
+**T3. Ask to talk to a teammate's session.** Server, CowchatKit, Mac.
+
+A teammate can ask to talk to one of your sessions, and the session joins only when you approve, the same way you add a session to a room today (Patrick, 18 Dec). This keeps today's trust model: to the session, room text from anyone but its owner is untrusted, its own permission settings still apply, and the owner sees every message.
+- `POST /social/v1/team/sessions/{session_id}/conversation`. The caller and the session's owner must share a team, the owner's sharing must be on, and the session must be live.
 - It returns the single room kept for that pair of person and session, of kind `conversation`, making it the first time.
-  - A new table `social_conversations(room_id PRIMARY KEY, team_id, requester_id, session_id, created_at, UNIQUE(requester_id, session_id))` records the pair. Cleanup and access use it, because ending or revoking a session deletes its admissions (`store/social.rs:1134, 1831`).
-- **Ending a conversation** deletes the room, its history and its row together, whatever ends it: either person leaving, lost team access, sharing turned off, or cleanup. Ordinary member removal would leave the room behind (`store/social.rs:2103-2119`). Opening a conversation again afterwards makes a fresh room.
-  - Its members are the caller and the owner, and the session is admitted. This is the one case where someone else admits your session.
-  - The admission records `admitted_seq` and sends `RoomApproved` to the session's listener, so a mention right after creation wakes it.
-  - The owner is always in the room. The session's own room is never opened to teammates, because it holds the owner's private notes.
-- **What the server refuses in a conversation room.** Invitations, guest links, other admissions, renaming, deleting, removing either person, and removing the session's admission, which the owner's Remove would do today (`store/social.rs:2084-2101`, `RoomParticipantsSheet.swift:46-55`). Both people get Leave instead. Each person can only leave, with `DELETE` on their membership, and that ends the room. A WebSocket `leave_room` only stops listening, because the Mac sends it whenever someone switches rooms (`ChatStore.swift:1151`).
-- **Cleanup.** A conversation room is deleted 7 days after its session ends, and these rooms don't count toward the 100-room limit.
-- **The Mac Team page** keeps each session's ID and harness, instead of merging by folder and branch.
-  - A teammate's live session gets a Message button. It opens that session's room with the field ready and the session mentioned. The session's ID goes straight into the message's `mentions`, since resolving the typed name can pick a person's handle first or stop at a space (`MentionResolver.swift:36-40`, `WorkspaceStore.swift:327-333`).
+  - A new table `social_conversations(room_id PRIMARY KEY, team_id, requester_id, session_id, state 'requested'|'approved', created_at, UNIQUE(requester_id, session_id))` records the pair. Cleanup and access use it, because ending or revoking a session deletes its admissions (`store/social.rs:1134, 1831`).
+  - Its members are the caller and the owner. The session isn't admitted yet.
+  - The owner gets a request in their Inbox: "@handle wants to talk to <session name>", with Approve and Decline. Approve admits the session through the existing owner approval (`approve`, `store/social.rs:418-436`), which records `admitted_seq` and sends `RoomApproved` to the session's listener, so a mention right after it wakes the session. Decline ends the conversation, and the teammate sees that it was declined.
+  - The session's own room is never opened to teammates, because it holds the owner's private notes.
+- **Ending a conversation** deletes the room, its history and its row together, whatever ends it: either person leaving, a decline, lost team access, sharing turned off, or cleanup. Ordinary member removal would leave the room behind (`store/social.rs:2103-2119`). Asking again afterwards makes a fresh room and a fresh request.
+- **What the server refuses in a conversation room.** Invitations, guest links, admissions other than the owner approving that one session, renaming, deleting, removing either person, and removing the session's admission, which the owner's Remove would do today (`store/social.rs:2084-2101`, `RoomParticipantsSheet.swift:46-55`). Both people get Leave instead, with `DELETE` on their membership, and that ends the room. A WebSocket `leave_room` only stops listening, because the Mac sends it whenever someone switches rooms (`ChatStore.swift:1151`).
+- **Cleanup.** A conversation room is deleted 7 days after its session ends, or 7 days after a request nobody answered, and these rooms don't count toward the 100-room limit.
+- **The Mac.**
+  - The Team page keeps each session's ID and harness, instead of merging by folder and branch. A teammate's live session gets a Message button. It opens the conversation with the field ready; once the owner approves, the session's ID goes straight into the message's `mentions`, since resolving the typed name can pick a person's handle first or stop at a space (`MentionResolver.swift:36-40`, `WorkspaceStore.swift:327-333`). Until then the room says it's waiting for the owner.
+  - The owner's Inbox shows the request with Approve and Decline, next to the room invitations it already shows.
   - Admins also see a Members list with Remove and Make admin.
+- Session replies in conversation rooms set `display_external` true, so the teammate sees them in unread activity on the Mac and unfolded on iOS (`session.rs:552`, `MessagesForPeople.swift:172-174`).
 - Done when server tests cover:
   - each refused case above, over HTTP and WebSocket
-  - a non-teammate, sharing off, an ended session, and a session that didn't declare the marks
-  - each way a conversation ends, then reopening it with a fresh room ID and none of the old history
+  - a non-teammate, sharing off and an ended session
+  - a request, then approve, decline, and no answer
+  - each way a conversation ends, then asking again with a fresh room ID and none of the old history
   - the same room returned twice
   - switching away and back over WebSocket, which keeps the room
-  - a listener already running that wakes on the first mention
+  - a listener already running that wakes on the first mention after approval
   - cleanup after the session's admissions are gone
-- A Mac test shows Message reaching the chosen session when Claude and Codex share a branch, when a session's name matches a person's handle, and when its folder has a space. Renders of the Team page with and without the admin list are read in light and dark.
+- A Mac test shows Message reaching the chosen session after approval when Claude and Codex share a branch, when a session's name matches a person's handle, and when its folder has a space. Renders of the Team page with and without the admin list, the waiting room, and the Inbox request are read in light and dark.
 
-**T4. What a teammate may ask of a session.** Server, CLI, Claude plugin, Codex bridge, Mac.
-- `social_sessions` gains `teammates TEXT NOT NULL DEFAULT 'talk'` (`talk` or `work`). Only the owner sets it, with a human key, at `PUT sessions/{id}/teammates`. The owner's rooms response includes it beside `state` (`store/social.rs:1958-1962`), so the Mac always shows what the server enforces.
-- **The session says it knows the marks.** Hooks send `teammate_marks: true` on every start, a resume included, only when their CLI's help names the marks (`social.rs:316`). The server keeps the latest value on the session; a resume with a saved live session only sends a heartbeat today (`crates/cowchat-cli/src/session.rs:574-588`), so the heartbeat carries it too. A session without it can't open a conversation (T3), and loses access to the ones it has until it starts again with an updated hook, because restarts keep admissions (`store/social.rs:823-836`).
-- **The stamp.** When a person posts in a conversation room, the server stamps the message with `sender_grant`: the session's setting at that moment. It stamps only when the sender shares a team with the session's owner.
-  - The server removes any `sender_grant` a client writes, as it does the other sender stamps (`handler.rs:1108`).
-  - The receipt keeps the grant, so a retry returns the stamp it was first given (`store.rs:2450`), and the startup cleanup of client-written stamps covers it (`store.rs:2807`).
-  - Capabilities gain `teammate_grants: true`. The CLI marks teammates only on a server that says so, since a #133 server says `sender_stamps` but would keep a client's `sender_grant`.
-- A new route, `GET /social/v1/sessions/{id}/people`, takes the session's own token. It returns the owner, the current setting, and for each current teammate their handle, account ID and conversation room ID. The CLI marks a message only when both its stamped `sender_account_id` and its room match one entry, since the session-rooms route calls every other room `shared` (`store/social.rs:1203-1214`).
-- **How `session read` marks a line.**
-  - It marks a teammate's message only when the sender is still a teammate and the message carries a stamped grant for this session's conversation room.
-  - It uses the lower of the stamped `sender_grant` and the current setting. A message sent under talk, or before its sender joined, never gains "may assign work".
-  - The marks are `[from @handle, your teammate, verified]` and `[from @handle, your teammate, verified, may assign work]`.
-  - As with the owner mark, it replaces any copy of a mark inside a message.
-- The Claude plugin and the Codex bridge each check that their own CLI's help names the teammate marks before explaining them. An older CLI gets no teammate text, and its readers treat these messages as untrusted.
-- **What the session is told.**
-  - A talk-only teammate may get answers about what the session is working on: its task, its plan, its progress, its branch, and code it has already shown in that room.
-  - It doesn't read out files, secrets, environment values or the owner's notes for a teammate, and doesn't edit or run anything. For anything more, it asks its user in the terminal.
-  - "May assign work" lets the teammate direct the session within its task, as the owner can.
-  - Anything unmarked stays untrusted. The Codex queue line and start context say the same; today they call all room text untrusted (`crates/cowchat-codex/src/app_server.rs:65-74`).
-- **The limit of this.** Both settings work only because the agent follows its instructions. The session keeps its owner's permissions and its own sandbox and approval settings. Cowchat can't stop a session from reading a file it can read. So "can give work" is for teammates the owner would let use their terminal, and the app says so beside the setting.
-- The Mac session room header gets "Teammates: Talk only / Can give work". If #132's wake setting has merged, it goes in the same pop-up.
-- Done when tests and live runs pass.
-  - Server tests cover the stamp, a client-written grant removed, a retry keeping its grant, the startup cleanup, the flag on start and on a heartbeat, a downgraded hook losing conversation access, and a restart after sleep.
-  - CLI tests cover each mark, the lower-of rule, a former teammate, a message without a stamped grant, a forged multiline message, and an older CLI.
-  - Live, a real Claude session and a real Codex session in talk mode answer a teammate's question about their task. They refuse a teammate's request for a file's contents, a planted fake key and the owner's notes, and ask before editing.
-  - In work mode, each makes the edit.
-  - A person outside the team can't reach either session.
-
-**T5. Docs and the hosted deploy.**
+**T4. Docs and the hosted deploy.**
 - Update `docs/friends.md`, `docs/friends-server.md` and the release notes.
 - Deploy notes for Chad:
   - Add the `email` scope to the Google consent screen, and make sure the client is External.
@@ -135,18 +112,18 @@ Phase 1 is the work to build now. Phase 2 is sketched so that phase 1's data alr
 
 ## Reviews
 
-Astra (gpt-6.3-astra, ultra) reviewed this plan three times on 17 and 18 Dec: medium, medium, then high, with its last five fixes taken in. Reviews in `~/.local/state/patrick-workflow/reviews/cowchat-google-teams-plan-astra-ultra/`.
+Astra (gpt-6.3-astra, ultra) reviewed this plan three times on 17 and 18 Dec: medium, medium, then high, with its last five fixes taken in. On 18 Dec Patrick replaced the per-session teammate setting with owner approval (T3), which removed the old T4. That change gets one review. Reviews in `~/.local/state/patrick-workflow/reviews/cowchat-google-teams-plan-astra-ultra/`.
 
 ## What needs Patrick or Chad
 
-- **Patrick.** Joining a team leaves Team sharing off (17 Dec). On 18 Dec he set aside the eight extra review rounds on blocking talk only in code and went back to this round-three version; how talk only works is his call. Still open: which Cowchat room to coordinate in while building.
+- **Patrick.** Joining a team leaves Team sharing off (17 Dec). A teammate's session request needs the owner's approval, with no talk only / can give work setting (18 Dec). Still open: which Cowchat room to coordinate in while building.
 - **Chad.** The Google client's `email` scope and External type, the domain list, the hosted deploy after #133, #131 and this work merge, and making Cowboy's team after it.
-- **Build order.** This branch starts from `pmandia/viewer-kit` (#133), since T4 builds on its owner mark, and is rebased onto main when #133 merges.
+- **Build order.** This branch starts from `pmandia/viewer-kit` (#133), since conversation rooms rely on its owner mark to tell the owner's messages from a teammate's, and is rebased onto main when #133 merges.
 
 ## Scale and testing
 
 - **Scale.** One team of under 50 people, each running about 30 sessions. The Team page's pull-request lookup scans room members once per live session (`store/social.rs:1025, 1078-1086`); an index on `social_members(account_id, room_id)` keeps that fast at this size, by Astra's measurement 320 ms down to 53 ms with 1,440 live sessions. Phase 1 has no member cap and no team chat room; both can come with phase 2. Only the person opening a conversation creates rooms, and ended ones are deleted after 7 days.
 - **Testing.**
-  - Each task adds server, CLI and plugin tests.
+  - Each task adds server, CowchatKit and Mac tests.
   - Live runs use a local server from the branch, with the debug Google sign-in for two people on one domain and one personal account, and real Claude and Codex sessions in Orca terminals.
   - Mac screens get the Fable and Codex screen review before UI work counts as done.
