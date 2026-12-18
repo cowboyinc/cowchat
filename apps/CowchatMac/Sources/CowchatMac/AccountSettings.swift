@@ -3,7 +3,7 @@ import SwiftUI
 import CowchatKit
 
 /// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the account's Google
-/// sign-ins with Link another Google account under them, then Verify with Google and Sign out. Once the device key has
+/// sign-ins, each by its email, with Link another Google account under them, then Verify with Google and Sign out. Once the device key has
 /// expired, a line says so and Sign in with Google takes Verify's place. Every button is 36.
 struct AccountSettings: View {
     @ObservedObject var social: SocialStore
@@ -42,7 +42,7 @@ struct AccountSettings: View {
                         ForEach(Array(social.identities.enumerated()), id: \.element.subject) { index, identity in
                             if index > 0 { AgentHookSeparator() }
                             SignInRow {
-                                Text(identity.label)
+                                Text(Self.detail(of: identity))
                                     .gallopText(.bodyS, color: SemanticColor.textTertiary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -119,6 +119,12 @@ struct AccountSettings: View {
                 .disabled(!enabled)
                 .macAccessibleAction(label: "Verify with Google", isEnabled: enabled) { social.verifyGoogle() }
         }
+    }
+
+    /// What a sign-in's row says at its end: its email, which tells two Google accounts with the same name apart, or
+    /// its name from a server that doesn't send emails, or for an identity that hasn't signed in since it began to.
+    static func detail(of identity: SocialMe.Identity) -> String {
+        identity.email.flatMap { $0.isEmpty ? nil : $0 } ?? identity.label
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }

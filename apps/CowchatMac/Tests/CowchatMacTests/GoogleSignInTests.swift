@@ -268,6 +268,19 @@ final class GoogleSignInTests: XCTestCase {
         try host.snapshot("settings-account-two-google-end")
     }
 
+    /// Two Google sign-ins with the same name, a personal and a work account, are told apart by the email `GET
+    /// /social/v1/me` now gives each (commit ec4c86f). One the server has no email for still shows its name.
+    func testEachGoogleSignInShowsItsEmail() async throws {
+        let personal = #"{"provider":"google","subject":"google-personal","label":"Chad DePue","email":"chad@gmail.example","hosted_domain":null}"#
+        let work = #"{"provider":"google","subject":"google-work","label":"Chad DePue","email":"chad@cowboy.example","hosted_domain":"cowboy.example"}"#
+        let (host, social) = try await settings(identities: [personal, work].joined(separator: ","))
+        XCTAssertEqual(social.identities.map(AccountSettings.detail(of:)), ["chad@gmail.example", "chad@cowboy.example"])
+        XCTAssertEqual(AccountSettings.detail(of: SocialMe.Identity(provider: "google", subject: "old", label: "Chad DePue")),
+                       "Chad DePue", "No email from an older server")
+        XCTAssertTrue(host.labels.contains("Link another Google account"), "\(host.labels)")
+        try host.snapshot("settings-account-emails")
+    }
+
     /// An account with no Google sign-in yet, as one from before Google was the only sign-in, links a Google account
     /// and has nothing to verify.
     func testAnAccountWithoutGoogleLinksOneAndHasNothingToVerify() async throws {
