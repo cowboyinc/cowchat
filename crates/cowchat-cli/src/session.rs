@@ -454,7 +454,7 @@ async fn restart_in_place(
     let response = post_session(
         url,
         &keys,
-        &serde_json::json!({"id":current.id,"name":current.name,"harness":current.harness,"folder":current.folder,"branch":current.branch}),
+        serde_json::json!({"id":current.id,"name":current.name,"harness":current.harness,"folder":current.folder,"branch":current.branch}),
     )
     .await?;
     let status = response.status();
@@ -499,9 +499,10 @@ async fn restart_in_place(
 async fn post_session(
     url: &str,
     keys: &[String],
-    body: &serde_json::Value,
+    mut body: serde_json::Value,
 ) -> Result<reqwest::Response, Box<dyn std::error::Error>> {
     use reqwest::StatusCode;
+    body["reads_admitted_seq"] = true.into();
     let (first, previous) = keys.split_first().ok_or("hosted bot credential missing")?;
     let client = crate::http::client(crate::http::SHORT)?;
     let endpoint = http_url(url, "/social/v1/sessions")?;
@@ -509,7 +510,7 @@ async fn post_session(
         client
             .post(endpoint.clone())
             .header("x-cowchat-key", key)
-            .json(body)
+            .json(&body)
             .send()
     };
     let refused = send(first).await?;
@@ -614,8 +615,7 @@ pub(crate) async fn run(
             mentions,
         } => {
             let record = bound_session()?.record;
-            let metadata = serde_json::json!({"display_external": false});
-            let message = post(&record, room, text, None, mentions, metadata).await?;
+            let message = post(&record, room, text, None, mentions, None).await?;
             // The session's own message, so it never carries the mark.
             println!("{}", session_line(&message, None));
             return Ok(());
@@ -678,7 +678,7 @@ pub(crate) async fn run(
             if let Some(choice) = choice {
                 body["wake"] = serde_json::to_value(choice)?;
             }
-            let response = post_session(url, &keys, &body).await?;
+            let response = post_session(url, &keys, body).await?;
             if !response.status().is_success() {
                 return Err(format!("session creation failed: {}", response.status()).into());
             }
@@ -1007,8 +1007,9 @@ pub(crate) async fn heartbeat(
 pub(crate) async fn send_heartbeat(
     url: &str,
     record: &SessionRecord,
-    body: serde_json::Value,
+    mut body: serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    body["reads_admitted_seq"] = true.into();
     let endpoint = format!("/social/v1/sessions/{}/heartbeat", record.id);
     let response = crate::http::client(crate::http::SHORT)?
         .post(http_url(url, &endpoint)?)
@@ -1091,21 +1092,30 @@ pub(crate) async fn room_id(
     room: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let body = session_rooms(id, url, token).await?;
+    Ok(resolve_room(&body, room)?.0.to_owned())
+}
+
+fn resolve_room<'a>(
+    body: &'a serde_json::Value,
+    room: &str,
+) -> Result<(&'a str, bool), Box<dyn std::error::Error>> {
     let rooms = body["rooms"].as_array().ok_or("missing approved rooms")?;
-    if rooms.iter().any(|item| item["room_id"] == room) {
-        return Ok(room.to_owned());
-    }
-    let mut matches = rooms.iter().filter(|item| item["name"] == room);
-    let first = matches
-        .next()
-        .ok_or("room is not approved for this session")?;
-    if matches.next().is_some() {
-        return Err("room name is ambiguous; use its ID".into());
-    }
-    Ok(first["room_id"]
-        .as_str()
-        .ok_or("missing room ID")?
-        .to_owned())
+    let item = if let Some(item) = rooms.iter().find(|item| item["room_id"] == room) {
+        item
+    } else {
+        let mut matches = rooms.iter().filter(|item| item["name"] == room);
+        let first = matches
+            .next()
+            .ok_or("room is not approved for this session")?;
+        if matches.next().is_some() {
+            return Err("room name is ambiguous; use its ID".into());
+        }
+        first
+    };
+    Ok((
+        item["room_id"].as_str().ok_or("missing room ID")?,
+        item["kind"] == "conversation",
+    ))
 }
 
 /// The bound session's record and the ID of one of its approved rooms, for
@@ -1141,7 +1151,7 @@ pub(crate) async fn send(
     if cli.name != "cli" && cli.name != record.name {
         return Err("--name does not match the saved session".into());
     }
-    post(&record, room, content, reply_to, mentions, metadata).await
+    post(&record, room, content, reply_to, mentions, Some(metadata)).await
 }
 
 /// Posts a message as `record`'s session in one of its approved rooms.
@@ -1151,10 +1161,15 @@ async fn post(
     content: &str,
     reply_to: Option<&str>,
     mentions: &[String],
-    metadata: serde_json::Value,
+    metadata: Option<serde_json::Value>,
 ) -> Result<cowchat_core::ChatMessage, Box<dyn std::error::Error>> {
     let (id, url) = (&record.id, &record.url);
-    let room_id = room_id(id, url, &record.session_token, room).await?;
+    let body = session_rooms(id, url, &record.session_token).await?;
+    let (room_id, conversation) = resolve_room(&body, room)?;
+    // A session reply is for the teammate who asked. A general send
+    // carries its own display choice.
+    let metadata =
+        metadata.unwrap_or_else(|| serde_json::json!({"display_external": conversation}));
     let route = format!("/social/v1/sessions/{id}/messages");
     let response = crate::http::client(crate::http::FILES)?
         .post(http_url(url, &route)?)

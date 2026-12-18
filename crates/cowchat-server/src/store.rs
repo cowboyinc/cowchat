@@ -18,6 +18,7 @@ use crate::connection::{matches_room_owner, LEGACY_UNOWNED_OWNER_KEY};
 
 pub struct Store {
     pub(crate) social_configuration: std::sync::OnceLock<Option<crate::social::Configuration>>,
+    pub(crate) ended_conversations: Mutex<Vec<String>>,
     tag_extraction: std::sync::OnceLock<crate::tags::TagExtraction>,
     conn: Mutex<Connection>,
     pub(crate) artifact_changes: tokio::sync::watch::Sender<()>,
@@ -177,6 +178,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             social_configuration: std::sync::OnceLock::new(),
+            ended_conversations: Mutex::new(Vec::new()),
             tag_extraction: std::sync::OnceLock::new(),
             artifact_changes: tokio::sync::watch::channel(()).0,
             grants: DashMap::new(),
@@ -218,6 +220,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             social_configuration: std::sync::OnceLock::new(),
+            ended_conversations: Mutex::new(Vec::new()),
             tag_extraction: std::sync::OnceLock::new(),
             artifact_changes: tokio::sync::watch::channel(()).0,
             grants: DashMap::new(),
@@ -964,6 +967,11 @@ impl Store {
                 message,
                 inserted: false,
             });
+        }
+        // Decisions and thinking pulses also append messages. Check the
+        // approval under the same lock that assigns the message sequence.
+        if !social::can_append(&tx, append.room_id)? {
+            return Err(StoreError::ConversationNotApproved);
         }
         actor_work::validate_reply(&tx, append)?;
         // Pre-upgrade messages have no receipt or durable mentions. Never guess
@@ -2949,6 +2957,9 @@ pub enum StoreError {
 
     #[error("invalid actor work, duplicate subscription, or missing persisted reply")]
     InvalidActorWork,
+
+    #[error("conversation requires approval")]
+    ConversationNotApproved,
 
     #[error("message ID conflicts with an existing append")]
     MessageConflict,

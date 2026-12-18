@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 // The domain and verification time must belong to the same identity.
 // Reads check this too because a verification can lapse between sweeps.
-const VERIFIED_DOMAINS: &str =
+pub(super) const VERIFIED_DOMAINS: &str =
     "SELECT DISTINCT account_id, hosted_domain AS domain FROM social_identities
     WHERE provider='google' AND hosted_domain IS NOT NULL
       AND domain_verified_at > unixepoch()-30*86400 AND domain_verified_at <= unixepoch()";
@@ -88,24 +88,38 @@ pub(super) fn sharing_members(
     Ok(sharing)
 }
 
-// T3 will delete the person's conversations as requester or session owner in
-// the lost team here. None means sharing was switched off, so only end rooms
-// for sessions they own, across all teams. Close live connections after commit.
+// Losing a team affects either participant. Sharing is account-wide
+// and only controls conversations with sessions this person owns.
 fn end_team_conversations(
-    _tx: &Transaction<'_>,
-    _person: &str,
-    _lost_team: Option<&str>,
+    tx: &Transaction<'_>,
+    person: &str,
+    lost_team: Option<&str>,
+    ended: &mut Vec<String>,
 ) -> anyhow::Result<()> {
+    let mut statement = tx.prepare(
+        "SELECT c.room_id FROM social_conversations c
+         JOIN social_sessions s ON s.id=c.session_id
+         WHERE (?2 IS NULL AND s.owner_id=?1)
+            OR (c.team_id=?2 AND (c.requester_id=?1 OR s.owner_id=?1))",
+    )?;
+    for room in statement.query_map(params![person, lost_team], |row| row.get(0))? {
+        ended.push(room?);
+    }
     Ok(())
 }
 
-pub(super) fn set_sharing(tx: &Transaction<'_>, person: &str, on: bool) -> anyhow::Result<()> {
+pub(super) fn set_sharing(
+    tx: &Transaction<'_>,
+    person: &str,
+    on: bool,
+    ended: &mut Vec<String>,
+) -> anyhow::Result<()> {
     tx.execute(
         "UPDATE social_accounts SET team_sharing=?2 WHERE id=?1",
         params![person, on],
     )?;
     if !on {
-        end_team_conversations(tx, person, None)?;
+        end_team_conversations(tx, person, None, ended)?;
     }
     Ok(())
 }
@@ -127,6 +141,7 @@ fn remove_member(
     team: &str,
     person: &str,
     exclusion: Option<&str>,
+    ended: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let count = tx.execute(
         "DELETE FROM social_team_members WHERE team_id=?1 AND account_id=?2",
@@ -139,11 +154,14 @@ fn remove_member(
             params![team, person, reason],
         )?;
     }
-    end_team_conversations(tx, person, Some(team))?;
+    end_team_conversations(tx, person, Some(team), ended)?;
     ensure_admin(tx, team)
 }
 
-pub(super) fn expire_memberships(tx: &Transaction<'_>) -> anyhow::Result<()> {
+pub(super) fn expire_memberships(
+    tx: &Transaction<'_>,
+    ended: &mut Vec<String>,
+) -> anyhow::Result<()> {
     let mut stmt = tx.prepare(&format!(
         "SELECT m.team_id,m.account_id FROM social_team_members m
          JOIN social_teams t ON t.id=m.team_id
@@ -156,7 +174,7 @@ pub(super) fn expire_memberships(tx: &Transaction<'_>) -> anyhow::Result<()> {
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for (team, person) in stale {
-        remove_member(tx, &team, &person, None)?;
+        remove_member(tx, &team, &person, None, ended)?;
     }
     Ok(())
 }
@@ -165,6 +183,7 @@ pub(super) fn join_domain(
     tx: &Transaction<'_>,
     domain: &str,
     creator: Option<&str>,
+    ended: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let Some(team) = tx
         .query_row(
@@ -195,7 +214,7 @@ pub(super) fn join_domain(
         anyhow::ensure!(joined.iter().any(|id| id == creator), "forbidden");
     }
     for person in joined {
-        set_sharing(tx, &person, false)?;
+        set_sharing(tx, &person, false, ended)?;
     }
     ensure_admin(tx, &team)
 }
@@ -211,6 +230,7 @@ pub(super) fn action(
     path: &[&str],
     body: &Value,
     allowed: &[String],
+    ended: &mut Vec<String>,
 ) -> anyhow::Result<Value> {
     if method == "POST" && path.is_empty() {
         let name = team_name(body)?;
@@ -228,11 +248,11 @@ pub(super) fn action(
             params![id, name, domain],
         )?;
         anyhow::ensure!(created == 1, "team_exists");
-        join_domain(tx, &domain, Some(person))?;
+        join_domain(tx, &domain, Some(person), ended)?;
         return Ok(json!({"team":{"id":id,"name":name,"domain":domain,"role":"admin"}}));
     }
     if method != "GET" {
-        expire_memberships(tx)?;
+        expire_memberships(tx, ended)?;
     }
     let teams = for_account(tx, person, allowed)?;
     if method == "GET" && path.is_empty() {
@@ -251,12 +271,12 @@ pub(super) fn action(
             "DELETE FROM social_team_exclusions WHERE team_id=?1 AND account_id=?2 AND reason='left'",
             params![id, person],
         )?;
-        join_domain(tx, &team.domain, None)?;
+        join_domain(tx, &team.domain, None, ended)?;
         return Ok(json!({"ok":true}));
     }
     let role = team.role.ok_or_else(|| anyhow::anyhow!("not found"))?;
     if matches!((method, rest), ("DELETE", ["membership"])) {
-        remove_member(tx, id, person, Some("left"))?;
+        remove_member(tx, id, person, Some("left"), ended)?;
         return Ok(json!({"ok":true}));
     }
     anyhow::ensure!(role == "admin", "forbidden");
@@ -276,7 +296,7 @@ pub(super) fn action(
         }
         ("DELETE", ["members", member]) => {
             anyhow::ensure!(*member != person, "forbidden");
-            remove_member(tx, id, member, Some("removed"))?;
+            remove_member(tx, id, member, Some("removed"), ended)?;
         }
         ("DELETE", ["exclusions", member]) => {
             let lifted = tx.execute(
@@ -284,7 +304,7 @@ pub(super) fn action(
                 params![id, member],
             )?;
             anyhow::ensure!(lifted == 1, "not found");
-            join_domain(tx, &team.domain, None)?;
+            join_domain(tx, &team.domain, None, ended)?;
         }
         _ => anyhow::bail!("not found"),
     }

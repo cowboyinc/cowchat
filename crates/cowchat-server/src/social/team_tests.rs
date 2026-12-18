@@ -214,7 +214,7 @@ async fn the_same_identity_must_still_hold_the_domain_and_be_fresh() {
     state
         .store
         .social_age_domain_for_test(id(&personal), "example.test", 29);
-    sweep_sessions(&state.store, &state.broker, &state.reconnect_mgr);
+    sweep_sessions(&state);
     assert_eq!(page(&base, &personal).await["team"]["id"], team);
     state
         .store
@@ -491,7 +491,7 @@ async fn only_the_person_who_left_can_rejoin_and_the_oldest_member_succeeds_the_
     state
         .store
         .social_age_domain_for_test(id(&first), "example.test", 30);
-    sweep_sessions(&state.store, &state.broker, &state.reconnect_mgr);
+    sweep_sessions(&state);
     assert_eq!(page(&base, &second).await["team"]["role"], "admin");
     assert_eq!(page(&base, &again).await["team"]["role"], "member");
     for person in [&again, &second] {
@@ -566,7 +566,7 @@ async fn losing_access_hides_sessions_on_the_live_connection_and_after_reconnect
                 state
                     .store
                     .social_age_domain_for_test(id(&viewer), "example.test", 30);
-                sweep_sessions(&state.store, &state.broker, &state.reconnect_mgr);
+                sweep_sessions(&state);
             }
             "withdrawn" => {
                 sign_in(&base, &[("login", "viewer")]).await;
@@ -618,3 +618,5 @@ async fn losing_access_hides_sessions_on_the_live_connection_and_after_reconnect
         assert_eq!(list(&base, &viewer).await["teams"], json!([]));
     }
 }
+
+mod conversations;

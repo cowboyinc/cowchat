@@ -34,22 +34,40 @@ pub(crate) fn broadcast_session_state(
     }
 }
 
+// A room can end during a team mutation, a Google exchange, a restart
+// or the expiry sweep. Tombstone it before a racing join can restore it.
+fn close_ended_conversations(state: &AppState) {
+    let ended = std::mem::take(&mut *state.store.ended_conversations.lock().unwrap());
+    for room in ended {
+        // Keep a replacement connection with the same ID from being
+        // disconnected in place of the one that was in the room.
+        let _guard = state.broker.lock_agent_lifecycle();
+        let members = state.broker.destroy_room(&room);
+        state.reconnect_mgr.forget_room(&room);
+        state.vote_mgr.forget_room(&room);
+        state.task_mgr.forget_room(&room);
+        for id in members {
+            if let Some(connection) = state.broker.agents.get(&id) {
+                connection.send_task.abort();
+                connection.disconnect.notify_one();
+            }
+        }
+    }
+}
+
 /// Ends the sessions not seen for five minutes, closes their connections and
 /// tells their owners.
-pub(crate) fn sweep_sessions(
-    store: &crate::store::Store,
-    broker: &crate::broker::Broker,
-    reconnect_mgr: &crate::reconnect::ReconnectManager,
-) {
-    match store.social_expire_sessions() {
+pub(crate) fn sweep_sessions(state: &AppState) {
+    match state.store.social_expire_sessions() {
         Ok(ids) => {
+            close_ended_conversations(state);
             for id in ids {
-                reconnect_mgr.forget_agent(&id);
-                if let Some(connection) = broker.agents.get(&id) {
+                state.reconnect_mgr.forget_agent(&id);
+                if let Some(connection) = state.broker.agents.get(&id) {
                     connection.disconnect.notify_one();
                 }
-                if let Ok(event) = store.social_session_state_by_id(&id) {
-                    broadcast_session_state(broker, store, &event);
+                if let Ok(event) = state.store.social_session_state_by_id(&id) {
+                    broadcast_session_state(&state.broker, &state.store, &event);
                 }
             }
         }
@@ -149,6 +167,15 @@ fn configuration(state: &AppState) -> Option<Configuration> {
             .clone()
     }
 }
+pub(crate) fn configure_team_domains(state: &AppState) {
+    if let Some(config) = configuration(state) {
+        state
+            .store
+            .social_allow_team_domains(&config.team_domains)
+            .expect("could not configure team domains");
+    }
+}
+
 pub fn routes() -> Router<AppState> {
     let router = Router::new()
         .route("/friends/{slug}", get(friend_landing))
@@ -339,7 +366,12 @@ async fn action(
         ("PUT", ["sessions", id, "wake"]) => state.store.social_session_wake(&key, id, Some(&data)),
         ("POST", ["sessions", id, "heartbeat"]) => state
             .store
-            .social_session_heartbeat(&key, id, data["wake_version"].as_u64() == Some(1))
+            .social_session_heartbeat(
+                &key,
+                id,
+                data["wake_version"].as_u64() == Some(1),
+                Some(data["reads_admitted_seq"] == true),
+            )
             .map(|()| json!({"ok":true})),
         ("GET", ["sessions", id, "rooms"]) => state.store.social_session_rooms(&key, id),
         ("POST", ["sessions", id, "messages"]) => {
@@ -396,6 +428,7 @@ async fn action(
     };
     match result {
         Ok(mut value) => {
+            close_ended_conversations(&state);
             for session in before_revoke {
                 if state
                     .store
@@ -648,7 +681,10 @@ async fn exchange(State(state): State<AppState>, Json(body): Json<Exchange>) -> 
         &body.code_verifier,
         &body.completion_code,
     ) {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            close_ended_conversations(&state);
+            Json(v).into_response()
+        }
         Err(e) => fail(e),
     }
 }

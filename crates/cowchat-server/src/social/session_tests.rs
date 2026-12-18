@@ -254,7 +254,7 @@ async fn ending_or_expiring_a_session_clears_its_stash() {
         assert!(state.reconnect_mgr.is_stashed(&id));
         if expire {
             state.store.social_age_session_for_test(&id);
-            sweep_sessions(&state.store, &state.broker, &state.reconnect_mgr);
+            sweep_sessions(&state);
         } else {
             call(
                 &base,

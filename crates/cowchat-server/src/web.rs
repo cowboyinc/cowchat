@@ -86,6 +86,7 @@ pub struct AppState {
 
 pub fn router(state: AppState) -> Router {
     state.broker.bind_access_store(&state.store);
+    crate::social::configure_team_domains(&state);
     let allowed_origins = state.allowed_origins.clone();
     let hosted = state.broker.is_hosted();
     let router = Router::new()
