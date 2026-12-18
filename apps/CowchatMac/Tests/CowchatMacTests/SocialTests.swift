@@ -428,7 +428,7 @@ final class SocialTests: XCTestCase {
             }
             await store.refresh()
             XCTAssertTrue(store.serverNeedsUpdate)
-            XCTAssertTrue(store.providers.isEmpty)
+            XCTAssertFalse(store.signInSupported)
             XCTAssertNil(store.errorMessage)
         }
         SocialFixtureProtocol.contentType = "application/json"
@@ -436,12 +436,16 @@ final class SocialTests: XCTestCase {
         await store.refresh()
         XCTAssertFalse(store.serverNeedsUpdate)
         XCTAssertNil(store.errorMessage)
-        XCTAssertTrue(store.providers.isEmpty)
+        XCTAssertFalse(store.signInSupported)
+
+        SocialFixtureProtocol.handler = { _ in (200, #"{"providers":["github"]}"#) }
+        await store.refresh()
+        XCTAssertFalse(store.signInSupported, "GitHub is no sign-in of the app's")
 
         SocialFixtureProtocol.handler = { _ in (200, #"{"providers":["google"]}"#) }
         await store.refresh()
         XCTAssertFalse(store.serverNeedsUpdate)
-        XCTAssertEqual(store.providers, ["google"])
+        XCTAssertTrue(store.signInSupported)
 
         SocialFixtureProtocol.handler = { _ in (500, #"{"error":"Temporarily unavailable"}"#) }
         await store.refresh()
@@ -520,7 +524,7 @@ final class SocialTests: XCTestCase {
         SocialFixtureProtocol.handler = { request in
             let value: String
             switch request.url!.path {
-            case "/social/v1/capabilities": value = #"{"providers":["github","google"],"cowboy_login":false}"#
+            case "/social/v1/capabilities": value = #"{"providers":["google"],"cowboy_login":false}"#
             case "/social/v1/me": value = #"{"account":{"id":"11111111-1111-4111-8111-111111111111","handle":"chad","display_name":"Chad"},"identities":[]}"#
             case "/social/v1/friends": value = #"{"friends":[{"account":{"id":"friend","handle":"renzo","display_name":"Renzo"},"agents":[{"id":"agent","owner_id":"friend","name":"Coordinator","discoverable":true}]}]}"#
             case "/social/v1/friend-requests": value = #"{"requests":[{"id":"request","from":{"id":"friend","handle":"rachel","display_name":"Rachel"},"to":{"id":"11111111-1111-4111-8111-111111111111","handle":"chad","display_name":"Chad"},"status":"pending","created_at":"now"}]}"#
@@ -578,28 +582,32 @@ final class SocialTests: XCTestCase {
         XCTAssertNil(store.account)
     }
 
+    /// Sign-in opens Google's own page only: an attacker's page, or GitHub's, which the app used to open, is refused.
     @MainActor
     func testOAuthRefusesProviderImpersonationAndNeverStoresCredential() async throws {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [SocialFixtureProtocol.self]
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel(); SocialFixtureProtocol.handler = nil }
-        SocialFixtureProtocol.handler = { request in
-            if request.url?.path == "/social/v1/capabilities" { return (200, "{\"providers\":[\"github\"]}") }
-            XCTAssertEqual(request.url?.path, "/auth/social/start")
-            XCTAssertNil(request.value(forHTTPHeaderField: "x-cowchat-key"))
-            return (200, "{\"request_id\":\"request\",\"authorization_url\":\"https://attacker.example/login\",\"expires_in\":600}")
+        for page in ["https://attacker.example/login", "https://github.com/login/oauth/authorize"] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [SocialFixtureProtocol.self]
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel(); SocialFixtureProtocol.handler = nil }
+            SocialFixtureProtocol.handler = { request in
+                if request.url?.path == "/social/v1/capabilities" { return (200, "{\"providers\":[\"google\"]}") }
+                XCTAssertEqual(request.url?.path, "/auth/social/start")
+                XCTAssertNil(request.value(forHTTPHeaderField: "x-cowchat-key"))
+                return (200, "{\"request_id\":\"request\",\"authorization_url\":\"\(page)\",\"expires_in\":600}")
+            }
+            let credentials = SocialMemoryCredentials()
+            let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session, hostedCredentialFile: .temporary())
+            await store.refresh()
+            var opened = false
+            let login = store.signIn(open: { _ in opened = true; return true })
+            XCTAssertNotNil(login, page)
+            await login?.value
+            XCTAssertFalse(opened, page)
+            XCTAssertEqual(store.phase, .signedOut, page)
+            XCTAssertNotNil(store.errorMessage, page)
+            XCTAssertNil(credentials.value, page)
         }
-        let credentials = SocialMemoryCredentials()
-        let store = SocialStore(endpoint: URL(string: "wss://fixture.example/ws")!, credentials: credentials, session: session, hostedCredentialFile: .temporary())
-        await store.refresh()
-        var opened = false
-        store.signIn(provider: "github", open: { _ in opened = true; return true })
-        for _ in 0..<100 where store.phase == .awaitingBrowser { try await Task.sleep(nanoseconds: 1_000_000) }
-        XCTAssertFalse(opened)
-        XCTAssertEqual(store.phase, .signedOut)
-        XCTAssertNotNil(store.errorMessage)
-        XCTAssertNil(credentials.value)
     }
 
     @MainActor
@@ -649,14 +657,15 @@ final class SocialTests: XCTestCase {
         let accountJSON = "{\"id\":\"11111111-1111-4111-8111-111111111111\",\"handle\":\"chad\",\"display_name\":\"Chad\"}"
         SocialFixtureProtocol.handler = { request in
             switch request.url!.path {
-            case "/social/v1/capabilities": return (200, "{\"providers\":[\"github\"]}")
+            case "/social/v1/capabilities": return (200, "{\"providers\":[\"google\"]}")
             case "/auth/social/start":
                 let body = try Self.body(request)
                 callbackPort = body["callback_port"] as! Int
                 challenge = body["code_challenge"] as! String
                 XCTAssertTrue((1024...65535).contains(callbackPort))
                 XCTAssertNil(request.value(forHTTPHeaderField: "x-cowchat-key"))
-                return (200, "{\"request_id\":\"request\",\"authorization_url\":\"https://github.com/login/oauth/authorize\",\"expires_in\":600}")
+                XCTAssertEqual(body["provider"] as? String, "google")
+                return (200, "{\"request_id\":\"request\",\"authorization_url\":\"https://accounts.google.com/o/oauth2/v2/auth\",\"expires_in\":600}")
             case "/auth/social/exchange":
                 let body = try Self.body(request)
                 XCTAssertEqual(body["completion_code"] as? String, code)
@@ -675,8 +684,8 @@ final class SocialTests: XCTestCase {
         await store.refresh()
         var activated: SocialSession?
         store.onSessionChanged = { activated = $0 }
-        let login = store.signIn(provider: "github", open: { url in
-            XCTAssertEqual(url.host, "github.com")
+        let login = store.signIn(open: { url in
+            XCTAssertEqual(url.host, "accounts.google.com")
             XCTAssertEqual(exchanges, 0)
             Task {
                 let callback = URL(string: "http://127.0.0.1:\(callbackPort)/cowchat/oauth?request_id=request&completion_code=\(code)")!
@@ -700,15 +709,14 @@ final class SocialTests: XCTestCase {
         defer { fixture.close() }
         let store = fixture.store()
         await store.refresh()
-        XCTAssertEqual(store.identities.map(\.provider), ["github"])
-        XCTAssertEqual(store.availableLinkProviders, ["google"])
+        XCTAssertEqual(store.identities.map(\.provider), [], "The account's GitHub sign-in isn't listed")
+        XCTAssertTrue(store.canLinkGoogle)
         // The page cancels a link under way as it closes, so its render is gone before Link is pressed.
         try autoreleasepool { try render(AccountSettings(social: store, signOut: {}), name: "mac-account-link-provider") }
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertNil(store.linkProvider("github"))
         var activated: SocialSession?
         store.onSessionChanged = { activated = $0 }
-        let linking = store.linkProvider("google", open: { url in
+        let linking = store.linkGoogle(open: { url in
             XCTAssertEqual(url.host, "accounts.google.com")
             XCTAssertEqual(store.savedSession, fixture.original)
             XCTAssertEqual(store.phase, .signedIn)
@@ -720,13 +728,13 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(fixture.exchanges, 1)
         XCTAssertEqual(store.phase, .signedIn)
         XCTAssertNil(store.errorMessage)
-        XCTAssertNil(store.linkingProvider)
+        XCTAssertFalse(store.isLinking)
         XCTAssertEqual(activated?.account.id, fixture.original.account.id)
         XCTAssertEqual(activated?.deviceKey, "csoc_linked")
         XCTAssertNotEqual(activated?.scopeId, fixture.original.scopeId)
         XCTAssertEqual(try fixture.savedCredential()?.deviceKey, "csoc_linked")
-        XCTAssertEqual(store.identities.map(\.provider), ["github", "google"])
-        XCTAssertTrue(store.availableLinkProviders.isEmpty)
+        XCTAssertEqual(store.identities.map(\.provider), ["google"])
+        XCTAssertFalse(store.canLinkGoogle)
         try render(AccountSettings(social: store, signOut: {}), name: "mac-account-linked-providers")
     }
 
@@ -739,7 +747,7 @@ final class SocialTests: XCTestCase {
         await store.refresh()
         var sessionChanges = 0
         store.onSessionChanged = { _ in sessionChanges += 1 }
-        let linking = store.linkProvider("google", open: { _ in
+        let linking = store.linkGoogle(open: { _ in
             Task { await fixture.complete() }
             return true
         })
@@ -749,7 +757,7 @@ final class SocialTests: XCTestCase {
         XCTAssertNotNil(store.errorMessage)
         XCTAssertEqual(store.savedSession, fixture.original)
         XCTAssertEqual(try fixture.savedCredential(), fixture.original)
-        XCTAssertEqual(store.identities.map(\.provider), ["github"])
+        XCTAssertEqual(store.identities.map(\.provider), [])
         XCTAssertEqual(sessionChanges, 0)
     }
 
@@ -760,27 +768,27 @@ final class SocialTests: XCTestCase {
         let store = fixture.store()
         await store.refresh()
         var opened = false
-        let pending = store.linkProvider("google", open: { _ in opened = true; return true })
+        let pending = store.linkGoogle(open: { _ in opened = true; return true })
         for _ in 0..<300 where !opened { try await Task.sleep(nanoseconds: 1_000_000) }
         XCTAssertTrue(opened)
-        XCTAssertEqual(store.linkingProvider, "google")
+        XCTAssertTrue(store.isLinking)
         store.cancelSignIn()
         await pending?.value
         XCTAssertEqual(store.phase, .signedIn)
-        XCTAssertNil(store.linkingProvider)
+        XCTAssertFalse(store.isLinking)
         XCTAssertEqual(store.savedSession, fixture.original)
         XCTAssertEqual(try fixture.savedCredential(), fixture.original)
         XCTAssertEqual(fixture.exchanges, 0)
 
         fixture.exchangeStatus = 409
-        let failed = store.linkProvider("google", open: { _ in
+        let failed = store.linkGoogle(open: { _ in
             Task { await fixture.complete() }
             return true
         })
         await failed?.value
         XCTAssertNotNil(store.errorMessage)
         XCTAssertEqual(store.phase, .signedIn)
-        XCTAssertNil(store.linkingProvider)
+        XCTAssertFalse(store.isLinking)
         XCTAssertEqual(store.savedSession, fixture.original)
         XCTAssertEqual(try fixture.savedCredential(), fixture.original)
     }
@@ -809,7 +817,7 @@ final class SocialTests: XCTestCase {
                 XCTAssertEqual(request.url?.host, "fixture.example")
                 XCTAssertEqual(request.url?.port, 8443)
                 switch request.url!.path {
-                case "/social/v1/capabilities": return (200, #"{"providers":["github","google"]}"#)
+                case "/social/v1/capabilities": return (200, #"{"providers":["google"]}"#)
                 case "/auth/social/start":
                     XCTAssertEqual(request.value(forHTTPHeaderField: "x-cowchat-key"), "csoc_original")
                     let body = try SocialTests.body(request)
@@ -927,7 +935,7 @@ final class SocialTests: XCTestCase {
         }
         let setupBot = #"{"id":"setup-bot","owner_id":"\#(viewer.id)","name":"Chad_DePue_bot","discoverable":true}"#
         let release = #"{"id":"release","owner_id":"\#(viewer.id)","name":"Release bot","discoverable":true}"#
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"],"setup_version":1}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"],"setup_version":1}"#) }
         server.routes["GET /social/v1/me"] = { _ in (200, #"{"account":\#(json(viewer)),"identities":[]}"#) }
         for list in ["friends": "friends", "friend-requests": "requests", "room-invitations": "invitations", "rooms": "rooms"] {
             server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }

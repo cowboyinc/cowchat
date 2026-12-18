@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import CowchatKit
 
-/// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the sign-ins the
-/// account is linked to with Link for the rest, and Sign out. Every button is 36.
+/// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the account's Google
+/// sign-ins with Link when it has none, and Sign out. Every button is 36.
 struct AccountSettings: View {
     @ObservedObject var social: SocialStore
     let signOut: () -> Void
@@ -34,18 +34,18 @@ struct AccountSettings: View {
                 // copy:
                 SettingsListHead(title: "Signed in with")
                 VStack(spacing: 0) {
-                    ForEach(Array(social.identities.enumerated()), id: \.element.provider) { index, identity in
+                    ForEach(Array(social.identities.enumerated()), id: \.element.subject) { index, identity in
                         if index > 0 { AgentHookSeparator() }
-                        SignInRow(provider: identity.provider) {
+                        SignInRow {
                             Text(identity.label)
                                 .gallopText(.bodyS, color: SemanticColor.textTertiary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
                     }
-                    ForEach(Array(social.availableLinkProviders.enumerated()), id: \.element) { index, provider in
-                        if index > 0 || !social.identities.isEmpty { AgentHookSeparator() }
-                        SignInRow(provider: provider) { linkEnd(provider) }
+                    if social.canLinkGoogle {
+                        if !social.identities.isEmpty { AgentHookSeparator() }
+                        SignInRow { linkEnd }
                     }
                 }
                 .gallopCard(cornerRadius: 14)
@@ -60,12 +60,12 @@ struct AccountSettings: View {
         .onChange(of: social.account) { _ in fill() }
         .onChange(of: name) { _ in saveError = nil }
         .onChange(of: handle) { _ in saveError = nil }
-        .onDisappear { if social.linkingProvider != nil { social.cancelLink() } }
+        .onDisappear { if social.isLinking { social.cancelLink() } }
     }
 
-    /// Link on a provider the account isn't linked to, or the wait for the browser with Cancel.
-    @ViewBuilder private func linkEnd(_ provider: String) -> some View {
-        if social.linkingProvider == provider {
+    /// Link on Google when the account has no Google sign-in, or the wait for the browser with Cancel.
+    @ViewBuilder private var linkEnd: some View {
+        if social.isLinking {
             HStack(spacing: 8) {
                 GallopSpinner().frame(width: 16, height: 16)
                 // copy:
@@ -75,13 +75,11 @@ struct AccountSettings: View {
             }
         } else {
             // copy:
-            Button("Link") { social.linkProvider(provider) }
+            Button("Link") { social.linkGoogle() }
                 .buttonStyle(CowchatPillButtonStyle())
-                .disabled(social.busy || social.linkingProvider != nil)
-                .macAccessibleAction(label: "Link \(SignInProvider.name(of: provider))",
-                                     isEnabled: !social.busy && social.linkingProvider == nil) {
-                    social.linkProvider(provider)
-                }
+                .disabled(social.busy)
+                // copy:
+                .macAccessibleAction(label: "Link Google", isEnabled: !social.busy) { social.linkGoogle() }
         }
     }
 
@@ -89,7 +87,7 @@ struct AccountSettings: View {
     private var trimmedHandle: String { SocialAPI.normalizedHandle(handle) }
 
     private var canSave: Bool {
-        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && social.linkingProvider == nil
+        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && !social.isLinking
             && (trimmedName != social.account?.displayName || trimmedHandle != social.account?.handle)
     }
 
@@ -119,22 +117,16 @@ struct SettingsListHead: View {
     }
 }
 
-/// A sign-in provider's name as the Account page writes it.
-enum SignInProvider {
-    // copy:
-    static func name(of provider: String) -> String { provider == "github" ? "GitHub" : "Google" }
-}
-
-/// One sign-in on the Account page, drawn as the agents rows are: 12 above and below a 36 line holding the provider's
-/// mark in a 24 box, 12, its name in Body M, and the row's end.
+/// One Google sign-in on the Account page, drawn as the agents rows are: 12 above and below a 36 line holding Google's
+/// mark in a 24 box, 12, Google in Body M, and the row's end.
 private struct SignInRow<End: View>: View {
-    let provider: String
     @ViewBuilder let end: () -> End
 
     var body: some View {
         HStack(spacing: 12) {
-            ProviderMark(provider: provider).frame(width: 24, height: 24)
-            Text(SignInProvider.name(of: provider)).gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1)
+            GoogleMark().frame(width: 24, height: 24)
+            // copy:
+            Text("Google").gallopText(.bodyM, color: SemanticColor.textPrimary).lineLimit(1)
             Spacer(minLength: 12)
             end()
         }

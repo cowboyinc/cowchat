@@ -92,7 +92,7 @@ final class RoomPageRenderTests: XCTestCase {
         let account = { (person: SocialAccount) in
             #"{"id":"\#(person.id)","handle":"\#(person.handle)","display_name":"\#(person.displayName)"}"#
         }
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"],"sender_stamps":true}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"],"sender_stamps":true}"#) }
         server.routes["GET /social/v1/me"] = { [chad] _ in (200, #"{"account":\#(account(chad)),"identities":[]}"#) }
         for list in ["friends": "friends", "friend-requests": "requests", "agents": "agents",
                      "room-invitations": "invitations"] {

@@ -10,7 +10,7 @@ private final class MemoryCredentials: CowchatCredentialStore {
 }
 
 /// The app's side of the debug-only allowance for servers on this Mac (`DebugLoopback`): sign-in takes the server's
-/// own loopback stand-in for GitHub only while it is on, and the hooks' key file takes a loopback `ws://` address only
+/// own loopback stand-in for Google only while it is on, and the hooks' key file takes a loopback `ws://` address only
 /// then. While it is off, both judge as a release build does.
 final class DebugLoopbackAppTests: XCTestCase {
     private var saved: DebugLoopback.Settings?
@@ -41,36 +41,33 @@ final class DebugLoopbackAppTests: XCTestCase {
     @MainActor
     func testSignInTakesTheLoopbackStandInOnlyWhileOn() {
         let standIn = URL(string: "http://127.0.0.1:19231/debug/oauth/authorize?client_id=cowchat-debug")!
+        let google = URL(string: "https://accounts.google.com/o/oauth2/v2/auth?client_id=x")!
         let github = URL(string: "https://github.com/login/oauth/authorize?client_id=x")!
 
         let release = store(endpoint: "wss://chat.example/ws")
-        XCTAssertTrue(release.isProviderPage(github, provider: "github"))
-        XCTAssertFalse(release.isProviderPage(standIn, provider: "github"))
-        XCTAssertFalse(release.isProviderPage(URL(string: "http://github.com/login/oauth/authorize")!, provider: "github"))
-        XCTAssertFalse(release.isProviderPage(github, provider: "google"))
+        XCTAssertTrue(release.isProviderPage(google))
+        XCTAssertFalse(release.isProviderPage(github), "GitHub's page is no sign-in of the app's")
+        XCTAssertFalse(release.isProviderPage(standIn))
+        XCTAssertFalse(release.isProviderPage(URL(string: "http://accounts.google.com/o/oauth2/v2/auth")!))
 
         turnOn()
         let loopback = store(endpoint: "ws://127.0.0.1:19231/ws")
-        XCTAssertTrue(loopback.isProviderPage(standIn, provider: "github"))
-        XCTAssertTrue(loopback.isProviderPage(github, provider: "github"))
-        XCTAssertFalse(loopback.isProviderPage(standIn, provider: "google"))
-        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!,
-                                               provider: "github"))
-        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://10.0.0.5:19231/debug/oauth/authorize")!,
-                                               provider: "github"))
-        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19231/elsewhere")!, provider: "github"))
+        XCTAssertTrue(loopback.isProviderPage(standIn))
+        XCTAssertTrue(loopback.isProviderPage(google))
+        XCTAssertFalse(loopback.isProviderPage(github))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://10.0.0.5:19231/debug/oauth/authorize")!))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19231/elsewhere")!))
 
         // Signed out, Settings can point the store at another server. Its plain http page is never the stand-in's.
         let remote = store(endpoint: "wss://chat.example:19231/ws")
-        XCTAssertFalse(remote.isProviderPage(URL(string: "http://chat.example:19231/debug/oauth/authorize")!,
-                                             provider: "github"))
-        XCTAssertTrue(remote.isProviderPage(github, provider: "github"))
+        XCTAssertFalse(remote.isProviderPage(URL(string: "http://chat.example:19231/debug/oauth/authorize")!))
+        XCTAssertTrue(remote.isProviderPage(google))
 
         // Nor is a second server on this Mac chosen in Settings: only the one given at launch gets the secret.
         let other = store(endpoint: "ws://127.0.0.1:19999/ws")
-        XCTAssertFalse(other.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!,
-                                            provider: "github"))
-        XCTAssertTrue(other.isProviderPage(standIn, provider: "github"))
+        XCTAssertFalse(other.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!))
+        XCTAssertTrue(other.isProviderPage(standIn))
     }
 
     func testCaptureArgumentsNeedTheTestHome() {
@@ -108,11 +105,11 @@ final class DebugLoopbackAppTests: XCTestCase {
                                  newRequest: request) { followed = $0 }
             return followed
         }
-        let callback = follow("http://127.0.0.1:19231/auth/social/github/callback?state=s&code=c")
+        let callback = follow("http://127.0.0.1:19231/auth/social/google/callback?state=s&code=c")
         XCTAssertNotNil(callback)
         XCTAssertNil(callback?.value(forHTTPHeaderField: DebugLoopback.oauthSecretHeader))
         XCTAssertNil(follow("http://attacker.example/steal"))
-        XCTAssertNil(follow("https://github.com/login/oauth/authorize"))
+        XCTAssertNil(follow("https://accounts.google.com/o/oauth2/v2/auth"))
     }
 
     @MainActor

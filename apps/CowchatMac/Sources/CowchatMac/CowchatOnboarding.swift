@@ -108,9 +108,8 @@ struct CowchatSetupWizard: View {
 
     // MARK: Signed out
 
-    /// The signed-out page: what Cowchat does, then a door for each provider, and Local rooms under the card. While
-    /// the browser is out, the pressed door waits and the link cancels. Once signed in, the card waits while the
-    /// account's setup loads.
+    /// The signed-out page: what Cowchat does, then Google's door, and Local rooms under the card. While the browser
+    /// is out, the door waits and the link cancels. Once signed in, the card waits while the account's setup loads.
     private var login: some View {
         VStack(spacing: 0) {
             SetupTitle(
@@ -130,11 +129,11 @@ struct CowchatSetupWizard: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-            } else if social.providers.isEmpty {
+            } else if !social.signInSupported {
                 // copy:
                 SetupCard { notice("Sign-in is unavailable on this server right now.") }
             } else {
-                SetupCard { doors }
+                SetupCard { door }
             }
             failure(social.errorMessage, retry: social.phase == .signedIn ? { Task { await recover() } } : nil)
             switch social.phase {
@@ -150,30 +149,26 @@ struct CowchatSetupWizard: View {
         }
     }
 
-    /// A door for each provider the server offers: the provider's mark and name, centred together. The pressed door
-    /// waits for the browser with a spinner in place of its mark, and both doors are disabled meanwhile.
-    private var doors: some View {
-        VStack(spacing: 12) {
-            ForEach(social.providers, id: \.self) { provider in
-                let waiting = social.phase == .awaitingBrowser && social.signInProvider == provider
-                Button { social.signIn(provider: provider) } label: {
-                    HStack(spacing: 8) {
-                        if waiting {
-                            GallopSpinner().frame(width: 16, height: 16)
-                        } else {
-                            ProviderMark(provider: provider)
-                        }
-                        // copy:
-                        Text(waiting ? "Waiting for your browser"
-                             : "Continue with \(provider == "github" ? "GitHub" : "Google")")
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
+    /// Google's door: its mark and Continue with Google, centred together. While the browser is out it waits, with a
+    /// spinner in place of the mark, and is disabled.
+    private var door: some View {
+        let waiting = social.phase == .awaitingBrowser
+        // copy:
+        let title = waiting ? "Waiting for your browser" : "Continue with Google"
+        return Button { social.signIn() } label: {
+            HStack(spacing: 8) {
+                if waiting {
+                    GallopSpinner().frame(width: 16, height: 16)
+                } else {
+                    GoogleMark()
                 }
-                .buttonStyle(CowchatPillButtonStyle(identity: true))
-                .disabled(social.phase != .signedOut)
+                Text(title).lineLimit(1)
             }
+            .frame(maxWidth: .infinity)
         }
+        .buttonStyle(CowchatPillButtonStyle(identity: true))
+        .disabled(social.phase != .signedOut)
+        .macAccessibleAction(label: title, isEnabled: social.phase == .signedOut) { social.signIn() }
     }
 
     /// A card that can only say why sign-in can't go on, with Try again as its one button.
@@ -480,15 +475,13 @@ private struct SetupLink: View {
     }
 }
 
-/// A sign-in provider's mark at 20, from `Bundled/Icons/providers`: Google's in its own colours, GitHub's in the
-/// door's Text/Primary. Settings' Account page draws it beside each sign-in.
-struct ProviderMark: View {
-    let provider: String
-
+/// Google's mark at 20, in its own colours, from `Bundled/Icons/providers`. Settings' Account page draws it beside each
+/// Google sign-in.
+struct GoogleMark: View {
     var body: some View {
         Group {
-            if let image = Self.image(for: provider) {
-                Image(nsImage: image).resizable().scaledToFit().foregroundStyle(SemanticColor.textPrimary)
+            if let image = Self.image {
+                Image(nsImage: image).resizable().scaledToFit()
             } else {
                 Color.clear
             }
@@ -497,15 +490,8 @@ struct ProviderMark: View {
         .accessibilityHidden(true)
     }
 
-    @MainActor private static var images: [String: NSImage] = [:]
-
-    @MainActor private static func image(for provider: String) -> NSImage? {
-        if let image = images[provider] { return image }
-        guard let url = SeasonFontProvider.resourceBundle(searching: SeasonFontProvider.resourceBundleCandidates)?
-            .url(forResource: "Icons/providers/\(provider)", withExtension: "svg"),
-            let image = NSImage(contentsOf: url) else { return nil }
-        image.isTemplate = provider == "github"
-        images[provider] = image
-        return image
-    }
+    @MainActor private static let image: NSImage? = SeasonFontProvider
+        .resourceBundle(searching: SeasonFontProvider.resourceBundleCandidates)?
+        .url(forResource: "Icons/providers/google", withExtension: "svg")
+        .flatMap(NSImage.init(contentsOf:))
 }

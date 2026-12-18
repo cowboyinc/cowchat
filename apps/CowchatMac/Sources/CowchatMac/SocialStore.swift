@@ -5,16 +5,16 @@ import CowchatKit
 @MainActor
 final class SocialStore: ObservableObject {
     enum Phase: Equatable { case signedOut, awaitingBrowser, signedIn }
+    /// What the browser is out for: signing in, or linking another Google account to the signed-in account.
     enum OAuthFlow: Equatable {
         case signIn
-        case link(provider: String, accountID: String)
+        case link(accountID: String)
     }
     @Published private(set) var phase: Phase = .signedOut
     @Published private(set) var endpoint: URL
     @Published private(set) var account: SocialAccount?
-    @Published private(set) var providers: [String] = []
-    /// The provider the last sign-in went through, whose door shows the wait for the browser.
-    @Published private(set) var signInProvider: String?
+    /// Whether the server offers Google sign-in, the only sign-in the app uses.
+    @Published private(set) var signInSupported = false
     @Published private(set) var serverNeedsUpdate = false
     @Published private(set) var setupSupported = false
     @Published private(set) var handleAvailabilitySupported = false
@@ -43,6 +43,8 @@ final class SocialStore: ObservableObject {
     @Published private(set) var managedBotID: String?
     /// Called when the account's setup is loaded or forgotten.
     var onSetupChanged: ((SocialSetup?) -> Void)?
+    /// The account's Google sign-ins, each by its subject. A GitHub sign-in from before Google was the only one isn't
+    /// listed.
     @Published private(set) var identities: [SocialMe.Identity] = []
     @Published private(set) var oauthFlow: OAuthFlow?
     @Published private(set) var friends: [SocialFriend] = []
@@ -102,7 +104,7 @@ final class SocialStore: ObservableObject {
         guard savedSession == nil, endpoint != self.endpoint else { return }
         cancelSignIn()
         self.endpoint = endpoint
-        providers = []
+        signInSupported = false
         serverNeedsUpdate = false
         setupSupported = false
         senderStampsSupported = false
@@ -110,13 +112,15 @@ final class SocialStore: ObservableObject {
         errorMessage = nil
     }
 
-    var availableLinkProviders: [String] {
-        providers.filter { provider in !identities.contains(where: { $0.provider == provider }) }
+    /// Whether Settings offers to link Google: the server offers it and the account has no Google sign-in yet.
+    var canLinkGoogle: Bool {
+        signInSupported && !identities.contains { $0.provider == SocialSignIn.provider }
     }
 
-    var linkingProvider: String? {
-        if case .link(let provider, _) = oauthFlow { return provider }
-        return nil
+    /// Whether a link waits for the browser.
+    var isLinking: Bool {
+        if case .link = oauthFlow { return true }
+        return false
     }
 
     private func boundAPI() throws -> SocialAPI { try SocialAPI(endpoint: endpoint, key: savedSession?.deviceKey, session: session) }
@@ -173,7 +177,7 @@ final class SocialStore: ObservableObject {
             friendLinksSupported = capabilities.friendLinks == true
             senderStampsSupported = capabilities.senderStamps == true
             sessionWakeSupported = capabilities.sessionWake == 1
-            providers = capabilities.providers.filter { ["github", "google"].contains($0) }
+            signInSupported = capabilities.providers.contains(SocialSignIn.provider)
             errorMessage = nil
             guard savedSession != nil else { return }
             let me: SocialMe = try await boundAPI.social(["me"])
@@ -196,7 +200,7 @@ final class SocialStore: ObservableObject {
                 guard ticket == generation, !Task.isCancelled else { return }
             }
             if account == accountAtStart { try saveAccount(me.account) }
-            identities = me.identities
+            identities = me.identities.filter { $0.provider == SocialSignIn.provider }
             friends = friendList.friends
             requests = requestList.requests.filter { $0.status == "pending" }
             agents = agentList.agents
@@ -221,7 +225,7 @@ final class SocialStore: ObservableObject {
                 serverNeedsUpdate = true
                 senderStampsSupported = false
                 sessionWakeSupported = false
-                providers = []
+                signInSupported = false
                 errorMessage = nil
                 return
             }
@@ -229,21 +233,21 @@ final class SocialStore: ObservableObject {
         }
     }
 
+    /// Continue with Google, signed out.
     @discardableResult
-    func signIn(provider: String, open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
-        guard providers.contains(provider), phase == .signedOut else { return nil }
-        signInProvider = provider
-        return startOAuth(provider: provider, flow: .signIn, open: open)
+    func signIn(open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
+        guard signInSupported, phase == .signedOut else { return nil }
+        return startOAuth(flow: .signIn, open: open)
     }
 
+    /// Link on Google in Settings: the Google account the person picks joins the signed-in account.
     @discardableResult
-    func linkProvider(_ provider: String, open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
-        guard phase == .signedIn, !busy, oauthFlow == nil, let savedSession,
-              availableLinkProviders.contains(provider) else { return nil }
-        return startOAuth(provider: provider, flow: .link(provider: provider, accountID: savedSession.account.id), open: open)
+    func linkGoogle(open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
+        guard phase == .signedIn, !busy, oauthFlow == nil, let savedSession, canLinkGoogle else { return nil }
+        return startOAuth(flow: .link(accountID: savedSession.account.id), open: open)
     }
 
-    private func startOAuth(provider: String, flow: OAuthFlow, open: @escaping (URL) -> Bool) -> Task<Void, Never> {
+    private func startOAuth(flow: OAuthFlow, open: @escaping (URL) -> Bool) -> Task<Void, Never> {
         cancelSignIn()
         let ticket = generation
         let previousSession = savedSession
@@ -257,12 +261,12 @@ final class SocialStore: ObservableObject {
                 oauthCallback = callback
                 defer { callback.cancel(); if ticket == generation { oauthCallback = nil } }
                 let result = try await SocialSignIn.run(
-                    api: boundAPI, provider: provider, callback: callback, authenticated: flow != .signIn,
-                    allowsPage: { [weak self] url in self?.isProviderPage(url, provider: provider) ?? false }, open: open)
+                    api: boundAPI, intent: flow == .signIn ? .signIn : .link, callback: callback,
+                    allowsPage: { [weak self] url in self?.isProviderPage(url) ?? false }, open: open)
                 guard ticket == generation, !Task.isCancelled else { return }
-                let key = result.deviceKey
+                guard let key = result.deviceKey else { throw CowchatConnectionError.invalidResponse }
                 let account = result.account
-                if case .link(_, let accountID) = flow, account.id != accountID {
+                if case .link(let accountID) = flow, account.id != accountID {
                     throw CowchatConnectionError.transport("The linked provider returned a different Cowchat account. Your current sign-in was kept.")
                 }
                 // Another account signing in on this Mac: the old account's key leaves the Mac before the server is
@@ -294,17 +298,17 @@ final class SocialStore: ObservableObject {
         return task
     }
 
-    /// Whether the server sent sign-in to its provider's own page: GitHub's or Google's, over https. A debug build
-    /// against servers on this Mac (`DebugLoopback`) also takes the server's stand-in for GitHub, over plain http on
-    /// the loopback server given at launch only, whatever server Settings names now.
-    nonisolated func isProviderPage(_ url: URL, provider: String) -> Bool {
+    /// Whether the server sent sign-in to Google's own page over https. A debug build against servers on this Mac
+    /// (`DebugLoopback`) also takes the server's stand-in for Google, over plain http on the loopback server given at
+    /// launch only, whatever server Settings names now.
+    nonisolated func isProviderPage(_ url: URL) -> Bool {
         #if DEBUG
-        if url.user == nil, url.password == nil, DebugLoopback.current != nil, provider == "github",
+        if url.user == nil, url.password == nil, DebugLoopback.current != nil,
            DebugLoopback.allowsSignInPage(url), DebugLoopback.isLaunchServer(url), url.path == "/debug/oauth/authorize" {
             return true
         }
         #endif
-        return SocialSignIn.isProviderPage(url, provider: provider)
+        return SocialSignIn.isProviderPage(url)
     }
 
     /// Opens a provider's sign-in page in the browser. A debug build against servers on this Mac opens no browser: the
@@ -469,7 +473,7 @@ final class SocialStore: ObservableObject {
             senderStampsSupported = capabilities.senderStamps == true
             sessionWakeSupported = capabilities.sessionWake == 1
             serverNeedsUpdate = false
-            providers = capabilities.providers.filter { ["github", "google"].contains($0) }
+            signInSupported = capabilities.providers.contains(SocialSignIn.provider)
             guard phase == .signedIn, setupSupported else { return }
             let result: SetupReply = try await api.social(["setup"])
             guard ticket == generation, !Task.isCancelled else { return }

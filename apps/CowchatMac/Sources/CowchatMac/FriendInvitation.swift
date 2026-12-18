@@ -83,11 +83,14 @@ struct FriendInvitationConfirmation: View {
                 Button("Cancel sign-in") { social.cancelSignIn() }
             } else if social.phase == .signedOut {
                 Text("Sign in to preview this invitation. You will confirm before a friend request is sent.").gallopText(.bodyM)
-                ForEach(social.providers, id: \.self) { provider in
-                    Button("Continue with \(provider == "github" ? "GitHub" : "Google")") { social.signIn(provider: provider) }
+                if social.signInSupported {
+                    Button("Continue with Google") { social.signIn() }
                         .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                        .macAccessibleAction(label: "Continue with Google") { social.signIn() }
+                } else {
+                    Button("Load sign-in options") { Task { await social.refresh() } }
+                        .macAccessibleAction(label: "Load sign-in options") { Task { await social.refresh() } }
                 }
-                if social.providers.isEmpty { Button("Load sign-in options") { Task { await social.refresh() } } }
             } else if let confirmation, confirmation.matches(invitation: invitation, scopeID: social.savedSession?.scopeId) {
                 let preview = confirmation.preview
                 Text("\(preview.account.displayName) (@\(preview.account.handle))").gallopText(.bodyL)

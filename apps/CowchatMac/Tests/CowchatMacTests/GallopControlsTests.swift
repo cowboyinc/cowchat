@@ -612,7 +612,7 @@ final class GallopControlsTests: XCTestCase {
             let listed = ["Patrick_Mandia_bot", "Release bot"].prefix(bots).enumerated().map { index, name in
                 #"{"id":"bot-\#(index)","owner_id":"me","name":"\#(name)","discoverable":true}"#
             }
-            server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+            server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
             server.routes["GET /social/v1/me"] = { _ in
                 (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
             }
