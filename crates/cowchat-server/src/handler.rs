@@ -1099,7 +1099,8 @@ fn append_error(req_id: Option<&str>, error: crate::store::StoreError) -> Frame 
 /// (the person, or the owner of the bot or session) and a session's
 /// `sender_harness`. A guest is an agent with no account. An API key gets no
 /// stamp. Every path that stores a message calls this, so a decision or a
-/// thinking pulse names its sender as an ordinary message does.
+/// thinking pulse names its sender as an ordinary message does. It also drops
+/// a client's `too_large`, which only a history row sent in brief carries.
 fn stamp_sender(
     metadata: &mut serde_json::Value,
     store: &Store,
@@ -1109,6 +1110,7 @@ fn stamp_sender(
         fields.remove("sender_kind");
         fields.remove("sender_account_id");
         fields.remove("sender_harness");
+        fields.remove("too_large");
     }
     let principal = store.social_principal(agent_api_key);
     let guest = agent_api_key.starts_with(crate::store::social::GUEST_PREFIX);
@@ -1370,7 +1372,7 @@ pub(crate) async fn handle_send_message(
             req_id,
             ErrorPayload::new(
                 ErrorCode::InvalidPayload,
-                "message metadata, with its mentions, exceeds 16 KiB",
+                "message metadata, as it is stored, exceeds 16 KiB",
             ),
         );
     }
@@ -1593,7 +1595,8 @@ async fn handle_thinking(
 /// A history row too large for a reply of its own, in brief. It keeps its ID,
 /// room, time and sequence, its sender's ID and name and the sender fields the
 /// server stamps, each cut to 100 characters, and its `type`. Its text is a
-/// note that it is too large to show.
+/// note that it is too large to show, and `too_large` in its metadata marks
+/// it as that note and not a message with the same text.
 fn too_large_to_show(message: &ChatMessage) -> ChatMessage {
     let clip = |text: &str| text.chars().take(100).collect::<String>();
     let mut metadata = serde_json::Map::new();
@@ -1602,6 +1605,7 @@ fn too_large_to_show(message: &ChatMessage) -> ChatMessage {
             metadata.insert(key.to_owned(), clip(value).into());
         }
     }
+    metadata.insert("too_large".to_owned(), true.into());
     ChatMessage {
         message_id: message.message_id.clone(),
         room_id: message.room_id.clone(),
