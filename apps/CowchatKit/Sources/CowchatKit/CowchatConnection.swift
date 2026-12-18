@@ -348,12 +348,25 @@ public final class CowchatConnection: CowchatConnectionProtocol {
         limit: Int = 100,
         before: String? = nil
     ) async throws -> [ChatMessage] {
-        var requestPayload: Payload = [
-            "bounded_pages": true,
-            "room_id": roomID,
-            "limit": limit,
-        ]
-        if let before { requestPayload["before"] = before }
+        var first: Payload = ["room_id": roomID]
+        if let before { first["before"] = before }
+        return try await boundedHistory(first, limit: limit)
+    }
+
+    /// Asked for in bounded pages, as the newest page is, so no reply outgrows the transport's frame.
+    public func history(roomID: String, limit: Int, beforeSeq: Int?, kinds: [String]) async throws -> [ChatMessage] {
+        var first: Payload = ["room_id": roomID]
+        if !kinds.isEmpty { first["kinds"] = kinds }
+        if let beforeSeq { first["before_seq"] = beforeSeq }
+        return try await boundedHistory(first, limit: limit)
+    }
+
+    /// Up to `limit` of a room's messages, oldest first, from the point `first` names. Each reply is a page the server
+    /// keeps small enough for one frame (`bounded_pages`); while it says there is more, the next page is asked for below
+    /// the oldest message so far, until `limit` is reached.
+    private func boundedHistory(_ first: Payload, limit: Int) async throws -> [ChatMessage] {
+        var requestPayload = first
+        requestPayload["bounded_pages"] = true
         var messages: [ChatMessage] = []
         var previousCursor: Int?
         repeat {
@@ -372,14 +385,6 @@ public final class CowchatConnection: CowchatConnectionProtocol {
             requestPayload["before_seq"] = previousCursor
         } while true
         return messages
-    }
-
-    public func history(roomID: String, limit: Int, beforeSeq: Int?, kinds: [String]) async throws -> [ChatMessage] {
-        var body: Payload = ["room_id": roomID, "limit": limit]
-        if !kinds.isEmpty { body["kinds"] = kinds }
-        if let beforeSeq { body["before_seq"] = beforeSeq }
-        let payload = try await request(type: "get_history", payload: body)
-        return try decode([ChatMessage].self, from: payload["messages"] ?? [])
     }
 
     public func history(roomID: String, limit: Int, sinceSeq: Int) async throws -> [ChatMessage] {

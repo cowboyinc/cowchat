@@ -849,7 +849,8 @@ final class ConnectionProfileTests: XCTestCase {
         credentialStore: TestCredentialStore,
         cleanup: () -> Void
     ) {
-        let suiteName = "ConnectionProfileTests.\(UUID().uuidString)"
+        // Profile saves synchronize to disk. Keep these suites in the test's writable temporary directory.
+        let suiteName = FileManager.default.temporaryDirectory.appendingPathComponent("ConnectionProfileTests.\(UUID())").path
         let defaults = UserDefaults(suiteName: suiteName)!
         let credentialStore = TestCredentialStore()
         let idGenerator = TestCloudAccountIDGenerator(accountIDs)

@@ -128,7 +128,7 @@ struct InboxPage: View {
                  select: { select(item) },
                  toggleRead: { toggleRead(item) },
                  done: item.isOpenInvitation ? nil : { done(item) },
-                 decline: item.isOpenInvitation ? { decline(item) } : nil)
+                 decline: item.isOpenInvitation && social.canPerform ? { decline(item) } : nil)
     }
 
     private func title(of item: InboxItem) -> String {
@@ -201,6 +201,7 @@ struct InboxRow: View {
                     case .decline: decline?()
                     }
                 }
+                .disabled(item.isOpenInvitation && decline == nil)
             }
             .macAccessibleAction(label: accessibilityLabel, value: isUnread ? "Unread" : nil,
                                  namedActions: done.map { [MacNamedAction(name: "Done", action: $0)] } ?? [],
@@ -246,7 +247,7 @@ struct InboxRowFace: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             InboxTitleLine(title: title, isUnread: isUnread)
                                 .layoutPriority(1)
-                            if !room.isEmpty {
+                            if !item.isInvitation && !room.isEmpty {
                                 Text(room)
                                     .gallopText(.bodyS, color: SemanticColor.textTertiary)
                                     .lineLimit(1)
@@ -260,7 +261,11 @@ struct InboxRowFace: View {
                                     .fixedSize()
                             }
                         }
-                        InboxMessageLine(message: item.message)
+                        if item.isInvitation {
+                            InboxInvitationLine(room: item.roomName)
+                        } else {
+                            InboxMessageLine(message: item.message)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -373,6 +378,21 @@ struct InboxTitleLine: View {
     }
 }
 
+/// Only the room name yields space on a narrow invitation row.
+struct InboxInvitationLine: View {
+    let room: String
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Text(InboxItem.invitationPrefix).fixedSize()
+            Text(room).lineLimit(1).truncationMode(.tail)
+            Text(".").fixedSize()
+        }
+        .gallopText(.bodyS, color: SemanticColor.textTertiary)
+        .frame(height: 20)
+    }
+}
+
 /// An item's one line of what it says, in Body S, Text/Tertiary.
 struct InboxMessageLine: View {
     let message: String
@@ -422,7 +442,7 @@ struct InboxDetailPane: View {
         case let .invitation(item):
             if let invitation = inbox.invitation(for: item) {
                 InboxInvitationPane(item: item, invitation: invitation, sessions: sessions, social: workspace.social)
-                    .id(item.id)
+                    .id([workspace.social.savedSession?.scopeId, invitation.roomId, invitation.id])
             } else {
                 quietLine("")
             }
@@ -460,6 +480,7 @@ private struct InboxRoomPane: View {
                 .environmentObject(store)
                 .environment(\.composerFocusesOnAppear, false)
                 .environment(\.roomOffersPeople, false)
+                .environment(\.roomSaysWhenItsMessageIsMissing, true)
                 .id("\(server.rawValue).\(room.id)")
         } else {
             GallopSpinner()
@@ -468,66 +489,48 @@ private struct InboxRoomPane: View {
     }
 }
 
-/// An open invitation on the Inbox's right side: the room's name with who invited under it, the person's live
-/// sessions to join with, and Decline and Join. No session is picked at first; pressing a session picks it and pressing
-/// it again unpicks it, and Join works with none picked. The room itself isn't shown, since the person may not be able
-/// to open it before they join. While everything fits, Decline and Join sit under the sessions. When the sessions run
-/// past the pane's height, as after Show more, they scroll between the heading and the buttons, which stay at the
-/// pane's foot.
+/// The invitation stays beside the Inbox list. The picker owns the scroll view, keeping both actions visible.
 struct InboxInvitationPane: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     let item: InboxItem
     let invitation: SocialRoomInvitation
     @ObservedObject var sessions: LiveSessions
-    /// The account's requests, which Join and Decline wait for, since only one runs at a time.
     @ObservedObject var social: SocialStore
-    @State private var session: String?
-    @State private var showsAllSessions = false
-    /// The request the person started here, which `busy`, shared with every request, can't tell apart.
+    @State private var selection = SessionSelection()
     @State private var running: Request?
 
     private enum Request { case accept, decline }
 
-    /// The column's width, the Join sheet's.
     static let width: CGFloat = 480
+    private var busy: Bool { !social.canPerform || running != nil }
+    private var liveIDs: Set<String> { Set(sessions.sessions.map(\.id)) }
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            VStack(alignment: .leading, spacing: 20) {
-                heading
-                if !sessions.sessions.isEmpty { sessionChoice }
-                foot
-            }
-            VStack(alignment: .leading, spacing: 20) {
-                heading
-                ScrollView {
-                    sessionChoice
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 20) {
+            heading
+            if !sessions.sessions.isEmpty {
+                SheetGroup(label: "Add sessions") {
+                    SessionPicker(sessions: sessions.sessions, names: sessions.roomNames,
+                                  selection: $selection, busy: busy)
                 }
-                .scrollIndicators(.automatic)
-                foot
+                Spacer(minLength: 0)
             }
+            foot
         }
         .frame(maxWidth: Self.width, alignment: .leading)
         .padding(.top, PageLayout.titleTop)
         .padding(.bottom, 20)
-        // Where a room's header puts its title, beside the list.
         .padding(.leading, 18)
         .padding(.trailing, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    /// This invitation's own Join or Decline error, then Decline and Join.
-    private var foot: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let failure = workspace.invitationFailure, failure.itemID == item.id {
-                Text(failure.message)
-                    .gallopText(.caption, color: SemanticColor.textError)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            buttons
+        .onChange(of: liveIDs) { selection.reconcile(live: $0) }
+        #if DEBUG
+        .task {
+            guard let scene = DebugScreens.feedScene, scene.pending, invitation.roomName == scene.room else { return }
+            scene.prepare(&selection, sessions: sessions.sessions, names: sessions.roomNames, rooms: social.rooms)
+            if scene == .joinError, scene.hasEndedPick(selection, among: sessions.sessions) { accept() }
         }
+        #endif
     }
 
     private var heading: some View {
@@ -535,87 +538,65 @@ struct InboxInvitationPane: View {
             Text(invitation.roomName)
                 .gallopText(.h4, color: SemanticColor.textPrimary)
                 .lineLimit(1)
-                .truncationMode(.tail)
-            // copy:
             Text("Invited by \(invitation.from.displayName)")
                 .gallopText(.bodyM, color: SemanticColor.textTertiary)
                 .lineLimit(1)
-                .truncationMode(.tail)
             if invitation.slackConnected {
-                // copy:
                 Text("Messages here also go to Slack")
                     .gallopText(.bodyS, color: SemanticColor.textTertiary)
             }
         }
     }
 
-    private var sessionChoice: some View {
-        let all = sessions.sessions
-        let picked = LiveSessions.pick(from: all)
-        let hidden = all.count - picked.count
-        return VStack(alignment: .leading, spacing: 4) {
-            // copy:
-            Text("Add a session")
-                .gallopText(.caption, color: SemanticColor.textTertiary)
-            VStack(spacing: 0) {
-                ForEach(Array((showsAllSessions ? all : picked).enumerated()), id: \.element.id) { index, live in
-                    if index > 0 { PageRowSeam() }
-                    SheetChoiceRow(name: sessions.name(of: live), fact: live.place, isChosen: session == live.id) {
-                        session = session == live.id ? nil : live.id
-                    } mark: {
-                        HarnessMark(harness: live.harness, size: 24)
-                    }
-                    .namingFirst()
-                }
-                if hidden > 0 {
-                    SessionsMoreRow(title: LiveSessions.moreTitle(hidden: hidden, showsAll: showsAllSessions),
-                                    indent: SheetChoiceRow<EmptyView>.nameLeading, surface: .page) {
-                        showsAllSessions.toggle()
+    private var foot: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let ended = selection.endedMessage {
+                HStack {
+                    Text(ended).gallopText(.caption, color: SemanticColor.textError)
+                    if sessions.sessions.isEmpty {
+                        Spacer()
+                        Button("Clear") { selection.clear() }
+                            .buttonStyle(CowchatPillButtonStyle())
+                            .disabled(busy)
+                            .macAccessibleAction(label: "Clear", isEnabled: !busy) { selection.clear() }
                     }
                 }
+            } else if let failure = workspace.invitationFailure, failure.itemID == item.id {
+                Text(failure.message)
+                    .gallopText(.caption, color: SemanticColor.textError)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 10) {
+                Button("Decline", action: decline)
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .disabled(busy)
+                    .macAccessibleAction(label: "Decline", isEnabled: !busy, action: decline)
+                if !sessions.sessions.isEmpty { Spacer(minLength: 0) }
+                SessionSubmitButton(title: "Join", enabled: selection.canSubmit(joining: true, busy: busy),
+                                    running: running == .accept, submit: accept)
             }
         }
     }
 
-    /// Decline at the left and Join at the right, 36 pills. While the person's Join runs, Join shows a spinner before
-    /// its label. While either runs, or another account request does, both are disabled.
-    private var buttons: some View {
-        let accepting = running == .accept
-        let unavailable = social.busy || running != nil
-        return HStack(spacing: 10) {
-            // copy:
-            Button("Decline") { start(.decline) { _ = await workspace.decline(item) } }
-                .macAccessibleAction(label: "Decline", isEnabled: !unavailable) {
-                    start(.decline) { _ = await workspace.decline(item) }
-                }
-            Spacer(minLength: 0)
-            Button { start(.accept, accept) } label: {
-                HStack(spacing: 6) {
-                    if accepting {
-                        GallopSpinner(color: SemanticColor.buttonPrimaryIconDefault).frame(width: 16, height: 16)
-                    }
-                    // copy:
-                    Text("Join")
-                }
-            }
-            .buttonStyle(CowchatPillButtonStyle(prominent: true, busy: accepting))
-            .macAccessibleAction(label: "Join", isEnabled: !unavailable) { start(.accept, accept) }
-        }
-        .buttonStyle(CowchatPillButtonStyle())
-        .disabled(unavailable)
+    private func accept() {
+        guard selection.canSubmit(joining: true, busy: busy) else { return }
+        let ids = selection.ids
+        selection.beginRequest()
+        start(.accept) { _ = await workspace.accept(item, with: ids) }
     }
 
-    private func accept() async {
-        let chosen = sessions.sessions.first { $0.id == session }
-        _ = await workspace.accept(item, with: chosen)
+    private func decline() {
+        start(.decline) { _ = await workspace.decline(item) }
     }
 
-    /// Runs Join's or Decline's request, and remembers which until it ends.
     private func start(_ request: Request, _ perform: @escaping () async -> Void) {
-        guard running == nil, !social.busy else { return }
+        guard !busy, let scope = social.savedSession?.scopeId else { return }
         running = request
         Task {
+            guard scope == social.savedSession?.scopeId, workspace.inbox.selectedID == item.id,
+                  workspace.page == .inbox else { return }
             await perform()
+            selection.reconcile(live: liveIDs)
             running = nil
         }
     }
@@ -625,12 +606,23 @@ private struct RoomOffersPeopleKey: EnvironmentKey {
     static let defaultValue = true
 }
 
+private struct RoomSaysWhenItsMessageIsMissingKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     /// Whether a room view offers its People button and panel, as it does in the main window. The Inbox's right side
     /// turns them off, whatever the saved People choice is.
     var roomOffersPeople: Bool {
         get { self[RoomOffersPeopleKey.self] }
         set { self[RoomOffersPeopleKey.self] = newValue }
+    }
+
+    /// Whether a room view says, in one line over its field, that the Inbox message it was opened at can't be found
+    /// or loaded, while the item stays unread. The Inbox's right side does.
+    var roomSaysWhenItsMessageIsMissing: Bool {
+        get { self[RoomSaysWhenItsMessageIsMissingKey.self] }
+        set { self[RoomSaysWhenItsMessageIsMissingKey.self] = newValue }
     }
 }
 

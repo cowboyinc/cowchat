@@ -11,12 +11,13 @@ import CowchatKit
 ///   step of first run can be captured at two widths.
 /// - `-debugNoActivate` keeps the app from bringing itself forward when it launches, so a capture run never takes the
 ///   person's focus, and keeps the window from taking pointer events.
-/// - `-debugScreen <screen>` opens one screen once the account's rooms are listed: `inbox`, `inbox:<room>` (the Inbox
+/// - `-debugScreen <screen>` opens one screen. Pending invitations need no joined rooms.
+///   `inbox`, `inbox:<room>` (the Inbox
 ///   with the newest message from that room selected, or else the open invitation to it), `team`, `friends`,
 ///   `room:<name>`, `allMessages:<room>` (the room with Show all messages on), `people:<room>`, `invites:<room>`,
 ///   `addPerson:<room>`, `newRoom`, `joinWithCode`,
 ///   `newMenu`, or `settings:<page>` for the pages `account`, `connection`, `agents`, `theme`,
-///   `notifications` and `updates`.
+///   `notifications` and `updates`. `FeedScene` lists the People, invitation and wake choice captures.
 /// - `-debugAppearance light|dark` draws the whole app, first run included, in that appearance whatever the system's
 ///   is, so a run at night still captures the light screens. The Theme setting still applies inside the main window.
 ///
@@ -77,9 +78,11 @@ enum DebugScreens {
 
     /// The Inbox item `inbox:<room>` selects: the newest message from the room named `roomName`, or else the open
     /// invitation to that room. Nil when the Inbox holds neither.
-    static func inboxItem(inRoom roomName: String, among items: [InboxItem]) -> InboxItem? {
+    static func inboxItem(inRoom roomName: String, among items: [InboxItem], invitationOnly: Bool = false) -> InboxItem? {
+        let open = items.first { $0.isOpenInvitation && $0.roomName == roomName }
+        if invitationOnly { return open }
         let messages = items.filter { !$0.isInvitation && $0.roomName == roomName }
-        return messages.max { $0.at < $1.at } ?? items.first { $0.isOpenInvitation && $0.roomName == roomName }
+        return messages.max { $0.at < $1.at } ?? open
     }
 
     /// `inbox:<room>`: shows the Inbox and, once its poll has brought the item `inboxItem(inRoom:among:)` finds,
@@ -87,14 +90,116 @@ enum DebugScreens {
     /// and Decline do. Waits up to `attempts` times 250 milliseconds, and says whether it found the item.
     @MainActor @discardableResult
     static func openInbox(selectingFrom roomName: String, in workspace: WorkspaceStore,
-                          attempts: Int = 240) async -> Bool {
+                          invitationOnly: Bool = false, attempts: Int = 240) async -> Bool {
         workspace.show(.inbox)
-        for _ in 0..<attempts where inboxItem(inRoom: roomName, among: workspace.inbox.items) == nil {
+        for _ in 0..<attempts {
+            if let item = inboxItem(inRoom: roomName, among: workspace.inbox.items, invitationOnly: invitationOnly) {
+                await workspace.selectInInbox(item)
+                return true
+            }
+            if Task.isCancelled { break }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        guard let item = inboxItem(inRoom: roomName, among: workspace.inbox.items) else { return false }
-        await workspace.selectInInbox(item)
-        return true
+        return false
+    }
+
+    enum FeedScene: String, CaseIterable {
+        case people = "wake-people", remove = "wake-remove", header = "wake-header", own = "wake-own"
+        case add = "add-sessions", many = "add-many", filtered = "add-filtered", error = "add-error"
+        case joinNone = "join-none", joinMany = "join-many", joinError = "join-error", complete = "join-complete"
+        case wakeMentions = "wake-mentions", wakeRoundup = "wake-roundup", wakeAll = "wake-all", wakeError = "wake-error"
+        case codex = "wake-codex", paused = "wake-paused", teamError = "wake-team-error"
+        case teamPartial = "wake-team-partial", pausedPick = "wake-paused-pick", sidebarError = "wake-sidebar-error"
+        case longest = "wake-longest", orca = "wake-orca"
+
+        var pending: Bool { self == .joinNone || self == .joinMany || self == .joinError }
+
+        /// The room the scene opens, or `team` for the Team page.
+        var room: String {
+            switch self {
+            case .joinNone, .joinMany, .joinError, .complete: return "pricing-page"
+            case .header, .own, .wakeMentions, .wakeRoundup, .wakeAll, .wakeError, .sidebarError: return "inbox-badges"
+            case .codex: return "fix-reconnect"
+            case .paused, .pausedPick: return "changelog"
+            case .orca: return "tokens-sync"
+            case .teamError, .teamPartial: return "team"
+            default: return "mac-launch"
+            }
+        }
+
+        /// Whether the room opens with People shown.
+        var showsPeople: Bool { self != .header }
+
+        /// The choice the scene picks once its screen is open, through the handler its menu calls.
+        var wakeChoice: SessionWakeChoice? {
+            switch self {
+            case .wakeMentions: return .mentions
+            case .wakeRoundup, .wakeError, .teamError, .teamPartial, .pausedPick, .sidebarError, .longest:
+                return .roundup(.thirty)
+            case .wakeAll: return .all
+            default: return nil
+            }
+        }
+
+        /// Whether the scene's first save fails on the loopback fixture, before it reaches the server.
+        var failsFirstSave: Bool { [.wakeError, .teamError, .teamPartial, .sidebarError].contains(self) }
+
+        func beforeWakeSave() async throws {
+            if failsFirstSave { throw URLError(.notConnectedToInternet) }
+        }
+
+        /// Recreate the picks on every launch. For a rejected request include a real ended fixture in the
+        /// original selection, then let the ordinary Add or Join handler reconcile it after the server's rejection.
+        func prepare(_ selection: inout SessionSelection, sessions: [LiveSession], names: [String: String],
+                     rooms: [SocialRoom]) {
+            selection = SessionSelection()
+            switch self {
+            case .many, .joinMany, .error, .joinError:
+                for (index, session) in sessions.prefix(5).enumerated() where index.isMultiple(of: 2) {
+                    selection.toggle(session.id, name: names[session.id] ?? session.baseName)
+                }
+                if self == .error || self == .joinError,
+                   let ended = rooms.first(where: { $0.name == "mail-drafts" && $0.session?.endedAt != nil }),
+                   let id = ended.session?.agentId {
+                    selection.toggle(id, name: ended.name)
+                }
+            case .filtered:
+                selection.query = "billing"
+                let matches = selection.rows(sessions, names: names)
+                if let hidden = sessions.first(where: { session in !matches.contains { $0.id == session.id } }) {
+                    selection.toggle(hidden.id, name: names[hidden.id] ?? hidden.baseName)
+                }
+                selection.selectAll(matches)
+            default: break
+            }
+        }
+
+        func hasEndedPick(_ selection: SessionSelection, among sessions: [LiveSession]) -> Bool {
+            selection.ids.subtracting(sessions.map(\.id)).count == 1
+        }
+    }
+
+    static var feedScene: FeedScene? {
+        guard let screen, let scene = FeedScene.allCases.first(where: { "\($0.rawValue):\($0.room)" == screen })
+        else { return nil }
+        return scene
+    }
+
+    /// The Codex capture needs the viewer's live session. An ended session can still have the same name and icon.
+    static func room(named name: String, among rooms: [SidebarRoom], scene: FeedScene? = feedScene) -> SidebarRoom? {
+        rooms.first { $0.room.name == name && (scene != .codex || $0.session?.harness == .codex) }
+    }
+}
+
+/// Offscreen tests supply the same scene a loopback launch selects with -debugScreen.
+private struct DebugFeedSceneKey: EnvironmentKey {
+    static var defaultValue: DebugScreens.FeedScene? { DebugScreens.feedScene }
+}
+
+extension EnvironmentValues {
+    var debugFeedScene: DebugScreens.FeedScene? {
+        get { self[DebugFeedSceneKey.self] }
+        set { self[DebugFeedSceneKey.self] = newValue }
     }
 }
 
@@ -117,6 +222,28 @@ extension DebugScreens {
     }
 
     @MainActor private static var savingStopped = false
+
+    /// A capture run's app stays behind the person's windows even when it shows an alert, which AppKit otherwise brings
+    /// forward with its app, taking the keyboard from whatever the person is typing in. Activation becomes a no-op.
+    @MainActor static func stayInBackground() {
+        guard keepsInBackground, !stayingInBackground else { return }
+        let swaps = [("activateIgnoringOtherApps:", #selector(NSApplication.cowchatDebugActivate(ignoringOtherApps:))),
+                     ("activate", #selector(NSApplication.cowchatDebugActivateNow))]
+        for (name, replacement) in swaps {
+            guard let original = class_getInstanceMethod(NSApplication.self, NSSelectorFromString(name)),
+                  let replacement = class_getInstanceMethod(NSApplication.self, replacement) else { continue }
+            method_exchangeImplementations(original, replacement)
+        }
+        stayingInBackground = true
+    }
+
+    @MainActor private static var stayingInBackground = false
+}
+
+extension NSApplication {
+    /// Stands in for activation once `DebugScreens.stayInBackground` runs: the app stays where it is.
+    @objc fileprivate func cowchatDebugActivate(ignoringOtherApps flag: Bool) {}
+    @objc fileprivate func cowchatDebugActivateNow() {}
 }
 
 extension NSWindow {
@@ -147,14 +274,25 @@ struct DebugScreenOpener: ViewModifier {
     private func open() async {
         guard let screen = DebugScreens.screen else { return }
         let (kind, argument) = split(screen)
+        if let scene = DebugScreens.feedScene, scene.pending {
+            // A person invited to their first room may have no account rooms at all.
+            if !(await DebugScreens.openInbox(selectingFrom: scene.room, in: workspace, invitationOnly: true)) {
+                NSLog("Cowchat -debugScreen: no pending invitation to %@", scene.room)
+            }
+            return
+        }
         if kind != "settings" {
             // An account screen waits for the account's rooms, and a room's screen for that room's cell. The Inbox's
             // argument names a room that may have no cell yet, such as one the person is invited to, so it waits for
             // the Inbox item instead.
-            let room = kind == "inbox" ? nil : argument
+            let room = kind == "inbox" || DebugScreens.feedScene?.room == "team" ? nil : argument
             for _ in 0..<240 where !isReady(for: room) { try? await Task.sleep(for: .milliseconds(250)) }
         }
         try? await Task.sleep(for: .milliseconds(500))
+        if let scene = DebugScreens.feedScene {
+            await open(scene)
+            return
+        }
         switch kind {
         case "inbox":
             if let argument {
@@ -192,6 +330,54 @@ struct DebugScreenOpener: ViewModifier {
         }
     }
 
+    /// A wake scene opens the session's room or Team and uses the same handler as the menu for any pick.
+    /// Team uses the person's first branch with one live session, or several for the partial failure.
+    /// The longest choice is picked for inbox-badges from mac-launch.
+    private func open(_ scene: DebugScreens.FeedScene) async {
+        var failed = false
+        workspace.sessionWakes.beforeSave = { _ in
+            guard !failed else { return }
+            failed = true
+            try await scene.beforeWakeSave()
+        }
+        var ids: [String] = []
+        var origin = SessionWakes.Origin.room("")
+        if scene.room == "team" {
+            workspace.show(.team)
+            for _ in 0..<240 {
+                let rows = workspace.team.groups.first(where: \.isViewer)?.branches ?? []
+                let found = rows.lazy.map { branch in
+                    (branch, SessionWakes.editable(branch.sessionIDs, live: self.workspace.liveSessions.sessions))
+                }.first { scene == .teamPartial ? $0.1.count > 1 : $0.1.count == 1 }
+                if let (branch, editable) = found {
+                    ids = editable
+                    origin = .team(branch.id)
+                    // The row may be past the person's first five, so the search shows it.
+                    workspace.team.query = branch.name
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        } else if let room = await select(scene.room) {
+            if scene.showsPeople { workspace.showRoomPeople(true, keep: false) }
+            let session = scene == .longest
+                ? workspace.liveSessions.sessions.first { workspace.liveSessions.name(of: $0) == "inbox-badges" }
+                : workspace.liveSessions.session(inRoom: room.id)
+            if let session {
+                ids = [session.id]
+                origin = scene == .sidebarError ? .sidebar(session.id) : .room(session.id)
+                workspace.refreshWake(of: session)
+            }
+        }
+        guard let choice = scene.wakeChoice, !ids.isEmpty else { return }
+        // Let People and the session's reading load first, so the confirmed choice goes into both.
+        try? await Task.sleep(for: .seconds(1))
+        await workspace.sessionWakes.choose(choice, for: SessionWakes.editable(ids, live: workspace.liveSessions.sessions),
+                                            from: origin, social: workspace.social, participants: workspace.participants)
+        NSLog("Cowchat -debugScreen %@: picked for %ld sessions, failure %@", scene.rawValue, ids.count,
+              String(describing: workspace.sessionWakes.failure(at: origin)))
+    }
+
     private func split(_ screen: String) -> (String, String?) {
         guard let colon = screen.firstIndex(of: ":") else { return (screen, nil) }
         return (String(screen[..<colon]), String(screen[screen.index(after: colon)...]))
@@ -201,12 +387,12 @@ struct DebugScreenOpener: ViewModifier {
         guard let store = workspace.accountGlobal, store.connectionStatus.isConnected, !store.rooms.isEmpty,
               !workspace.social.rooms.isEmpty else { return false }
         guard let roomName else { return true }
-        return workspace.sidebarRooms.contains { $0.room.name == roomName }
+        return DebugScreens.room(named: roomName, among: workspace.sidebarRooms) != nil
     }
 
     @discardableResult
     private func select(_ name: String?) async -> Room? {
-        guard let name, let row = workspace.sidebarRooms.first(where: { $0.room.name == name }) else {
+        guard let name, let row = DebugScreens.room(named: name, among: workspace.sidebarRooms) else {
             NSLog("Cowchat -debugScreen: no room named %@", name ?? "")
             return nil
         }

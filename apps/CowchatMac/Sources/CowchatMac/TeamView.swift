@@ -66,8 +66,15 @@ struct TeamPage: View {
                         TeamGroupHead(person: group.person)
                         ForEach(Array(team.rows(of: group).enumerated()), id: \.element.id) { index, branch in
                             if index > 0 { PageRowSeam() }
+                            // Only the person's own rows take a wake choice, for their live sessions.
+                            let wakeIDs = group.isViewer ? branch.sessionIDs : []
+                            let origin = SessionWakes.Origin.team(branch.id)
                             TeamRow(branch: branch,
-                                    opens: TeamList.opensRoom(branch, accountRoomIDs: roomIDs)) {
+                                    opens: TeamList.opensRoom(branch, accountRoomIDs: roomIDs),
+                                    wakeMenu: workspace.wakeMenu(for: wakeIDs),
+                                    chooseWake: { workspace.chooseWake($0, for: wakeIDs, from: origin) },
+                                    wakeFailure: wakeIDs.isEmpty ? nil : workspace.sessionWakes.failure(at: origin),
+                                    retryWake: { workspace.retryWake(at: origin) }) {
                                 Task { await workspace.open(branch) }
                             }
                         }
@@ -138,9 +145,20 @@ struct TeamGroupHead: View {
 /// Only a row that opens a room (`TeamList.opensRoom`) is a button, with the page row's hover and press and the
 /// chevron. Another row has neither, and keeps the chevron's place empty so every state starts on one edge. The name
 /// links to GitHub when the branch has somewhere to go there, and a press on the rest of the row still opens the room.
+///
+/// The person's own row whose branch has a live session takes the wake choice in its right-click menu, as
+/// the session's cell in the sidebar does (`SessionWakeMenuItems`), titled with the count of sessions when there is
+/// more than one. When a pick made here doesn't save, its words and Retry take the place of the repo and pull request
+/// line until a retry succeeds or another pick is made. Retry, like the name's link, lies over the row outside its
+/// button.
 struct TeamRow: View {
     let branch: TeamBranch
     let opens: Bool
+    var wakeMenu: SessionWakes.Menu?
+    var chooseWake: (SessionWakeChoice) -> Void = { _ in }
+    /// A pick made on this row that the server refused for some or all of its sessions.
+    var wakeFailure: SessionWakes.Failure?
+    var retryWake: () -> Void = {}
     let press: () -> Void
 
     /// The head's 16, its 24 avatar and the 11 after it.
@@ -152,14 +170,29 @@ struct TeamRow: View {
     static let stateWidth: CGFloat = 72
 
     var body: some View {
+        if let wakeMenu {
+            rowBody.contextMenu { SessionWakeMenuItems(menu: wakeMenu, choose: chooseWake) }
+        } else {
+            rowBody
+        }
+    }
+
+    @ViewBuilder private var rowBody: some View {
         if opens, let room = branch.room {
             Button(action: press) { label }
                 .buttonStyle(PageRowButtonStyle())
                 // copy:
                 .help("Open \(room.name)")
                 .overlay { nameLink }
-                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: gitHubAction,
+                .overlay { retryLink }
+                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: namedActions,
                                      action: press)
+        } else if wakeMenu != nil || wakeFailure != nil {
+            label
+                .overlay { nameLink }
+                .overlay { retryLink }
+                // The row does nothing when pressed, so its element's press does nothing either.
+                .macAccessibleAction(label: TeamList.accessibilityLabel(for: branch), namedActions: namedActions) {}
         } else {
             label
                 .overlay { nameLink }
@@ -174,9 +207,12 @@ struct TeamRow: View {
         }
     }
 
-    private var gitHubAction: [MacNamedAction] {
+    private var namedActions: [MacNamedAction] {
         // copy:
-        branch.gitHubURL.map { url in [MacNamedAction(name: "Open on GitHub") { MessageLinks.open(url) }] } ?? []
+        (branch.gitHubURL.map { url in [MacNamedAction(name: "Open on GitHub") { MessageLinks.open(url) }] } ?? [])
+            + SessionWakeMenuItems.namedActions(wakeMenu, choose: chooseWake)
+            // copy:
+            + (wakeFailure.map { [MacNamedAction(name: "Retry: \($0.words)", action: retryWake)] } ?? [])
     }
 
     private var label: some View {
@@ -209,6 +245,19 @@ struct TeamRow: View {
         }
     }
 
+    /// The failure line with a live Retry over the row, the rest laid out again unseen, as `nameLink` is.
+    @ViewBuilder private var retryLink: some View {
+        if let wakeFailure {
+            layout {
+                Color.clear.allowsHitTesting(false)
+            } detail: {
+                SessionWakeFailureLine(failure: wakeFailure, retry: retryWake)
+            } end: {
+                end.hidden().allowsHitTesting(false)
+            }
+        }
+    }
+
     /// The row's line: the name over the detail at 51, then 16, and the end, 16 from the row's end.
     private func layout<Name: View, Detail: View, End: View>(@ViewBuilder name: () -> Name,
                                                              @ViewBuilder detail: () -> Detail,
@@ -228,9 +277,13 @@ struct TeamRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// The repo and the pull request, then 4 and the pull request's checks mark when its checks are done.
+    /// The repo and the pull request, then 4 and the pull request's checks mark when its checks are done. A wake
+    /// change that didn't save shows its failure line here instead.
     @ViewBuilder private var detail: some View {
-        if let line = TeamList.detail(of: branch) {
+        if wakeFailure != nil {
+            // `retryLink` draws the line over the row, where its Retry can be pressed.
+            Color.clear.frame(height: 16)
+        } else if let line = TeamList.detail(of: branch) {
             let text = HStack(spacing: 4) {
                 Text(line)
                     .gallopText(.caption, color: SemanticColor.textTertiary)

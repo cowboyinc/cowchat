@@ -109,20 +109,19 @@ def tour_scenes(dark: bool) -> list[str]:
     return names
 
 
+def capture_slug(name: str) -> str:
+    number, separator, slug = Path(name).stem.partition("-")
+    return slug if separator and number.isdecimal() else ""
+
+
 def captures(folder: Path) -> dict[str, Path]:
-    """A capture folder's PNGs by name without their two-digit number."""
-    found: dict[str, Path] = {}
-    for path in sorted(folder.glob("[0-9][0-9]-*.png")) if folder.is_dir() else []:
-        found[path.stem[3:]] = path
-    return found
+    """A capture folder's PNGs by name without their number."""
+    return {slug: path for path in sorted(folder.glob("*.png")) if (slug := capture_slug(path.name))}
 
 
 def tour_images(folder: Path) -> dict[str, Path]:
     """A tour folder's scene images by scene id; the tour names them NN-scene-<id>.png."""
-    found: dict[str, Path] = {}
-    for path in sorted(folder.glob("[0-9][0-9]-scene-*.png")) if folder.is_dir() else []:
-        found[path.stem[len("NN-scene-"):]] = path
-    return found
+    return {slug.removeprefix("scene-"): path for slug, path in captures(folder).items() if slug.startswith("scene-")}
 
 
 def manifest_notes(folder: Path) -> dict[str, list[str]]:
@@ -134,7 +133,7 @@ def manifest_notes(folder: Path) -> dict[str, list[str]]:
     slug = None
     for line in manifest.read_text().splitlines():
         if line.startswith("## ") and line.endswith(".png"):
-            slug = line[3:-4][3:]
+            slug = capture_slug(line[3:])
         elif slug and line.startswith(("- Expected: ", "- Noticed: ")):
             notes.setdefault(slug, []).append(line[2:])
     return notes

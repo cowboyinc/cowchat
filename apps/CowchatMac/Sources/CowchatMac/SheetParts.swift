@@ -179,8 +179,10 @@ struct SheetChoiceRow<Mark: View>: View {
 
     let name: String
     var fact: String?
+    var detail: String?
     var isChosen = false
     var isEnabled = true
+    private var showsEmptyRing = false
     private let choose: (() -> Void)?
     private let remove: (() -> Void)?
     /// Whether the row keeps the 24 mark slot and the 12 after it. A list none of whose rows has a mark, as Invites',
@@ -190,14 +192,18 @@ struct SheetChoiceRow<Mark: View>: View {
     private var endsAtEdge = false
     /// Whether the name keeps its whole width before the fact does (`namingFirst()`).
     private var namesFirst = false
+    private var fitsFact = false
+    private var nameTruncation = Text.TruncationMode.tail
     @ViewBuilder let mark: () -> Mark
 
-    init(name: String, fact: String? = nil, isChosen: Bool, isEnabled: Bool = true,
-         choose: @escaping () -> Void, @ViewBuilder mark: @escaping () -> Mark) {
+    init(name: String, fact: String? = nil, detail: String? = nil, isChosen: Bool, isEnabled: Bool = true,
+         showsEmptyRing: Bool = false, choose: @escaping () -> Void, @ViewBuilder mark: @escaping () -> Mark) {
         self.name = name
         self.fact = fact
+        self.detail = detail
         self.isChosen = isChosen
         self.isEnabled = isEnabled
+        self.showsEmptyRing = showsEmptyRing
         self.choose = choose
         remove = nil
         self.mark = mark
@@ -213,17 +219,17 @@ struct SheetChoiceRow<Mark: View>: View {
         self.mark = mark
     }
 
-    init(name: String, fact: String? = nil, @ViewBuilder mark: @escaping () -> Mark) {
+    init(name: String, fact: String? = nil, detail: String? = nil, @ViewBuilder mark: @escaping () -> Mark) {
         self.name = name
         self.fact = fact
+        self.detail = detail
         choose = nil
         remove = nil
         self.mark = mark
     }
 
-    /// The row without the 12 and the 16 slot at its end. Its fact ends at the row's 16 inset, and so does Remove, as a
-    /// 36 pill the size of the sheet's other buttons. The People panel draws its rows so, and its @handles, its agents'
-    /// Remove and the right edge of Add an agent's ticks line up.
+    /// Drop the trailing slot and its spacing. In People, wake values and Remove then line up with the bot
+    /// picker's ticks at the same 16-point inset.
     func endingAtEdge() -> Self {
         var row = self
         row.endsAtEdge = true
@@ -236,6 +242,21 @@ struct SheetChoiceRow<Mark: View>: View {
     func namingFirst() -> Self {
         var row = self
         row.namesFirst = true
+        return row
+    }
+
+    /// Give a short, known value (such as a wake choice) just its natural width.
+    func fittingFact() -> Self {
+        var row = self
+        row.fitsFact = true
+        return row
+    }
+
+    /// Cut a long name in its middle, so both its start and the end that tells two sessions apart stay, as
+    /// sidebar-search and sidebar-search-keyboard-shortcuts.
+    func keepingNameEnds() -> Self {
+        var row = self
+        row.nameTruncation = .middle
         return row
     }
 
@@ -257,16 +278,21 @@ struct SheetChoiceRow<Mark: View>: View {
                     if isChosen {
                         GallopIconView(icon: .checkmark, fallbackSystemName: "checkmark", size: 16)
                             .foregroundStyle(SemanticColor.iconPrimary)
+                    } else if showsEmptyRing {
+                        Circle().strokeBorder(SemanticColor.iconTertiary, lineWidth: 1.25)
+                            .frame(width: 14, height: 14)
                     }
                 }
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.45)
             }
             .buttonStyle(PageRowButtonStyle())
+            .focusable(false)
             .disabled(!isEnabled)
             // copy:
-            .macAccessibleAction(label: [name, fact].compactMap { $0 }.joined(separator: ", "),
-                                 value: isChosen ? "chosen" : nil, isEnabled: isEnabled, action: choose)
+            .macAccessibleAction(label: [name, detail, fact].compactMap { $0 }.joined(separator: ", "),
+                                 value: isChosen ? "Selected" : "Not selected", takesSpace: true,
+                                 isEnabled: isEnabled, action: choose)
         } else {
             row { EmptyView() }
                 .accessibilityElement(children: .combine)
@@ -293,17 +319,28 @@ struct SheetChoiceRow<Mark: View>: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: 100, alignment: .trailing)
             } else {
-                Text(name)
-                    .gallopText(.bodyM, color: SemanticColor.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                // A detail sits 2 under the name, as a Team or Inbox row's second line does.
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name)
+                        .gallopText(.bodyM, color: SemanticColor.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(nameTruncation)
+                    if let detail {
+                        Text(detail)
+                            .gallopText(.caption, color: SemanticColor.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if let fact {
                     Text(fact)
                         .gallopText(.bodyS, color: SemanticColor.textTertiary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(width: 100, alignment: .trailing)
+                        .fixedSize(horizontal: fitsFact, vertical: false)
+                        .frame(width: fitsFact ? nil : 100, alignment: .trailing)
+                        .padding(.leading, fitsFact ? 8 : 0)
                 }
             }
             if endsAtEdge {
@@ -320,6 +357,11 @@ struct SheetChoiceRow<Mark: View>: View {
 }
 
 extension SheetChoiceRow where Mark == EmptyView {
+    init(unmarked name: String, isChosen: Bool, isEnabled: Bool, choose: @escaping () -> Void) {
+        self.init(name: name, isChosen: isChosen, isEnabled: isEnabled, choose: choose) { EmptyView() }
+        hasMarkSlot = false
+    }
+
     /// A row with no mark slot, its name 16 in, that holds Remove when `remove` is given and is only read otherwise.
     init(unmarked name: String, fact: String? = nil, remove: (() -> Void)?) {
         if let remove {

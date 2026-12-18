@@ -137,7 +137,12 @@ final class WorkspaceStore: ObservableObject {
     let inbox: InboxStore
     let team = TeamStore()
     /// The page the main area shows, or nil while it shows the open room.
-    @Published private(set) var page: Page? { didSet { showSelectedRooms() } }
+    @Published private(set) var page: Page? {
+        didSet {
+            if oldValue != page { invitationContextChanged() }
+            showSelectedRooms()
+        }
+    }
     /// Where first run stands, and its wait for the first session to register.
     lazy var firstRun: FirstRun = {
         let firstRun = FirstRun(sessions: liveSessions, defaults: defaults)
@@ -262,6 +267,36 @@ final class WorkspaceStore: ObservableObject {
         participants.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &watchingSocial)
         return participants
     }()
+    /// The person's own sessions' wake choices, which the sidebar's, the room's and Team's menus change.
+    lazy var sessionWakes: SessionWakes = {
+        let wakes = SessionWakes()
+        wakes.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &watchingSocial)
+        return wakes
+    }()
+
+    /// The menu for the person's own live sessions among `ids`, on a server that keeps wake choices.
+    func wakeMenu(for ids: [String]) -> SessionWakes.Menu? {
+        sessionWakes.menu(for: SessionWakes.editable(ids, live: liveSessions.sessions), social: social)
+    }
+
+    /// Applies a menu's choice to the person's own sessions among `ids`, with its failure shown at `origin`.
+    func chooseWake(_ choice: SessionWakeChoice, for ids: [String], from origin: SessionWakes.Origin) {
+        let editable = SessionWakes.editable(ids, live: liveSessions.sessions)
+        Task { await sessionWakes.choose(choice, for: editable, from: origin, social: social, participants: participants) }
+    }
+
+    /// Picks the choice that failed at `origin` again, as its Retry does.
+    func retryWake(at origin: SessionWakes.Origin) {
+        Task { await sessionWakes.retry(origin, social: social, participants: participants) }
+    }
+
+    /// Reads one of the person's sessions' choice again when the last reading is old, as its cell comes under the
+    /// pointer or its room opens, so its menu ticks what is saved.
+    func refreshWake(of session: LiveSession) {
+        guard social.sessionWakeSupported else { return }
+        Task { await sessionWakes.refresh(session.id, social: social) }
+    }
+
     /// The account's teams loading, cancelled when another account signs in.
     private var loadingTeams: Task<Void, Never>?
 
@@ -286,7 +321,8 @@ final class WorkspaceStore: ObservableObject {
         watchingAccount = []
         liveSessions.clear()
         participants.clear()
-        invitationFailure = nil
+        sessionWakes.clear()
+        invitationContextChanged()
         inbox.use(account: session?.account, scope: session.map(Self.accountScope))
         team.use(accountID: session?.account.id)
         // The teams load as the account signs in. Waiting for the Team page would load the default team first and then
@@ -667,11 +703,19 @@ final class WorkspaceStore: ObservableObject {
         activeServer = server
     }
 
-    func select(room: Room, on server: Server) async {
+    /// Opens a room in the main area: at its newest message, as the sidebar opens it, or at `messageID`, as an Inbox
+    /// item opens it.
+    func select(room: Room, on server: Server, focusing messageID: String? = nil) async {
         guard let store = store(for: server) else { return }
         page = nil
         activeServer = server
-        await store.select(room: room)
+        if let messageID {
+            await store.select(room: room, focusing: messageID)
+        } else {
+            awaitingRead = nil
+            store.clearFocus()
+            await store.select(room: room)
+        }
         // The room that was open may be an ended session's, which archives once something else opens.
         scheduleSessionRoomArchive()
     }
@@ -741,12 +785,14 @@ final class WorkspaceStore: ObservableObject {
     // MARK: The Inbox and Team
 
     /// Shows a page in the main area in place of the room, which stays open under it. The Inbox shows its selected
-    /// message's room again, which another room may have replaced in its store since. That waits its turn, and a
-    /// selection made meanwhile, such as an invitation chosen from the sidebar's search, drops it.
+    /// message's room again at the message, which another room, or the same room opened at its newest, may have
+    /// replaced in its store since. That waits its turn, and a selection made meanwhile, such as an invitation chosen
+    /// from the sidebar's search, drops it.
     func show(_ page: Page) {
         self.page = page
         scheduleSessionRoomArchive()
-        if page == .inbox, let item = inbox.selected, !item.isOpenInvitation, !showsSelectedRoom(of: item.server) {
+        if page == .inbox, let item = inbox.selected, !item.isOpenInvitation,
+           !showsSelectedRoom(of: item.server) || !focuses(item) {
             let selection = inbox.selectionCount
             Task { [weak self] in
                 guard let self, self.inbox.selectionCount == selection else { return }
@@ -756,6 +802,13 @@ final class WorkspaceStore: ObservableObject {
     }
 
     // MARK: The Inbox's selection
+
+    /// Whether the store of an Inbox message's room holds the feed at that message, as showing the item left it.
+    private func focuses(_ item: InboxItem) -> Bool {
+        guard let messageID = item.messageID else { return true }
+        let focus = store(for: item.server)?.focus
+        return focus?.roomID == item.roomID && focus?.messageID == messageID
+    }
 
     /// What the Inbox's right side shows for its selected item.
     enum InboxDetail: Equatable {
@@ -787,14 +840,19 @@ final class WorkspaceStore: ObservableObject {
         return .room(item, item.server, roomID: item.roomID)
     }
 
-    /// Selects an Inbox item for the right side. A message is read, and its room is selected in its own store, as
-    /// opening it does, so the right side's feed, field and Send all use that room and nothing goes to a room that isn't
-    /// shown. An open invitation shows its answer instead, and stays unread until it is answered.
+    /// Selects an Inbox item for the right side. A message's room is selected in its own store, as opening it does, so
+    /// the right side's feed, field and Send all use that room and nothing goes to a room that isn't shown, with its
+    /// feed at the item's message, and the item is read once that message is on screen (`focusedMessageShown`). An
+    /// answered invitation, which has no message, is read at once. An open invitation shows its answer instead, and
+    /// stays unread until it is answered.
     func selectInInbox(_ item: InboxItem?) async {
+        // A successful Join removes its own row on the next poll. Only navigation cancels opening the room.
+        if item?.id != inbox.selectedID { invitationContextChanged() }
         inbox.select(item)
         inboxRoomProblem = nil
+        awaitingRead = nil
         guard let item, !item.isOpenInvitation else { return }
-        inbox.markRead(item)
+        if item.messageID == nil { inbox.markRead(item) }
         guard let store = store(for: item.server) else {
             // copy:
             inboxRoomProblem = InboxRoomProblem(itemID: item.id, message: "Reconnect before opening this room.")
@@ -809,7 +867,13 @@ final class WorkspaceStore: ObservableObject {
             return
         }
         activeServer = item.server
-        if store.selectedRoomID != room.id { await store.select(room: room) }
+        if let messageID = item.messageID {
+            awaitingRead = AwaitingRead(itemID: item.id, store: ObjectIdentifier(store), roomID: room.id,
+                                        messageID: messageID)
+            await store.focus(on: messageID, in: room)
+        } else if store.selectedRoomID != room.id {
+            await store.select(room: room)
+        }
         showSelectedRooms()
         // The room that was shown may be an ended session's, which archives once something else opens.
         scheduleSessionRoomArchive()
@@ -848,7 +912,11 @@ final class WorkspaceStore: ObservableObject {
     func refreshPages() async {
         guard let session = social.savedSession else { return }
         team.use(teamID: teams.chosen?.id)
-        await team.refresh(social: social)
+        // Only a Team reply that arrived now says what is saved. One from before a save can't undo it.
+        let readSince = sessionWakes.readTicket
+        if await team.refresh(social: social) {
+            sessionWakes.receive(team: team.people, viewer: session.account.id, readSince: readSince)
+        }
         let people = social.friends.map(\.account) + [session.account]
         await inbox.refresh(social: social, community: global, people: people) { [team] in team.owner(of: $0) }
         guard social.savedSession?.account.id == session.account.id, inbox.isLoaded else { return }
@@ -857,9 +925,10 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    /// Pressing an Inbox message, or an answered invitation: its room opens at its latest messages, and only then is it
-    /// read. When the room cannot be opened the item stays unread, and the window's alert says so, as it does for the
-    /// app's other failures.
+    /// Pressing an Inbox message, or an answered invitation: its room opens in the main area, at the message, which is
+    /// read once its feed shows it on screen (`focusedMessageShown`), or at its latest messages for an answered
+    /// invitation, which is read once the room is selected. When the room cannot be opened, or the message can't be
+    /// found, the item stays unread, and for a room the window's alert says so, as it does for the app's other failures.
     func open(_ item: InboxItem) async {
         guard let store = store(for: item.server) else {
             // copy:
@@ -872,8 +941,36 @@ final class WorkspaceStore: ObservableObject {
             activeStore.errorMessage = "Can't open this room. You may no longer be in it."
             return
         }
-        await select(room: room, on: item.server)
-        if isSelected(room, on: item.server) { inbox.markRead(item) }
+        guard let messageID = item.messageID else {
+            await select(room: room, on: item.server)
+            if isSelected(room, on: item.server) { inbox.markRead(item) }
+            return
+        }
+        awaitingRead = AwaitingRead(itemID: item.id, store: ObjectIdentifier(store), roomID: room.id, messageID: messageID)
+        await select(room: room, on: item.server, focusing: messageID)
+    }
+
+    /// The Inbox item opened last at its message, which is read once a feed shows that message on screen.
+    private struct AwaitingRead {
+        let itemID: String
+        let store: ObjectIdentifier
+        let roomID: String
+        let messageID: String
+    }
+
+    /// One per opening, so a Mark as unread after the message showed sticks while it stays on screen.
+    private var awaitingRead: AwaitingRead?
+
+    /// A room's feed shows its focused message on screen: the Inbox item opened at it is read, once, and the store
+    /// stops keeping the message past its trim.
+    func focusedMessageShown(_ focus: ChatStore.MessageFocus, in store: ChatStore) {
+        guard store.focus?.ticket == focus.ticket else { return }
+        defer { store.endFocusHold(focus) }
+        guard let awaiting = awaitingRead, awaiting.store == ObjectIdentifier(store), awaiting.roomID == focus.roomID,
+              awaiting.messageID == focus.messageID else { return }
+        awaitingRead = nil
+        guard let item = inbox.items.first(where: { $0.id == awaiting.itemID }) else { return }
+        inbox.markRead(item)
     }
 
     /// A click on an Inbox message's notification: the message's room opens in the main window. An open invitation
@@ -896,46 +993,59 @@ final class WorkspaceStore: ObservableObject {
 
     @Published private(set) var invitationFailure: InvitationFailure?
 
-    /// Runs Join's or Decline's request as an account request, and keeps its error for the item's pane. True once the
-    /// request succeeded.
-    private func answer(_ item: InboxItem, _ request: (SocialAPI) async throws -> Void) async -> Bool {
-        invitationFailure = nil
-        var succeeded = false
-        var failure: String?
-        await social.perform { api in
-            do {
-                try await request(api)
-                succeeded = true
-            } catch {
-                failure = error.localizedDescription
-                throw error
-            }
-        }
-        if let failure { invitationFailure = InvitationFailure(itemID: item.id, message: failure) }
-        return succeeded
+    private var invitationContext = UUID()
+
+    private func invitationContextChanged() {
+        invitationContext = UUID()
+        if invitationFailure != nil { invitationFailure = nil }
     }
 
-    /// Join, beside the list: accepts the invitation with the chosen session, or none, then opens the room. The item
-    /// is read once it is answered.
+    /// A selection can move away and back while the request is out. A new visit has its own picks and error.
+    private func answer(_ item: InboxItem, with ids: Set<String> = [],
+                        _ request: (SocialAPI) async throws -> Void) async -> Bool {
+        guard let scope = social.savedSession?.scopeId, item.isOpenInvitation, social.canPerform else { return false }
+        let context = invitationContext
+        invitationFailure = nil
+        var failure: String?
+        let success = await social.perform(refreshSessionsOnFailure: !ids.isEmpty, onFailure: { failure = $0 }, request)
+        guard social.savedSession?.scopeId == scope, context == invitationContext else { return false }
+        // The picker reports ended sessions itself. Clearing that message must not reveal a second, generic error.
+        if let failure, inbox.selectedID == item.id, ids.isSubset(of: liveSessions.sessions.map(\.id)) {
+            invitationFailure = InvitationFailure(itemID: item.id, message: failure)
+        }
+        return success
+    }
+
+    /// Join is allowed with no sessions. Never filter the selection down to an empty request here.
     @discardableResult
-    func accept(_ item: InboxItem, with session: LiveSession?) async -> Bool {
-        guard let invitationID = item.invitationID else { return false }
-        let accepted = await answer(item) { api in
-            struct Reply: Decodable { let roomId: String }
-            let _: Reply = try await api.social(["room-invitations", invitationID, "accept"], method: "POST",
-                                                 body: ["agent_ids": session.map { [$0.id] } ?? []])
+    func accept(_ item: InboxItem, with ids: Set<String>) async -> Bool {
+        guard page == .inbox, inbox.selectedID == item.id, let invitationID = item.invitationID,
+              let invitation = inbox.invitation(for: item), invitation.to.id == social.account?.id,
+              invitation.roomId == item.roomID, let store = accountGlobal else { return false }
+        let context = invitationContext
+        let accepted = await answer(item, with: ids) { api in
+            try await api.admit(ids, to: item.roomID, invitationID: invitationID)
         }
         guard accepted else { return false }
         inbox.markRead(item)
         await refreshPages()
-        await open(item)
+        guard context == invitationContext, accountGlobal === store else { return false }
+        if !store.rooms.contains(where: { $0.id == item.roomID }) { try? await store.refreshRooms() }
+        guard context == invitationContext, accountGlobal === store else { return false }
+        guard let room = store.rooms.first(where: { $0.id == item.roomID }) else {
+            activeStore.errorMessage = "Can't open this room. You may no longer be in it."
+            return false
+        }
+        if !ids.isEmpty { showRoomPeople(true, keep: false) }
+        await select(room: room, on: .accountGlobal)
         return true
     }
 
     /// Decline, beside the list or in the row's menu: the invitation is declined and its row leaves the Inbox.
     @discardableResult
     func decline(_ item: InboxItem) async -> Bool {
-        guard let invitationID = item.invitationID else { return false }
+        guard let invitationID = item.invitationID, let invitation = inbox.invitation(for: item),
+              invitation.to.id == social.account?.id, invitation.roomId == item.roomID else { return false }
         let declined = await answer(item) { api in
             let _: SocialAcknowledgement = try await api.social(["room-invitations", invitationID, "decline"],
                                                                 method: "POST")
@@ -965,8 +1075,8 @@ final class WorkspaceStore: ObservableObject {
     /// no `.global` API key is configured yet.
     var canRedeemInvite: Bool { true }
 
-    /// Whether a room offers Copy connect prompt: every room but an account room someone else owns, since only an
-    /// account room's owner can mint the guest invite the prompt carries.
+    /// Whether a room offers its copy action (`ChatStore.copyPromptTitle`): every room but an account room someone
+    /// else owns, since only an account room's owner can mint the guest invite the prompt carries.
     func offersConnectPrompt(roomID: String, on server: Server) -> Bool {
         guard server == .accountGlobal else { return true }
         guard let viewer = social.account?.id else { return false }

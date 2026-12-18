@@ -356,4 +356,32 @@ extension CowchatWebSocketTransportTests {
         XCTAssertEqual(messages.map(\.seq), [1, 2, 3])
         XCTAssertEqual(historyRequests, 2)
     }
+
+    /// Older messages, asked for below a sequence, come in bounded pages too, so a reply can't outgrow the frame: a page
+    /// the server cut short is followed by one below its oldest message, until the limit.
+    @MainActor
+    func testHistoryBeforeASequenceCollectsSizeBoundedPages() async throws {
+        let task = ScriptedWebSocketTask()
+        let profile = try ConnectionProfile.cowchatCloud(urlString: "wss://cloud.example/ws", apiKey: "test-key")
+        let connection = CowchatConnection(profile: profile) { _ in task }
+        var requests: [[String: Any]] = []
+        task.onSend = { frame in
+            guard frame["type"] as? String == "get_history" else { return }
+            requests.append(frame["payload"] as! [String: Any])
+            let seqs = requests.count == 1 ? [49, 50] : [46, 47, 48]
+            let messages = seqs.map { seq in
+                ["message_id": "m\(seq)", "room_id": "room", "agent_id": "writer", "agent_name": "Writer", "content": "hello", "metadata": [:], "timestamp": "2026-10-16T00:00:00Z", "seq": seq] as [String: Any]
+            }
+            task.enqueue(frame: ["reply_to": frame["id"]!, "type": "history_result", "payload": ["messages": messages, "has_more": requests.count == 1]])
+        }
+        try await connection.connect()
+        _ = try await connection.register(name: "Reader", agentID: "reader")
+        defer { connection.disconnect() }
+        let messages = try await connection.history(roomID: "room", limit: 5, beforeSeq: 51, kinds: [])
+        XCTAssertEqual(messages.map(\.seq), [46, 47, 48, 49, 50])
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.map { $0["bounded_pages"] as? Bool }, [true, true])
+        XCTAssertEqual(requests.map { $0["before_seq"] as? Int }, [51, 49])
+        XCTAssertEqual(requests.map { $0["limit"] as? Int }, [5, 3])
+    }
 }

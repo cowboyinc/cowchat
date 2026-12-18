@@ -17,16 +17,19 @@ struct TeamBranch: Identifiable, Equatable {
     let name: String
     let folder: String
     let branch: String
-    /// Working when any session on the branch works, else at a prompt when any is at one, else idle.
+    /// Waiting when any session on the branch is at a prompt, else working when any works, else idle.
     let state: LiveSession.State
     /// The latest start of any session on the branch, which orders the person's rows.
     let latestStart: Date
-    /// The room the branch's newest session in one works in, when the person is in it.
+    /// The room of the newest session in `state` that the person can enter. The server leaves out a room the person
+    /// can't enter, so with none the row opens nothing.
     let room: TeamSession.RoomRef?
     /// The newest pull request a session on the branch posted where the person can read it.
     let pullRequest: MessagePullRequest?
     /// The newest session's repository, "owner/name", when the server sent one.
     var repository: String?
+    /// Every live session on the branch, newest first, which the person's own rows change the wake choice of.
+    var sessionIDs: [String] = []
 
     /// The repo a row shows under its name: the folder, or nothing when the name already is the folder.
     var repo: String { name == folder ? "" : folder }
@@ -48,12 +51,13 @@ struct TeamBranch: Identifiable, Equatable {
 }
 
 extension LiveSession.State {
-    /// A branch's state from its sessions: working when any works, else at a prompt when any is at one, else idle.
+    /// A branch's state from its sessions: at a prompt when any is at one, since that session needs the person, else
+    /// working when any works, else idle.
     init(of sessions: [LiveSession]) {
-        if sessions.contains(where: { $0.state == .working }) {
-            self = .working
-        } else if sessions.contains(where: { $0.state == .prompt }) {
+        if sessions.contains(where: { $0.state == .prompt }) {
             self = .prompt
+        } else if sessions.contains(where: { $0.state == .working }) {
+            self = .working
         } else {
             self = .idle
         }
@@ -74,6 +78,14 @@ struct TeamGroup: Identifiable, Equatable {
 enum TeamList {
     /// How many rows a person shows before their more row.
     static let limit = 5
+
+    /// The rows a person shows before their more row: the waiting ones first, then the newest of the rest, five in
+    /// all, in the list's own order.
+    static func firstRows(of branches: [TeamBranch]) -> [TeamBranch] {
+        let waiting = branches.filter { $0.state == .prompt }
+        let kept = Set((waiting + branches.filter { $0.state != .prompt }).prefix(limit).map(\.id))
+        return branches.filter { kept.contains($0.id) }
+    }
 
     /// One group per person with live work: teammates in order of their display names, then the person's own last.
     static func groups(from people: [TeamPerson], viewer: String) -> [TeamGroup] {
@@ -101,12 +113,14 @@ enum TeamList {
                 guard let pullRequest = session.pullRequest else { return nil }
                 return (pullRequest, session.pullRequestAt?.cowchatDate ?? .distantPast)
             }
+            let state = LiveSession.State(of: sessions.map(\.live))
             return TeamBranch(
                 id: "\(person)/\(first.folder)/\(first.branch)", name: first.live.baseName, folder: first.folder,
-                branch: first.branch, state: LiveSession.State(of: sessions.map(\.live)),
+                branch: first.branch, state: state,
                 latestStart: newestFirst.first?.startedAt.cowchatDate ?? .distantPast,
-                room: newestFirst.lazy.compactMap(\.room).first,
-                pullRequest: posted.max { $0.1 < $1.1 }?.0, repository: newestFirst.first?.repository)
+                room: newestFirst.lazy.filter { $0.live.state == state }.compactMap(\.room).first,
+                pullRequest: posted.max { $0.1 < $1.1 }?.0, repository: newestFirst.first?.repository,
+                sessionIDs: newestFirst.map(\.id))
         }
         .sorted { ($0.latestStart, $0.id) > ($1.latestStart, $1.id) }
     }
@@ -210,7 +224,8 @@ final class TeamStore: ObservableObject {
     /// The team chosen in the Team page's team field, or nil for the server's choice when the account has no teams.
     private(set) var teamID: String?
     private var generation = 0
-    private var people: [TeamPerson] = []
+    /// The server's last reply's people, sessions and all.
+    private(set) var people: [TeamPerson] = []
 
     /// Starts over for the account signed in, with no search.
     func use(accountID: String?) {
@@ -238,16 +253,19 @@ final class TeamStore: ObservableObject {
         expanded = []
     }
 
-    /// Asks the server for the chosen team's work. A server without the route leaves the page as it was.
-    func refresh(social: SocialStore) async {
-        guard let accountID, social.savedSession?.account.id == accountID else { return }
+    /// Asks the server for the chosen team's work. A server without the route leaves the page as it was. True when a
+    /// reply for this account and team arrived.
+    @discardableResult
+    func refresh(social: SocialStore) async -> Bool {
+        guard let accountID, social.savedSession?.account.id == accountID else { return false }
         let ticket = generation
         let query = teamID.map { [URLQueryItem(name: "team_id", value: $0)] } ?? []
         guard let reply: TeamReply = try? await social.readingAPI().social(["team"], query: query),
               ticket == generation else {
-            return
+            return false
         }
         receive(reply)
+        return true
     }
 
     func receive(_ reply: TeamReply) {
@@ -279,9 +297,9 @@ final class TeamStore: ObservableObject {
         TeamList.count(shown: shownGroups.reduce(0) { $0 + $1.branches.count }, total: total, narrowed: isSearching)
     }
 
-    /// A person's rows: every match while searching, or else the first five until their more row is open.
+    /// A person's rows: every match while searching, or else five, waiting ones first, until their more row is open.
     func rows(of group: TeamGroup) -> [TeamBranch] {
-        isSearching || expanded.contains(group.id) ? group.branches : Array(group.branches.prefix(TeamList.limit))
+        isSearching || expanded.contains(group.id) ? group.branches : TeamList.firstRows(of: group.branches)
     }
 
     /// How many rows the five leave out; the more row shows only when it is more than none and nobody is searching.

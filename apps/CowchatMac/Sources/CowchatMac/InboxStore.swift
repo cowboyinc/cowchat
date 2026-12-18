@@ -32,6 +32,9 @@ struct InboxItem: Identifiable, Equatable {
     /// keeps nothing for, whose marks stay on this Mac: an invitation, a community room's mention, and every item from
     /// a server older than read and done.
     var readOnServer: Bool?
+    /// The message's own ID, as its room's feed knows it, which the item's `id` prefixes: `message.<id>` on the account,
+    /// `community.<room>.<id>` on the API key. Nil for an invitation.
+    var messageID: String?
 
     var isInvitation: Bool { invitationID != nil }
     var isOpenInvitation: Bool { isInvitation && isOpen }
@@ -51,6 +54,7 @@ struct InboxItem: Identifiable, Equatable {
     /// The Room column: the room's name, or nothing when the item came from the session the room was made for, since
     /// the title already says that name (navigation note, section 4.5).
     func roomColumn(rooms: [SocialRoom]) -> String {
+        if isInvitation { return "" } // The invitation names the room on the second line.
         guard server == .accountGlobal, let senderAgentID,
               rooms.first(where: { $0.roomId == roomID })?.session?.agentId == senderAgentID else { return roomName }
         return ""
@@ -59,7 +63,8 @@ struct InboxItem: Identifiable, Equatable {
 
 extension InboxItem {
     // copy:
-    static let invitationLine = "Invited you to join."
+    static let invitationPrefix = "Invited you to "
+    static func invitationLine(for room: String) -> String { "\(invitationPrefix)\(room)." }
 
     /// An item from the server, or nil for one this app does not show, such as a declined invitation.
     init?(wire: InboxWireItem, viewer: SocialAccount) {
@@ -67,7 +72,7 @@ extension InboxItem {
         if wire.kind == "invitation" {
             guard let invitation = wire.invitation, invitation.status != "declined" else { return nil }
             self.init(id: wire.id, sender: .person(invitation.from.displayName), roomID: wire.roomId,
-                      roomName: wire.roomName, server: .accountGlobal, at: at, message: Self.invitationLine,
+                      roomName: wire.roomName, server: .accountGlobal, at: at, message: Self.invitationLine(for: wire.roomName),
                       invitationID: invitation.id, isOpen: invitation.status == "pending")
             return
         }
@@ -84,8 +89,13 @@ extension InboxItem {
         }
         self.init(id: wire.id, sender: from, roomID: wire.roomId, roomName: wire.roomName, server: .accountGlobal,
                   at: at, message: Self.line(for: content, viewer: viewer),
-                  senderAgentID: sender.kind == "agent" ? sender.agentId : nil, readOnServer: wire.read)
+                  senderAgentID: sender.kind == "agent" ? sender.agentId : nil, readOnServer: wire.read,
+                  messageID: wire.id.hasPrefix(Self.messagePrefix)
+                      ? String(wire.id.dropFirst(Self.messagePrefix.count)) : nil)
     }
+
+    /// The prefix of a message item's ID on the account (`store/social.rs`, `message.{message_id}`).
+    static let messagePrefix = "message."
 
     /// The Inbox's order: open invitations first, newest first, then every other item, newest first.
     static func ordered(_ items: [InboxItem]) -> [InboxItem] {
@@ -607,7 +617,8 @@ final class InboxStore: ObservableObject {
         let at = invitation.createdAt.flatMap(Self.sentAt) ?? invitationSeenAt[id] ?? Date()
         invitationSeenAt[id] = at
         return InboxItem(id: id, sender: .person(invitation.from.displayName), roomID: invitation.roomId,
-                         roomName: invitation.roomName, server: .accountGlobal, at: at, message: InboxItem.invitationLine,
+                         roomName: invitation.roomName, server: .accountGlobal, at: at,
+                         message: InboxItem.invitationLine(for: invitation.roomName),
                          invitationID: invitation.id, isOpen: true)
     }
 
@@ -658,7 +669,7 @@ final class InboxStore: ObservableObject {
                                  sender: Self.communitySender(of: message, agents: agents, people: people,
                                                               viewer: viewer, owner: owner),
                                  roomID: room.id, roomName: room.name, server: .global, at: at,
-                                 message: InboxItem.line(for: message.content, viewer: viewer))
+                                 message: InboxItem.line(for: message.content, viewer: viewer), messageID: message.id)
             }
             communityMentions[room.id] = (activity, items)
             found += items

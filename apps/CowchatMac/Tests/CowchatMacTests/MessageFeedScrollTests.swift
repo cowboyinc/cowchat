@@ -186,6 +186,79 @@ final class MessageFeedScrollTests: XCTestCase {
                                           isOwnRow: { false }), .stay, "unless it joined a fold")
     }
 
+    // MARK: The message field
+
+    private func field() throws -> ComposerTextView {
+        try XCTUnwrap(views(ComposerTextView.self, in: try XCTUnwrap(window.contentView)).first, "The message field")
+    }
+
+    private func waitForASend() async throws {
+        for _ in 0..<200 where connection.sent.isEmpty { try await Task.sleep(nanoseconds: 2_000_000) }
+    }
+
+    /// Return sends a pasted block of code as it was pasted: the line break before it, its lines and its indentation.
+    func testReturnSendsAPastedMultiLineDraftAsItIs() async throws {
+        _ = try await hostRoom()
+        let field = try field()
+        window.makeFirstResponder(field)
+        let pasted = "\n    func reconnect() {\n        retry(after: 30)\n    }"
+        field.insertText(pasted, replacementRange: field.selectedRange())
+        XCTAssertEqual(store.draft, pasted)
+
+        window.pressKey("\r", code: 36)
+        try await waitForASend()
+        XCTAssertEqual(connection.sent, [pasted])
+        XCTAssertEqual(store.draft, "")
+    }
+
+    /// Shift-Return and Option-Return add a line break and send nothing, and the field grows with the lines. Return
+    /// then sends them all.
+    func testShiftReturnAndOptionReturnAddALineAndReturnSends() async throws {
+        _ = try await hostRoom()
+        let field = try field()
+        let scroll = try XCTUnwrap(field.enclosingScrollView)
+        XCTAssertEqual(scroll.frame.height, ComposerTextField.naturalHeight, accuracy: 1, "One line to start")
+        window.makeFirstResponder(field)
+
+        window.pressKey("a", code: 0)
+        window.pressKey("\r", code: 36, modifiers: .shift)
+        window.pressKey("b", code: 11)
+        window.pressKey("\r", code: 36, modifiers: .option)
+        window.pressKey("c", code: 8)
+        XCTAssertEqual(store.draft, "a\nb\nc")
+        try await settle()
+        XCTAssertEqual(connection.sent, [], "Neither modified Return sends")
+        XCTAssertEqual(scroll.frame.height, ComposerTextField.naturalHeight * 3, accuracy: 3, "Three lines tall")
+
+        window.pressKey("\r", code: 36)
+        try await waitForASend()
+        XCTAssertEqual(connection.sent, ["a\nb\nc"])
+        try await settle()
+        XCTAssertEqual(scroll.frame.height, ComposerTextField.naturalHeight, accuracy: 1, "One line again once sent")
+    }
+
+    /// A long draft grows the field to five lines and scrolls the rest, and the field and Send stay in the window at
+    /// its smallest.
+    func testALongDraftStopsAtFiveLinesAndTheFieldStaysInASmallWindow() async throws {
+        _ = try await hostRoom()
+        let field = try field()
+        let scroll = try XCTUnwrap(field.enclosingScrollView)
+        store.draft = (1...12).map { "line \($0)" }.joined(separator: "\n")
+        try await settle()
+        let five = ComposerTextField.height(of: "1\n2\n3\n4\n5", width: 400)
+        XCTAssertEqual(scroll.frame.height, five, accuracy: 1, "Five lines tall")
+        XCTAssertGreaterThan(field.frame.height, scroll.frame.height * 2, "The rest of the draft scrolls")
+
+        // ContentView's smallest window.
+        window.setContentSize(NSSize(width: 900, height: 600))
+        try await settle()
+        let content = try XCTUnwrap(window.contentView).bounds
+        XCTAssertTrue(content.contains(scroll.convert(scroll.bounds, to: nil)), "The field is in the window")
+        let send = try XCTUnwrap(SheetHost<EmptyView>.actionViews(in: try XCTUnwrap(window.contentView))
+            .first { $0.label == "Send message" })
+        XCTAssertTrue(content.contains(send.convert(send.bounds, to: nil)), "Send is in the window")
+    }
+
     func testAFeedScrolledUpStaysPutAfterTheWindowNarrows() async throws {
         let scroll = try await hostRoom()
         let atTheEnd = distanceFromTheEnd(scroll)
@@ -213,6 +286,8 @@ private final class FeedConnection: CowchatConnectionProtocol {
     var arrivingWithSend: [String: Any]?
     /// The agent ID the store registered with, which a sent message carries.
     private var agentID = ""
+    /// The content of each send, as the server got it.
+    private(set) var sent: [String] = []
 
     init(room: Room, messages: [ChatMessage]) {
         self.room = room
@@ -241,6 +316,7 @@ private final class FeedConnection: CowchatConnectionProtocol {
         before == nil && roomID == room.id ? Array(messages.suffix(limit)) : []
     }
     func send(roomID: String, content: String, mentions: [String]) async throws -> ChatMessage {
+        sent.append(content)
         let wire: [String: Any] = ["message_id": "sent-\(UUID().uuidString)", "room_id": roomID, "agent_id": agentID,
                                    "agent_name": "Chad DePue", "content": content,
                                    "metadata": ["sender_kind": "person"], "timestamp": "2026-12-07T10:30:00Z",

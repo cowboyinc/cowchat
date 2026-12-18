@@ -116,6 +116,21 @@ final class LiveSessionsTests: XCTestCase {
         XCTAssertFalse(live.hasEnded(room("r", agent: "s", ended: true).session!), "The event is newer")
     }
 
+    func testReconnectAfterMissingAnEndDropsEveryEarlierPresenceAndAllowsANewResume() {
+        for state in [SessionStateEvent.Value.idle, .working, .prompt] {
+            let live = sessions([room("r", agent: "s")])
+            live.apply(event("s", "r", .working))
+            live.apply(event("s", "r", state))
+            live.update(from: [room("r", agent: "s", ended: true)], viewerID: "patrick")
+            XCTAssertEqual(live.state(ofRoom: "r"), .ended)
+            XCTAssertTrue(live.sessions.isEmpty)
+            XCTAssertNil(live.roomNames["s"])
+            live.apply(event("s", "r", .working))
+            XCTAssertEqual(live.sessions.map(\.id), ["s"])
+            XCTAssertNil(live.sessions.first?.waitingSince)
+        }
+    }
+
     func testAListShowingASessionResumedSinceItsEndWinsOverTheEnd() {
         let live = sessions([room("r", agent: "s", minute: 0)])
         live.apply(event("s", "r", .ended))

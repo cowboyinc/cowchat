@@ -109,6 +109,27 @@ final class MentionResolverTests: XCTestCase {
     }
 
     @MainActor
+    func testAnOlderPollCannotMakeTheKeptListFreshAfterAFailedCheck() async throws {
+        let kept = SocialParticipants(roomId: "r", name: "fix", ownerId: "renzo", historyPolicy: "full",
+                                      encrypted: false, slackConnected: false, members: [renzo], agents: [])
+        var delayed: CheckedContinuation<SocialParticipants, Never>?
+        let cache = RoomParticipants(initial: kept) { _ in
+            if delayed != nil { throw URLError(.notConnectedToInternet) }
+            return await withCheckedContinuation { delayed = $0 }
+        }
+        let poll = Task { await cache.refresh("r", requireFresh: true) }
+        for _ in 0..<100 where delayed == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let pending = try XCTUnwrap(delayed)
+        let check = await cache.refresh("r", requireFresh: true)
+        XCTAssertNil(check)
+        pending.resume(returning: SocialParticipants(roomId: "r", name: "old", ownerId: "renzo", historyPolicy: "full",
+                                                    encrypted: false, slackConnected: false, members: [], agents: []))
+        let late = await poll.value
+        XCTAssertNil(late)
+        XCTAssertEqual(cache["r"]?.name, "fix")
+    }
+
+    @MainActor
     func testAFailedLoadKeepsTheListThereWas() async {
         var fails = false
         let cache = RoomParticipants { roomID in
@@ -120,6 +141,9 @@ final class MentionResolverTests: XCTestCase {
         fails = true
         let kept = await cache.refresh("r")
         XCTAssertEqual(kept?.members.map(\.id), ["renzo"])
+        let fresh = await cache.refresh("r", requireFresh: true)
+        XCTAssertNil(fresh)
+        XCTAssertEqual(cache["r"]?.members.map(\.id), ["renzo"])
         let other = await cache.load("other")
         XCTAssertNil(other)
     }

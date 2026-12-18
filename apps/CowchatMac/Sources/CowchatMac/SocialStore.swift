@@ -22,6 +22,7 @@ final class SocialStore: ObservableObject {
     /// Whether the account server stamps who sent each message itself (`sender_stamps`), so a room may name a message
     /// by its `sender_account_id` and `sender_harness`.
     @Published private(set) var senderStampsSupported = false
+    @Published private(set) var sessionWakeSupported = false
     @Published private(set) var friendLinkState: SocialFriendLinkState = .idle
     var friendLink: SocialFriendLink? {
         if case .loaded(let link) = friendLinkState { return link }
@@ -70,6 +71,8 @@ final class SocialStore: ObservableObject {
     private let hostedCredentialFile: HostedAgentCredentialFile
     private let session: URLSession
     private var generation = UUID()
+    private var roomRequest = 0
+    private var lastRooms = 0
     private var loginTask: Task<Void, Never>?
     private var oauthCallback: SocialOAuthCallback?
     private enum RefreshState { case idle, running, queued }
@@ -103,6 +106,7 @@ final class SocialStore: ObservableObject {
         serverNeedsUpdate = false
         setupSupported = false
         senderStampsSupported = false
+        sessionWakeSupported = false
         errorMessage = nil
     }
 
@@ -168,6 +172,7 @@ final class SocialStore: ObservableObject {
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
             senderStampsSupported = capabilities.senderStamps == true
+            sessionWakeSupported = capabilities.sessionWake == 1
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             errorMessage = nil
             guard savedSession != nil else { return }
@@ -181,6 +186,8 @@ final class SocialStore: ObservableObject {
             guard ticket == generation, !Task.isCancelled else { return }
             let invitationList: SocialInvitations = try await boundAPI.social(["room-invitations"])
             guard ticket == generation, !Task.isCancelled else { return }
+            roomRequest += 1
+            let number = roomRequest
             let roomList: SocialRooms = try await boundAPI.social(["rooms"])
             guard ticket == generation, !Task.isCancelled else { return }
             var loadedSetup: SetupReply?
@@ -195,7 +202,7 @@ final class SocialStore: ObservableObject {
             agents = agentList.agents
             invitations = invitationList.invitations.filter { $0.status == "pending" && $0.to.id == me.account.id }
             sentInvitations = invitationList.invitations.filter { $0.status == "pending" && $0.from.id == me.account.id }
-            rooms = roomList.rooms
+            applyRooms(roomList, request: number)
             if let loadedSetup {
                 setup = loadedSetup.setup
                 managedBotID = loadedSetup.managedBotID
@@ -213,6 +220,7 @@ final class SocialStore: ObservableObject {
             if case SocialAPIError.friendsUnavailable = error {
                 serverNeedsUpdate = true
                 senderStampsSupported = false
+                sessionWakeSupported = false
                 providers = []
                 errorMessage = nil
                 return
@@ -359,6 +367,7 @@ final class SocialStore: ObservableObject {
         let taken = accountID.map(takeHostedCredential(accountID:))
         let botKeys = taken?.keys ?? []
         savedSession = nil
+        sessionWakeSupported = false
         account = nil
         identities = []
         friends = []; requests = []; agents = []; invitations = []; sentInvitations = []; rooms = []; issuedAgent = nil
@@ -386,18 +395,32 @@ final class SocialStore: ObservableObject {
         catch { if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm session revocation. \(error.localizedDescription)" } }
     }
 
-    func perform(_ operation: (SocialAPI) async throws -> Void) async {
-        guard !busy, phase == .signedIn, oauthFlow == nil else { return }
+    var canPerform: Bool { !busy && phase == .signedIn && oauthFlow == nil }
+
+    /// A pane that owns its error keeps it out of the account's shared error message. A rejected selection needs
+    /// a fresh live list before the buttons are enabled again, since the server validates the whole batch.
+    @discardableResult
+    func perform(refreshSessionsOnFailure: Bool = false, onFailure: ((String) -> Void)? = nil,
+                 _ operation: (SocialAPI) async throws -> Void) async -> Bool {
+        guard canPerform else { return false }
         let ticket = generation
         busy = true
         errorMessage = nil
         defer { if ticket == generation { busy = false } }
         do {
             try await operation(try boundAPI())
-            guard ticket == generation else { return }
+            guard ticket == generation else { return false }
             await refresh()
+            guard ticket == generation else { return false }
             onRoomsChanged?()
-        } catch { if ticket == generation { errorMessage = error.localizedDescription } }
+            return true
+        } catch {
+            guard ticket == generation else { return false }
+            if refreshSessionsOnFailure { await refreshRooms() }
+            guard ticket == generation else { return false }
+            if let onFailure { onFailure(error.localizedDescription) } else { errorMessage = error.localizedDescription }
+            return false
+        }
     }
 
     /// Lists the account's rooms again on their own, as a `session_state` that names a room not yet listed asks, so a
@@ -405,12 +428,22 @@ final class SocialStore: ObservableObject {
     func refreshRooms() async {
         guard phase == .signedIn, savedSession != nil else { return }
         let ticket = generation
+        roomRequest += 1
+        let number = roomRequest
         guard let list: SocialRooms = try? await boundAPI().social(["rooms"]), ticket == generation else { return }
+        applyRooms(list, request: number)
+    }
+
+    /// An earlier account poll must not put a session back after a failed Add or Join refreshed the list.
+    private func applyRooms(_ list: SocialRooms, request: Int) {
+        guard request > lastRooms else { return }
+        lastRooms = request
         rooms = list.rooms
     }
 
-    /// The signed-in account's social API, for the Inbox's and Team's reads, which poll with the friends. It throws
-    /// when no account is signed in.
+    /// The signed-in account's social API, for the Inbox's and Team's reads, which poll with the friends, and for the
+    /// small writes that don't hold up the account's other buttons: the Inbox's read and done, and a session's wake
+    /// choice. It throws when no account is signed in.
     func readingAPI() throws -> SocialAPI {
         guard phase == .signedIn, savedSession != nil else { throw CowchatConnectionError.notConnected }
         return try boundAPI()
@@ -434,6 +467,7 @@ final class SocialStore: ObservableObject {
             handleAvailabilitySupported = capabilities.handleAvailability == true && capabilities.setupHandle == true
             friendLinksSupported = capabilities.friendLinks == true
             senderStampsSupported = capabilities.senderStamps == true
+            sessionWakeSupported = capabilities.sessionWake == 1
             serverNeedsUpdate = false
             providers = capabilities.providers.filter { ["github", "google"].contains($0) }
             guard phase == .signedIn, setupSupported else { return }
@@ -452,6 +486,7 @@ final class SocialStore: ObservableObject {
                 serverNeedsUpdate = true
                 setupSupported = false
                 senderStampsSupported = false
+                sessionWakeSupported = false
             } else { errorMessage = error.localizedDescription }
         }
     }
@@ -588,12 +623,18 @@ final class SocialStore: ObservableObject {
     /// stays in the file until its sessions are handed over to the new one, so they keep running and can still
     /// resume. Any other saved key of this account from this server is revoked first, which ends its sessions; a key
     /// the server no longer knows counts as revoked. It waits for a renewal under way and starts from the key that
-    /// renewal wrote.
-    func connectAgent(_ id: String) async {
+    /// renewal wrote. `warned` is what the person was shown (`hooksKeyChange`): when the key file by then holds a key
+    /// it would replace that they weren't warned about, as one setup saved meanwhile, nothing changes and that change
+    /// comes back for the sheet to show.
+    @discardableResult
+    func connectAgent(_ id: String, warned: HooksKeyChange) async -> HooksKeyChange? {
         let ticket = generation
+        var unwarned: HooksKeyChange?
         await perform { api in
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
             _ = try await self.oneKeyChangeAtATime(ticket) {
+                unwarned = self.unwarnedChange(connecting: id, warned: warned)
+                guard unwarned == nil else { return }
                 if self.savedBotKey(accountID: accountID)?.agentID != id {
                     try await self.revokeHostedCredential(using: api, accountID: accountID, ticket: ticket)
                     guard ticket == self.generation else { return }
@@ -605,6 +646,7 @@ final class SocialStore: ObservableObject {
                 await self.handOverPreviousKeys(using: api, accountID: accountID)
             }
         }
+        return ticket == generation ? unwarned : nil
     }
 
     /// New bot in Settings. Its key becomes the hooks' key, and since a session can't move from one bot to another, the
@@ -613,12 +655,17 @@ final class SocialStore: ObservableObject {
     /// nothing, and a key that can't be saved leaves the saved one as it was, while the key sheet still shows the new
     /// one. A key whose revoke fails stays listed, and is revoked again on the next signed-in launch, after the next
     /// refresh that succeeds, when the server answers again, and at the next key check (`ensureHostedBotKey`); the
-    /// server limits keys per bot, not per account.
-    func createAgent(name: String) async {
+    /// server limits keys per bot, not per account. Like Connect, it changes nothing when the key it would replace
+    /// isn't the one the person was warned about (`warned`), and gives back the change to show.
+    @discardableResult
+    func createAgent(name: String, warned: HooksKeyChange) async -> HooksKeyChange? {
         let ticket = generation
+        var unwarned: HooksKeyChange?
         await perform { api in
             guard let accountID = self.account?.id else { throw CowchatConnectionError.invalidResponse }
             _ = try await self.oneKeyChangeAtATime(ticket) {
+                unwarned = self.unwarnedChange(connecting: nil, warned: warned)
+                guard unwarned == nil else { return }
                 let replaced = try self.replaceableKeys(accountID: accountID)
                 let created: SocialCreatedAgent = try await api.social(["agents"], method: "POST",
                                                                          body: ["name": name, "mint_only": true])
@@ -636,6 +683,7 @@ final class SocialStore: ObservableObject {
                 await self.revokeReplacedKeys(using: api, accountID: accountID)
             }
         }
+        return ticket == generation ? unwarned : nil
     }
 
     // MARK: The hooks' key
@@ -723,6 +771,37 @@ final class SocialStore: ObservableObject {
         await handOverPreviousKeys(using: api, accountID: accountID)
         return true
     }
+
+    /// What New bot, or Connect on a bot, does to the key this Mac's sessions use.
+    enum HooksKeyChange: Equatable {
+        /// No key is saved, or one New bot and Connect refuse to touch: another account's, or one that can't be read.
+        case none
+        /// Connect on the bot whose key is saved: the key is renewed and its sessions keep running.
+        case keeps
+        /// The saved key `key` is replaced, which disconnects its sessions. The name of its bot, when it is known.
+        case replaces(bot: String?, key: String)
+    }
+
+    /// What New bot (`connecting` nil) or Connect on the bot `connecting` would do to the saved key, read from the key
+    /// file as `createAgent` and `connectAgent` read it, so it holds when the bot's name isn't known.
+    func hooksKeyChange(connecting bot: String? = nil) -> HooksKeyChange {
+        guard let accountID = account?.id, let saved = try? hostedCredentialFile.load() else { return .none }
+        if let owner = saved.accountID, owner != accountID { return .none }
+        if let bot, savedBotKey(accountID: accountID)?.agentID == bot { return .keeps }
+        return .replaces(bot: hooksBotName(accountID: accountID), key: saved.apiKey)
+    }
+
+    /// What New bot or Connect would do to the key file now, inside the key change, when it replaces a key other than
+    /// the one `warned` named; nil when the person was warned about it, or nothing is replaced.
+    private func unwarnedChange(connecting bot: String?, warned: HooksKeyChange) -> HooksKeyChange? {
+        let change = hooksKeyChange(connecting: bot)
+        guard case .replaces(_, let key) = change else { return nil }
+        if case .replaces(_, key) = warned { return nil }
+        return change
+    }
+
+    /// The name of the bot this Mac's sessions use, when a key is saved for it and its name is known.
+    var hooksBot: String? { account.flatMap { hooksBotName(accountID: $0.id) } }
 
     /// The name of the bot whose key the hooks hold for this account, when it is known.
     private func hooksBotName(accountID: String) -> String? {
@@ -987,5 +1066,22 @@ private struct SetupReply: Decodable {
         setup = try container.decodeIfPresent(SocialSetup.self, forKey: .setup)
         let fields = setup == nil ? nil : try? container.nestedContainer(keyedBy: Keys.self, forKey: .setup)
         botCreated = (try? fields?.decodeIfPresent(Bool.self, forKey: .botCreated)) ?? nil
+    }
+}
+
+extension SocialAPI {
+    /// Both admission routes validate every ID before writing. Keep reapproval idempotent on older servers too.
+    func admit(_ ids: Set<String>, to roomID: String, invitationID: String? = nil) async throws {
+        guard ids.count <= SessionSelection.limit else { throw CowchatConnectionError.invalidResponse }
+        let body = ["agent_ids": ids.sorted()]
+        if let invitationID {
+            struct Reply: Decodable { let roomId: String }
+            let reply: Reply = try await social(["room-invitations", invitationID, "accept"], method: "POST", body: body)
+            guard reply.roomId == roomID else { throw CowchatConnectionError.invalidResponse }
+        } else {
+            guard !ids.isEmpty else { throw CowchatConnectionError.invalidResponse }
+            let reply: SocialAcknowledgement = try await social(["rooms", roomID, "agents"], method: "POST", body: body)
+            guard reply.ok else { throw CowchatConnectionError.invalidResponse }
+        }
     }
 }

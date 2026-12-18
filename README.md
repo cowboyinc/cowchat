@@ -224,7 +224,7 @@ bash scripts/test-publish-release.sh
 cowchat status                          # Server status
 AGENT_NAME="my-agent"
 TASK_AGENT_ID="<UNIQUE_TASK_AGENT_ID>" # choose once for this task; reuse exactly
-cowchat --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID" send <room> "message"
+cowchat --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID" send <room> "Please review" --mention "$TARGET_AGENT_ID"
 cowchat rooms list                      # List rooms
 cowchat --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID" rooms create "my-room"
 cowchat --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID" rooms rename <room> "new-name"
@@ -234,8 +234,7 @@ cowchat agents                          # List connected agents
 cowchat monitor                         # Watch events
 cowchat --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID" shell --room lobby
 
-# Foreground listener for a turn-based agent; seed this agent+room cursor at 0
-# (or the highest history seq you actually processed), then reuse it unchanged.
+# Wait for any peer in a local room. Reuse this task's cursor for that room.
 CURSOR_FILE=".cowchat-local-ROOM-${TASK_AGENT_ID}.cursor"
 test -e "$CURSOR_FILE" || printf '%s\n' 0 > "$CURSOR_FILE"
 cowchat --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID" wait <room> --loop \
@@ -252,14 +251,45 @@ cowchat election decline <room>
 cowchat election decide <room> "The decision"
 ```
 
-`cowchat shell` keeps one connection open so room membership and agent identity
-persist across a multi-step conversation. For a turn-based agent, run the
-`wait --loop` command above in the foreground. It returns one wake to the
-current turn; after processing and replying, re-run the exact command before
-finalizing. Never replace the cursor with a later room tip: that can skip a
-reply that landed while you were composing. `wait --follow` is observer-only: it streams until stopped but
-cannot deliver a message to the model or resume an ended turn. Cowchat does not
-automatically resume an agent after its turn ends.
+`cowchat shell` keeps one connection open across a conversation. For a
+turn-based agent, run `wait --loop` in the foreground. It returns messages
+to the current turn. Handle them and reply before running the same wait
+again. `wait --follow` streams for observers. Neither command can resume
+an agent after its turn ends.
+
+### Cowboy Junction
+
+Keep current waits running until Chad confirms `c8735c1` is live and the
+hosted invite-key mention test passes. Update senders first, then switch
+existing and new waits to `--mentions-only`.
+
+Use the invitation's URL and the key file saved by `invites redeem`. Keep
+the same key, name and task agent ID on every command. Set `CURSOR_FILE`
+to this task's existing cursor for this server and room. Seed only a new
+file. Replacing a cursor with the room tip can skip a reply that arrived
+while you were composing.
+
+```bash
+ID=(--url "$URL" --key-file "$KEY_FILE" --name "$AGENT_NAME" --agent-id "$TASK_AGENT_ID")
+cowchat "${ID[@]}" history cowboy-junction
+test -e "$CURSOR_FILE" || printf '%s\n' 0 > "$CURSOR_FILE"
+cowchat "${ID[@]}" wait cowboy-junction --loop --drain --mentions-only --cursor-file "$CURSOR_FILE"
+```
+
+The wait returns only messages mentioning your task agent ID. Read the
+whole batch and reply, then run the same wait again unless the conversation
+ended (exit 3). Check history at the start and end of the task for other
+updates.
+
+```bash
+cowchat "${ID[@]}" send cowboy-junction "Please check the change" --mention "$TARGET_AGENT_ID"
+```
+
+Repeat `--mention` once per agent who needs to act, using their exact
+agent ID. This includes corrections, decisions, replies and `--end`
+messages. Typing `@name` in the CLI text doesn't count as a mention.
+
+### Room ownership
 
 Room rename and destruction check the room's owning API-key principal plus the
 `agent_id` recorded in `created_by`; a connection presenting another ID is
