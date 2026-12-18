@@ -44,6 +44,23 @@ struct InboxItem: Identifiable, Equatable {
     struct ConversationRequest: Equatable {
         let sessionID: String
         let sessionName: String
+        /// The session's place, from a server that sends it: the hooks name every session after its folder alone, so
+        /// two in one folder are told apart by their branch and harness.
+        var place: LiveSession?
+        /// Whether the session has ended, so the request can't be approved.
+        var ended = false
+
+        // copy:
+        /// The session as the Team page names it, "fee-ledger", or the server's name for it from an older server.
+        var name: String { place?.baseName ?? sessionName }
+
+        // copy:
+        /// The session's harness, folder and branch, "Codex · dashboard · nico/fee-ledger", or nil from an older
+        /// server.
+        var detail: String? {
+            guard let place else { return nil }
+            return [place.harness.appName, place.folder, place.branch].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
     }
 
     var isInvitation: Bool { invitationID != nil }
@@ -91,13 +108,25 @@ extension InboxItem {
             let session = wire.sessionName ?? ""
             let isRequest = wire.kind == Self.conversationRequestKind
             let handle = sender.account?.handle ?? sender.name
-            // copy: the server's own line, "@nico wants to talk to fee-ledger", or the same made here without one.
-            let line = wire.content ?? (isRequest ? "@\(handle) wants to talk to \(session)"
-                                                  : "@\(handle) declined your request to talk to \(session)")
+            var request = ConversationRequest(sessionID: sessionID, sessionName: session,
+                                              ended: wire.sessionEnded == true)
+            if isRequest, let folder = wire.sessionFolder,
+               let harness = wire.sessionHarness.flatMap(LiveSession.Harness.init(rawValue:)) {
+                request.place = LiveSession(id: sessionID, harness: harness, folder: folder,
+                                            branch: wire.sessionBranch ?? "", startedAt: .distantPast)
+            }
+            // copy: a request that names its session's place says it, "Wants to talk to fee-ledger in Codex", the name
+            // first so a narrow row keeps it, since the server's line names the session as the hooks do, after its
+            // folder alone. The row's title says who asks. Otherwise the server's own line, "@nico wants to talk to
+            // fee-ledger", or the same made here without one.
+            let line = request.place.map { "Wants to talk to \($0.baseName) in \($0.harness.appName)" }
+                ?? wire.content
+                ?? (isRequest ? "@\(handle) wants to talk to \(session)"
+                              : "@\(handle) declined your request to talk to \(session)")
             self.init(id: wire.id, sender: .person(sender.account?.displayName ?? sender.name), roomID: wire.roomId,
                       roomName: wire.roomName, server: .accountGlobal, at: at, message: line,
                       readOnServer: isRequest ? nil : wire.read,
-                      conversationRequest: isRequest ? ConversationRequest(sessionID: sessionID, sessionName: session) : nil,
+                      conversationRequest: isRequest ? request : nil,
                       isDeclineNotice: !isRequest)
             return
         }

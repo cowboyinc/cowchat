@@ -259,10 +259,12 @@ final class WorkspaceStore: ObservableObject {
             self.liveSessions.update(from: rooms, viewerID: self.social.account?.id)
             self.scheduleSessionRoomArchive()
             let conversations = Dictionary(
-                rooms.filter(\.isConversation).map { ($0.roomId, ConversationRoom(ownerID: $0.ownerId,
-                                                                                 conversation: $0.conversation)) },
+                rooms.filter { $0.isConversation && !self.endedConversationIDs.contains($0.roomId) }
+                    .map { ($0.roomId, ConversationRoom(ownerID: $0.ownerId, conversation: $0.conversation)) },
                 uniquingKeysWith: { first, _ in first })
             if conversations != self.conversations { self.conversations = conversations }
+            let known = Set(rooms.map(\.roomId))
+            if known != self.knownAccountRoomIDs { self.knownAccountRoomIDs = known }
         }
         .store(in: &self.watchingSocial)
         return social
@@ -327,7 +329,23 @@ final class WorkspaceStore: ObservableObject {
         defaults.removeObject(forKey: Self.pendingFriendInvitationKey)
     }
 
+    /// The sign-in the account's pages and connection were set up for.
+    private var usedSession: SocialSession?
+
     func useSocialSession(_ session: SocialSession?) {
+        if let session, let used = usedSession, let store = accountGlobal, used.account.id == session.account.id,
+           used.scopeId == session.scopeId, used.endpoint == session.endpoint,
+           let profile = try? ConnectionProfile.socialSession(session) {
+            // The same account signing in again over an expired sign-in, or linking another Google account: only its
+            // key is new. Its connection, rooms and drafts, its pages and what they show stay, and the connection
+            // starts again with the new key.
+            usedSession = session
+            store.renewKey(profile)
+            return
+        }
+        usedSession = session
+        endedConversationIDs = []
+        endedConversationID = nil
         accountGlobal?.shutdownForRemoval()
         accountGlobal = nil
         watchingAccount = []
@@ -340,7 +358,9 @@ final class WorkspaceStore: ObservableObject {
         // The teams load as the account signs in. Waiting for the Team page would load the default team first and then
         // the chosen one (navigation round 2, section 4.1).
         loadingTeams?.cancel()
-        loadingTeams = Task { [teams] in await teams.load(for: session) }
+        loadingTeams = Task { [teams, social] in
+            await teams.load(for: session, using: session == nil ? nil : try? social.readingAPI())
+        }
         // Signed in, the app opens on the Inbox, which gathers what needs the person across rooms (Patrick, 2
         // November). The account store still selects a room underneath, which shows when its cell is pressed.
         page = session == nil ? nil : .inbox
@@ -372,8 +392,14 @@ final class WorkspaceStore: ObservableObject {
     /// Sends the draft of an account room, with its @ words as mentions of the room's people, sessions and bots. When
     /// the room's participants haven't loaded and the draft has an @, it waits for them, then reads the mentions from
     /// the draft as it is when sent, so an edit made meanwhile goes out with its own mentions. A conversation room's
-    /// draft goes as `sendConversationDraft` sends it.
+    /// draft goes as `sendConversationDraft` sends it. A room the account's list doesn't name yet may be a
+    /// conversation, whose message must mention its session, so the list is read again first, and nothing goes while
+    /// it still doesn't name the room.
     func sendAccountDraft(in store: ChatStore, roomID: String) async {
+        if !knowsAccountRoom(roomID) {
+            await social.refreshRooms()
+            guard store.selectedRoomID == roomID, knowsAccountRoom(roomID) else { return }
+        }
         if isConversation(roomID, on: .accountGlobal) {
             sendConversationDraft(in: store, roomID: roomID)
             return
@@ -411,6 +437,18 @@ final class WorkspaceStore: ObservableObject {
     /// The account's conversation rooms by room ID, published apart from the room list and only when one changes, so a
     /// room view redraws when its owner approves.
     @Published private(set) var conversations: [String: ConversationRoom] = [:]
+    /// Every room the account's room list names, published only when the set changes. The connection can list a room
+    /// first, and until the account's list names it the Mac doesn't know whether it is a conversation.
+    @Published private(set) var knownAccountRoomIDs: Set<String> = []
+    /// The conversation rooms the server ended while this account was signed in, which stay out of `conversations`
+    /// should an older room list still name them.
+    private(set) var endedConversationIDs: Set<String> = []
+
+    /// Whether the account's room list names an account room, so the Mac knows whether it is a conversation, whose
+    /// messages must mention its session. Until then the room takes no message.
+    func knowsAccountRoom(_ roomID: String) -> Bool {
+        knownAccountRoomIDs.contains(roomID)
+    }
 
     /// The conversation an account room holds: who asked, the session, and whether its owner has approved. Nil for
     /// any other room.
@@ -436,13 +474,47 @@ final class WorkspaceStore: ObservableObject {
         return owner.map { "Waiting for \(InboxItem.firstName(of: $0.displayName)) to approve" } ?? "Waiting for approval"
     }
 
+    /// The conversation room the server ended while it was open, whose place in the main area says so until another
+    /// room opens.
+    @Published private(set) var endedConversationID: String?
+
+    // copy:
+    static let conversationEndedLine = "This conversation ended."
+
+    /// A conversation room the server destroyed (`room_destroyed`), as it does when either person leaves, the owner
+    /// declines, sharing stops or a membership ends: it is no longer a conversation the Mac can send to, and it leaves
+    /// the account's room list as it leaves the connection's. Where it was open, in the main area or beside the Inbox,
+    /// its place says the conversation ended. True when it was the connection's selected room, which then stays empty.
+    /// Any other room is left to the connection.
+    @discardableResult
+    func conversationEnded(_ roomID: String, wasSelected: Bool) -> Bool {
+        guard social.rooms.contains(where: { $0.roomId == roomID && $0.isConversation }) else { return false }
+        endedConversationIDs.insert(roomID)
+        social.forget(roomID: roomID)
+        if let item = inbox.selected, item.roomID == roomID, page == .inbox {
+            inboxRoomProblem = InboxRoomProblem(itemID: item.id, message: Self.conversationEndedLine)
+        }
+        guard wasSelected else { return false }
+        endedConversationID = roomID
+        return true
+    }
+
+    // copy:
+    /// The line a conversation room shows over its field while it takes no message: that its session has ended, whose
+    /// history stays readable, or that it waits for its owner's approval. Nil in any other room.
+    func conversationLine(roomID: String) -> String? {
+        if conversations[roomID]?.conversation?.hasEnded == true { return "This session has ended." }
+        return conversationWaitingLine(roomID: roomID)
+    }
+
     /// Sends a conversation room's draft once its owner has approved, with the session's ID as its mention, put there
     /// directly. The typed text is never resolved for it, since an @ word can name a person's handle before a session
-    /// and stops at a space. Until approval nothing goes and the draft stays. True when the draft went.
+    /// and stops at a space. Until approval, and once the session has ended, nothing goes and the draft stays. True
+    /// when the draft went.
     @discardableResult
     func sendConversationDraft(in store: ChatStore, roomID: String) -> Bool {
         guard store.selectedRoomID == roomID, let conversation = conversation(inRoom: roomID),
-              conversation.isApproved else { return false }
+              conversation.isApproved, !conversation.hasEnded else { return false }
         store.sendDraft(mentions: [conversation.sessionId])
         return true
     }
@@ -492,6 +564,15 @@ final class WorkspaceStore: ObservableObject {
             guard let self, let store, self.accountGlobal === store, self.participants[roomID] != nil else { return }
             Task { await self.participants.refresh(roomID) }
         }
+        store.onRoomDestroyed = { [weak self, weak store] roomID, wasSelected in
+            guard let self, let store, self.accountGlobal === store else { return false }
+            return self.conversationEnded(roomID, wasSelected: wasSelected)
+        }
+        // Another room opening takes the ended conversation's place.
+        store.$selectedRoomID.sink { [weak self] roomID in
+            if roomID != nil, self?.endedConversationID != nil { self?.endedConversationID = nil }
+        }
+        .store(in: &watchingAccount)
         store.$rooms.map(\.count).removeDuplicates().sink { [weak self] _ in self?.scheduleSessionRoomArchive() }
             .store(in: &watchingAccount)
     }
@@ -981,13 +1062,23 @@ final class WorkspaceStore: ObservableObject {
     }
 
     /// Polls the Team page's and the Inbox's endpoints, as the friends are polled, then hands the Inbox's new items to
-    /// the Mac's notifications. Team goes first, since it says whose a community room's session is.
+    /// the Mac's notifications. Team goes first, since it says whose a community room's session is. The account's teams
+    /// are read again first, so a team joined since appears in the team field and one left goes; a chosen team that
+    /// answers 404 sends the page to the account's teams as they are now.
     func refreshPages() async {
         guard let session = social.savedSession else { return }
+        await teams.load(for: session, using: try? social.readingAPI())
+        guard social.savedSession?.account.id == session.account.id else { return }
         team.use(teamID: teams.chosen?.id)
         // Only a Team reply that arrived now says what is saved. One from before a save can't undo it.
         let readSince = sessionWakes.readTicket
-        if await team.refresh(social: social) {
+        var answered = await team.refresh(social: social)
+        if team.lostTeam {
+            await teams.load(for: session, using: try? social.readingAPI())
+            team.use(teamID: teams.chosen?.id)
+            answered = await team.refresh(social: social)
+        }
+        if answered {
             sessionWakes.receive(team: team.people, viewer: session.account.id, readSince: readSince)
         }
         let people = social.friends.map(\.account) + [session.account]
@@ -1117,10 +1208,10 @@ final class WorkspaceStore: ObservableObject {
 
     /// Approve on a teammate's conversation request (Google teams plan, T3): the requested session is admitted to the
     /// conversation room through `POST rooms/{id}/agents`, as adding a session to a room is, which marks the request
-    /// approved. The request leaves the Inbox.
+    /// approved. The request leaves the Inbox. A request for a session that has ended can't be approved.
     @discardableResult
     func approve(_ item: InboxItem) async -> Bool {
-        guard let request = item.conversationRequest else { return false }
+        guard let request = item.conversationRequest, !request.ended else { return false }
         let approved = await answer(item) { api in try await api.admit([request.sessionID], to: item.roomID) }
         guard approved else { return false }
         inbox.remove(item)
@@ -1505,26 +1596,30 @@ final class WorkspaceStore: ObservableObject {
 
     /// Message on a teammate's session (Google teams plan, T3): the server returns the one conversation room kept for
     /// the person and that session, made and sent to its owner's Inbox as a request the first time, on the team the
-    /// page shows. The room opens, listed again on both of the account's lists first. A refusal, such as a session that
-    /// has ended or an owner who stopped sharing, says so in the window's alert.
+    /// page shows. The room it returns, with its conversation's state, goes on the account's room list at once, so the
+    /// room is known as a conversation even when the list's own refresh is still out or failed. The room opens, listed
+    /// on the connection first. A refusal, such as a session that has ended or an owner who stopped sharing, says so in
+    /// the window's alert.
     func message(_ row: TeamSessionRow) async {
         guard messagingSessionID == nil, let store = accountGlobal else { return }
         messagingSessionID = row.id
         defer { messagingSessionID = nil }
         let body: [String: Any] = team.team.map { ["team_id": $0.id] } ?? [:]
-        var roomID: String?
+        var returned: SocialRoom?
         var failure: String?
         let opened = await social.perform(onFailure: { failure = $0 }) { api in
             let room: SocialRoom = try await api.social(["team", "sessions", row.id, "conversation"], method: "POST",
                                                         body: body)
-            roomID = room.roomId
+            returned = room
         }
         guard accountGlobal === store else { return }
-        guard opened, let roomID else {
+        guard opened, let returned else {
             // copy:
             if let failure { activeStore.errorMessage = "Couldn't message \(row.name). \(failure)" }
             return
         }
+        social.receive(returned)
+        let roomID = returned.roomId
         if !store.rooms.contains(where: { $0.id == roomID }) { try? await store.refreshRooms() }
         guard accountGlobal === store, let room = store.rooms.first(where: { $0.id == roomID }) else { return }
         await select(room: room, on: .accountGlobal)

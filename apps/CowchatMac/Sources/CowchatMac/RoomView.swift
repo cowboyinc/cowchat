@@ -106,10 +106,16 @@ struct ChatRoomView: View {
     /// Leave in People and none of a room's management.
     private var isConversation: Bool { workspace.isConversation(room.id, on: workspace.activeServer) }
 
-    /// The line over the field while a conversation waits for its owner's approval, when Send is off and the draft
-    /// stays.
-    private var conversationWaitingLine: String? {
-        isAccountRoom ? workspace.conversationWaitingLine(roomID: room.id) : nil
+    /// The line over the field while a conversation waits for its owner's approval, or once its session has ended,
+    /// when Send is off and the draft stays.
+    private var conversationLine: String? {
+        isAccountRoom ? workspace.conversationLine(roomID: room.id) : nil
+    }
+
+    /// Whether the account's room list names this room, so the Mac knows whether it is a conversation. Until then Send
+    /// is off. Other rooms are always known.
+    private var isKnownRoom: Bool {
+        !isAccountRoom || workspace.knowsAccountRoom(room.id)
     }
 
     /// The @names this room's messages and composer draw in the accent. In an account room they are its participants,
@@ -179,6 +185,9 @@ struct ChatRoomView: View {
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
             if isAccountRoom {
+                // A room the connection listed before the account's list did may be a conversation: Send waits for the
+                // list to say.
+                if !workspace.knowsAccountRoom(room.id) { await workspace.social.refreshRooms() }
                 // A session's own room reads its wake choice, so the ⋯ menu ticks what is saved.
                 if let session = sessions.session(inRoom: room.id) { workspace.refreshWake(of: session) }
                 _ = await workspace.participants.load(room.id)
@@ -902,11 +911,13 @@ struct ChatRoomView: View {
                 }
                 .gallopText(.caption, color: SemanticColor.textTertiary)
                 .padding(.bottom, 8)
-            } else if let conversationWaitingLine {
+            } else if let conversationLine {
+                let ended = workspace.conversation(inRoom: room.id)?.hasEnded == true
                 Label {
-                    Text(conversationWaitingLine)
+                    Text(conversationLine)
                 } icon: {
-                    GallopIconView(icon: .thinking, fallbackSystemName: "clock", size: 12)
+                    GallopIconView(icon: ended ? .circleX : .thinking,
+                                   fallbackSystemName: ended ? "xmark.circle" : "clock", size: 12)
                 }
                 .gallopText(.caption, color: SemanticColor.textTertiary)
                 .padding(.bottom, 8)
@@ -916,8 +927,9 @@ struct ChatRoomView: View {
                 composer: store.composer,
                 placeholder: "Message \(title)",
                 isEnabled: isRoomWritable,
-                // A conversation's draft stays in the field until its owner approves.
-                isSendable: store.connectionStatus.isConnected && isRoomWritable && conversationWaitingLine == nil,
+                // A conversation's draft stays in the field until its owner approves, and once its session ends.
+                isSendable: store.connectionStatus.isConnected && isRoomWritable && isKnownRoom
+                    && conversationLine == nil,
                 mentionMarks: mentionMarks,
                 onSubmit: sendDraft
             )
@@ -930,13 +942,17 @@ struct ChatRoomView: View {
 
     /// Sends the draft. In an account room, its @ words become mentions of the room's people, sessions and bots
     /// (`WorkspaceStore.sendAccountDraft`). A conversation's draft mentions its session, and stays until its owner
-    /// approves (`WorkspaceStore.sendConversationDraft`).
+    /// approves (`WorkspaceStore.sendConversationDraft`). A room the account's list doesn't name yet waits for it.
     private func sendDraft() {
-        if isAccountRoom, isConversation {
+        guard isAccountRoom else {
+            store.sendDraft()
+            return
+        }
+        if isConversation {
             workspace.sendConversationDraft(in: store, roomID: room.id)
             return
         }
-        guard isAccountRoom, store.draft.contains("@") else {
+        guard !isKnownRoom || store.draft.contains("@") else {
             store.sendDraft()
             return
         }

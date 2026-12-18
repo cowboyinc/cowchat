@@ -54,10 +54,18 @@ public struct InboxWireItem: Decodable {
     /// The session a conversation request or its decline names, with its full `session:` prefix, and its name.
     public let sessionId: String?
     public let sessionName: String?
+    /// The requested session's folder, branch and harness (`claude-code` or `codex`), and whether it has ended, on a
+    /// conversation request from a server that sends them. The name alone is the hooks' `Claude · <folder>` whatever
+    /// the branch, so these tell two sessions in one folder apart. An older server sends none.
+    public let sessionFolder: String?
+    public let sessionBranch: String?
+    public let sessionHarness: String?
+    public let sessionEnded: Bool?
 
     public init(id: String, kind: String, roomId: String, roomName: String, at: String, content: String?,
                 sender: Sender?, invitation: SocialRoomInvitation?, read: Bool? = nil, sessionId: String? = nil,
-                sessionName: String? = nil) {
+                sessionName: String? = nil, sessionFolder: String? = nil, sessionBranch: String? = nil,
+                sessionHarness: String? = nil, sessionEnded: Bool? = nil) {
         self.id = id
         self.kind = kind
         self.roomId = roomId
@@ -69,6 +77,10 @@ public struct InboxWireItem: Decodable {
         self.read = read
         self.sessionId = sessionId
         self.sessionName = sessionName
+        self.sessionFolder = sessionFolder
+        self.sessionBranch = sessionBranch
+        self.sessionHarness = sessionHarness
+        self.sessionEnded = sessionEnded
     }
 }
 
@@ -93,8 +105,8 @@ public struct InboxMarkReply: Decodable, Equatable {
 /// in when the person is in that room, and the newest pull request it posted where the person can read it.
 ///
 /// A server with Workspace teams (Google teams plan, T2) also names the team the page shows, or sends null when the
-/// person is on none, and gives an admin every member with their role in `members`. An ordinary member and an older
-/// server send no `members`.
+/// person is on none, and gives an admin every member with their role in `members`, and the people an admin removed in
+/// `removed`. An ordinary member and an older server send neither.
 public struct TeamReply: Decodable {
     /// A team as `GET /social/v1/team` and `/teams` name it, with the person's own role, `admin` or `member`.
     public struct Team: Decodable, Equatable {
@@ -129,12 +141,34 @@ public struct TeamReply: Decodable {
     public let team: Team?
     /// Every member, for an admin. Nil for anyone else.
     public let members: [Member]?
+    /// The people an admin removed, who stay out until an admin readmits them. Nil for anyone else.
+    public let removed: [SocialAccount]?
+    /// Whether the server has Workspace teams: it sends `team`, null when the person is on none. An older server sends
+    /// no `team`, and its page is the person's friends who share.
+    public let hasTeams: Bool
 
-    public init(sharing: Bool, people: [TeamPerson], team: Team? = nil, members: [Member]? = nil) {
+    public init(sharing: Bool, people: [TeamPerson], team: Team? = nil, members: [Member]? = nil,
+                removed: [SocialAccount]? = nil, hasTeams: Bool? = nil) {
         self.sharing = sharing
         self.people = people
         self.team = team
         self.members = members
+        self.removed = removed
+        self.hasTeams = hasTeams ?? (team != nil)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sharing, people, team, members, removed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sharing = try container.decode(Bool.self, forKey: .sharing)
+        people = try container.decode([TeamPerson].self, forKey: .people)
+        team = try container.decodeIfPresent(Team.self, forKey: .team)
+        members = try container.decodeIfPresent([Member].self, forKey: .members)
+        removed = try container.decodeIfPresent([SocialAccount].self, forKey: .removed)
+        hasTeams = container.contains(.team)
     }
 }
 

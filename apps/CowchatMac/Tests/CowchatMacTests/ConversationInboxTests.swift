@@ -196,6 +196,63 @@ final class ConversationInboxTests: XCTestCase {
         XCTAssertEqual(workspace.inbox.items.map(\.id), [item.id])
     }
 
+    /// Patrick's request for one of Nico's sessions as a fix-round-1 server lists it, with the session's folder, branch
+    /// and harness, under the name the hooks give every session in the folder, `Claude · dashboard`.
+    private func placedRequest(room: String, session: String, harness: String, branch: String,
+                               ended: Bool = false) -> String {
+        #"""
+        {"id":"conversation_request.\#(room)","kind":"conversation_request","room_id":"\#(room)",
+         "room_name":"@patrick with Claude · dashboard","at":"2026-12-18T15:01:00Z","session_id":"\#(session)",
+         "session_name":"Claude · dashboard","session_folder":"dashboard","session_branch":"\#(branch)",
+         "session_harness":"\#(harness)","session_ended":\#(ended),
+         "content":"@patrick wants to talk to Claude · dashboard","sender":\#(sender(patrick)),"invitation":null}
+        """#
+    }
+
+    /// Two Claude Code sessions in Nico's dashboard folder, on different branches, both registered as `Claude ·
+    /// dashboard`: each request names its own branch on its row, and beside the list the request shows the session's
+    /// harness, folder and branch.
+    func testTwoSessionsInOneFolderOnDifferentBranchesLookDifferent() async throws {
+        items.value = [
+            placedRequest(room: "room-a", session: "session:a", harness: "claude-code", branch: "nico/fee-ledger"),
+            placedRequest(room: "room-b", session: "session:b", harness: "claude-code", branch: "nico/store-feed"),
+        ]
+        let workspace = try await signedIn(as: nico)
+        let messages = workspace.inbox.items.map(\.message)
+        XCTAssertEqual(Set(messages), ["Wants to talk to fee-ledger in Claude Code",
+                                       "Wants to talk to store-feed in Claude Code"])
+        let item = try XCTUnwrap(workspace.inbox.items.first { $0.roomID == "room-a" })
+        XCTAssertEqual(item.conversationRequest?.name, "fee-ledger")
+        XCTAssertEqual(item.conversationRequest?.detail, "Claude Code · dashboard · nico/fee-ledger")
+
+        workspace.show(.inbox)
+        await workspace.selectInInbox(item)
+        let page = inboxPage(workspace)
+        try await until { page.labels.contains("Approve") }
+        page.settle(for: 0.2)
+        try page.snapshot("inbox-conversation-request-placed")
+    }
+
+    /// A request for a session that has ended says so beside the list and has no Approve there, and Approve from
+    /// anywhere else asks the server nothing. Decline stays, to clear it.
+    func testARequestForAnEndedSessionSaysSoAndHasNoApprove() async throws {
+        items.value = [placedRequest(room: "room-id", session: "session:codex", harness: "codex",
+                                     branch: "nico/fee-ledger", ended: true)]
+        let workspace = try await signedIn(as: nico)
+        let item = try XCTUnwrap(workspace.inbox.items.first)
+        XCTAssertEqual(item.conversationRequest?.ended, true)
+        workspace.show(.inbox)
+        await workspace.selectInInbox(item)
+        let page = inboxPage(workspace)
+        try await until { page.labels.contains("Decline") }
+        page.settle(for: 0.2)
+        XCTAssertFalse(page.labels.contains("Approve"), "\(page.labels)")
+        let approved = await workspace.approve(item)
+        XCTAssertFalse(approved)
+        XCTAssertTrue(server.calls("POST", "/social/v1/rooms/room-id/agents").isEmpty)
+        try page.snapshot("inbox-conversation-request-ended")
+    }
+
     // MARK: The requester's decline notice
 
     /// Patrick's Inbox shows Nico's decline, which says so beside the list and never opens its room, which no longer

@@ -143,6 +143,8 @@ private struct RoomPeoplePanelBody: View {
     @State private var retry = 0
     /// The session whose removal the confirmation asks about.
     @State private var removing: SocialAgent?
+    /// Whether the confirmation asks about leaving a conversation, which ends it for both people.
+    @State private var isConfirmingLeave = false
     #if DEBUG
     @Environment(\.debugFeedScene) private var scene
     #endif
@@ -180,6 +182,14 @@ private struct RoomPeoplePanelBody: View {
                             if let agent = removing { remove(agent) }
                             removing = nil
                         }
+                    }
+                    .alert(Self.leaveQuestion, isPresented: $isConfirmingLeave) {
+                        // copy:
+                        Button("Cancel", role: .cancel) {}
+                        // copy:
+                        Button("Leave", role: .destructive) { leave() }
+                    } message: {
+                        Text(Self.leaveLine)
                     }
                     #if DEBUG
                     .task { restoreCapture(list, available: available) }
@@ -405,10 +415,10 @@ private struct RoomPeoplePanelBody: View {
                 if list.canLeave || !bots.isEmpty {
                     HStack(spacing: 10) {
                         if list.canLeave {
-                            Button("Leave", action: leave)
+                            Button("Leave", action: askToLeave)
                                 .buttonStyle(CowchatPillButtonStyle())
                                 .disabled(busy)
-                                .macAccessibleAction(label: "Leave", isEnabled: !busy, action: leave)
+                                .macAccessibleAction(label: "Leave", isEnabled: !busy, action: askToLeave)
                         }
                         Spacer(minLength: 0)
                         if !bots.isEmpty {
@@ -453,6 +463,16 @@ private struct RoomPeoplePanelBody: View {
         }
         selection.beginRequest()
         start(.sessions, admitting: added) { try await $0.admit(ids, to: roomID) }
+    }
+
+    // copy:
+    static let leaveQuestion = "Leave this conversation?"
+    // copy:
+    static let leaveLine = "This ends the conversation and deletes it for both of you."
+
+    /// Leave: in a conversation, which ends for both people and takes its history with it, it asks first.
+    private func askToLeave() {
+        if isConversation { isConfirmingLeave = true } else { leave() }
     }
 
     private func leave() {

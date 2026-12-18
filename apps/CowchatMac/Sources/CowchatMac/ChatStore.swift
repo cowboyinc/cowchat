@@ -110,6 +110,9 @@ final class ChatStore: ObservableObject {
     var onSessionState: ((SessionStateEvent) -> Void)?
     /// Called with a room an agent joined or left, whose participants change.
     var onRoomPeopleChanged: ((String) -> Void)?
+    /// Called with a room the server destroyed, and whether it was the selected room, before the store drops it. True
+    /// keeps nothing selected in its place, so the window can say why the room went.
+    var onRoomDestroyed: ((_ roomID: String, _ wasSelected: Bool) -> Bool)?
     /// Called each time the connection comes up, once it has listed the rooms and opened one.
     var onConnected: (() -> Void)?
     /// Whether the window shows this connection's selected room. The workspace says so: a store whose server isn't
@@ -796,6 +799,30 @@ final class ChatStore: ObservableObject {
         if connectionProfile.kind == .local {
             localServerSupervisor?.prepareForExplicitRetry()
         }
+        connectionStatus = .disconnected
+        surfacedSpawnFailureDescription = nil
+        start()
+    }
+
+    /// The same account's new key, after it signs in again over an expired sign-in or links another Google account:
+    /// the connection starts again with the key, as Reconnect starts it, and the rooms, the open room, the room keys
+    /// and every draft stay. A profile for another account or server changes nothing.
+    func renewKey(_ profile: ConnectionProfile) {
+        guard profile.kind == connectionProfile.kind, profile.endpointURL == connectionProfile.endpointURL,
+              profile.persistentIdentityScope == connectionProfile.persistentIdentityScope,
+              profile != connectionProfile else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        connectionAttemptTask?.cancel()
+        connectionAttemptTask = nil
+        stopBackgroundNotificationPolling()
+        connectionAttemptGeneration += 1
+        profileGeneration += 1
+        isRefreshingRooms = false
+        resumeRoomRefreshWaiters()
+        connection.disconnect()
+        connectionProfile = profile
+        connection.reconfigure(profile: profile)
         connectionStatus = .disconnected
         surfacedSpawnFailureDescription = nil
         start()
@@ -1947,8 +1974,9 @@ final class ChatStore: ObservableObject {
                     confirmedDestructionRoomIDs.insert(id)
                 }
                 let wasSelected = selectedRoomID == id
+                let keepsPlace = onRoomDestroyed?(id, wasSelected) ?? false
                 removeRoom(roomID: id)
-                if wasSelected, !pendingDestructionRoomIDs.contains(id) {
+                if wasSelected, !pendingDestructionRoomIDs.contains(id), !keepsPlace {
                     let expectedProfileGeneration = profileGeneration
                     Task { [weak self] in
                         guard let self,

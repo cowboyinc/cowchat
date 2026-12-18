@@ -342,8 +342,10 @@ final class SocialStore: ObservableObject {
                     ticket = generation
                     left = try leaveThisMac()
                 }
-                // The same account keeps the hooks' keys, which are its own.
-                let scopeID = previousSession.flatMap { $0.deviceKey == key ? $0.scopeId : nil } ?? UUID().uuidString.lowercased()
+                // The same account keeps the hooks' keys, which are its own, and its scope, so the Mac keeps its state
+                // for the account, its connection and drafts included.
+                let scopeID = previousSession.flatMap { $0.account.id == account.id ? $0.scopeId : nil }
+                    ?? UUID().uuidString.lowercased()
                 let saved = SocialSession(endpoint: endpoint, deviceKey: key, account: account, scopeId: scopeID)
                 try saved.save(to: credentials, account: Self.credentialAccount)
                 savedSession = saved
@@ -539,6 +541,22 @@ final class SocialStore: ObservableObject {
         let number = roomRequest
         guard let list: SocialRooms = try? await boundAPI().social(["rooms"]), ticket == generation else { return }
         applyRooms(list, request: number)
+    }
+
+    /// A room the server returned on its own, as Message returns its conversation room, listed at once with the state
+    /// the server gave it, so the Mac knows what it is before the next list arrives. A list asked for before it can't
+    /// take it out again, and one asked for after it says what the room holds now.
+    func receive(_ room: SocialRoom) {
+        guard phase == .signedIn, savedSession != nil else { return }
+        lastRooms = roomRequest
+        guard !rooms.contains(where: { $0.roomId == room.roomId }) else { return }
+        rooms.append(room)
+    }
+
+    /// A room the server destroyed, taken off the list at once. A list asked for before can't put it back.
+    func forget(roomID: String) {
+        lastRooms = roomRequest
+        rooms.removeAll { $0.roomId == roomID }
     }
 
     /// An earlier account poll must not put a session back after a failed Add or Join refreshed the list.

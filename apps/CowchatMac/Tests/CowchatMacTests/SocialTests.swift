@@ -712,7 +712,7 @@ final class SocialTests: XCTestCase {
         XCTAssertEqual(store.identities.map(\.provider), [], "The account's GitHub sign-in isn't listed")
         XCTAssertTrue(store.signInSupported)
         // The page cancels a link under way as it closes, so its render is gone before Link is pressed.
-        try autoreleasepool { try render(AccountSettings(social: store, signOut: {}), name: "mac-account-link-provider") }
+        try autoreleasepool { try render(AccountSettings(social: store), name: "mac-account-link-provider") }
         try await Task.sleep(for: .milliseconds(200))
         var activated: SocialSession?
         store.onSessionChanged = { activated = $0 }
@@ -732,10 +732,10 @@ final class SocialTests: XCTestCase {
         XCTAssertFalse(store.isLinking)
         XCTAssertEqual(activated?.account.id, fixture.original.account.id)
         XCTAssertEqual(activated?.deviceKey, "csoc_linked")
-        XCTAssertNotEqual(activated?.scopeId, fixture.original.scopeId)
+        XCTAssertEqual(activated?.scopeId, fixture.original.scopeId, "The same account keeps this Mac's state for it")
         XCTAssertEqual(try fixture.savedCredential()?.deviceKey, "csoc_linked")
         XCTAssertEqual(store.identities.map(\.provider), ["google"])
-        try render(AccountSettings(social: store, signOut: {}), name: "mac-account-linked-providers")
+        try render(AccountSettings(social: store), name: "mac-account-linked-providers")
     }
 
     @MainActor

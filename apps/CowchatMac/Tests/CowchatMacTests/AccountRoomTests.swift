@@ -146,7 +146,12 @@ final class AccountRoomTests: XCTestCase {
             """#)
         }
         server.hold("GET /social/v1/rooms/r-theirs/participants")
+        // The account's room list names the room, so the Mac knows it isn't a conversation with a session.
+        server.routes["GET /social/v1/rooms"] = { _ in
+            (200, #"{"rooms":[{"room_id":"r-theirs","name":"fix-2","owner_id":"renzo","kind":"chat","session":null}]}"#)
+        }
         let workspace = try workspace()
+        await workspace.social.refresh()
         let connection = SendRecorder()
         let suite = "AccountRoomTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

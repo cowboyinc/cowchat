@@ -107,13 +107,13 @@ final class GoogleSignInTests: XCTestCase {
         // An account from before Google was the only sign-in still has its GitHub sign-in on the server.
         let (social, _) = try await signedInStore(identities: github)
         XCTAssertEqual(social.identities, [], "The GitHub sign-in isn't listed")
-        let settings = SheetHost(AccountSettings(social: social, signOut: {}), size: CGSize(width: 700, height: 520))
+        let settings = SheetHost(AccountSettings(social: social), size: CGSize(width: 700, height: 520))
         XCTAssertFalse(settings.labels.contains { $0.contains("GitHub") }, "\(settings.labels)")
         XCTAssertTrue(settings.labels.contains { $0.contains("Google") }, "\(settings.labels)")
 
         let (linked, _) = try await signedInStore(identities: [github, personal].joined(separator: ","))
         XCTAssertEqual(linked.identities.map(\.provider), ["google"])
-        let linkedSettings = SheetHost(AccountSettings(social: linked, signOut: {}), size: CGSize(width: 700, height: 520))
+        let linkedSettings = SheetHost(AccountSettings(social: linked), size: CGSize(width: 700, height: 520))
         XCTAssertFalse(linkedSettings.labels.contains { $0.contains("GitHub") }, "\(linkedSettings.labels)")
     }
 
@@ -263,9 +263,29 @@ final class GoogleSignInTests: XCTestCase {
         try assertHooksKept()
         host.settle()
         XCTAssertTrue(host.labels.contains("Link another Google account"), "Still offered with two")
+        try assertShownWithoutScrolling(["Verify with Google", "Sign out"], in: host)
         try host.snapshot("settings-account-two-google")
-        try scrollToEnd(host)
-        try host.snapshot("settings-account-two-google-end")
+    }
+
+    /// Each button labelled in `labels` shows at Settings' size as it opens, unscrolled: outside the page's scroll view,
+    /// or inside its visible part.
+    private func assertShownWithoutScrolling<Content: View>(_ labels: [String], in host: SheetHost<Content>,
+                                                            file: StaticString = #filePath, line: UInt = #line) throws {
+        func scrollViews(_ view: NSView) -> [NSScrollView] {
+            (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+        }
+        let scroll = try XCTUnwrap(scrollViews(host.view).first, file: file, line: line)
+        let document = try XCTUnwrap(scroll.documentView, file: file, line: line)
+        for label in labels {
+            let button = try XCTUnwrap(SheetHost<Content>.actionViews(in: host.view).first { $0.label == label },
+                                       "No \(label)", file: file, line: line)
+            XCTAssertTrue(host.view.bounds.contains(button.convert(button.bounds, to: host.view)), label,
+                          file: file, line: line)
+            if button.isDescendant(of: document) {
+                XCTAssertTrue(scroll.documentVisibleRect.contains(button.convert(button.bounds, to: document)),
+                              "\(label) is below the fold", file: file, line: line)
+            }
+        }
     }
 
     /// Two Google sign-ins with the same name, a personal and a work account, are told apart by the email `GET
@@ -278,6 +298,7 @@ final class GoogleSignInTests: XCTestCase {
         XCTAssertEqual(AccountSettings.detail(of: SocialMe.Identity(provider: "google", subject: "old", label: "Chad DePue")),
                        "Chad DePue", "No email from an older server")
         XCTAssertTrue(host.labels.contains("Link another Google account"), "\(host.labels)")
+        try assertShownWithoutScrolling(["Verify with Google", "Sign out"], in: host)
         try host.snapshot("settings-account-emails")
     }
 
@@ -294,10 +315,12 @@ final class GoogleSignInTests: XCTestCase {
 
     /// `me` signed in on a workspace that has finished first run, whose server now refuses the device key as it does
     /// once the key's 30 days are up.
-    private func expiredWorkspace(defaults: UserDefaults) async throws -> WorkspaceStore {
+    private func expiredWorkspace(defaults: UserDefaults,
+                                  connection: QuietConnection? = nil) async throws -> WorkspaceStore {
         serveAccount(identities: personal)
         server.routes["GET /social/v1/me"] = { _ in (401, #"{"error":"unauthorized"}"#) }
-        let workspace = try AccountWorkspace.make(server: server, keyFile: keyFile, defaults: defaults,
+        let workspace = try AccountWorkspace.make(server: server, keyFile: keyFile, accountConnection: connection,
+                                                  defaults: defaults,
                                                   credentials: try .signedIn(me, endpoint: server.endpoint), test: self)
         workspace.useSocialSession(workspace.social.savedSession)
         workspace.firstRun.setUp()
@@ -344,6 +367,85 @@ final class GoogleSignInTests: XCTestCase {
         XCTAssertTrue(host.labels.contains("Verify with Google"), "\(host.labels)")
     }
 
+    /// An account connection that lists two of the account's rooms.
+    private func twoRooms() -> QuietConnection {
+        let connection = QuietConnection()
+        connection.rooms = ["waiting-room", "design"].map { id in
+            Room(roomID: id, name: id, description: nil, parentID: nil, createdAt: "2026-12-18T15:00:00Z",
+                 createdBy: nil, visibility: "private", lastActivity: nil, memberCount: nil, encrypted: false)
+        }
+        return connection
+    }
+
+    /// The account's two rooms, the second open with a draft and the first holding one.
+    private func draftInTwoRooms(_ store: ChatStore) async throws {
+        for _ in 0..<400 where store.rooms.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        let rooms = store.rooms.sorted { $0.id > $1.id }
+        XCTAssertEqual(rooms.map(\.id), ["waiting-room", "design"])
+        await store.select(room: rooms[0])
+        store.draft = "Can you check the build on fee-ledger?"
+        await store.select(room: rooms[1])
+        store.draft = "Half a thought"
+    }
+
+    /// The drafts `draftInTwoRooms` left are where it left them.
+    private func assertDraftsKept(_ store: ChatStore, file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<400 where !store.connectionStatus.isConnected { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(store.connectionStatus.isConnected, "Connected again with the new key", file: file, line: line)
+        XCTAssertEqual(store.selectedRoomID, "design", file: file, line: line)
+        XCTAssertEqual(store.draft, "Half a thought", file: file, line: line)
+        guard let other = store.rooms.first(where: { $0.id == "waiting-room" }) else {
+            return XCTFail("The rooms stay", file: file, line: line)
+        }
+        await store.select(room: other)
+        XCTAssertEqual(store.draft, "Can you check the build on fee-ledger?", file: file, line: line)
+    }
+
+    /// Drafts typed before the sign-in expired, such as one waiting for a teammate's approval, survive signing in again
+    /// as the same account: the account's connection, its rooms and its drafts stay, and only its key is new.
+    func testASignInAfterExpiryKeepsTheAccountsConnectionAndDrafts() async throws {
+        let workspace = try await expiredWorkspace(defaults: try AccountWorkspace.defaults(for: self),
+                                                   connection: twoRooms())
+        let social = workspace.social
+        let store = try XCTUnwrap(workspace.accountGlobal)
+        let scope = social.savedSession?.scopeId
+        try await draftInTwoRooms(store)
+        workspace.show(.team)
+
+        let open = serveBrowserStep(start: "/auth/social/start",
+                                    exchange: (200, #"{"status":"complete","device_key":"csoc_renewed","account":\#(meJSON)}"#))
+        serveAccount(identities: personal)
+        await social.signIn(open: open)?.value
+
+        XCTAssertEqual(social.savedSession?.deviceKey, "csoc_renewed")
+        XCTAssertEqual(social.savedSession?.scopeId, scope, "The same account keeps its scope")
+        XCTAssertTrue(workspace.accountGlobal === store, "The account's connection stays")
+        XCTAssertEqual(store.connectionProfile.apiKey, "csoc_renewed", "It uses the new key")
+        XCTAssertEqual(workspace.page, .team, "The page stays")
+        try await assertDraftsKept(store)
+    }
+
+    /// Linking another Google account gives the same account a new key, and keeps its connection and drafts too.
+    func testLinkingAnotherGoogleAccountKeepsTheAccountsDrafts() async throws {
+        serveAccount(identities: personal)
+        let workspace = try AccountWorkspace.make(server: server, keyFile: keyFile, accountConnection: twoRooms(),
+                                                  credentials: try .signedIn(me, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
+        await workspace.social.refresh()
+        let store = try XCTUnwrap(workspace.accountGlobal)
+        try await draftInTwoRooms(store)
+
+        let open = serveBrowserStep(start: "/auth/social/start",
+                                    exchange: (200, #"{"status":"complete","device_key":"csoc_linked","account":\#(meJSON)}"#))
+        serveAccount(identities: [personal, work].joined(separator: ","))
+        await workspace.social.linkGoogle(open: open)?.value
+
+        XCTAssertEqual(workspace.social.savedSession?.deviceKey, "csoc_linked")
+        XCTAssertTrue(workspace.accountGlobal === store, "The account's connection stays")
+        XCTAssertEqual(store.connectionProfile.apiKey, "csoc_linked")
+        try await assertDraftsKept(store)
+    }
+
     /// Another account signing in over an expired sign-in switches accounts as Sign out and then signing in do: the old
     /// account's hooks' key and sessions leave this Mac, the server is asked with the old sign-in to revoke the key, a
     /// key it can't revoke is kept for the retry, and first run starts over.
@@ -359,9 +461,13 @@ final class GoogleSignInTests: XCTestCase {
         let open = serveBrowserStep(start: "/auth/social/start",
                                     exchange: (200, #"{"status":"complete","device_key":"csoc_other","account":\#(other)}"#))
         serveAccount(other, identities: work)
+        let oldStore = try XCTUnwrap(workspace.accountGlobal)
+        let oldScope = social.savedSession?.scopeId
 
         await social.signIn(open: open)?.value
 
+        XCTAssertFalse(workspace.accountGlobal === oldStore, "Another account gets a connection of its own")
+        XCTAssertNotEqual(social.savedSession?.scopeId, oldScope)
         XCTAssertEqual(social.savedSession?.account.id, "other")
         XCTAssertEqual(social.savedSession?.deviceKey, "csoc_other")
         XCTAssertEqual(social.phase, .signedIn)

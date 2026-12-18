@@ -12,11 +12,14 @@ final class TeamMembersTests: XCTestCase {
     private let patrick = SocialAccount(id: "patrick", handle: "patrick", displayName: "Patrick Mandia")
     private let nico = SocialAccount(id: "nico", handle: "nico", displayName: "Nico Park")
     private let adrian = SocialAccount(id: "adrian", handle: "adrian", displayName: "Adrian Kenny")
+    private let theo = SocialAccount(id: "theo", handle: "theo", displayName: "Theo Lane")
     private var server: AccountServer!
     /// Patrick's role, and every member with theirs, as the Team route sends them.
     private let role = Shared("admin")
     private let roster = Shared<[(id: String, role: String)]>([("patrick", "admin"), ("nico", "member"),
                                                                ("adrian", "admin")])
+    /// The people an admin removed, as the Team route sends them to an admin.
+    private let removed = Shared<[String]>([])
 
     override func setUp() async throws {
         server = AccountServer()
@@ -39,12 +42,14 @@ final class TeamMembersTests: XCTestCase {
             server.routes["GET /social/v1/\(list.key)"] = { _ in (200, #"{"\#(list.value)":[]}"#) }
         }
         server.routes["GET /social/v1/inbox"] = { _ in (200, #"{"items":[],"next_cursor":null}"#) }
-        let accounts = [patrick, nico, adrian]
-        server.routes["GET /social/v1/team"] = { [json, nico, role, roster] _ in
+        let accounts = [patrick, nico, adrian, theo]
+        server.routes["GET /social/v1/team"] = { [json, nico, role, roster, removed] _ in
             let members = roster.value.compactMap { entry in
                 accounts.first { $0.id == entry.id }.map { #"{"account":\#(json($0)),"role":"\#(entry.role)"}"# }
             }
-            let admin = role.value == "admin" ? #","members":[\#(members.joined(separator: ","))],"removed":[]"# : ""
+            let gone = removed.value.compactMap { id in accounts.first { $0.id == id }.map(json) }
+            let admin = role.value == "admin"
+                ? #","members":[\#(members.joined(separator: ","))],"removed":[\#(gone.joined(separator: ","))]"# : ""
             return (200, #"""
             {"team":{"id":"team-id","name":"Cowboy","domain":"cowboy.example","role":"\#(role.value)"},"sharing":true,
              "people":[{"account":\#(json(nico)),"sessions":[{"id":"session:codex","harness":"codex",
@@ -81,15 +86,16 @@ final class TeamMembersTests: XCTestCase {
         XCTAssertTrue(condition(), "Timed out", file: file, line: line)
     }
 
-    /// An admin sees every member under the sessions: Make admin for a member, Remove for anyone but himself, and his
-    /// own row with neither. Each goes to its T2 route with his key, and the list shows what the server then holds.
-    func testAnAdminSeesTheMembersWithRemoveAndMakeAdmin() async throws {
+    /// An admin sees every member under the sessions: Make admin and Remove for a member, Remove admin and not Remove for
+    /// another admin, since the server refuses to remove one, and nothing on his own row. Each goes to its route with
+    /// his key, and the list shows what the server then holds.
+    func testAnAdminSeesMakeAdminAndRemoveForAMemberAndRemoveAdminForAnAdmin() async throws {
         server.routes["POST /social/v1/teams/team-id/members/nico/admin"] = { [roster] _ in
             roster.value = roster.value.map { $0.id == "nico" ? ("nico", "admin") : $0 }
             return (200, #"{"ok":true}"#)
         }
-        server.routes["DELETE /social/v1/teams/team-id/members/adrian"] = { [roster] _ in
-            roster.value.removeAll { $0.id == "adrian" }
+        server.routes["DELETE /social/v1/teams/team-id/members/adrian/admin"] = { [roster] _ in
+            roster.value = roster.value.map { $0.id == "adrian" ? ("adrian", "member") : $0 }
             return (200, #"{"ok":true}"#)
         }
         let workspace = try await signedIn()
@@ -98,21 +104,68 @@ final class TeamMembersTests: XCTestCase {
         XCTAssertTrue(host.labels.contains("Message fee-ledger, Codex"), "The sessions stay: \(host.labels)")
         XCTAssertEqual(try namedActions("Patrick Mandia, @patrick, admin", in: host), [], "Nothing on his own row")
         XCTAssertEqual(try namedActions("Nico Park, @nico", in: host), ["Make admin", "Remove"])
-        XCTAssertEqual(try namedActions("Adrian Kenny, @adrian, admin", in: host), ["Remove"])
-        try host.snapshot("team-admin")
+        XCTAssertEqual(try namedActions("Adrian Kenny, @adrian, admin", in: host), ["Remove admin"])
 
         try host.perform("Make admin", on: "Nico Park, @nico")
         try await until { workspace.team.members?.first { $0.id == "nico" }?.isAdmin == true }
         XCTAssertEqual(server.calls("POST", "/social/v1/teams/team-id/members/nico/admin").map(\.key), ["csoc_device"])
         host.settle()
-        XCTAssertEqual(try namedActions("Nico Park, @nico, admin", in: host), ["Remove"])
+        XCTAssertEqual(try namedActions("Nico Park, @nico, admin", in: host), ["Remove admin"])
 
-        try host.perform("Remove", on: "Adrian Kenny, @adrian, admin")
-        try await until { workspace.team.members?.count == 2 }
-        XCTAssertEqual(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").map(\.key), ["csoc_device"])
+        try host.perform("Remove admin", on: "Adrian Kenny, @adrian, admin")
+        try await until { workspace.team.members?.first { $0.id == "adrian" }?.isAdmin == false }
+        XCTAssertEqual(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian/admin").map(\.key),
+                       ["csoc_device"])
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").isEmpty)
         XCTAssertNil(workspace.team.memberFailure)
         host.settle()
-        XCTAssertFalse(host.labels.contains { $0.hasPrefix("Adrian Kenny") })
+        XCTAssertEqual(try namedActions("Adrian Kenny, @adrian", in: host), ["Make admin", "Remove"])
+    }
+
+    /// Remove asks first, in one sentence that says it removes the person and ends their conversations. Cancel removes
+    /// no one. Once removed, the person is on the admin's Removed list, whose Readmit lets them back.
+    func testRemoveAsksFirstAndTheRemovedListReadmits() async throws {
+        roster.value = [("patrick", "admin"), ("nico", "member"), ("adrian", "member")]
+        removed.value = ["theo"]
+        server.routes["DELETE /social/v1/teams/team-id/members/adrian"] = { [roster, removed] _ in
+            roster.value.removeAll { $0.id == "adrian" }
+            removed.value.append("adrian")
+            return (200, #"{"ok":true}"#)
+        }
+        server.routes["DELETE /social/v1/teams/team-id/exclusions/theo"] = { [roster, removed] _ in
+            removed.value.removeAll { $0 == "theo" }
+            roster.value.append(("theo", "member"))
+            return (200, #"{"ok":true}"#)
+        }
+        let workspace = try await signedIn()
+        XCTAssertEqual(workspace.team.removed?.map(\.id), ["theo"])
+        let host = try page(workspace)
+        XCTAssertTrue(host.labels.contains("Readmit Theo Lane"), "\(host.labels)")
+        try host.snapshot("team-admin")
+
+        try host.perform("Remove", on: "Adrian Kenny, @adrian")
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").isEmpty, "It asks first")
+        let sheet = try XCTUnwrap(host.sheetTexts, "The confirmation")
+        XCTAssertTrue(sheet.contains("Remove Adrian Kenny?"), "\(sheet)")
+        XCTAssertTrue(sheet.contains("This removes Adrian Kenny from Cowboy and ends their conversations."), "\(sheet)")
+        try host.pressInSheet("Cancel")
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").isEmpty)
+        try host.snapshotWithSheet("team-remove-confirm") { try host.perform("Remove", on: "Adrian Kenny, @adrian") }
+
+        try host.perform("Remove", on: "Adrian Kenny, @adrian")
+        try host.pressInSheet("Remove")
+        try await until { workspace.team.removed?.map(\.id) == ["theo", "adrian"] }
+        XCTAssertEqual(server.calls("DELETE", "/social/v1/teams/team-id/members/adrian").map(\.key), ["csoc_device"])
+        host.settle()
+        XCTAssertFalse(host.labels.contains { $0.hasPrefix("Adrian Kenny, @adrian") })
+        XCTAssertTrue(host.labels.contains("Readmit Adrian Kenny"))
+
+        try host.press("Readmit Theo Lane")
+        try await until { workspace.team.removed?.map(\.id) == ["adrian"] }
+        XCTAssertEqual(server.calls("DELETE", "/social/v1/teams/team-id/exclusions/theo").map(\.key), ["csoc_device"])
+        XCTAssertEqual(workspace.team.members?.map(\.id), ["patrick", "nico", "theo"])
+        host.settle()
+        try host.snapshot("team-removed")
     }
 
     /// An ordinary member's page has no Members list, since the server sends no members. An admin whose role went
@@ -134,7 +187,7 @@ final class TeamMembersTests: XCTestCase {
             return (403, #"{"error":"forbidden"}"#)
         }
         let nicoMember = try XCTUnwrap(workspace.team.members?.first { $0.id == "nico" })
-        await workspace.team.perform(.remove, on: nicoMember, social: workspace.social)
+        await workspace.team.perform(.remove, on: nicoMember.account, social: workspace.social)
         XCTAssertEqual(server.calls("DELETE", "/social/v1/teams/team-id/members/nico").count, 1)
         XCTAssertEqual(workspace.team.memberFailure, "Couldn't remove Nico Park. forbidden")
         XCTAssertNil(workspace.team.members, "No longer an admin, so no list")

@@ -169,6 +169,18 @@ final class InboxSelectionTests: XCTestCase {
                      community: community, communityConnection: communityConnection, defaults: defaults)
     }
 
+    /// The account's room list names r1 and r2, as the server's does, so the Mac knows neither is a conversation with a
+    /// session and its Send may send.
+    private func listAccountRooms(_ setup: Setup) async {
+        server.routes["GET /social/v1/rooms"] = { _ in
+            (200, #"""
+            {"rooms":[{"room_id":"r1","name":"r1","owner_id":"renzo","kind":"chat","session":null},
+                      {"room_id":"r2","name":"r2","owner_id":"renzo","kind":"chat","session":null}]}
+            """#)
+        }
+        await setup.workspace.social.refreshRooms()
+    }
+
     private func refresh(_ setup: Setup) async {
         await setup.workspace.inbox.refresh(social: setup.workspace.social, community: setup.community, people: [me],
                                             owner: { _ in nil })
@@ -623,6 +635,7 @@ final class InboxSelectionTests: XCTestCase {
     /// community item, whose rooms are on different stores.
     func testASendFromTheRightSideReachesTheShownRoomAcrossAccountAndCommunityItems() async throws {
         let setup = try await setUp(InboxServer(rows: rows))
+        await listAccountRooms(setup)
         let inbox = setup.workspace.inbox
         await refresh(setup)
         let accountItem = try item("message.m1", in: inbox)
@@ -783,6 +796,7 @@ final class InboxSelectionTests: XCTestCase {
     /// field's.
     func testTheListKeysActOnlyWhileTheListHasTheKeyboard() async throws {
         let setup = try await setUp(InboxServer(rows: rows))
+        await listAccountRooms(setup)
         let inbox = setup.workspace.inbox
         await refresh(setup)
         let host = SheetHost(InboxPage(inbox: inbox, sessions: setup.workspace.liveSessions,

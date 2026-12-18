@@ -2,12 +2,12 @@ import AppKit
 import SwiftUI
 import CowchatKit
 
-/// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the account's Google
-/// sign-ins, each by its email, with Link another Google account under them, then Verify with Google and Sign out. Once the device key has
-/// expired, a line says so and Sign in with Google takes Verify's place. Every button is 36.
+/// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, and the account's
+/// Google sign-ins, each by its email, with Link another Google account under them. Verify with Google and Sign out
+/// sit in Settings' foot beside Done (`AccountSettingsActions`), so they show however many sign-ins the list holds.
+/// Once the device key has expired, a line says so and Sign in with Google takes Verify's place. Every button is 36.
 struct AccountSettings: View {
     @ObservedObject var social: SocialStore
-    let signOut: () -> Void
     @State private var name = ""
     @State private var handle = ""
     @State private var saveError: String?
@@ -63,15 +63,6 @@ struct AccountSettings: View {
                         .padding(.top, listed ? 8 : 0)
                 }
             }
-            HStack(spacing: 10) {
-                if social.signInSupported, social.signInExpired { signInAgain }
-                // Verify needs a Google sign-in the account has.
-                else if social.signInSupported, !social.identities.isEmpty { verify }
-                // copy:
-                Button("Sign out", action: signOut)
-                    .buttonStyle(CowchatPillButtonStyle())
-                    .macAccessibleAction(label: "Sign out", action: signOut)
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear(perform: fill)
@@ -79,6 +70,54 @@ struct AccountSettings: View {
         .onChange(of: name) { _ in saveError = nil }
         .onChange(of: handle) { _ in saveError = nil }
         .onDisappear { if social.isLinking || social.isVerifying || social.isSigningInAgain { social.cancelLink() } }
+    }
+
+    /// What a sign-in's row says at its end: its email, which tells two Google accounts with the same name apart, or
+    /// its name from a server that doesn't send emails, or for an identity that hasn't signed in since it began to.
+    static func detail(of identity: SocialMe.Identity) -> String {
+        identity.email.flatMap { $0.isEmpty ? nil : $0 } ?? identity.label
+    }
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedHandle: String { SocialAPI.normalizedHandle(handle) }
+
+    private var canSave: Bool {
+        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && social.oauthFlow == nil
+            && (trimmedName != social.account?.displayName || trimmedHandle != social.account?.handle)
+    }
+
+    private func fill() {
+        name = social.account?.displayName ?? ""
+        handle = social.account?.handle ?? ""
+    }
+
+    private func save() {
+        guard canSave else { return }
+        Task {
+            if !(await social.saveProfile(displayName: trimmedName, handle: trimmedHandle)) {
+                saveError = social.errorMessage
+            }
+        }
+    }
+}
+
+/// The Account page's acts on the whole sign-in, in Settings' foot at its start, level with Done: Verify with Google,
+/// or Sign in with Google once the device key has expired, and Sign out. They stay in sight however long the page's
+/// list of sign-ins grows.
+struct AccountSettingsActions: View {
+    @ObservedObject var social: SocialStore
+    let signOut: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if social.signInSupported, social.signInExpired { signInAgain }
+            // Verify needs a Google sign-in the account has.
+            else if social.signInSupported, !social.identities.isEmpty { verify }
+            // copy:
+            Button("Sign out", action: signOut)
+                .buttonStyle(CowchatPillButtonStyle())
+                .macAccessibleAction(label: "Sign out", action: signOut)
+        }
     }
 
     /// Sign in with Google over an expired sign-in, or while the browser is out a spinner and Cancel.
@@ -118,34 +157,6 @@ struct AccountSettings: View {
                 .buttonStyle(CowchatPillButtonStyle())
                 .disabled(!enabled)
                 .macAccessibleAction(label: "Verify with Google", isEnabled: enabled) { social.verifyGoogle() }
-        }
-    }
-
-    /// What a sign-in's row says at its end: its email, which tells two Google accounts with the same name apart, or
-    /// its name from a server that doesn't send emails, or for an identity that hasn't signed in since it began to.
-    static func detail(of identity: SocialMe.Identity) -> String {
-        identity.email.flatMap { $0.isEmpty ? nil : $0 } ?? identity.label
-    }
-
-    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var trimmedHandle: String { SocialAPI.normalizedHandle(handle) }
-
-    private var canSave: Bool {
-        !trimmedName.isEmpty && !trimmedHandle.isEmpty && !social.busy && social.oauthFlow == nil
-            && (trimmedName != social.account?.displayName || trimmedHandle != social.account?.handle)
-    }
-
-    private func fill() {
-        name = social.account?.displayName ?? ""
-        handle = social.account?.handle ?? ""
-    }
-
-    private func save() {
-        guard canSave else { return }
-        Task {
-            if !(await social.saveProfile(displayName: trimmedName, handle: trimmedHandle)) {
-                saveError = social.errorMessage
-            }
         }
     }
 }

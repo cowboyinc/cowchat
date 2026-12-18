@@ -15,6 +15,10 @@ final class TeamConversationTests: XCTestCase {
     private var server: AccountServer!
     /// The conversation's state as the rooms route lists it, or nil before Message made it.
     private let state = Shared<String?>(nil)
+    /// Whether the conversation's session has ended, as the room's conversation says.
+    private let ended = Shared(false)
+    /// Whether the account's room list leaves the room out, as one that hasn't caught up with the connection's does.
+    private let hidesRoom = Shared(false)
 
     override func setUp() async throws {
         server = AccountServer()
@@ -35,11 +39,14 @@ final class TeamConversationTests: XCTestCase {
         """#
     }
 
-    /// The conversation room as both people's room lists give it, in `state`.
-    nonisolated private func conversationRoom(session: String, state: String) -> String {
+    /// The conversation room as both people's room lists give it, in `state`, with the session's place and whether it
+    /// has ended.
+    nonisolated private func conversationRoom(session: String, state: String, ended: Bool = false) -> String {
         #"""
         {"room_id":"room-id","name":"@patrick with fee-ledger","owner_id":"nico","kind":"conversation","session":null,
-         "conversation":{"requester_id":"patrick","session_id":"\#(session)","state":"\#(state)","team_id":"team-id"}}
+         "conversation":{"requester_id":"patrick","session_id":"\#(session)","state":"\#(state)","team_id":"team-id",
+           "session_folder":"dashboard","session_branch":"nico/fee-ledger","session_harness":"codex",
+           "session_ended":\#(ended)}}
         """#
     }
 
@@ -63,9 +70,9 @@ final class TeamConversationTests: XCTestCase {
         }
         server.routes["GET /social/v1/inbox"] = { _ in (200, #"{"items":[],"next_cursor":null}"#) }
         let state = state
-        let room = { [conversationRoom] (current: String) in conversationRoom(session, current) }
-        server.routes["GET /social/v1/rooms"] = { _ in
-            (200, #"{"rooms":[\#(state.value.map(room) ?? "")]}"#)
+        let room = { [conversationRoom, ended] (current: String) in conversationRoom(session, current, ended.value) }
+        server.routes["GET /social/v1/rooms"] = { [hidesRoom] _ in
+            (200, #"{"rooms":[\#(hidesRoom.value ? "" : state.value.map(room) ?? "")]}"#)
         }
         server.routes["GET /social/v1/team"] = { [json, nico] _ in
             (200, #"""
@@ -275,10 +282,183 @@ final class TeamConversationTests: XCTestCase {
                               size: CGSize(width: RoomPeoplePanel.width, height: 480))
         panel.settle(for: 0.3)
         XCTAssertEqual(panel.labels, ["Leave"], "No Add sessions, no bots, no Remove from room…")
+
+        // Leave ends the conversation for both and deletes it, so it asks first, in the room as Nico sees it.
+        let withPeople = try await roomHost(workspace, store, people: true)
+        try await until { withPeople.labels.contains("Leave") }
+        try withPeople.press("Leave")
+        withPeople.settle()
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room-id/membership").isEmpty, "It asks first")
+        let sheet = try XCTUnwrap(withPeople.sheetTexts, "The confirmation")
+        XCTAssertTrue(sheet.contains("Leave this conversation?"), "\(sheet)")
+        XCTAssertTrue(sheet.contains("This ends the conversation and deletes it for both of you."), "\(sheet)")
+        try withPeople.pressInSheet("Cancel")
+        XCTAssertTrue(server.calls("DELETE", "/social/v1/rooms/room-id/membership").isEmpty)
+        try withPeople.snapshotWithSheet("conversation-leave-confirm") { try withPeople.press("Leave") }
+
         try panel.press("Leave")
+        panel.settle()
+        try panel.pressInSheet("Leave")
         try await until { !self.server.calls("DELETE", "/social/v1/rooms/room-id/membership").isEmpty }
         try await until { workspace.social.rooms.isEmpty }
         XCTAssertEqual(server.calls("DELETE", "/social/v1/rooms/room-id/membership").map(\.key), ["csoc_device"])
+    }
+
+    // MARK: The first message (fix round 1)
+
+    /// Message succeeds, and the account's room list fails from then on: the room Message returned says it is a
+    /// conversation waiting for Nico, so nothing goes, the draft stays, and once a list says Nico approved, the first
+    /// message mentions the session.
+    func testTheFirstMessageReachesTheSessionWhenTheRefreshAfterMessageFails() async throws {
+        let (workspace, store, connection) = try await signedIn()
+        let listing = try XCTUnwrap(server.routes["GET /social/v1/rooms"])
+        server.routes["GET /social/v1/rooms"] = { _ in (500, #"{"error":"unavailable"}"#) }
+        await workspace.message(try row("session:codex", in: workspace))
+        XCTAssertEqual(store.selectedRoomID, "room-id")
+        XCTAssertTrue(workspace.isConversation("room-id", on: .accountGlobal))
+        XCTAssertEqual(workspace.conversation(inRoom: "room-id")?.state, "requested")
+        let host = try await roomHost(workspace, store)
+        store.draft = "Can you check the build?"
+        host.settle()
+        XCTAssertFalse(try host.action("Send message").isEnabled)
+        try pressReturn(in: host)
+        await workspace.sendAccountDraft(in: store, roomID: "room-id")
+        XCTAssertTrue(connection.sent.isEmpty, "Nothing goes without the session's mention")
+        XCTAssertEqual(store.draft, "Can you check the build?")
+
+        state.value = "approved"
+        server.routes["GET /social/v1/rooms"] = listing
+        await workspace.social.refresh()
+        host.settle()
+        try host.press("Send message")
+        try await until { !connection.sent.isEmpty }
+        XCTAssertEqual(connection.sent.map(\.content), ["Can you check the build?"])
+        XCTAssertEqual(connection.sent.first?.mentions, ["session:codex"])
+    }
+
+    /// Message succeeds while a poll's room list, asked for before the room existed, is still out, so Message's own
+    /// refresh only queues: the room is a conversation from Message's reply, and the older list, arriving after,
+    /// doesn't take it out.
+    func testTheFirstMessageReachesTheSessionWhenTheRefreshAfterMessageIsDelayed() async throws {
+        let (workspace, store, connection) = try await signedIn()
+        let asked = server.calls("GET", "/social/v1/rooms").count
+        server.hold("GET /social/v1/rooms")
+        let poll = Task { await workspace.social.refresh() }
+        try await until { self.server.calls("GET", "/social/v1/rooms").count > asked }
+        await workspace.message(try row("session:codex", in: workspace))
+        XCTAssertEqual(store.selectedRoomID, "room-id")
+        XCTAssertTrue(workspace.isConversation("room-id", on: .accountGlobal), "Known before any list names it")
+        XCTAssertNotNil(workspace.conversationWaitingLine(roomID: "room-id"))
+        server.release("GET /social/v1/rooms")
+        // The poll's own refresh ends with the one Message queued, whose list names the room.
+        await poll.value
+        XCTAssertTrue(workspace.isConversation("room-id", on: .accountGlobal), "The older list didn't take it out")
+
+        let host = try await roomHost(workspace, store)
+        store.draft = "Please run the tests."
+        host.settle()
+        XCTAssertFalse(try host.action("Send message").isEnabled)
+        state.value = "approved"
+        await workspace.social.refresh()
+        host.settle()
+        try host.press("Send message")
+        try await until { !connection.sent.isEmpty }
+        XCTAssertEqual(connection.sent.first?.mentions, ["session:codex"])
+    }
+
+    /// The connection lists an approved conversation room before the account's room list does, as on Patrick's other
+    /// Mac: until the list names the room, the Mac doesn't know it is a conversation, so Send is off and nothing goes.
+    /// Once the list names it, the message mentions the session.
+    func testARoomTheAccountListHasntNamedTakesNoMessage() async throws {
+        state.value = "approved"
+        hidesRoom.value = true
+        let (workspace, store, connection) = try await signedIn()
+        try await until { store.rooms.contains { $0.id == "room-id" } }
+        XCTAssertFalse(workspace.knowsAccountRoom("room-id"))
+        let host = try await roomHost(workspace, store)
+        store.draft = "Please run the tests."
+        host.settle()
+        XCTAssertFalse(try host.action("Send message").isEnabled)
+        // A send reads the list again first, which still doesn't name the room.
+        await workspace.sendAccountDraft(in: store, roomID: "room-id")
+        XCTAssertTrue(connection.sent.isEmpty)
+        XCTAssertEqual(store.draft, "Please run the tests.")
+
+        hidesRoom.value = false
+        await workspace.social.refreshRooms()
+        host.settle()
+        XCTAssertTrue(try host.action("Send message").isEnabled)
+        try host.press("Send message")
+        try await until { !connection.sent.isEmpty }
+        XCTAssertEqual(connection.sent.first?.mentions, ["session:codex"])
+    }
+
+    // MARK: Ended sessions and ended conversations (fix round 1)
+
+    /// The conversation's session has ended: the room says so, Send is off and nothing goes, and its history stays
+    /// readable.
+    func testAConversationWhoseSessionEndedSaysSoAndTakesNoMessage() async throws {
+        state.value = "approved"
+        ended.value = true
+        let (workspace, store, connection) = try await signedIn()
+        connection.history = [try message("m1", from: "session:codex", "The build passes on fee-ledger.")]
+        try await until { store.rooms.contains { $0.id == "room-id" } }
+        let host = try await roomHost(workspace, store)
+        try await until { !store.messages.isEmpty }
+        XCTAssertEqual(store.messages.map(\.content), ["The build passes on fee-ledger."], "The history stays")
+        XCTAssertEqual(workspace.conversationLine(roomID: "room-id"), "This session has ended.")
+        store.draft = "One more thing"
+        host.settle()
+        XCTAssertFalse(try host.action("Send message").isEnabled)
+        try pressReturn(in: host)
+        await workspace.sendAccountDraft(in: store, roomID: "room-id")
+        XCTAssertTrue(connection.sent.isEmpty)
+        try host.snapshot("conversation-session-ended")
+    }
+
+    /// The server ends the open conversation, as it does when Nico leaves it: `room_destroyed` takes the room out of
+    /// the list, nothing is left to send to, and its place says the conversation ended until another room opens.
+    func testAConversationThatEndsSaysSoAndLeavesTheList() async throws {
+        state.value = "approved"
+        let (workspace, store, connection) = try await signedIn()
+        try await until { store.rooms.contains { $0.id == "room-id" } }
+        _ = try await roomHost(workspace, store)
+        store.draft = "Are you still there?"
+        XCTAssertEqual(store.selectedRoomID, "room-id")
+
+        state.value = nil
+        connection.onEvent?("room_destroyed", ["room_id": "room-id"])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(store.rooms.contains { $0.id == "room-id" })
+        XCTAssertFalse(workspace.sidebarRooms.contains { $0.room.id == "room-id" }, "It drops out of the list")
+        XCTAssertNil(store.selectedRoomID, "No other room takes its place")
+        XCTAssertEqual(workspace.endedConversationID, "room-id")
+        XCTAssertEqual(MainArea.content(page: workspace.page, selectedRoom: store.selectedRoom,
+                                        conversationEnded: workspace.endedConversationID != nil), .ended)
+        XCTAssertFalse(workspace.isConversation("room-id", on: .accountGlobal))
+        XCTAssertFalse(workspace.sendConversationDraft(in: store, roomID: "room-id"))
+        XCTAssertTrue(connection.sent.isEmpty)
+        let ended = SheetHost(EndedConversationView(), size: CGSize(width: 800, height: 520))
+        try ended.snapshot("conversation-ended")
+
+        // A list asked for before the end can't bring it back, and another room opening takes its place.
+        await workspace.social.refresh()
+        XCTAssertFalse(workspace.isConversation("room-id", on: .accountGlobal))
+        await workspace.select(room: Room(roomID: "lobby", name: "lobby", description: nil, parentID: nil,
+                                          createdAt: "2026-12-18T15:00:00Z", createdBy: nil, visibility: "private",
+                                          lastActivity: nil, memberCount: nil, encrypted: false),
+                               on: .accountGlobal)
+        XCTAssertNil(workspace.endedConversationID)
+    }
+
+    /// A message `id` from `sender` in the conversation room, as its history gives it.
+    private func message(_ id: String, from sender: String, _ content: String) throws -> ChatMessage {
+        let object: [String: Any] = ["message_id": id, "room_id": "room-id", "agent_id": sender,
+                                     "agent_name": "@nico/dashboard", "content": content,
+                                     "metadata": ["sender_kind": "agent", "sender_account_id": "nico",
+                                                  "display_external": true],
+                                     "timestamp": "2026-12-18T15:02:00Z", "seq": 1]
+        return try JSONDecoder().decode(ChatMessage.self, from: JSONSerialization.data(withJSONObject: object))
     }
 
     /// A refused Message, such as one for a session that ended since the page was read, says so and opens nothing.
@@ -301,6 +481,8 @@ final class ConversationConnection: CowchatConnectionProtocol {
     var onEvent: ((String, [String: Any]) -> Void)?
     var onStatusChange: ((ConnectionStatus) -> Void)?
     private(set) var sent: [(roomID: String, content: String, mentions: [String])] = []
+    /// What the room's history holds.
+    var history: [ChatMessage] = []
     private let listed: () -> [String]
     private var agentID = ""
 
@@ -330,7 +512,7 @@ final class ConversationConnection: CowchatConnectionProtocol {
     func redeemInvite(token: String) async throws -> String { throw CancellationError() }
     func join(roomID: String) async throws {}
     func leave(roomID: String) async throws {}
-    func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] { [] }
+    func history(roomID: String, limit: Int, before: String?) async throws -> [ChatMessage] { history }
     func send(roomID: String, content: String, mentions: [String]) async throws -> ChatMessage {
         sent.append((roomID, content, mentions))
         let object: [String: Any] = ["message_id": "m\(sent.count)", "room_id": roomID, "agent_id": agentID,
