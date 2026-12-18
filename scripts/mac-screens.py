@@ -77,6 +77,8 @@ NARROW_SIZE = "900x740"  # the window's minimum width
 
 PEOPLE = {"chad": "Chad DePue", "ryan": "Ryan Chan", "cal": "Cal Fisher"}
 SIGNED_IN = "chad"
+# The Workspace domain everyone signs in on, so they form one team (teams form only from an allowed domain).
+TEAM_DOMAIN = "cowboy.test"
 
 
 # MARK: State
@@ -370,6 +372,9 @@ def start_account_server(state: dict) -> None:
     env = dict(child_env(), HOME=str(acct), RUST_LOG="warn",
                COWCHAT_SOCIAL_PUBLIC_ORIGIN=f"http://127.0.0.1:{port}/",
                COWCHAT_DEBUG_FAKE_OAUTH=f"{SIGNED_IN}:{PEOPLE[SIGNED_IN]}",
+               COWCHAT_DEBUG_FAKE_OAUTH_EMAIL=f"{SIGNED_IN}@{TEAM_DOMAIN}",
+               COWCHAT_DEBUG_FAKE_OAUTH_HD=TEAM_DOMAIN,
+               COWCHAT_TEAM_DOMAINS=TEAM_DOMAIN,
                COWCHAT_DEBUG_FAKE_OAUTH_SECRET=oauth_secret())
     logfile = private_log("account-server.log")
     process = subprocess.Popen(
@@ -568,7 +573,9 @@ def sign_in(state: dict, login: str, name: str) -> dict:
                                body={"provider": "google", "code_challenge": challenge, "callback_port": 49233})
     assert status == 200, start
     authorize = urllib.parse.urlsplit(start["authorization_url"])
-    query = authorize.query + "&" + urllib.parse.urlencode({"login": login, "name": name})
+    query = authorize.query + "&" + urllib.parse.urlencode(
+        {"login": login, "name": name, "email": f"{login}@{TEAM_DOMAIN}", "email_verified": "true",
+         "hd": TEAM_DOMAIN})
     status, _, headers = request(state, "GET", f"{authorize.path}?{query}",
                                  headers={"x-cowchat-debug-oauth-secret": oauth_secret()})
     assert status in (302, 303, 307), status
@@ -744,7 +751,8 @@ def app_env(state: dict, screen: str | None = None) -> dict:
     env = child_env()
     fixture = feed_home(screen) if screen in FEED else RUN / "app"
     env.update(HOME=str(fixture), COWCHAT_DEBUG_SERVER=account_url(state),
-               COWCHAT_DEBUG_LOCAL_PORT=str(state["local_port"]), COWCHAT_DEBUG_FAKE_OAUTH_SECRET=oauth_secret())
+               COWCHAT_DEBUG_LOCAL_PORT=str(state["local_port"]), COWCHAT_DEBUG_FAKE_OAUTH_SECRET=oauth_secret(),
+               COWCHAT_DEBUG_FAKE_OAUTH_EMAIL=f"{SIGNED_IN}@{TEAM_DOMAIN}", COWCHAT_DEBUG_FAKE_OAUTH_HD=TEAM_DOMAIN)
     return env
 
 
@@ -1223,13 +1231,9 @@ def phase_seed(state: dict) -> None:
     request_id = social(state, cal, "POST", "friend-requests", {"handle": SIGNED_IN})["request"]["id"]
     social(state, chad, "POST", f"friend-requests/{request_id}/accept", {})
 
-    # The team, with everyone sharing their sessions.
-    team = social(state, chad, "POST", "rooms", {"name": "Cowboy", "kind": "team"})["room_id"]
-    state["rooms"]["Cowboy"] = team
-    for person, key in (("ryan", ryan), ("cal", cal)):
-        invitation = social(state, chad, "POST", f"rooms/{team}/invitations",
-                            {"friend_id": ids[person], "proposed_agent_ids": []})
-        social(state, key, "POST", f"room-invitations/{invitation['id']}/accept", {"agent_ids": []})
+    # The team, with everyone sharing their sessions. Making it adds everyone already signed in on the domain.
+    team = social(state, chad, "POST", "teams", {"name": "Cowboy", "domain": TEAM_DOMAIN})["team"]["id"]
+    state.setdefault("teams", {})["Cowboy"] = team
     for key in (chad, ryan, cal):
         social(state, key, "PUT", "team/sharing", {"sharing": True})
 
@@ -1649,15 +1653,12 @@ def seed_feed(state: dict) -> None:
                       if r["name"] == "inbox-badges")
         post(own[0], badges, "The unread count now matches the Inbox, including pending invitations.")
     social(state, chad, "POST", "agents", {"name": "Release bot", "mint_only": True})
-    if "Cowboy" not in state["rooms"]:
-        # The team, so Team shows Ryan's sessions over Chad's own.
-        team = social(state, chad, "POST", "rooms", {"name": "Cowboy", "kind": "team"})["room_id"]
-        invitation = social(state, chad, "POST", f"rooms/{team}/invitations",
-                            {"friend_id": users["ryan"][1]["id"], "proposed_agent_ids": []})
-        social(state, ryan, "POST", f"room-invitations/{invitation['id']}/accept", {"agent_ids": []})
+    if "Cowboy" not in state.get("teams", {}):
+        # The team, so Team shows Ryan's sessions over Chad's own. Making it adds Ryan, who is on the domain.
+        team = social(state, chad, "POST", "teams", {"name": "Cowboy", "domain": TEAM_DOMAIN})["team"]["id"]
         for key in (chad, ryan):
             social(state, key, "PUT", "team/sharing", {"sharing": True})
-        state["rooms"]["Cowboy"] = team
+        state.setdefault("teams", {})["Cowboy"] = team
     chads = choices("chad", 30)
     # tokens-sync runs in an Orca terminal, as its hook would record it, so its room's header holds the pop-up, Open in
     # Orca and People, as the person's own session rooms do.

@@ -256,7 +256,7 @@ class CaptureTests(unittest.TestCase):
             tour.unlink()
 
     def test_wake_peer_has_a_long_session_beside_the_short_name_used_in_people(self):
-        state = {"sessions": {}, "rooms": {"mac-launch": "launch", "pricing-page": "pricing", "Cowboy": "team"}}
+        state = {"sessions": {}, "rooms": {"mac-launch": "launch", "pricing-page": "pricing"}, "teams": {"Cowboy": "team"}}
         names = {}
         admitted = []
 
@@ -283,21 +283,17 @@ class CaptureTests(unittest.TestCase):
             if path == "sessions":
                 created[body["name"]] = body
                 return {"session_token": body["name"] + "-token"}
-            if path == "rooms":
-                return {"room_id": "team"}
-            if path == "rooms/team/invitations":
-                return {"id": "invitation"}
+            if path == "teams":
+                return {"team": {"id": "team"}}
             return {}
 
         accounts = {"chad": {"id": "chad-id"}, "ryan": {"id": "ryan-id"}, "cal": {"id": "cal-id"}}
         with patch.multiple(screens, JOIN_USERS={}, social=social,
                             feed_account=lambda state, login: (login, accounts[login], login)):
             screens.seed_feed(state)
-        self.assertEqual(state["rooms"]["Cowboy"], "team")
-        self.assertIn(("chad", "POST", "rooms", {"name": "Cowboy", "kind": "team"}), calls)
-        self.assertIn(("chad", "POST", "rooms/team/invitations", {"friend_id": "ryan-id", "proposed_agent_ids": []}),
-                      calls)
-        self.assertIn(("ryan", "POST", "room-invitations/invitation/accept", {"agent_ids": []}), calls)
+        self.assertEqual(state["teams"]["Cowboy"], "team")
+        self.assertIn(("chad", "POST", "teams", {"name": "Cowboy", "domain": screens.TEAM_DOMAIN}), calls)
+        self.assertNotIn("kind", str([c for c in calls if c[2] == "rooms"]))
         self.assertEqual([key for key, method, path, body in calls if path == "team/sharing"], ["chad", "ryan"])
         admitted = next(body["agent_ids"] for key, method, path, body in calls
                         if key == "chad" and path == "rooms/launch/agents")

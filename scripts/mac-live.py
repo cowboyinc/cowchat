@@ -148,11 +148,9 @@ def seed(state: dict) -> None:
     screens.social(state, chad_key, "POST", f"friend-requests/{request}/accept", {})
     session = screens.start_session(state, "chad", "chad", "claude", "cowchat-site", "chad/pricing-copy", "idle")
 
-    team = screens.social(state, key, "POST", "rooms", {"name": TEAM, "kind": "team"})["room_id"]
-    state["rooms"][TEAM] = team
-    invitation = screens.social(state, key, "POST", f"rooms/{team}/invitations",
-                                {"friend_id": chad["id"], "proposed_agent_ids": []})["id"]
-    screens.social(state, chad_key, "POST", f"room-invitations/{invitation}/accept", {"agent_ids": []})
+    # Making the team adds Chad, who already signed in on the domain.
+    team = screens.social(state, key, "POST", "teams", {"name": TEAM, "domain": screens.TEAM_DOMAIN})["team"]["id"]
+    state.setdefault("teams", {})[TEAM] = team
     for person_key in (key, chad_key):
         screens.social(state, person_key, "PUT", "team/sharing", {"sharing": True})
 
