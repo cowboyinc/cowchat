@@ -1026,6 +1026,17 @@ class ListenerTest(unittest.TestCase):
             self.assertEqual(process.returncode, 2)
             self.assertEqual(len(fixture.waits_run()), 1)
 
+    def test_a_failure_exits_0_and_names_itself_on_stderr(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            fixture.write_mapping()
+            (fixture.home / ".cowchat" / "hosted-bot.json").write_text("not JSON")
+            code, out, err = fixture.run()
+            self.assertEqual((code, out), (0, ""))
+            self.assertTrue(err.startswith("Cowchat listener: JSONDecodeError: "), err)
+            self.assertEqual(err.count("\n"), 1)
+            self.assertEqual(fixture.waits_run(), [])
+
     def test_no_mapping_means_no_listener(self):
         with tempfile.TemporaryDirectory() as root:
             fixture = Fixture(root, [{"stdout": message()}])

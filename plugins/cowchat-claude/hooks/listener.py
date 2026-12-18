@@ -708,7 +708,9 @@ if __name__ == "__main__":
             code = 0
         else:
             code = main(json.load(sys.stdin))
-    except (KeyError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
+    except (KeyError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         # Nothing reaches Claude unless the listener exits 2 with a wake line.
+        # With exit 0 this one, like session.py's, only says why it stopped.
+        print(f"Cowchat listener: {type(error).__name__}: {error}", file=sys.stderr)
         code = 0
     sys.exit(code)
