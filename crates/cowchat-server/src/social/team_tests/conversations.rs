@@ -439,13 +439,34 @@ async fn ending_a_session_marks_its_request_and_prevents_approval() {
     .await;
     assert_eq!(ended["error"], "session has ended");
     assert!(!pair.state.store.conversation_has_admission(&room));
-    let item = &pair.inbox(&pair.owner).await[0];
-    assert_eq!(item["room_id"], room);
-    assert_eq!(item["session_ended"], true);
     let listed = call(base, requester, "GET", "rooms", json!({})).await;
     let conversation = &listed["rooms"][0]["conversation"];
     assert_eq!(conversation["state"], "requested");
     assert_eq!(conversation["session_ended"], true);
+}
+
+#[tokio::test]
+async fn an_ended_sessions_request_leaves_the_owners_inbox() {
+    let pair = Pair::new().await;
+    let base = &pair.base;
+    let room = pair.request().await;
+    let listed = |items: &Value| {
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == format!("conversation_request.{room}"))
+    };
+    assert!(listed(&pair.inbox(&pair.owner).await));
+    call(
+        base,
+        key(&pair.owner),
+        "POST",
+        &format!("sessions/{}/end", pair.session),
+        json!({}),
+    )
+    .await;
+    assert_eq!(pair.inbox(&pair.owner).await, json!([]));
 }
 
 #[tokio::test]

@@ -288,11 +288,13 @@ pub(super) fn decline(
 }
 
 pub(super) fn inbox(conn: &Connection, person: &str, items: &mut Vec<Value>) -> anyhow::Result<()> {
+    // A request for a session that has ended can't be approved, so it leaves the owner's Inbox.
     let mut statement = conn.prepare(
         "SELECT c.room_id,r.name,c.requester_id,c.session_id,c.session_name,c.created_at,
                 c.session_folder,c.session_branch,c.session_harness,c.session_ended
          FROM current_conversations c JOIN rooms r ON r.room_id=c.room_id
-         WHERE c.owner_id=?1 AND c.state='requested' ORDER BY c.created_at DESC,c.room_id",
+         WHERE c.owner_id=?1 AND c.state='requested' AND NOT c.session_ended
+         ORDER BY c.created_at DESC,c.room_id",
     )?;
     let mut rows = statement.query([person])?;
     while let Some(row) = rows.next()? {
