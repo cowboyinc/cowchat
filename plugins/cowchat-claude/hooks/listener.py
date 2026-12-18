@@ -37,6 +37,9 @@ POLL = 2
 # `cowchat wait` exits 2 after this long without a message, and the loop runs
 # it again, which bounds what it buffers.
 WAIT_IDLE = 3600
+# After a capability probe that could not reach the server, the plain waiter's
+# first idle timeout. It doubles, up to WAIT_IDLE, while the probe keeps failing.
+REPROBE = 60
 # How long a new listener waits for the running one to hand over.
 TAKEOVER_WAIT = 30
 # `cowchat wait` and `session heartbeat` exit 4 once the session is over: the
@@ -262,6 +265,8 @@ class Listener:
         self.batches = batches
         self.renew_during_turn = batches
         self.wait_supports_wakes = batches
+        # Set while the server could not be asked whether it has session wake.
+        self.reprobe = None
         self.starting_at = None
         self.lock = lock
         # Claude Code, which started this hook, as (pid, start time). The
@@ -337,8 +342,11 @@ class Listener:
         wait_help = session.help_text(self.cli, "wait") or ""
         self.read = "session read" if read_help is not None else "history"
         self.wait_supports_wakes = "--session-wake" in wait_help.split()
-        self.batches = (self.wait_supports_wakes and "--wake" in (read_help or "").split()
-                        and session.server_wakes(self.url))
+        wakes = (self.wait_supports_wakes and "--wake" in (read_help or "").split()
+                 and session.server_wakes(self.url))
+        self.batches = wakes is True
+        # No answer is not a refusal. Ask again soon instead of in an hour.
+        self.reprobe = min((self.reprobe or REPROBE // 2) * 2, WAIT_IDLE) if wakes is None else None
         self.renew_during_turn = self.batches or "--no-restart" in (
             session.help_text(self.cli, "session", "heartbeat") or "").split()
 
@@ -481,7 +489,7 @@ class Listener:
         long it ran, or None when this listener should stop."""
         command = [self.cli, "--url", self.url, "--agent-id", self.agent_id, "wait", self.room_id,
                    "--approved-rooms", "--session-wake" if self.batches else "--mentions-only",
-                   "--loop", "--heartbeat-secs", "0", "--idle-timeout", str(WAIT_IDLE),
+                   "--loop", "--heartbeat-secs", "0", "--idle-timeout", str(self.reprobe or WAIT_IDLE),
                    "--cursor-file", str(self.wake_file) if self.batches else self.cursor]
         if not self.batches:
             command.extend(["--since-seq", "tip"])
@@ -601,7 +609,7 @@ class Listener:
                     return 2
                 # Nothing to deliver. Pause below, so a waiter that exits at
                 # once can't spin and a session-wake one is started again.
-            if code == 2 and ran >= WAIT_IDLE:
+            if code == 2 and ran >= (self.reprobe or WAIT_IDLE):
                 # `wait`'s own exit 2 is its idle timeout, never a wake.
                 backoff = 1
                 self.probe()

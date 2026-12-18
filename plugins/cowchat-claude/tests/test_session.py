@@ -118,7 +118,7 @@ class WakeLaunchTest(unittest.TestCase):
         class Capabilities(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append((self.path, self.headers.get("x-cowchat-key")))
-                self.send_response(200)
+                self.send_response(self.server.status)
                 self.end_headers()
                 self.wfile.write(self.server.body)
 
@@ -127,6 +127,7 @@ class WakeLaunchTest(unittest.TestCase):
 
         server = http.server.HTTPServer(("127.0.0.1", 0), Capabilities)
         server.body = b'{"session_wake":1}'
+        server.status = 200
         self.server = server
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
@@ -176,9 +177,16 @@ class WakeLaunchTest(unittest.TestCase):
                           side_effect=[TimeoutError(), connection("127.0.0.1", self.server.server_port)]) as probe:
             self.assertTrue(hook.server_wakes(url))
             self.assertEqual(probe.call_count, 2)
+        # No answer is None, so the listener asks again soon. A refusal is False.
         with patch.object(hook.http.client, "HTTPConnection", side_effect=TimeoutError) as probe:
-            self.assertFalse(hook.server_wakes(url))
+            self.assertIsNone(hook.server_wakes(url))
             self.assertEqual(probe.call_count, 2)
+        self.server.status = 503
+        self.assertIsNone(hook.server_wakes(url))
+        self.server.status = 404
+        self.assertIs(hook.server_wakes(url), False)
+        self.server.status, self.server.body = 200, b"{}"
+        self.assertIs(hook.server_wakes(url), False)
 
     def test_machine_dispatch_only_applies_to_first_creation(self):
         home = self.home

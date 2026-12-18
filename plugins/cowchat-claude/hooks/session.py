@@ -145,11 +145,13 @@ def session_commands(cli_binary):
 
 
 def server_wakes(url):
+    """True or False as the server answers, None when it could not be reached."""
     return probe_server_wakes(url) or probe_server_wakes(url)
 
 
 def probe_server_wakes(url):
-    """Probe only the configured origin, without credentials or redirects."""
+    """Probe only the configured origin, without credentials or redirects.
+    None when the server could not be asked: no connection, or a 5xx."""
     connection = None
     try:
         parts = urlsplit(url)
@@ -165,11 +167,16 @@ def probe_server_wakes(url):
         connection = transport(parts.hostname, parts.port, timeout=2)
         connection.request("GET", "/social/v1/capabilities")
         response = connection.getresponse()
+        if response.status >= 500:
+            return None
         if response.status != 200:
             return False
         version = json.loads(response.read(65536))["session_wake"]
         return type(version) is int and version == 1
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+    except (OSError, http.client.HTTPException):
+        # First: a certificate failure is also a ValueError.
+        return None
+    except (ValueError, KeyError, TypeError):
         return False
     finally:
         if connection is not None:

@@ -22,7 +22,7 @@ Use `cowchat session wake` to inspect the saved choice, pending count, deadline 
 
 With both variables unset, the hook leaves the default to the server. If the server refuses an explicit choice with HTTP 403, the hook retries registration without the choice. SessionStart reports when the requested choice could not be saved or confirmed.
 
-The hook prefers the helper selected by the app. It checks the CLI flags and the server's `session_wake` capability, retrying a failed probe once. If support is unavailable, it uses the mentions-only waiter. The listener checks again at each hourly idle restart. In fallback, follow the room and sequence command provided by the hook.
+The hook prefers the helper selected by the app. It checks the CLI flags and the server's `session_wake` capability, retrying a failed probe once. If support is unavailable, it uses the mentions-only waiter. The listener checks again at each hourly idle restart, or after one minute, doubling up to an hour, while the probe gets no answer from the server. In fallback, follow the room and sequence command provided by the hook.
 
 ## Reading and renewing
 

@@ -259,6 +259,28 @@ class BatchListenerTest(unittest.TestCase):
         self.assertIn("--mentions-only", second["args"])
         self.assertIn(self.saved["cursor"], second["args"])
 
+    def test_an_unreachable_probe_is_repeated_on_a_short_backoff(self):
+        self.fixture.waits.write_text(json.dumps([{"code": 2, "sleep": 2.2}, {"stdout": self.output}]))
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=[None, True]), \
+                patch.object(listener.Listener, "transfer"):
+            self.assertEqual(self.fixture.main(REPROBE=2),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+        first, second = self.fixture.waits_run()
+        self.assertIn("--mentions-only", first["args"])
+        self.assertEqual(first["args"][first["args"].index("--idle-timeout") + 1], "2")
+        self.assertIn("--session-wake", second["args"])
+        self.assertEqual(second["args"][second["args"].index("--idle-timeout") + 1], "3600")
+        # It doubles while the server stays out of reach. An answer ends it.
+        waiter = listener.Listener(self.fixture.cli, self.url, self.fixture.mapping, self.saved, None, "session read")
+        with patch.object(session, "help_text", return_value="--session-wake --wake"), \
+                patch.object(session, "server_wakes", side_effect=[None, None, False, None]):
+            for expected in (60, 120, None, 60):
+                waiter.probe()
+                self.assertEqual(waiter.reprobe, expected)
+                self.assertFalse(waiter.batches)
+
     def test_modern_plain_waiter_starts_without_an_own_room_only_cursor(self):
         self.fixture.waits.write_text(json.dumps([{"code": 4}, {"stdout": message()}]))
         self.assertEqual(self.run_listener(False), (0, ""))
