@@ -540,6 +540,32 @@ final class InboxSelectionTests: XCTestCase {
         try page.snapshot("inbox-invitation-join-error")
     }
 
+    /// Decline in the menu of a row that isn't selected has no pane to show its failure, so the account's shared
+    /// message takes it. The selected invitation's own Decline still shows its failure in its pane.
+    func testAFailedDeclineOfARowThatIsNotSelectedIsNotSilent() async throws {
+        let setup = try await setUp(InboxServer(rows: [], invitations: [invitation("inv1"), invitation("inv2")]))
+        let workspace = setup.workspace
+        await refresh(setup)
+        let first = try item("invitation.inv1", in: workspace.inbox)
+        let second = try item("invitation.inv2", in: workspace.inbox)
+        await workspace.selectInInbox(first)
+        for id in ["inv1", "inv2"] {
+            server.routes["POST /social/v1/room-invitations/\(id)/decline"] = { _ in
+                (500, #"{"error":"The invitation could not be declined."}"#)
+            }
+        }
+        let declinedSecond = await workspace.decline(second)
+        XCTAssertFalse(declinedSecond)
+        XCTAssertNotNil(workspace.social.errorMessage)
+        XCTAssertNil(workspace.invitationFailure, "The selected invitation's pane shows only its own error")
+        XCTAssertNotNil(workspace.inbox.items.first { $0.id == second.id })
+
+        let declinedFirst = await workspace.decline(first)
+        XCTAssertFalse(declinedFirst)
+        XCTAssertEqual(workspace.invitationFailure?.itemID, first.id)
+        XCTAssertNil(workspace.social.errorMessage)
+    }
+
     /// The sidebar's rows that say they are selected, by the first part of their accessible names.
     private func highlighted<Sidebar: View>(in host: SheetHost<Sidebar>) -> [String] {
         func actions(in view: NSView) -> [AccessibleActionOverlay.ActionView] {

@@ -953,7 +953,10 @@ final class WorkspaceStore: ObservableObject {
         let context = invitationContext
         invitationFailure = nil
         var failure: String?
-        let success = await social.perform(refreshSessionsOnFailure: !ids.isEmpty, onFailure: { failure = $0 }, request)
+        // A row declined from its menu while another is selected has no pane, so the account's shared message says so.
+        let inPlace = inbox.selectedID == item.id
+        let success = await social.perform(refreshSessionsOnFailure: !ids.isEmpty,
+                                           onFailure: inPlace ? { failure = $0 } : nil, request)
         guard social.savedSession?.scopeId == scope, context == invitationContext else { return false }
         // The picker reports ended sessions itself. Clearing that message must not reveal a second, generic error.
         if let failure, inbox.selectedID == item.id, ids.isSubset(of: liveSessions.sessions.map(\.id)) {
