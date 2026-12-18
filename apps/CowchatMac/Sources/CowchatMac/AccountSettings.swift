@@ -53,7 +53,10 @@ struct AccountSettings: View {
                             LinkGoogleRow(social: social, another: !social.identities.isEmpty)
                         }
                     }
-                    .gallopCard(cornerRadius: 14)
+                    // The rows' own 12 above and below are the card's edge at the top and bottom, as at a seam, so
+                    // the last row has no more space under it than a row has above the seam under it.
+                    .padding(.horizontal, 16)
+                    .gallopCard(cornerRadius: 14, contentPadding: 0)
                 }
                 // copy:
                 if let failure = social.googleFailure ?? (social.signInExpired ? "Your sign-in has expired." : nil) {
