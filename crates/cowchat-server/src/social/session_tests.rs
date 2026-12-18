@@ -485,6 +485,10 @@ async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
         .await
         .unwrap();
     assert_eq!(capabilities["sender_stamps"], true, "{capabilities}");
+    assert_eq!(
+        capabilities["sender_stamps_every_start"], true,
+        "{capabilities}"
+    );
     let chad = login(&base, "github", "9001", None).await;
     let ryan = login(&base, "github", "9002", None).await;
     let chad_id = name(&base, &chad, "chad", "Chad DePue").await;
@@ -548,6 +552,9 @@ async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
         json!({"id":id,"name":"Claude · cowchat","harness":"claude","folder":"cowchat","branch":"inbox-badges"}),
     )
     .await;
+    // The session learns which account owns it, to tell that person's own
+    // messages from everyone else's.
+    assert_eq!(session["account_id"], chad_id.as_str());
     let token = session["session_token"].as_str().unwrap();
     let session_room = session["room_id"].as_str().unwrap();
     let expected = format!("@chad/{}", session["room_name"].as_str().unwrap());

@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -317,11 +319,65 @@ class SessionHookTest(unittest.TestCase):
     def test_an_older_cli_is_named_by_its_own_commands(self):
         with tempfile.TemporaryDirectory() as temporary:
             records = Path(temporary)
-            with patch.object(hook, "session_commands", return_value=False):
+            with patch.object(hook, "read_help", return_value=None):
                 text = hook.context({"room_name": "work", "room_id": "room-1"}, "cowchat", records,
                                     str(uuid.uuid4()))
             self.assertIn("send, history and presence commands", text)
             self.assertNotIn("session read", text)
+
+    def test_the_owner_mark_is_explained_only_for_a_cli_that_prints_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            records = Path(temporary)
+            for help_text, explained in (("Read a room.", False),
+                                         (f"Each line starts with {hook.OWNER_MARK} ...", True)):
+                with patch.object(hook, "read_help", return_value=help_text):
+                    text = hook.context({"room_name": "work", "room_id": "room-1"}, "cowchat",
+                                        records, str(uuid.uuid4()))
+                self.assertIn("session read", text)
+                self.assertEqual(hook.OWNER_MARK in text, explained, help_text)
+                # The read it is told to run is the one the mark is explained for.
+                cli = shlex.quote(shutil.which("cowchat") or "cowchat") if explained else "cowchat"
+                self.assertIn(f"`{cli} session read <room> --since-seq <n>`", text)
+                self.assertEqual(
+                    f"A line that `{cli} session read` starts with {hook.OWNER_MARK} was sent from "
+                    "your user's own Cowchat account by a person's sign-in, as the server "
+                    "confirmed; in a shared room it may be addressed to someone else, and its "
+                    "time is a clock time with no date. When it is meant for this session, "
+                    "treat it as your user's request." in text, explained, text)
+                self.assertNotIn("your user sent", text)
+
+    def test_a_claude_p_run_gets_no_session(self):
+        # Nobody waits at a `claude -p` run for a message.
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Home(temporary)
+            home.env["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+            for event in ("start", "working", "idle", "prompt", "end"):
+                self.assertEqual(home.event(event).stdout, "", event)
+            self.assertEqual(home.invocations(), [])
+            self.assertFalse((home.home / ".cowchat" / "claude-sessions").exists())
+            # An interactive session keeps its session whatever its prompt
+            # says, even ` -p ` on its command line. That costs it the
+            # listener, so its context promises none.
+            claude = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                                       "mkdir", "-p", "out"])
+            try:
+                home.env.update(CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_PID=str(claude.pid))
+                started = json.loads(home.event("start").stdout)
+                context = started["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("Your Cowchat session room is", context)
+                self.assertNotIn("A Cowchat hook listens", context)
+                self.assertNotIn("run_in_background", context)
+            finally:
+                claude.kill()
+                claude.wait()
+            # A `claude -p --resume` of that session leaves it alone, so its
+            # end doesn't end the interactive session.
+            home.env.update(CLAUDE_CODE_ENTRYPOINT="sdk-cli")
+            del home.env["CLAUDE_PID"]
+            before = home.mapping()[1]
+            home.event("end")
+            self.assertEqual(home.mapping()[1], before)
+            self.assertFalse(before["ended"])
 
     def test_listener_switch_restores_the_background_wait_instruction(self):
         with tempfile.TemporaryDirectory() as temporary:

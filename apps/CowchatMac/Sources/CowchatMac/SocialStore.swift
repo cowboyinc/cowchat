@@ -78,7 +78,7 @@ final class SocialStore: ObservableObject {
     var onSessionChanged: ((SocialSession?) -> Void)?
     var onRoomsChanged: (() -> Void)?
     var onSnapshot: ((SocialNotificationSnapshot) -> Void)?
-    private static let credentialAccount = "cowchat-social-session-v1"
+    private static let credentialAccount = SocialSession.credentialAccount
 
     init(endpoint: URL, credentials: any CowchatCredentialStore = KeychainCowchatCredentialStore(), session: URLSession = SocialAPI.secureSession, hostedCredentialFile: HostedAgentCredentialFile = HostedAgentCredentialFile()) {
         self.endpoint = endpoint
@@ -86,11 +86,7 @@ final class SocialStore: ObservableObject {
         self.session = session
         self.hostedCredentialFile = hostedCredentialFile
         do {
-            if let encoded = try credentials.credential(for: Self.credentialAccount),
-               let data = Data(base64Encoded: encoded) {
-                let saved = try JSONDecoder().decode(SocialSession.self, from: data)
-                _ = try SocialAPI(endpoint: saved.endpoint, key: saved.deviceKey)
-                guard saved.deviceKey.hasPrefix("csoc_"), UUID(uuidString: saved.scopeId) != nil else { throw CowchatConnectionError.invalidResponse }
+            if let saved = try SocialSession.load(from: credentials, account: Self.credentialAccount) {
                 guard saved.endpoint == endpoint else { return }
                 savedSession = saved
                 account = saved.account
@@ -252,18 +248,12 @@ final class SocialStore: ObservableObject {
                 let callback = SocialOAuthCallback()
                 oauthCallback = callback
                 defer { callback.cancel(); if ticket == generation { oauthCallback = nil } }
-                let port = try await callback.start()
-                let verifier = try SocialAPI.verifier()
-                let start: SocialOAuthStart = try await boundAPI.request(["auth", "social", "start"], auth: flow != .signIn, method: "POST", body: ["provider": provider, "code_challenge": SocialAPI.challenge(verifier), "callback_port": Int(port)])
+                let result = try await SocialSignIn.run(
+                    api: boundAPI, provider: provider, callback: callback, authenticated: flow != .signIn,
+                    allowsPage: { [weak self] url in self?.isProviderPage(url, provider: provider) ?? false }, open: open)
                 guard ticket == generation, !Task.isCancelled else { return }
-                callback.expect(requestID: start.requestId)
-                guard isProviderPage(start.authorizationUrl, provider: provider),
-                      open(start.authorizationUrl) else { throw CowchatConnectionError.transport("Could not open secure browser sign-in.") }
-                let completionCode = try await callback.wait(requestID: start.requestId, expiresIn: start.expiresIn)
-                try Task.checkCancellation()
-                let result: SocialOAuthExchange = try await boundAPI.request(["auth", "social", "exchange"], auth: false, method: "POST", body: ["request_id": start.requestId, "code_verifier": verifier, "completion_code": completionCode])
-                guard ticket == generation, !Task.isCancelled else { return }
-                guard result.status == "complete", let key = result.deviceKey, key.hasPrefix("csoc_"), let account = result.account else { throw CowchatConnectionError.invalidResponse }
+                let key = result.deviceKey
+                let account = result.account
                 if case .link(_, let accountID) = flow, account.id != accountID {
                     throw CowchatConnectionError.transport("The linked provider returned a different Cowchat account. Your current sign-in was kept.")
                 }
@@ -277,7 +267,7 @@ final class SocialStore: ObservableObject {
                 }
                 let scopeID = previousSession.flatMap { $0.deviceKey == key ? $0.scopeId : nil } ?? UUID().uuidString.lowercased()
                 let saved = SocialSession(endpoint: endpoint, deviceKey: key, account: account, scopeId: scopeID)
-                try credentials.setCredential(try JSONEncoder().encode(saved).base64EncodedString(), for: Self.credentialAccount)
+                try saved.save(to: credentials, account: Self.credentialAccount)
                 savedSession = saved
                 self.account = account
                 phase = .signedIn
@@ -299,17 +289,14 @@ final class SocialStore: ObservableObject {
     /// Whether the server sent sign-in to its provider's own page: GitHub's or Google's, over https. A debug build
     /// against servers on this Mac (`DebugLoopback`) also takes the server's stand-in for GitHub, over plain http on
     /// the loopback server given at launch only, whatever server Settings names now.
-    func isProviderPage(_ url: URL, provider: String) -> Bool {
-        guard url.user == nil, url.password == nil else { return false }
+    nonisolated func isProviderPage(_ url: URL, provider: String) -> Bool {
         #if DEBUG
-        if DebugLoopback.current != nil, provider == "github", DebugLoopback.allowsSignInPage(url),
-           DebugLoopback.isLaunchServer(url), url.path == "/debug/oauth/authorize" {
+        if url.user == nil, url.password == nil, DebugLoopback.current != nil, provider == "github",
+           DebugLoopback.allowsSignInPage(url), DebugLoopback.isLaunchServer(url), url.path == "/debug/oauth/authorize" {
             return true
         }
         #endif
-        return url.scheme == "https"
-            && url.host == (provider == "github" ? "github.com" : "accounts.google.com")
-            && (url.port == nil || url.port == 443)
+        return SocialSignIn.isProviderPage(url, provider: provider)
     }
 
     /// Opens a provider's sign-in page in the browser. A debug build against servers on this Mac opens no browser: the

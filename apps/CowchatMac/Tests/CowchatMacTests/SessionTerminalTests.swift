@@ -139,9 +139,9 @@ final class SessionTerminalTests: XCTestCase {
             at: home.appendingPathComponent(".cowchat/claude-sessions/linked.json"), withDestinationURL: elsewhere)
         let target = await terminals.target(for: session())
         XCTAssertNil(target)
-        XCTAssertNil(SessionTerminals.privateFileContents(
+        XCTAssertNil(CowchatSessionRecords.privateFileContents(
             home.appendingPathComponent(".cowchat/claude-sessions/linked.json"), userID: getuid()))
-        XCTAssertNotNil(SessionTerminals.privateFileContents(elsewhere, userID: getuid()), "The file itself passes")
+        XCTAssertNotNil(CowchatSessionRecords.privateFileContents(elsewhere, userID: getuid()), "The file itself passes")
     }
 
     func testARecordAGroupOrOthersCanReachIsRefused() async throws {
@@ -190,7 +190,7 @@ final class SessionTerminalTests: XCTestCase {
     func testAnOversizedRecordIsRefused() async throws {
         let terminals = try terminals()
         var large = record()
-        large["padding"] = String(repeating: "x", count: SessionTerminals.recordSizeLimit)
+        large["padding"] = String(repeating: "x", count: CowchatSessionRecords.recordSizeLimit)
         try writeRecord(large)
         let target = await terminals.target(for: session())
         XCTAssertNil(target)

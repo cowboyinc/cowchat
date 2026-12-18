@@ -219,8 +219,11 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
     providers.sort();
     // `sender_stamps`: this server removes `sender_account_id` and
     // `sender_harness` from what a client sends and stamps its own.
+    // `sender_stamps_every_start`: it also removes, at every start, a stored
+    // one it didn't stamp, which a server that only says `sender_stamps`
+    // did once.
     Json(
-        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true}),
+        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true,"sender_stamps_every_start":true}),
     )
 }
 fn escape_html(value: &str) -> String {
@@ -326,7 +329,11 @@ async fn action(
                         if let Ok(event) = state.store.social_session_state_by_id(id) {
                             broadcast_session_state(&state.broker, &state.store, &event);
                         }
-                        json!({"session_id":id,"room_id":room.room_id,"room_name":room.room_name,"session_token":room.session_token})
+                        // The account that owns the session. Its messages carry
+                        // this server's `sender_account_id` stamp, so `session
+                        // read` can tell the owner's own messages from others'.
+                        let account_id = state.store.social_principal(&key).map(|p| p.account_id);
+                        json!({"session_id":id,"room_id":room.room_id,"room_name":room.room_name,"session_token":room.session_token,"account_id":account_id})
                     }),
                 _ => Err(anyhow::anyhow!("invalid session fields")),
             }

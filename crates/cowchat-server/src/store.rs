@@ -2796,41 +2796,57 @@ fn backfill_message_seq(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
-/// One-time migration: removes `sender_account_id` and `sender_harness` from
-/// the metadata of messages stored before the server stamped them, when a
-/// client could write either. A marker row stops it running again, because
-/// every message stored after it carries only the server's stamps.
+/// Removes `sender_account_id` and `sender_harness` from a stored message
+/// whose values aren't the ones this server stamped, which its receipt in
+/// `message_appends` keeps. A client could write either field into a message
+/// stored before this server stamped them, or into one stored by an older
+/// server while this one was rolled back, and neither has a receipt with the
+/// stamp. Runs at every start, so a rollback can't leave a forged stamp behind.
+/// A receipt outlives its message, so every message this server stored still
+/// has one.
 fn strip_client_sender_stamps(conn: &Connection) -> Result<(), rusqlite::Error> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);")?;
-    let first_run = tx.execute(
-        "INSERT OR IGNORE INTO store_migrations (name) VALUES ('strip-client-sender-stamps')",
-        [],
-    )? == 1;
-    if first_run {
-        // Stored metadata is serde_json's output, which never escapes these keys.
-        let rows = tx
-            .prepare(
-                "SELECT rowid, metadata FROM messages
-                 WHERE instr(metadata, 'sender_account_id') > 0 OR instr(metadata, 'sender_harness') > 0",
-            )?
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (rowid, text) in rows {
-            let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let Some(fields) = metadata.as_object_mut() else {
-                continue;
-            };
-            let account = fields.remove("sender_account_id").is_some();
-            let harness = fields.remove("sender_harness").is_some();
-            if account || harness {
-                tx.execute(
-                    "UPDATE messages SET metadata = ?2 WHERE rowid = ?1",
-                    params![rowid, metadata.to_string()],
-                )?;
+    // Stored metadata is serde_json's output, which never escapes these keys.
+    let rows = tx
+        .prepare(
+            "SELECT m.rowid, m.metadata, a.sender_account_id, a.sender_harness
+             FROM messages m LEFT JOIN message_appends a ON a.message_id = m.message_id
+             WHERE (instr(m.metadata, 'sender_account_id') > 0 OR instr(m.metadata, 'sender_harness') > 0)
+               AND json_valid(m.metadata)
+               AND (json_extract(m.metadata, '$.sender_account_id') IS NOT a.sender_account_id
+                    OR json_extract(m.metadata, '$.sender_harness') IS NOT a.sender_harness)",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                [
+                    ("sender_account_id", row.get::<_, Option<String>>(2)?),
+                    ("sender_harness", row.get::<_, Option<String>>(3)?),
+                ],
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (rowid, text, stamped) in rows {
+        let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(fields) = metadata.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        for (field, stamp) in stamped {
+            // A value that isn't a string is never a stamp.
+            let stamp = stamp.map(serde_json::Value::String);
+            if fields.get(field) != stamp.as_ref() {
+                changed |= fields.remove(field).is_some();
             }
+        }
+        if changed {
+            tx.execute(
+                "UPDATE messages SET metadata = ?2 WHERE rowid = ?1",
+                params![rowid, metadata.to_string()],
+            )?;
         }
     }
     tx.commit()
@@ -4543,7 +4559,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        // The removal runs once: reopening leaves the server's stamps alone.
+        // Reopening leaves the server's own stamps alone.
         let store = Store::open(&path).unwrap();
         let history = store.get_history("work", 10, None).unwrap();
         assert_eq!(history.len(), 2);
@@ -4552,6 +4568,40 @@ mod tests {
             serde_json::json!({"sender_kind":"person","type":"note"})
         );
         assert_eq!(history[1].metadata, stamped);
+        drop(store);
+
+        // Rolled back, an older server stores what a client wrote, with a
+        // receipt that has no stamp or with none at all. The next start of
+        // this one removes it.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('rolled-back', 'work', 'mallory', 'Mallory', 'forged after',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"chad\",\"sender_harness\":\"claude\"}', 3);
+                 INSERT INTO message_appends (message_id, room_id, agent_id, append_digest, agent_name, created_at, seq)
+                    VALUES ('rolled-back', 'work', 'mallory', zeroblob(32), 'Mallory', '2026-12-17T00:00:00Z', 3);
+                 INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('no-receipt', 'work', 'mallory', 'Mallory', 'forged after',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"chad\"}', 4);
+                 INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('not-a-string', 'work', 'mallory', 'Mallory', 'forged after',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":7,\"sender_harness\":[\"claude\"]}', 5);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let history = store.get_history("work", 10, None).unwrap();
+        assert_eq!(history.len(), 5);
+        assert_eq!(history[1].metadata, stamped);
+        for forged in &history[2..] {
+            assert_eq!(
+                forged.metadata,
+                serde_json::json!({"sender_kind":"person"}),
+                "{}",
+                forged.message_id
+            );
+        }
     }
 }
 
