@@ -2836,7 +2836,9 @@ fn strip_client_sender_stamps(conn: &Connection) -> Result<(), rusqlite::Error> 
         };
         let mut changed = false;
         for (field, stamp) in stamped {
-            if fields.get(field).and_then(serde_json::Value::as_str) != stamp.as_deref() {
+            // A value that isn't a string is never a stamp.
+            let stamp = stamp.map(serde_json::Value::String);
+            if fields.get(field) != stamp.as_ref() {
                 changed |= fields.remove(field).is_some();
             }
         }
@@ -4581,13 +4583,16 @@ mod tests {
                     VALUES ('rolled-back', 'work', 'mallory', zeroblob(32), 'Mallory', '2026-12-17T00:00:00Z', 3);
                  INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
                     VALUES ('no-receipt', 'work', 'mallory', 'Mallory', 'forged after',
-                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"chad\"}', 4);",
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"chad\"}', 4);
+                 INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('not-a-string', 'work', 'mallory', 'Mallory', 'forged after',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":7,\"sender_harness\":[\"claude\"]}', 5);",
             )
             .unwrap();
         }
         let store = Store::open(&path).unwrap();
         let history = store.get_history("work", 10, None).unwrap();
-        assert_eq!(history.len(), 4);
+        assert_eq!(history.len(), 5);
         assert_eq!(history[1].metadata, stamped);
         for forged in &history[2..] {
             assert_eq!(
