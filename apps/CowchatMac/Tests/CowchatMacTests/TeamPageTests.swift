@@ -175,4 +175,21 @@ final class TeamPageTests: XCTestCase {
         XCTAssertEqual(host.labels, ["team-page, repo cowchat, pull request 131, checks passed, waiting"])
         try host.snapshot("team-waiting-and-working")
     }
+
+    /// Nico has six branches, and the oldest, store-feed, waits: it shows among his five, in its place by start, and
+    /// the oldest of the working ones goes under the more row (Mac fixes, F5).
+    func testAWaitingBranchWinsAPlaceAmongTheFive() throws {
+        let names = ["store-feed", "fee-ledger", "reconcile-payments", "hosted-actor", "runner-backoff", "audit-log"]
+        let nico = person("nico", "Nico", names.enumerated().map { index, name in
+            session("n\(index)", "cowboy", "nico/\(name)", started: "1\(index):00", state: index == 0 ? "prompt" : "working")
+        })
+        let reply = try decode(TeamReply.self, #"{"sharing":true,"people":[\#(nico)]}"#)
+        let (host, team) = try host(width: 1080 - 288, reply: reply)
+        let group = try XCTUnwrap(team.groups.first)
+        XCTAssertEqual(group.branches.last?.name, "store-feed", "Sixth by start")
+        XCTAssertEqual(team.rows(of: group).map(\.name),
+                       ["audit-log", "runner-backoff", "hosted-actor", "reconcile-payments", "store-feed"])
+        XCTAssertTrue(host.labels.contains("Show 1 more"), "\(host.labels)")
+        try host.snapshot("team-waiting-wins-a-place")
+    }
 }

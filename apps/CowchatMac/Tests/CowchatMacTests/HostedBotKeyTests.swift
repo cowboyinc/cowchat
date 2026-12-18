@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import CowchatMac
 @testable import CowchatKit
@@ -837,6 +839,99 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertNil(switched)
         XCTAssertEqual(server.calls("POST", "/social/v1/agents/second/credentials").count, 1)
         XCTAssertEqual(revoked, ["csoc_other"])
+    }
+
+    /// New bot with its warning and a name typed, over Settings › Agents, over the main window at its narrowest,
+    /// 900 × 740 (Mac fixes, F1). Settings is the window's sheet and New bot is Settings' sheet, each drawn where AppKit
+    /// placed it, with a plain shadow in place of the system's. Saved as `new-bot-switch-narrow` when
+    /// `COWCHAT_SHEET_SNAPSHOTS` names a folder.
+    func testNewBotOverSettingsAtTheNarrowWindow() async throws {
+        try save(key: "csoc_saved", expiresIn: 20)
+        serveTheAccount()
+        let workspace = try workspace(installer: FixtureAgentHookInstaller())
+        await workspace.social.refresh()
+        let main = SheetHost(Color.clear
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(SemanticColor.surface500)
+                                .sheet(isPresented: .constant(true)) {
+                                    SettingsView(isPresented: .constant(true))
+                                        .environmentObject(SoftwareUpdater())
+                                        .environmentObject(workspace)
+                                        .environmentObject(workspace.local)
+                                },
+                             size: CGSize(width: 900, height: 740))
+        main.orderIn()
+        func sheet(over window: NSWindow) async throws -> NSWindow {
+            for _ in 0..<100 where window.attachedSheet == nil {
+                main.settle(for: 0.02)
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return try XCTUnwrap(window.attachedSheet, "No sheet")
+        }
+        func press(_ label: String, in window: NSWindow) throws {
+            let content = try XCTUnwrap(window.contentView)
+            let button = try XCTUnwrap(SheetHost<EmptyView>.actionViews(in: content).first { $0.label == label },
+                                       "No \(label) in \(SheetHost<EmptyView>.actionViews(in: content).map(\.label))")
+            XCTAssertTrue(button.accessibilityPerformPress())
+            main.settle()
+        }
+        let settings = try await sheet(over: main.window)
+        try press("Agents", in: settings)
+        try press("New bot", in: settings)
+        let newBot = try await sheet(over: settings)
+        func field(_ view: NSView) -> NSTextField? {
+            (view as? NSTextField).flatMap { $0.isEditable ? $0 : nil } ?? view.subviews.lazy.compactMap(field).first
+        }
+        XCTAssertTrue(newBot.makeFirstResponder(try XCTUnwrap(field(try XCTUnwrap(newBot.contentView)))))
+        for character in "Release notes" { newBot.pressKey(String(character), code: 0) }
+        main.settle()
+        let labels = SheetHost<EmptyView>.actionViews(in: try XCTUnwrap(newBot.contentView)).map(\.label)
+        XCTAssertEqual(labels, ["Cancel", "Switch bot"], "The warning's sheet")
+        XCTAssertLessThanOrEqual(settings.frame.width, main.window.frame.width, "Settings fits the narrow window")
+        XCTAssertLessThanOrEqual(newBot.frame.width, settings.frame.width, "New bot fits over Settings")
+        try snapshot("new-bot-switch-narrow", windows: [main.window, settings, newBot])
+    }
+
+    /// Draws `windows`, the first with the sheets attached to it, as one picture of the first's size, in light and
+    /// dark, into the folder `COWCHAT_SHEET_SNAPSHOTS` names.
+    private func snapshot(_ name: String, windows: [NSWindow]) throws {
+        guard let folder = ProcessInfo.processInfo.environment["COWCHAT_SHEET_SNAPSHOTS"],
+              let base = windows.first?.frame else { return }
+        let directory = URL(fileURLWithPath: folder, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for dark in [false, true] {
+            windows.forEach { $0.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            let scale = windows.first?.backingScaleFactor ?? 2
+            let canvas = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(base.width * scale), pixelsHigh: Int(base.height * scale),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+            canvas.size = base.size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: canvas)
+            for (index, window) in windows.enumerated() {
+                guard let view = window.contentView,
+                      let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                view.cacheDisplay(in: view.bounds, to: bitmap)
+                let frame = CGRect(x: window.frame.minX - base.minX, y: window.frame.minY - base.minY,
+                                   width: view.bounds.width, height: view.bounds.height)
+                NSGraphicsContext.saveGraphicsState()
+                if index > 0 {
+                    let shadow = NSShadow()
+                    shadow.shadowBlurRadius = 24
+                    shadow.shadowOffset = NSSize(width: 0, height: -6)
+                    shadow.shadowColor = NSColor.black.withAlphaComponent(dark ? 0.5 : 0.18)
+                    shadow.set()
+                }
+                bitmap.draw(in: frame)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            try XCTUnwrap(canvas.representation(using: .png, properties: [:]))
+                .write(to: directory.appendingPathComponent(name + (dark ? "-dark" : "") + ".png"))
+        }
+        windows.forEach { $0.appearance = nil }
     }
 
     /// New bot opens with its name empty, where it offered the setup bot's name, which the server refuses.
