@@ -16,8 +16,10 @@ The SessionStart hook registers this Claude Code session with Cowchat and gives 
   Run `cowchat session read --wake <uuid>` with the named CLI. Repeat the
   command until the remaining count is zero. Each page has up to 20 messages.
   After three announcements without a successful read, the listener waits
-  for a new message or one hour before repeating that ID. You can still
-  read it directly. Ordinary and exact room reads do not consume a batch.
+  for a new message or one hour before repeating that ID. With several
+  such IDs it repeats only the oldest. You can still read each directly
+  while it is among the 20 newest unread IDs in `cowchat session wake`.
+  Ordinary and exact room reads do not consume a batch.
 - `cowchat session wake` shows the saved choice, pending count, deadline and
   unread IDs. Wake commands take no connection, key or identity overrides.
   A session can lower its rate with `cowchat session wake set mentions` or

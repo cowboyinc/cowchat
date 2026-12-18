@@ -2691,7 +2691,7 @@ mod session_wakes {
     }
 
     #[tokio::test]
-    async fn new_messages_allow_one_retry_per_suppressed_id() {
+    async fn a_new_message_repeats_only_the_oldest_suppressed_id() {
         let f = Feed::new(&["--wake", "all"]).await;
         let room = f.room("retry").await;
         f.post(&room, "first", json!({}));
@@ -2706,11 +2706,48 @@ mod session_wakes {
         assert_eq!(notice(f.wait()).await, second);
         f.post(&room, "third", json!({}));
         assert_eq!(notice(f.wait()).await, first);
-        assert_eq!(notice(f.wait()).await, second);
         let third = notice(f.wait()).await;
         assert!(f.read(&third).await.contains("third"));
         assert!(f.read(&second).await.contains("second"));
         assert!(f.read(&first).await.contains("first"));
+    }
+
+    #[tokio::test]
+    async fn abandoned_wakes_are_bounded_and_share_one_repeat() {
+        let f = Feed::new(&["--wake", "all"]).await;
+        let room = f.room("abandoned").await;
+        f.post(&room, "first", json!({}));
+        let first = notice(f.wait()).await;
+        assert_eq!(notice(f.wait()).await, first);
+        assert_eq!(notice(f.wait()).await, first);
+        // Stand in for twenty abandoned wakes with copies of the blocked one.
+        let mut state = f.state();
+        let blocked = state["unread"][0].clone();
+        let unread = state["unread"].as_array_mut().unwrap();
+        while unread.len() < 20 {
+            let mut copy = blocked.clone();
+            copy["id"] = json!(uuid::Uuid::new_v4().to_string());
+            unread.push(copy);
+        }
+        let kept = json!({"wake_id": unread[1]["id"]});
+        rusqlite::Connection::open(&f.file)
+            .unwrap()
+            .execute("UPDATE delivery SET state=?1", [state.to_string()])
+            .unwrap();
+        f.post(&room, "newest", json!({}));
+        // One repeat for the whole abandoned set, then the new message.
+        assert_eq!(notice(f.wait()).await["wake_id"], kept["wake_id"]);
+        let newest = notice(f.wait()).await;
+        assert!(f.read(&newest).await.contains("newest"));
+        let status = f.status().await;
+        let ids = status["unread_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 19);
+        assert!(!ids.contains(&first["wake_id"]));
+        let forgotten = f
+            .command(&["read", "--wake", first["wake_id"].as_str().unwrap()])
+            .await;
+        assert!(stderr(&forgotten).contains("unknown or already read"));
+        assert!(f.read(&kept).await.contains("first"));
     }
 
     #[cfg(debug_assertions)]

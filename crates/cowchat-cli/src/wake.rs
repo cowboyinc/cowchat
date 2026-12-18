@@ -143,6 +143,10 @@ fn minute_ms(_record: &SessionRecord) -> i64 {
     60_000
 }
 
+// Unread IDs kept at once. Past this the oldest is forgotten; its messages
+// stay in room history.
+const MAX_UNREAD: usize = 20;
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     rooms: BTreeMap<String, Room>,
@@ -780,14 +784,19 @@ async fn scan(
             return Ok((None, Some(now_ms())));
         }
     }
-    // Each blocked ID gets one retry. Advancing the scan in this transaction
-    // keeps subsequent starts from reusing the same arrival.
+    let frozen = !ranges.is_empty();
+    // Every ID still here was announced three times and is blocked.
+    if frozen && state.unread.len() >= MAX_UNREAD {
+        state.unread.pop_front();
+    }
+    // The oldest blocked ID gets one retry, so abandoned wakes can't multiply
+    // one arrival. Advancing the scan in this transaction keeps subsequent
+    // starts from reusing the same arrival.
     if new_message {
-        for batch in &mut state.unread {
+        if let Some(batch) = state.unread.iter_mut().find(|b| b.retry_at_ms.is_some()) {
             batch.retry_at_ms = None;
         }
     }
-    let frozen = !ranges.is_empty();
     if frozen {
         state.unread.push_back(Batch {
             id: Uuid::new_v4(),
@@ -957,7 +966,12 @@ pub(crate) async fn wait(
                     test_pause(&record, "after-wait-flush");
                     batch.announcements += 1;
                     if batch.announcements >= 3 {
+                        // One hourly repeat, of the oldest, covers every blocked ID.
                         batch.retry_at_ms = Some(now_ms() + 60 * minute_ms(&record));
+                        let retry = batch.retry_at_ms;
+                        for blocked in state.unread.iter_mut().filter(|b| b.retry_at_ms.is_some()) {
+                            blocked.retry_at_ms = retry;
+                        }
                     }
                     return commit(tx, &state);
                 }
