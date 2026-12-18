@@ -244,15 +244,14 @@ final class SessionWakes: ObservableObject {
     /// Saves `choice` for each of `ids` that isn't already saving, one after another, as a pick in a menu does. Every
     /// row shows the choice at once. A confirmed choice goes into each room's participants, so People shows it without
     /// waiting for its poll. The sessions the server refused go back, and the pick's failure shows at `origin`. A new
-    /// pick of any of those sessions clears an earlier failure.
+    /// pick of any of those sessions takes them out of an earlier failure. A retry keeps the count its pick `attempted`.
     func choose(_ choice: SessionWakeChoice, for ids: [String], from origin: Origin, social: SocialStore,
-                participants: RoomParticipants? = nil) async {
+                participants: RoomParticipants? = nil, attempted: Int? = nil) async {
         let ids = ids.filter { saving[$0] == nil }
         guard social.sessionWakeSupported, !ids.isEmpty, let scope = social.savedSession?.scopeId else { return }
         let ticket = generation
-        for (key, failure) in failures where key == origin || !Set(failure.failed).isDisjoint(with: ids) {
-            failures[key] = nil
-        }
+        if failures[origin] != nil { failures[origin] = nil }
+        forgetFailed(Set(ids))
         for id in ids { saving[id] = choice }
         var failed: [String] = []
         for id in ids {
@@ -279,13 +278,32 @@ final class SessionWakes: ObservableObject {
                 failed.append(id)
             }
         }
-        if !failed.isEmpty { failures[origin] = Failure(choice: choice, attempted: ids.count, failed: failed) }
+        if !failed.isEmpty { failures[origin] = Failure(choice: choice, attempted: attempted ?? ids.count, failed: failed) }
+    }
+
+    /// Takes `ids` out of every failure, which then counts only the sessions it still names. One naming none goes.
+    private func forgetFailed(_ ids: Set<String>) {
+        for (key, failure) in failures {
+            let failed = failure.failed.filter { !ids.contains($0) }
+            guard failed.count < failure.failed.count else { continue }
+            failures[key] = failed.isEmpty ? nil : Failure(
+                choice: failure.choice, attempted: failure.attempted - (failure.failed.count - failed.count),
+                failed: failed)
+        }
+    }
+
+    /// Forgets the failures of sessions that are no longer the person's live Claude Code sessions, which a retry
+    /// couldn't change.
+    func keepFailures(live: [LiveSession]) {
+        let failed = failures.values.flatMap(\.failed)
+        forgetFailed(Set(failed).subtracting(Self.editable(failed, live: live)))
     }
 
     /// Picks a failed choice again, for the sessions it didn't change.
     func retry(_ origin: Origin, social: SocialStore, participants: RoomParticipants? = nil) async {
         guard let failure = failures[origin] else { return }
-        await choose(failure.choice, for: failure.failed, from: origin, social: social, participants: participants)
+        await choose(failure.choice, for: failure.failed, from: origin, social: social, participants: participants,
+                     attempted: failure.attempted)
     }
 
     /// Sign out, or into another account: nothing carries over.

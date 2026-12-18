@@ -892,6 +892,7 @@ final class WorkspaceStore: ObservableObject {
         if await team.refresh(social: social) {
             sessionWakes.receive(team: team.people, viewer: session.account.id, readSince: readSince)
         }
+        sessionWakes.keepFailures(live: liveSessions.sessions)
         let people = social.friends.map(\.account) + [session.account]
         await inbox.refresh(social: social, community: global, people: people) { [team] in team.owner(of: $0) }
         guard social.savedSession?.account.id == session.account.id, inbox.isLoaded else { return }
