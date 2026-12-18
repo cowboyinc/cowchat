@@ -119,7 +119,7 @@ final class RoomPageRenderTests: XCTestCase {
     }
 
     /// Each room's history, with `me` standing for the Mac's own agent ID.
-    private static func messages(_ roomID: String, me: String) -> [[String: Any]] {
+    private nonisolated static func messages(_ roomID: String, me: String) -> [[String: Any]] {
         let now = Date()
         func at(_ minutesAgo: Double) -> String {
             ISO8601DateFormatter().string(from: now.addingTimeInterval(-minutesAgo * 60))
@@ -229,6 +229,24 @@ final class RoomPageRenderTests: XCTestCase {
                            try secondary.fill(of: secondary.action("Copy invite for an agent"), dark: dark),
                            dark ? "Dark" : "Light")
         }
+    }
+
+    /// A draft of three lines, one indented, grows the field to three lines with Send level with the last (Mac fixes,
+    /// F3).
+    func testAThreeLineDraft() async throws {
+        let server = AccountServer()
+        defer { server.close() }
+        let live = #"{"agent_id":"s-inbox","harness":"claude-code","folder":"cowchat","branch":"chad/inbox-badges","started_at":"2026-12-08T09:00:00Z","ended_at":null,"state":"working"}"#
+        let (workspace, store) = try await signedIn(on: server, session: live)
+        let host = try await render("mac-launch", in: workspace, store: store, name: "room-before-draft")
+        store.draft = "Can you check the reconnect after sleep?\n    func reconnect() { retry(after: 30) }\nThanks."
+        host.settle(for: 0.4)
+        func fields(_ view: NSView) -> [ComposerTextView] {
+            ((view as? ComposerTextView).map { [$0] } ?? []) + view.subviews.flatMap(fields)
+        }
+        let field = try XCTUnwrap(fields(host.view).first?.enclosingScrollView)
+        XCTAssertEqual(field.frame.height, ComposerTextField.naturalHeight * 3, accuracy: 3)
+        try host.snapshot("room-three-line-draft")
     }
 
     /// An empty ordinary room offers Copy invite for an agent. An empty session's room doesn't, since the server let

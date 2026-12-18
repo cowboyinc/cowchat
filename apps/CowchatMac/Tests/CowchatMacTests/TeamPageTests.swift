@@ -64,7 +64,8 @@ final class TeamPageTests: XCTestCase {
     }
 
     /// The page on the window's card, with the account in Patrick's two session rooms and nothing of Nico's.
-    private func host(width: CGFloat, query: String = "") throws -> (SheetHost<some View>, TeamStore) {
+    private func host(width: CGFloat, query: String = "", reply given: TeamReply? = nil) throws
+        -> (SheetHost<some View>, TeamStore) {
         let suite = "TeamPageTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
@@ -77,7 +78,7 @@ final class TeamPageTests: XCTestCase {
         account.rooms = [room("session-unread-counts"), room("session-team-page")]
         let team = TeamStore()
         team.use(accountID: "patrick")
-        team.receive(try reply())
+        team.receive(try given ?? reply())
         team.query = query
         let page = TeamPage(team: team, account: account)
             .environmentObject(workspace)
@@ -156,5 +157,22 @@ final class TeamPageTests: XCTestCase {
         try host(width: 1080 - 288).0.snapshot("team-1080")
         try host(width: 900 - 288).0.snapshot("team-900")
         try host(width: 1080 - 288, query: "cowchat").0.snapshot("team-search")
+    }
+
+    /// Patrick's team-page branch has a session waiting in its room and a newer one working in another: the row says
+    /// Waiting and opens the waiting session's room (Mac fixes, F5).
+    func testABranchWithAWaitingAndAWorkingSessionSaysWaiting() throws {
+        let patrick = person("patrick", "Patrick Mandia", [
+            session("p2", "cowchat", "pmandia/team-page", started: "16:10", state: "prompt", room: "session-team-page",
+                    pullRequest: (131, "passing")),
+            session("p3", "cowchat", "pmandia/team-page", started: "17:40", state: "working",
+                    room: "session-unread-counts"),
+        ])
+        let reply = try decode(TeamReply.self, #"{"sharing":true,"people":[\#(patrick)]}"#)
+        let (host, team) = try host(width: 1080 - 288, reply: reply)
+        let row = try XCTUnwrap(team.groups.first?.branches.first)
+        XCTAssertEqual(row.room?.roomId, "session-team-page")
+        XCTAssertEqual(host.labels, ["team-page, repo cowchat, pull request 131, checks passed, waiting"])
+        try host.snapshot("team-waiting-and-working")
     }
 }

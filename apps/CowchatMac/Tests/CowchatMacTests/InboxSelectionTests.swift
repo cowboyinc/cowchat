@@ -1617,6 +1617,7 @@ final class InboxSelectionTests: XCTestCase {
         XCTAssertTrue(isShown(row: 2, of: 30, in: feed), "f3 is in the feed's visible area")
         XCTAssertGreaterThan(distanceFromTheEnd(feed), 1_000, "The feed is far from its end")
         XCTAssertTrue(isUnread("message.f28", in: inbox), "The newer request stays unread")
+        try host.snapshot("inbox-older-request")
 
         await setup.workspace.selectInInbox(try item("message.f28", in: inbox))
         try await until(host, "the newer request is read once it shows") { !isUnread("message.f28", in: inbox) }

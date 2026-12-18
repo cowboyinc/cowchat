@@ -670,6 +670,7 @@ final class HostedBotKeyTests: XCTestCase {
         XCTAssertFalse(host.labels.contains("Create bot"))
         try type("Second", in: host)
         XCTAssertTrue(try host.action("Switch bot").isEnabled)
+        try host.snapshot("new-bot-switch-unnamed")
 
         host.window.pressKey("\r", code: 36)
         host.pressReturn()
@@ -733,6 +734,12 @@ final class HostedBotKeyTests: XCTestCase {
     /// its key shows in the same sheet.
     func testSettingsConnectOnAnotherBotWaitsForSwitchBot() async throws {
         let (social, host) = try await botSettings()
+        try host.snapshot("settings-bots")
+        let second = try XCTUnwrap(social.listedBots.last)
+        try SheetHost(SwitchBotSheet(social: social, bot: second, replacing: "Chad_DePue_bot", cancel: {}),
+                      size: CGSize(width: 480, height: 220)).snapshot("connect-switch-bot")
+        try SheetHost(NewBotSheet(social: social, cancel: {}), size: CGSize(width: 480, height: 260))
+            .snapshot("new-bot-switch")
         try host.press("Connect Second")
         try await waitForTheSheet(over: host, showing: "Switch bot")
         try pressInTheSheet("Cancel", over: host)
