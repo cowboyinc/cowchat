@@ -33,6 +33,31 @@ struct ComposerTextField: NSViewRepresentable {
         return ceil(font.ascender - font.descender + font.leading)
     }()
 
+    /// The most lines the field grows to before it scrolls.
+    static let maxLines = 5
+
+    /// The field's height for `string` at `width`: one line at least, and at most `maxLines` lines.
+    static func height(of string: String, width: CGFloat) -> CGFloat {
+        let font = SeasonFontProvider().nativeFont(for: .bodyL)
+        let storage = NSTextStorage(string: string, attributes: [.font: font])
+        let container = NSTextContainer(size: NSSize(width: width > 0 ? width : .greatestFiniteMagnitude,
+                                                     height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        let layoutManager = NSLayoutManager()
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+        var used = layoutManager.usedRect(for: container)
+        if !layoutManager.extraLineFragmentRect.isEmpty { used = used.union(layoutManager.extraLineFragmentRect) }
+        let lineHeight = max(layoutManager.defaultLineHeight(for: font), naturalHeight)
+        return min(max(ceil(used.height), naturalHeight), lineHeight * CGFloat(maxLines))
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? nsView.bounds.width
+        return CGSize(width: width, height: Self.height(of: text, width: width))
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(text: $text, onSubmit: onSubmit, onCancel: onCancel, onKey: onKey, focusRequest: focusRequest,
                     mentionMarks: mentionMarks)
@@ -52,29 +77,33 @@ struct ComposerTextField: NSViewRepresentable {
         textView.usesFontPanel = false
         textView.usesFindPanel = false
         textView.allowsUndo = true
-        textView.isVerticallyResizable = false
-        textView.isHorizontallyResizable = true
+        // Long lines wrap, and the field grows with them up to `maxLines` (`sizeThatFits`), then scrolls.
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
         textView.textContainerInset = .zero
         textView.textContainer?.lineFragmentPadding = 0
-        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(
-            width: CGFloat.greatestFiniteMagnitude,
-            height: Self.naturalHeight
+            width: 0,
+            height: CGFloat.greatestFiniteMagnitude
         )
+        textView.minSize = NSSize(width: 0, height: Self.naturalHeight)
         textView.maxSize = NSSize(
             width: CGFloat.greatestFiniteMagnitude,
-            height: Self.naturalHeight
+            height: CGFloat.greatestFiniteMagnitude
         )
         textView.delegate = context.coordinator
 
-        // Borderless clip container so long drafts scroll horizontally and
-        // the caret stays in view; never shows scrollers.
+        // Borderless clip container so a draft taller than the field scrolls
+        // and the caret stays in view.
         let scrollView = NSScrollView()
         scrollView.documentView = textView
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasHorizontalScroller = false
-        scrollView.hasVerticalScroller = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
         scrollView.horizontalScrollElasticity = .none
         scrollView.verticalScrollElasticity = .none
         scrollView.focusRingType = .none
@@ -103,6 +132,7 @@ struct ComposerTextField: NSViewRepresentable {
         if textView.string != text {
             textView.string = text
             textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            scrollView.invalidateIntrinsicContentSize()
         }
         context.coordinator.markMentions(in: textView)
         if context.coordinator.focusRequest != focusRequest {
@@ -148,14 +178,10 @@ struct ComposerTextField: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
-            // Single-line composer: flatten pasted newlines.
-            if textView.string.contains(where: \.isNewline) {
-                textView.string = textView.string
-                    .components(separatedBy: .newlines)
-                    .joined(separator: " ")
-            }
             text.wrappedValue = textView.string
             markMentions(in: textView)
+            // The field's height follows its lines (`sizeThatFits`).
+            textView.enclosingScrollView?.invalidateIntrinsicContentSize()
         }
 
         func textView(
@@ -201,6 +227,16 @@ final class ComposerTextView: NSTextView {
     private var hasRequestedFocus = false
     /// Whether the field takes the keyboard as it appears (`EnvironmentValues.composerFocusesOnAppear`).
     var focusesOnAppear = true
+
+    /// Return sends; Shift-Return and Option-Return add a line break instead.
+    override func keyDown(with event: NSEvent) {
+        let isReturn = event.keyCode == 36 || event.keyCode == 76
+        if isReturn, !hasMarkedText(), !event.modifierFlags.intersection([.shift, .option]).isEmpty {
+            insertNewlineIgnoringFieldEditor(nil)
+            return
+        }
+        super.keyDown(with: event)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()

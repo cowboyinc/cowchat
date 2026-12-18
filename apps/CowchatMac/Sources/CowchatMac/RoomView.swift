@@ -754,7 +754,8 @@ private struct ComposerInputRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        // A draft of several lines grows the field upward; Send stays level with its last line.
+        HStack(alignment: .bottom, spacing: 8) {
             ComposerTextField(
                 text: $composer.text,
                 placeholder: placeholder,
@@ -762,9 +763,8 @@ private struct ComposerInputRow: View {
                 onSubmit: onSubmit,
                 mentionMarks: mentionMarks
             )
-            .frame(height: ComposerTextField.naturalHeight)
             .padding(.horizontal, 16)
-            .frame(height: 44)
+            .padding(.vertical, (44 - ComposerTextField.naturalHeight) / 2)
             .background(
                 isFieldHovering ? SemanticColor.textfieldHover : SemanticColor.textfieldDefault,
                 in: RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -785,6 +785,7 @@ private struct ComposerInputRow: View {
             .buttonStyle(.plain)
             .disabled(!canSend)
             .opacity(canSend ? 1 : 0.4)
+            .padding(.bottom, 4)
             .macAccessibleAction(
                 label: "Send message",
                 isEnabled: canSend,

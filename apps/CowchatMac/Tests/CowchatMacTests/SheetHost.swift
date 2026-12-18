@@ -166,7 +166,21 @@ final class SheetHost<Content: View> {
         settle()
     }
 
-    private static func actionViews(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
+    static func actionViews(in view: NSView) -> [AccessibleActionOverlay.ActionView] {
         (view as? AccessibleActionOverlay.ActionView).map { [$0] } ?? view.subviews.flatMap(actionViews(in:))
+    }
+}
+
+extension NSWindow {
+    /// Presses a key as AppKit hands it on: to the window's key equivalents first, then to whoever has the keyboard.
+    func pressKey(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) {
+        let arrow = code == 125 || code == 126
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                                     modifierFlags: arrow ? [.numericPad, .function] : modifiers,
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
+                                     context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                                     isARepeat: false, keyCode: code)
+        guard let event, !performKeyEquivalent(with: event) else { return }
+        firstResponder?.keyDown(with: event)
     }
 }

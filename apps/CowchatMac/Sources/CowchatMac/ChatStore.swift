@@ -1664,8 +1664,9 @@ final class ChatStore: ObservableObject {
     /// Sends the open room's draft. `mentions` holds the agent IDs it names.
     func sendDraft(mentions: [String] = []) {
         guard let room = selectedRoom, !room.encrypted || unlockedRoomIDs.contains(room.id) else { return }
-        let content = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return }
+        // Only an empty draft is refused. The text goes as typed or pasted, its line breaks and indentation kept.
+        let content = draft
+        guard !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard connectionStatus.isConnected else {
             start()
             return

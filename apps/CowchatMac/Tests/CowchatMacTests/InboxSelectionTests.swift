@@ -752,16 +752,8 @@ final class InboxSelectionTests: XCTestCase {
 
     // MARK: Keys
 
-    /// Presses a key as AppKit hands it on: to the window's key equivalents first, then to whoever has the keyboard.
     private func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = [], in window: NSWindow) {
-        let arrow = code == 125 || code == 126
-        let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
-                                     modifierFlags: arrow ? [.numericPad, .function] : modifiers,
-                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                                     context: nil, characters: characters, charactersIgnoringModifiers: characters,
-                                     isARepeat: false, keyCode: code)
-        guard let event, !window.performKeyEquivalent(with: event) else { return }
-        window.firstResponder?.keyDown(with: event)
+        window.pressKey(characters, code: code, modifiers: modifiers)
     }
 
     private func composer(in view: NSView) -> ComposerTextView? {
