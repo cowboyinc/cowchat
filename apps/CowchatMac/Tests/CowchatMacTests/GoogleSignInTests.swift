@@ -7,7 +7,7 @@ import XCTest
 
 /// Google is the only sign-in (Google teams plan, T1): first run, a friend's invitation and Settings offer Google alone,
 /// even on a server that still lists GitHub. Settings verifies with Google and links another Google account without
-/// touching the keys this Mac holds.
+/// touching the keys this Mac holds, and once the device key expires it signs in again without signing out first.
 @MainActor
 final class GoogleSignInTests: XCTestCase {
     private let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
@@ -62,11 +62,14 @@ final class GoogleSignInTests: XCTestCase {
                                                   credentials: try .signedIn(me, endpoint: server.endpoint), test: self)
         await workspace.social.refresh()
         XCTAssertNil(workspace.social.errorMessage)
-        let host = SheetHost(SettingsView(isPresented: .constant(true))
+        return (settingsHost(workspace), workspace.social)
+    }
+
+    private func settingsHost(_ workspace: WorkspaceStore) -> SheetHost<some View> {
+        SheetHost(SettingsView(isPresented: .constant(true))
             .environmentObject(SoftwareUpdater())
             .environmentObject(workspace)
             .environmentObject(workspace.local), size: CGSize(width: 780, height: 580))
-        return (host, workspace.social)
     }
 
     private let github = #"{"provider":"github","subject":"github-1","label":"chadd"}"#
@@ -272,6 +275,102 @@ final class GoogleSignInTests: XCTestCase {
         XCTAssertTrue(host.labels.contains("Link a Google account"), "\(host.labels)")
         XCTAssertFalse(host.labels.contains("Verify with Google"))
         XCTAssertFalse(host.labels.contains("Link another Google account"))
+    }
+
+    // MARK: Signing in after the device key expires
+
+    /// `me` signed in on a workspace that has finished first run, whose server now refuses the device key as it does
+    /// once the key's 30 days are up.
+    private func expiredWorkspace(defaults: UserDefaults) async throws -> WorkspaceStore {
+        serveAccount(identities: personal)
+        server.routes["GET /social/v1/me"] = { _ in (401, #"{"error":"unauthorized"}"#) }
+        let workspace = try AccountWorkspace.make(server: server, keyFile: keyFile, defaults: defaults,
+                                                  credentials: try .signedIn(me, endpoint: server.endpoint), test: self)
+        workspace.useSocialSession(workspace.social.savedSession)
+        workspace.firstRun.setUp()
+        workspace.firstRun.recordOnboarding(done: true)
+        await workspace.social.refresh()
+        XCTAssertTrue(workspace.social.signInExpired)
+        XCTAssertEqual(workspace.social.phase, .signedIn)
+        return workspace
+    }
+
+    /// The same account signing in again over an expired sign-in, from Settings and with no sign-out: its new device key
+    /// replaces the old one, and the hooks' key and their sessions stay, since they are this account's.
+    func testASignInAfterExpiryKeepsTheHooksKeysForTheSameAccount() async throws {
+        try saveHooksKey()
+        let defaults = try AccountWorkspace.defaults(for: self)
+        let workspace = try await expiredWorkspace(defaults: defaults)
+        let social = workspace.social
+        let host = settingsHost(workspace)
+        XCTAssertTrue(host.labels.contains("Sign in with Google"), "\(host.labels)")
+        XCTAssertFalse(host.labels.contains("Verify with Google"))
+        XCTAssertFalse(host.labels.contains("Link another Google account"), "A link needs a working key")
+        try host.snapshot("settings-account-expired")
+
+        let open = serveBrowserStep(start: "/auth/social/start",
+                                    exchange: (200, #"{"status":"complete","device_key":"csoc_renewed","account":\#(meJSON)}"#))
+        serveAccount(identities: personal)
+        let signingIn = social.signIn(open: open)
+        XCTAssertNotNil(signingIn, "No sign-out first")
+        XCTAssertEqual(social.phase, .signedIn, "The account's pages stay while the browser is out")
+        XCTAssertTrue(social.isSigningInAgain)
+        await signingIn?.value
+
+        XCTAssertEqual(server.calls("POST", "/auth/social/start").map(\.key), [nil], "A sign-in sends no key")
+        XCTAssertEqual(social.savedSession?.account.id, "me")
+        XCTAssertEqual(social.savedSession?.deviceKey, "csoc_renewed")
+        XCTAssertFalse(social.signInExpired)
+        XCTAssertNil(social.googleFailure)
+        XCTAssertEqual(social.phase, .signedIn)
+        try assertHooksKept()
+        XCTAssertTrue(server.calls("POST", "/social/v1/logout").isEmpty)
+        XCTAssertEqual(workspace.firstRun.step, .agents, "First run stays where it was")
+        XCTAssertEqual(defaults.integer(forKey: CowchatOnboarding.completedVersionKey), CowchatOnboarding.currentVersion)
+        host.settle()
+        XCTAssertTrue(host.labels.contains("Verify with Google"), "\(host.labels)")
+    }
+
+    /// Another account signing in over an expired sign-in switches accounts as Sign out and then signing in do: the old
+    /// account's hooks' key and sessions leave this Mac, the server is asked with the old sign-in to revoke the key, a
+    /// key it can't revoke is kept for the retry, and first run starts over.
+    func testASignInAfterExpiryAsAnotherAccountSwitchesAccounts() async throws {
+        try saveHooksKey()
+        let defaults = try AccountWorkspace.defaults(for: self)
+        let workspace = try await expiredWorkspace(defaults: defaults)
+        let social = workspace.social
+        // The old device key has expired, so the server refuses what it asks, as it would after Sign out.
+        server.routes["DELETE /social/v1/credentials"] = { _ in (401, #"{"error":"unauthorized"}"#) }
+        server.routes["POST /social/v1/logout"] = { _ in (401, #"{"error":"unauthorized"}"#) }
+        let other = #"{"id":"other","handle":"renzo","display_name":"Renzo Bianchi"}"#
+        let open = serveBrowserStep(start: "/auth/social/start",
+                                    exchange: (200, #"{"status":"complete","device_key":"csoc_other","account":\#(other)}"#))
+        serveAccount(other, identities: work)
+
+        await social.signIn(open: open)?.value
+
+        XCTAssertEqual(social.savedSession?.account.id, "other")
+        XCTAssertEqual(social.savedSession?.deviceKey, "csoc_other")
+        XCTAssertEqual(social.phase, .signedIn)
+        XCTAssertFalse(social.signInExpired)
+        XCTAssertNil(try keyFile.load(), "The old account's hooks' key left this Mac")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("sessions/a.json").path))
+        let revokes = server.calls("DELETE", "/social/v1/credentials")
+        XCTAssertEqual(revokes.map { $0.body["api_key"] as? String }, ["csoc_hooks"])
+        XCTAssertEqual(revokes.map(\.key), ["csoc_device"], "Asked with the old sign-in, as Sign out asks")
+        XCTAssertEqual(keyFile.signedOutKeys(endpoint: server.endpoint, accountID: "me"), ["csoc_hooks"],
+                       "Kept for the retry, as Sign out keeps it")
+        XCTAssertEqual(server.calls("POST", "/social/v1/logout").map(\.key), ["csoc_device"])
+        XCTAssertEqual(workspace.firstRun.step, .login, "First run starts over, as after Sign out")
+        XCTAssertEqual(defaults.integer(forKey: CowchatOnboarding.completedVersionKey), 0)
+    }
+
+    /// Signed in with a key that still works, Settings offers Verify, not a sign-in, and a sign-in can't start.
+    func testASignedInAccountWhoseKeyWorksCannotSignInAgain() async throws {
+        let (social, _) = try await signedInStore(identities: personal)
+        XCTAssertFalse(social.signInExpired)
+        XCTAssertNil(social.signIn(open: { _ in XCTFail("No page opens"); return true }))
+        XCTAssertTrue(server.calls("POST", "/auth/social/start").isEmpty)
     }
 }
 

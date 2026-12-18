@@ -49,9 +49,12 @@ final class SocialStore: ObservableObject {
     /// listed.
     @Published private(set) var identities: [SocialMe.Identity] = []
     @Published private(set) var oauthFlow: OAuthFlow?
-    /// Why Settings' last Google step, Link another Google account or Verify with Google, failed, which the Account
-    /// page shows under the sign-ins. Nil once another starts.
+    /// Why Settings' last Google step, Link another Google account, Verify with Google or signing in again, failed,
+    /// which the Account page shows under the sign-ins. Nil once another starts.
     @Published private(set) var googleFailure: String?
+    /// Whether the server refused the saved device key at the last refresh (HTTP 401), as it does once the key's 30 days
+    /// are up. Settings then offers Sign in with Google, which signs in again without signing out first.
+    @Published private(set) var signInExpired = false
     @Published private(set) var friends: [SocialFriend] = []
     @Published private(set) var requests: [SocialFriendRequest] = []
     @Published private(set) var agents: [SocialAgent] = []
@@ -219,6 +222,7 @@ final class SocialStore: ObservableObject {
                 setupLoaded = true
             }
             errorMessage = nil
+            signInExpired = false
             refreshSucceeded = true
             if let savedSession {
                 onSnapshot?(SocialNotificationSnapshot(session: savedSession, requests: requestList.requests, invitations: invitationList.invitations))
@@ -235,16 +239,24 @@ final class SocialStore: ObservableObject {
                 errorMessage = nil
                 return
             }
+            if savedSession != nil, SocialAPI.httpStatus(of: error) == 401 { signInExpired = true }
             errorMessage = error.localizedDescription
         }
     }
 
-    /// Continue with Google, signed out.
+    /// Continue with Google, signed out, or Sign in with Google in Settings once the saved device key has expired
+    /// (`signInExpired`). The second needs no sign-out first. When the same account comes back, its new device key
+    /// replaces the old one and the hooks' keys stay. When another account comes back, the old one signs out as Sign
+    /// out does, and the new one signs in.
     @discardableResult
     func signIn(open: @escaping (URL) -> Bool = SocialStore.openSignInPage) -> Task<Void, Never>? {
-        guard signInSupported, phase == .signedOut else { return nil }
+        guard signInSupported,
+              phase == .signedOut || (phase == .signedIn && signInExpired && !busy && oauthFlow == nil) else { return nil }
         return startOAuth(flow: .signIn, open: open)
     }
+
+    /// Whether Sign in with Google, over an expired sign-in, waits for the browser.
+    var isSigningInAgain: Bool { oauthFlow == .signIn && phase == .signedIn }
 
     /// Link another Google account in Settings: the Google account the person picks joins the signed-in account, which
     /// is how a person signed in with a personal account adds their work one. It gives a new device key for the same
@@ -284,18 +296,22 @@ final class SocialStore: ObservableObject {
 
     private func startOAuth(flow: OAuthFlow, open: @escaping (URL) -> Bool) -> Task<Void, Never> {
         cancelSignIn()
-        let ticket = generation
+        let started = generation
         let previousSession = savedSession
         oauthFlow = flow
-        if flow == .signIn { phase = .awaitingBrowser }
+        // Signing in over an expired sign-in keeps the account's pages until the new sign-in comes back.
+        if previousSession == nil { phase = .awaitingBrowser }
         errorMessage = nil
         googleFailure = nil
         let task = Task {
+            var ticket = started
+            // The old account, once an account switch has signed it out of this Mac, for the server's half of that.
+            var left: LeftAccount?
             do {
                 let boundAPI = try boundAPI()
                 let callback = SocialOAuthCallback()
                 oauthCallback = callback
-                defer { callback.cancel(); if ticket == generation { oauthCallback = nil } }
+                defer { callback.cancel(); if oauthCallback === callback { oauthCallback = nil } }
                 let intent: SocialSignIn.Intent
                 switch flow {
                 case .signIn: intent = .signIn
@@ -318,14 +334,15 @@ final class SocialStore: ObservableObject {
                 if case .link(let accountID) = flow, account.id != accountID {
                     throw CowchatConnectionError.transport("The linked provider returned a different Cowchat account. Your current sign-in was kept.")
                 }
-                // Another account signing in on this Mac: the old account's key leaves the Mac before the server is
-                // asked to revoke it, so an unreachable server can't keep it here.
-                var oldBotKeys: [String] = []
                 if let previousSession, previousSession.account.id != account.id {
-                    let taken = takeHostedCredential(accountID: previousSession.account.id)
-                    if let failure = taken.removalFailure { throw failure.error }
-                    oldBotKeys = taken.keys
+                    // Another account over an expired sign-in switches accounts as Sign out and then signing in do: the
+                    // old account's work stops and its keys leave this Mac first. The server is asked to revoke them
+                    // once the new account is signed in, so the window never shows the signed-out page meanwhile.
+                    stopWork(keepingSetup: false)
+                    ticket = generation
+                    left = try leaveThisMac()
                 }
+                // The same account keeps the hooks' keys, which are its own.
                 let scopeID = previousSession.flatMap { $0.deviceKey == key ? $0.scopeId : nil } ?? UUID().uuidString.lowercased()
                 let saved = SocialSession(endpoint: endpoint, deviceKey: key, account: account, scopeId: scopeID)
                 try saved.save(to: credentials, account: Self.credentialAccount)
@@ -333,16 +350,18 @@ final class SocialStore: ObservableObject {
                 self.account = account
                 phase = .signedIn
                 oauthFlow = nil
+                signInExpired = false
                 onSessionChanged?(saved)
-                for key in oldBotKeys { try? await revokeOnServer(key, using: boundAPI) }
+                if let left { await revokeLeftKeys(left) }
                 await refresh()
             } catch {
                 guard ticket == generation, !Task.isCancelled else { return }
-                phase = previousSession == nil ? .signedOut : .signedIn
+                phase = savedSession == nil ? .signedOut : .signedIn
                 oauthFlow = nil
-                // First run shows a sign-in's failure; Settings shows its own step's.
-                if flow == .signIn { errorMessage = error.localizedDescription }
+                // First run shows a sign-in's failure; Settings shows its own steps'.
+                if previousSession == nil { errorMessage = error.localizedDescription }
                 else { googleFailure = Self.googleFailureLine(error, flow: flow) }
+                if let left { await revokeLeftKeys(left) }
             }
         }
         loginTask = task
@@ -378,14 +397,26 @@ final class SocialStore: ObservableObject {
 
     func closeFriends() { cancel(keepingSetup: phase == .signedIn) }
 
-    /// Settings › Account's Cancel, or the page closing while a link or Verify with Google is under way: cancels it, and
-    /// keeps a signed-in account's setup.
+    /// Settings › Account's Cancel, or the page closing while a link, Verify with Google or signing in again is under
+    /// way: cancels it, and keeps a signed-in account's setup.
     func cancelLink() { cancel(keepingSetup: phase == .signedIn) }
 
     /// First run closing on the session's room or the Inbox: the same as cancelling a link, so the setup it made stays.
     func closeOnboarding() { cancel(keepingSetup: phase == .signedIn) }
 
     private func cancel(keepingSetup: Bool) {
+        stopWork(keepingSetup: keepingSetup)
+        oauthCallback?.cancel()
+        oauthCallback = nil
+        loginTask?.cancel()
+        loginTask = nil
+        oauthFlow = nil
+        if phase == .awaitingBrowser { phase = .signedOut }
+    }
+
+    /// Stops the work under way, a sign-in's browser step aside: a new generation, so nothing started before it changes
+    /// anything, and with `keepingSetup` false the account's setup is forgotten.
+    private func stopWork(keepingSetup: Bool) {
         generation = UUID()
         busy = false
         if !keepingSetup {
@@ -395,12 +426,6 @@ final class SocialStore: ObservableObject {
         }
         friendLinkState = .idle
         friendLinkLoad = UUID()
-        oauthCallback?.cancel()
-        oauthCallback = nil
-        loginTask?.cancel()
-        loginTask = nil
-        oauthFlow = nil
-        if phase == .awaitingBrowser { phase = .signedOut }
     }
 
     /// Sign out. The account's credentials leave this Mac first: the Keychain item, then the hooks' keys and session
@@ -413,40 +438,66 @@ final class SocialStore: ObservableObject {
     /// (`signOutLine`).
     func signOut() async {
         cancelSignIn()
+        let left: LeftAccount
+        do { left = try leaveThisMac() } catch { errorMessage = error.localizedDescription; return }
+        await revokeLeftKeys(left)
+    }
+
+    /// What Sign out took off this Mac, for its half on the server: the old sign-in's API and server, its account, and
+    /// the hooks' keys it took.
+    private struct LeftAccount {
+        let api: SocialAPI?
+        let endpoint: URL
+        let accountID: String?
+        let taken: TakenCredential?
+    }
+
+    /// Sign out's half on this Mac: the Keychain item goes, then the hooks' keys and session files, then the account's
+    /// state, and the workspace hears the account is gone. It throws, and nothing changes, when the Keychain item can't
+    /// be removed.
+    private func leaveThisMac() throws -> LeftAccount {
         busy = false
         let oldAPI = try? boundAPI()
         let oldEndpoint = endpoint
         let accountID = savedSession?.account.id ?? account?.id
-        do { try credentials.setCredential(nil, for: Self.credentialAccount) }
-        catch { errorMessage = error.localizedDescription; return }
+        try credentials.setCredential(nil, for: Self.credentialAccount)
         let taken = accountID.map(takeHostedCredential(accountID:))
-        let botKeys = taken?.keys ?? []
         savedSession = nil
         sessionWakeSupported = false
         account = nil
         identities = []
         googleFailure = nil
+        signInExpired = false
         friends = []; requests = []; agents = []; invitations = []; sentInvitations = []; rooms = []; issuedAgent = nil
         unsavedBotKey = nil
         lastHandover = nil
         phase = .signedOut
-        let ticket = generation
         onSessionChanged?(nil)
         errorMessage = nil
+        return LeftAccount(api: oldAPI, endpoint: oldEndpoint, accountID: accountID, taken: taken)
+    }
+
+    /// Sign out's half on the server, with the old sign-in: the hooks' keys it took are revoked, a key the server
+    /// couldn't revoke is kept for the retry, one line says what happened to them, and then the device key is revoked.
+    private func revokeLeftKeys(_ left: LeftAccount) async {
+        let ticket = generation
+        let botKeys = left.taken?.keys ?? []
         var unrevoked = botKeys
-        if let oldAPI {
+        if let oldAPI = left.api {
             unrevoked = []
             for key in botKeys {
                 do { try await revokeOnServer(key, using: oldAPI) } catch { unrevoked.append(key) }
             }
         }
         var kept = false
-        if !unrevoked.isEmpty, let accountID {
-            kept = (try? hostedCredentialFile.keepSignedOutKeys(unrevoked, endpoint: oldEndpoint,
+        if !unrevoked.isEmpty, let accountID = left.accountID {
+            kept = (try? hostedCredentialFile.keepSignedOutKeys(unrevoked, endpoint: left.endpoint,
                                                                 accountID: accountID)) != nil
         }
-        if ticket == generation, let taken { errorMessage = Self.signOutLine(taken, unrevoked: unrevoked, kept: kept) }
-        guard let oldAPI else { return }
+        if ticket == generation, let taken = left.taken {
+            errorMessage = Self.signOutLine(taken, unrevoked: unrevoked, kept: kept)
+        }
+        guard let oldAPI = left.api else { return }
         do { let _: SocialAcknowledgement = try await oldAPI.social(["logout"], method: "POST") }
         catch { if ticket == generation, errorMessage == nil { errorMessage = "Signed out on this Mac. The server could not confirm session revocation. \(error.localizedDescription)" } }
     }

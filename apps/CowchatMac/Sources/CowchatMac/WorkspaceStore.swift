@@ -235,9 +235,16 @@ final class WorkspaceStore: ObservableObject {
         let social = SocialStore(endpoint: endpoint, credentials: socialCredentials, session: socialSession,
                                  hostedCredentialFile: hostedCredentialFile)
         social.onSessionChanged = { [weak self] session in
-            self?.notifications.setSession(session)
-            self?.useSocialSession(session)
-            if session != nil { Task { await self?.ensureHostedBotKeyIfHooksInstalled() } }
+            guard let self else { return }
+            // Signed out, first run starts over at its sign-in step, whether Sign out did it or another account
+            // signing in over an expired sign-in. That account then picks up first run where its setup stands.
+            if session == nil {
+                self.firstRun.reset()
+                self.firstRun.recordOnboarding(done: false)
+            }
+            self.notifications.setSession(session)
+            self.useSocialSession(session)
+            if session != nil { Task { await self.ensureHostedBotKeyIfHooksInstalled() } }
         }
         social.onSnapshot = { [weak self] snapshot in
             self?.notifications.receive(snapshot)

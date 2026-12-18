@@ -3,7 +3,8 @@ import SwiftUI
 import CowchatKit
 
 /// Settings' Account page, the first in Settings: the name and the handle in 40 fields with Save, the account's Google
-/// sign-ins with Link another Google account under them, then Verify with Google and Sign out. Every button is 36.
+/// sign-ins with Link another Google account under them, then Verify with Google and Sign out. Once the device key has
+/// expired, a line says so and Sign in with Google takes Verify's place. Every button is 36.
 struct AccountSettings: View {
     @ObservedObject var social: SocialStore
     let signOut: () -> Void
@@ -31,34 +32,41 @@ struct AccountSettings: View {
                     .macAccessibleAction(label: "Save", isEnabled: canSave, action: save)
             }
             VStack(alignment: .leading, spacing: 4) {
-                // copy:
-                SettingsListHead(title: "Signed in with")
-                VStack(spacing: 0) {
-                    ForEach(Array(social.identities.enumerated()), id: \.element.subject) { index, identity in
-                        if index > 0 { AgentHookSeparator() }
-                        SignInRow {
-                            Text(identity.label)
-                                .gallopText(.bodyS, color: SemanticColor.textTertiary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                // A link needs a device key that still works. With nothing to list, the list and its head go.
+                let offersLink = social.signInSupported && !social.signInExpired
+                let listed = !social.identities.isEmpty || offersLink
+                if listed {
+                    // copy:
+                    SettingsListHead(title: "Signed in with")
+                    VStack(spacing: 0) {
+                        ForEach(Array(social.identities.enumerated()), id: \.element.subject) { index, identity in
+                            if index > 0 { AgentHookSeparator() }
+                            SignInRow {
+                                Text(identity.label)
+                                    .gallopText(.bodyS, color: SemanticColor.textTertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        if offersLink {
+                            if !social.identities.isEmpty { AgentHookSeparator() }
+                            LinkGoogleRow(social: social, another: !social.identities.isEmpty)
                         }
                     }
-                    if social.signInSupported {
-                        if !social.identities.isEmpty { AgentHookSeparator() }
-                        LinkGoogleRow(social: social, another: !social.identities.isEmpty)
-                    }
+                    .gallopCard(cornerRadius: 14)
                 }
-                .gallopCard(cornerRadius: 14)
-                if let failure = social.googleFailure {
+                // copy:
+                if let failure = social.googleFailure ?? (social.signInExpired ? "Your sign-in has expired." : nil) {
                     Text(failure)
                         .gallopText(.bodyS, color: SemanticColor.textError)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 8)
+                        .padding(.top, listed ? 8 : 0)
                 }
             }
             HStack(spacing: 10) {
+                if social.signInSupported, social.signInExpired { signInAgain }
                 // Verify needs a Google sign-in the account has.
-                if social.signInSupported, !social.identities.isEmpty { verify }
+                else if social.signInSupported, !social.identities.isEmpty { verify }
                 // copy:
                 Button("Sign out", action: signOut)
                     .buttonStyle(CowchatPillButtonStyle())
@@ -70,7 +78,27 @@ struct AccountSettings: View {
         .onChange(of: social.account) { _ in fill() }
         .onChange(of: name) { _ in saveError = nil }
         .onChange(of: handle) { _ in saveError = nil }
-        .onDisappear { if social.isLinking || social.isVerifying { social.cancelLink() } }
+        .onDisappear { if social.isLinking || social.isVerifying || social.isSigningInAgain { social.cancelLink() } }
+    }
+
+    /// Sign in with Google over an expired sign-in, or while the browser is out a spinner and Cancel.
+    @ViewBuilder private var signInAgain: some View {
+        if social.isSigningInAgain {
+            HStack(spacing: 8) {
+                GallopSpinner().frame(width: 16, height: 16)
+                // copy:
+                Button("Cancel") { social.cancelLink() }
+                    .buttonStyle(CowchatPillButtonStyle())
+                    .macAccessibleAction(label: "Cancel signing in") { social.cancelLink() }
+            }
+        } else {
+            let enabled = !social.busy && social.oauthFlow == nil
+            // copy:
+            Button("Sign in with Google") { social.signIn() }
+                .buttonStyle(CowchatPillButtonStyle(prominent: true))
+                .disabled(!enabled)
+                .macAccessibleAction(label: "Sign in with Google", isEnabled: enabled) { social.signIn() }
+        }
     }
 
     /// Verify with Google, or while the browser is out a spinner and Cancel.
