@@ -523,6 +523,15 @@ class SessionHookTest(unittest.TestCase):
             self.assertIn("send, history and presence commands", text)
             self.assertNotIn("session read", text)
 
+    def test_the_start_text_names_the_sessions_own_id(self):
+        # A teammate mentions the session by this ID; without it the mention reads as meant for another.
+        with tempfile.TemporaryDirectory() as temporary:
+            records = Path(temporary)
+            with patch.object(hook, "read_help", return_value="Read a room."):
+                text = hook.context({"room_name": "work", "room_id": "room-1", "session_id": "session:abc"},
+                                    "cowchat", records, str(uuid.uuid4()))
+            self.assertIn("This session's Cowchat ID is session:abc", text)
+
     def test_the_owner_mark_is_explained_only_for_a_cli_that_prints_it(self):
         with tempfile.TemporaryDirectory() as temporary:
             records = Path(temporary)

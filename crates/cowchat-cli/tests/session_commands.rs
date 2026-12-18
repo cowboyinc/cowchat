@@ -4005,6 +4005,22 @@ async fn conversation_first_mention_wakes_a_running_or_reconnecting_waiter_and_r
             line.contains("first question") && !line.contains("[from your user, verified]"),
             "{line}"
         );
+        // A conversation room opens with the line that says the owner approved
+        // it for a teammate; the session's own room doesn't.
+        let first = line.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with(&format!("Cowchat: room {room} ("))
+                && first.contains("is a conversation your user approved with a teammate"),
+            "{line}"
+        );
+        let own = social
+            .session_command(&session, &["read", &session.room])
+            .await;
+        assert!(
+            !String::from_utf8_lossy(&own.stdout).contains("conversation your user approved"),
+            "{}",
+            String::from_utf8_lossy(&own.stdout)
+        );
         for (target, id, external) in [
             (room, room, true),
             (request["name"].as_str().unwrap(), room, true),

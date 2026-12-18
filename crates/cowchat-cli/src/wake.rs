@@ -628,8 +628,21 @@ pub(crate) async fn read(bound: &BoundSession, id: Uuid) -> Result<()> {
     let mut remaining = 0;
     let mut output = String::new();
     let owner = session::owner(record).await;
+    let conversations = if messages.is_empty() {
+        BTreeMap::new()
+    } else {
+        let rooms = session::session_rooms(&record.id, &record.url, &record.session_token).await?;
+        session::conversation_rooms(&rooms)
+    };
+    let mut noted = std::collections::BTreeSet::new();
     if let Some(batch) = state.unread.iter_mut().find(|batch| batch.id == id) {
         for message in messages.values() {
+            if let Some(name) = conversations.get(&message.room_id) {
+                if noted.insert(message.room_id.clone()) {
+                    output.push_str(&session::conversation_note(&message.room_id, name));
+                    output.push('\n');
+                }
+            }
             let range = batch
                 .ranges
                 .get_mut(&message.room_id)
