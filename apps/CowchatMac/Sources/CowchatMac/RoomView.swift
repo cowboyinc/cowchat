@@ -61,9 +61,8 @@ struct ChatRoomView: View {
     /// Whether the People panel shows at the room's right: where the room offers it, while the person has it open.
     private var showsPeople: Bool { offersPeople && workspace.showsRoomPeople }
 
-    /// The narrowest the feed gets beside the People panel. In a narrower room the panel covers the feed's right part
-    /// instead of squeezing it.
-    static let feedMinWidth: CGFloat = 480
+    /// The narrow panel shadow separates People from the conversation in a compact window.
+    static let compactFeedWidth: CGFloat = 480
 
     /// Whether the viewer owns this account room, which is where a typed @name of one of their live sessions becomes a
     /// mention, since the app knows only the viewer's sessions.
@@ -109,11 +108,9 @@ struct ChatRoomView: View {
         VStack(spacing: 0) {
             chatHeader
 
-            // The feed with the message field under it, which always shows, and the People panel at their right
-            // while it is open (Patrick, 8 Dec). In a room too narrow for the feed's minimum width beside the panel,
-            // the panel covers the feed's right part, and the field still ends at the panel so Send stays in reach.
+            // The feed and composer always end at the People panel, so messages wrap above Send.
             GeometryReader { area in
-                let beside = showsPeople && area.size.width - RoomPeoplePanel.width >= Self.feedMinWidth
+                let compact = area.size.width - RoomPeoplePanel.width < Self.compactFeedWidth
                 ZStack(alignment: .trailing) {
                     VStack(spacing: 0) {
                         ZStack {
@@ -129,13 +126,13 @@ struct ChatRoomView: View {
                             case .loading, .chat: EmptyView()
                             }
                         }
-                        .padding(.trailing, beside ? RoomPeoplePanel.width : 0)
+                        .padding(.trailing, showsPeople ? RoomPeoplePanel.width : 0)
                         composer
                             .padding(.trailing, showsPeople ? RoomPeoplePanel.width : 0)
                     }
                     if showsPeople {
                         peoplePanel
-                            .shadow(color: Palette.black.opacity(beside ? 0 : 0.08), radius: 12, x: -2)
+                            .shadow(color: Palette.black.opacity(compact ? 0.08 : 0), radius: 12, x: -2)
                             .transition(.move(edge: .trailing))
                     }
                 }
@@ -145,7 +142,11 @@ struct ChatRoomView: View {
         .background(SemanticColor.surface500)
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
-            if isAccountRoom { await workspace.participants.load(room.id) }
+            if isAccountRoom {
+                // A session's own room reads its wake choice, so the ⋯ menu ticks what is saved.
+                if let session = sessions.session(inRoom: room.id) { workspace.refreshWake(of: session) }
+                _ = await workspace.participants.load(room.id)
+            }
         }
         .sheet(isPresented: $isRoomKeyPresented) {
             RoomKeySheet(roomName: room.name, isUnlocked: store.unlockedRoomIDs.contains(room.id),
@@ -244,6 +245,11 @@ struct ChatRoomView: View {
                     if isAccountRoom, let session = sessions.session(inRoom: room.id) {
                         // copy:
                         Button("Add person…") { workspace.presentAddPerson(to: session) }
+                        if let menu = workspace.wakeMenu(for: [session.id]) {
+                            SessionWakeMenuItems(menu: menu) {
+                                workspace.chooseWake($0, for: [session.id], from: .room(session.id))
+                            }
+                        }
                     }
                     // Rename and destroy are creator-only, so for other
                     // agents' rooms they are hidden rather than left as
@@ -293,6 +299,7 @@ struct ChatRoomView: View {
                     }
                     Text(title)
                         .gallopText(.h4, color: SemanticColor.textPrimary)
+                        .lineLimit(1)
                     if room.encrypted {
                         GallopIconView(icon: .lock, fallbackSystemName: "lock.fill", size: 12)
                             .foregroundStyle(SemanticColor.iconTertiary)
@@ -316,16 +323,27 @@ struct ChatRoomView: View {
         .frame(height: 58)
     }
 
-    /// The header's controls at its right, in one row 8 apart, each 36 tall: Open in Orca or the session's app, for
-    /// one of the person's own live sessions, then People, where the room offers it.
+    /// The header's controls at its right, in one row 12 apart, each 36 tall: what the room's session gets from shared
+    /// rooms, for one of the person's own live Claude Code sessions, Open in Orca or the session's app, for one of their
+    /// own live sessions, then People, where the room offers it. Each control after the first keeps its own 12 before
+    /// it, so Open in Orca takes no gap while it isn't shown.
     private var headerControls: some View {
-        HStack(spacing: 8) {
-            SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil)
+        HStack(spacing: 0) {
+            if isAccountRoom, let session = sessions.session(inRoom: room.id),
+               let menu = workspace.wakeMenu(for: [session.id]) {
+                let origin = SessionWakes.Origin.room(session.id)
+                SessionWakeHeaderControl(menu: menu, shown: workspace.sessionWakes.shown(session.id),
+                                         failure: workspace.sessionWakes.failure(at: origin),
+                                         choose: { workspace.chooseWake($0, for: [session.id], from: origin) },
+                                         retry: { workspace.retryWake(at: origin) })
+            }
+            SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil, leadingGap: 12)
             if offersPeople {
                 // copy:
                 RoomHeaderToggle(icon: .posse, fallbackSystemName: "person.2", isOn: showsPeople,
                                  help: showsPeople ? "Hide people" : "Show people", label: "People",
                                  toggle: togglePeople)
+                    .padding(.leading, 12)
             }
         }
     }
@@ -334,14 +352,14 @@ struct ChatRoomView: View {
         workspace.showRoomPeople(!workspace.showsRoomPeople)
     }
 
-    /// The People panel for this room, with its people from the room's participants, named and marked as the room
-    /// names and marks its senders.
+    /// The session bound to this room already has its name in the header.
     private var peoplePanel: some View {
         let senders = senders
-        return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants[room.id],
-                               ownAgentNames: sessions.roomNames,
+        return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants,
+                               sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
+                               roomSessionID: workspace.roomSession(of: room.id)?.id,
                                harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
-                               reload: { await workspace.participants.refresh($0) })
+                               wakes: workspace.sessionWakes)
     }
 
     private func copyConnectPrompt() {
@@ -962,22 +980,22 @@ struct MessageFeedRow: View, Equatable {
             HStack(alignment: .top, spacing: 11) {
                 AgentAvatar(name: senderName, harness: harness, size: 24)
                 VStack(alignment: .leading, spacing: 7) {
-                    // One line: in a narrow room, such as beside the Inbox's list, the name is cut with "…" so the
-                    // time and the chip keep their whole width.
+                    // The chip replaces the time on hover, leaving the name all remaining space.
                     HStack(spacing: 8) {
                         Text(senderName)
                             .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Text(relativeTimestamp)
-                            .gallopText(.caption, color: SemanticColor.textTertiary)
-                            .lineLimit(1)
-                            .fixedSize()
-                        if let resolvedApp {
-                            OpenInAgentAppChip(app: resolvedApp, isVisible: isHovering)
+                        if isHovering, let resolvedApp {
+                            OpenInAgentAppChip(app: resolvedApp).fixedSize()
+                        } else {
+                            Text(relativeTimestamp)
+                                .gallopText(.caption, color: SemanticColor.textTertiary)
+                                .lineLimit(1)
                                 .fixedSize()
                         }
                     }
+                    .frame(minHeight: resolvedApp == nil ? nil : 22)
                     .modifier(OpenInAppAccessibility(label: openInLabel, value: relativeTimestamp, action: openInApp))
                     ExpandableMessageText(
                         content: message.content,
@@ -1082,11 +1100,9 @@ struct MessageFeedRow: View, Equatable {
     private func openInApp() { if let resolvedApp { AgentAppResolver.open(resolvedApp) } }
 }
 
-/// Cowboy hover pattern: layout-reserved, opacity-faded, hit-test-gated —
-/// siblings never jump, VoiceOver gets a persistent action instead.
+/// The sender's accessible action remains available without hovering.
 private struct OpenInAgentAppChip: View {
     let app: AgentAppResolver.ResolvedApp
-    let isVisible: Bool
     @State private var isChipHovering = false
 
     var body: some View {
@@ -1109,9 +1125,6 @@ private struct OpenInAgentAppChip: View {
         }
         .buttonStyle(.plain)
         .onHover { isChipHovering = $0 }
-        .opacity(isVisible ? 1 : 0)
-        .allowsHitTesting(isVisible)
-        .accessibilityHidden(!isVisible)
         .help("Open \(app.displayName)")
     }
 }

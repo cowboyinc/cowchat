@@ -51,6 +51,7 @@ struct InboxItem: Identifiable, Equatable {
     /// The Room column: the room's name, or nothing when the item came from the session the room was made for, since
     /// the title already says that name (navigation note, section 4.5).
     func roomColumn(rooms: [SocialRoom]) -> String {
+        if isInvitation { return "" } // The invitation names the room on the second line.
         guard server == .accountGlobal, let senderAgentID,
               rooms.first(where: { $0.roomId == roomID })?.session?.agentId == senderAgentID else { return roomName }
         return ""
@@ -59,7 +60,8 @@ struct InboxItem: Identifiable, Equatable {
 
 extension InboxItem {
     // copy:
-    static let invitationLine = "Invited you to join."
+    static let invitationPrefix = "Invited you to "
+    static func invitationLine(for room: String) -> String { "\(invitationPrefix)\(room)." }
 
     /// An item from the server, or nil for one this app does not show, such as a declined invitation.
     init?(wire: InboxWireItem, viewer: SocialAccount) {
@@ -67,7 +69,7 @@ extension InboxItem {
         if wire.kind == "invitation" {
             guard let invitation = wire.invitation, invitation.status != "declined" else { return nil }
             self.init(id: wire.id, sender: .person(invitation.from.displayName), roomID: wire.roomId,
-                      roomName: wire.roomName, server: .accountGlobal, at: at, message: Self.invitationLine,
+                      roomName: wire.roomName, server: .accountGlobal, at: at, message: Self.invitationLine(for: wire.roomName),
                       invitationID: invitation.id, isOpen: invitation.status == "pending")
             return
         }
@@ -607,7 +609,8 @@ final class InboxStore: ObservableObject {
         let at = invitation.createdAt.flatMap(Self.sentAt) ?? invitationSeenAt[id] ?? Date()
         invitationSeenAt[id] = at
         return InboxItem(id: id, sender: .person(invitation.from.displayName), roomID: invitation.roomId,
-                         roomName: invitation.roomName, server: .accountGlobal, at: at, message: InboxItem.invitationLine,
+                         roomName: invitation.roomName, server: .accountGlobal, at: at,
+                         message: InboxItem.invitationLine(for: invitation.roomName),
                          invitationID: invitation.id, isOpen: true)
     }
 

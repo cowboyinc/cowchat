@@ -30,6 +30,74 @@ pub struct SessionRoom {
     pub room_name: String,
     pub agent_name: String,
     pub session_token: Option<String>,
+    pub wake: SessionWake,
+    pub supported: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SessionWake {
+    pub mode: String,
+    pub roundup_minutes: Option<i64>,
+    pub set_by: Option<String>,
+    pub set_at: Option<String>,
+}
+
+// A higher rank wakes more often. Validate the pair before comparing rates
+// so that a missing or malformed interval never acts like a slower choice.
+fn wake_rank(mode: &str, minutes: Option<i64>) -> anyhow::Result<u8> {
+    match (mode, minutes) {
+        ("mentions", None) => Ok(0),
+        ("roundup", Some(60)) => Ok(1),
+        ("roundup", Some(30)) => Ok(2),
+        ("roundup", Some(15)) => Ok(3),
+        ("all", None) => Ok(4),
+        _ => anyhow::bail!("invalid wake choice"),
+    }
+}
+
+fn wake_choice(body: &Value) -> anyhow::Result<(&str, Option<i64>, u8)> {
+    let mode = string(body, "mode")?;
+    let minutes = match &body["roundup_minutes"] {
+        Value::Null => None,
+        value => Some(
+            value
+                .as_i64()
+                .ok_or_else(|| anyhow::anyhow!("invalid roundup minutes"))?,
+        ),
+    };
+    Ok((mode, minutes, wake_rank(mode, minutes)?))
+}
+
+// All queries using these columns select live sessions. A versioned heartbeat
+// records support for the session as a whole, regardless of room membership.
+const WAKE_COLUMNS: &str = "s.wake_mode,s.roundup_minutes,s.wake_set_by,s.wake_set_at,\
+    COALESCE(s.wake_seen_at BETWEEN unixepoch()-150 AND unixepoch(),0) AS wake_supported";
+
+fn wake_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SessionWake, bool)> {
+    let wake = SessionWake {
+        mode: row.get("wake_mode")?,
+        roundup_minutes: row.get("roundup_minutes")?,
+        set_by: row.get("wake_set_by")?,
+        set_at: row
+            .get::<_, Option<i64>>("wake_set_at")?
+            .map(rfc3339_seconds),
+    };
+    Ok((wake, row.get("wake_supported")?))
+}
+
+fn live_session_wake(
+    conn: &Connection,
+    id: &str,
+    owner: &str,
+) -> anyhow::Result<(SessionWake, bool)> {
+    conn.prepare_cached(&format!(
+        "SELECT {WAKE_COLUMNS} FROM social_sessions s \
+         JOIN social_agents b ON b.id=s.bot_id AND b.revoked=0 \
+         WHERE s.id=?1 AND s.owner_id=?2 AND s.ended_at IS NULL"
+    ))?
+    .query_row(params![id, owner], wake_from_row)
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("not found"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,22 +383,44 @@ fn agents(
     let rows=s.query_map(params![owner,room],|r|Ok(json!({"id":r.get::<_,String>(0)?,"owner_id":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"discoverable":true})))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
+// Invitations and participants list the same live sessions. Only participants
+// can see the harness and wake settings.
+const ROOM_SESSIONS: &str = "FROM social_admissions a \
+    JOIN social_sessions s ON s.id=a.agent_id \
+    JOIN social_agents b ON b.id=s.bot_id AND b.revoked=0 \
+    JOIN social_members m ON m.room_id=a.room_id AND m.account_id=s.owner_id \
+    WHERE a.room_id=?1 AND s.ended_at IS NULL";
+
 /// Every agent in a room: its admitted bots, then its admitted sessions that
 /// are live and whose owner is a member, each named by its room's name.
 fn room_agents(conn: &Connection, room: &str) -> anyhow::Result<Vec<Value>> {
     let mut listed = agents(conn, None, Some(room))?;
-    let mut s = conn.prepare(
-        "SELECT s.id,s.owner_id,s.room_name FROM social_admissions a \
-         JOIN social_sessions s ON s.id=a.agent_id \
-         JOIN social_agents b ON b.id=s.bot_id AND b.revoked=0 \
-         JOIN social_members m ON m.room_id=a.room_id AND m.account_id=s.owner_id \
-         WHERE a.room_id=?1 AND s.ended_at IS NULL ORDER BY s.room_name,s.id",
-    )?;
+    let mut s = conn.prepare(&format!(
+        "SELECT s.id,s.owner_id,s.room_name {ROOM_SESSIONS} ORDER BY s.room_name,s.id"
+    ))?;
     let sessions = s.query_map([room], |r| {
         Ok(json!({"id":r.get::<_,String>(0)?,"owner_id":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"discoverable":false}))
     })?;
     listed.extend(sessions.collect::<Result<Vec<_>, _>>()?);
     Ok(listed)
+}
+
+fn room_session_wakes(conn: &Connection, room: &str) -> rusqlite::Result<Value> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT s.id,s.harness,{WAKE_COLUMNS} {ROOM_SESSIONS}"
+    ))?;
+    let mut rows = statement.query([room])?;
+    let mut wakes = serde_json::Map::new();
+    while let Some(row) = rows.next()? {
+        let (wake, supported) = wake_from_row(row)?;
+        wakes.insert(
+            row.get(0)?,
+            json!({
+                "harness":row.get::<_, String>(1)?, "wake":wake, "supported":supported
+            }),
+        );
+    }
+    Ok(Value::Object(wakes))
 }
 /// A room's display name: its session's room name for a session room.
 fn room_name(conn: &Connection, room: &str) -> rusqlite::Result<String> {
@@ -578,6 +668,21 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             "state",
             "TEXT NOT NULL DEFAULT 'idle'",
         )?;
+        // Older sessions have no known setter or change time until the first write.
+        for (column, definition) in [
+            ("wake_mode", "TEXT NOT NULL DEFAULT 'mentions'"),
+            ("roundup_minutes", "INTEGER"),
+            ("wake_set_by", "TEXT"),
+            ("wake_set_at", "INTEGER"),
+            ("wake_seen_at", "INTEGER"),
+        ] {
+            super::ensure_column_exists(&conn, "social_sessions", column, definition)?;
+        }
+        // After a server restart wait for the runner to report support again.
+        conn.execute(
+            "UPDATE social_sessions SET wake_seen_at=NULL WHERE wake_seen_at IS NOT NULL",
+            [],
+        )?;
         super::ensure_column_exists(
             &conn,
             "social_accounts",
@@ -743,11 +848,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         folder: &str,
         branch: &str,
     ) -> anyhow::Result<SessionRoom> {
-        self.register_session(key, session_id, name, harness, folder, branch, false)
+        self.register_session(key, session_id, name, harness, folder, branch, false, None)
     }
 
-    /// What `session start` calls: as registering, and a session that ended can also
-    /// come back under its ID. Connecting never restarts one.
+    /// Starting, unlike connecting, can bring an ended session back under its ID.
     pub fn social_start_session(
         &self,
         key: &str,
@@ -757,7 +861,25 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         folder: &str,
         branch: &str,
     ) -> anyhow::Result<SessionRoom> {
-        self.register_session(key, session_id, name, harness, folder, branch, true)
+        self.register_session(key, session_id, name, harness, folder, branch, true, None)
+    }
+
+    pub(crate) fn social_start_session_request(
+        &self,
+        key: &str,
+        session_id: &str,
+        body: &Value,
+    ) -> anyhow::Result<SessionRoom> {
+        self.register_session(
+            key,
+            session_id,
+            string(body, "name")?,
+            string(body, "harness")?,
+            string(body, "folder")?,
+            string(body, "branch")?,
+            true,
+            body.get("wake"),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -770,6 +892,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         folder: &str,
         branch: &str,
         restart: bool,
+        wake: Option<&Value>,
     ) -> anyhow::Result<SessionRoom> {
         let suffix = session_id
             .strip_prefix("session:")
@@ -793,7 +916,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         );
 
         let mut conn = self.conn.lock().unwrap();
-        let p = principal(&conn, key)?.ok_or_else(|| anyhow::anyhow!("invalid credential"))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let p = principal(&tx, key)?.ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
         anyhow::ensure!(
             p.session_id.as_deref().is_none_or(|id| id == session_id),
             "invalid credential"
@@ -801,14 +925,25 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         let bot = p
             .agent_id
             .ok_or_else(|| anyhow::anyhow!("bot credential required"))?;
-        let active: bool = conn.query_row(
+        let active: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM social_agents WHERE id=?1 AND owner_id=?2 AND revoked=0)",
             params![bot, p.account_id],
             |row| row.get(0),
         )?;
         anyhow::ensure!(active, "bot revoked");
 
-        let tx = conn.transaction()?;
+        let finish = |tx: rusqlite::Transaction<'_>, room_id, room_name, session_token| {
+            let (wake, supported) = live_session_wake(&tx, session_id, &p.account_id)?;
+            tx.commit()?;
+            Ok(SessionRoom {
+                room_id,
+                room_name,
+                agent_name: name.to_owned(),
+                session_token,
+                wake,
+                supported,
+            })
+        };
         let existing: Option<(String, String, String, bool, Option<String>)> = tx
             .query_row(
                 "SELECT bot_id,room_id,room_name,ended_at IS NOT NULL,minted_by FROM social_sessions WHERE id=?1",
@@ -838,16 +973,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             let room_name = free_room_name(&tx, &p.account_id, &room_name)?;
             let token = session_token();
             tx.execute(
-                "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,room_name=?5,token_digest=?6,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch(),state='idle' WHERE id=?1",
+                "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,room_name=?5,token_digest=?6,ended_at=NULL,started_at=unixepoch(),last_seen=unixepoch(),state='idle',wake_seen_at=NULL WHERE id=?1",
                 params![session_id, name, folder, branch, room_name, hash(&token)],
             )?;
-            tx.commit()?;
-            return Ok(SessionRoom {
-                room_id,
-                room_name,
-                agent_name: name.to_owned(),
-                session_token: Some(token),
-            });
+            return finish(tx, room_id, room_name, Some(token));
         }
         if let Some((owner_bot, room_id, room_name, false, minted_by)) = existing.clone() {
             // A restart whose reply was lost: the key that minted the session asks
@@ -860,16 +989,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             {
                 let token = session_token();
                 tx.execute(
-                    "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,token_digest=?5,last_seen=unixepoch(),state='idle' WHERE id=?1 AND ended_at IS NULL",
+                    "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,token_digest=?5,last_seen=unixepoch(),state='idle',wake_seen_at=NULL WHERE id=?1 AND ended_at IS NULL",
                     params![session_id, name, folder, branch, hash(&token)],
                 )?;
-                tx.commit()?;
-                return Ok(SessionRoom {
-                    room_id,
-                    room_name,
-                    agent_name: name.to_owned(),
-                    session_token: Some(token),
-                });
+                return finish(tx, room_id, room_name, Some(token));
             }
         }
         if let Some((owner_bot, room_id, room_name, _, _)) = existing {
@@ -883,15 +1006,18 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 "UPDATE social_sessions SET name=?2,folder=?3,branch=?4,last_seen=unixepoch() WHERE id=?1 AND ended_at IS NULL",
                 params![session_id, name, folder, branch],
             )?;
-            tx.commit()?;
-            return Ok(SessionRoom {
-                room_id,
-                room_name,
-                agent_name: name.to_owned(),
-                session_token: None,
-            });
+            return finish(tx, room_id, room_name, None);
         }
         anyhow::ensure!(p.session_id.is_none(), "invalid credential");
+        // Retries and resumes above ignore the launcher's original choice.
+        let (mode, minutes) = match wake {
+            Some(value) => {
+                anyhow::ensure!(p.mint_only, "forbidden");
+                let (mode, minutes, _) = wake_choice(value)?;
+                (mode, minutes)
+            }
+            None => ("mentions", None),
+        };
         ensure_session_capacity(&tx, &bot)?;
 
         let owner_key = format!("social-account:{}:{bot}", p.account_id);
@@ -942,19 +1068,63 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         )?;
         let token = session_token();
         tx.execute(
-            "INSERT INTO social_sessions(id,bot_id,owner_id,name,harness,folder,branch,room_id,room_name,token_digest,minted_by,started_at,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,unixepoch(),unixepoch())",
-            params![session_id, bot, p.account_id, name, harness, folder, branch, room_id, room_name, hash(&token), hash(key)],
+            "INSERT INTO social_sessions(id,bot_id,owner_id,name,harness,folder,branch,room_id,room_name,token_digest,minted_by,started_at,last_seen,\
+             wake_mode,roundup_minutes,wake_set_by,wake_set_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,unixepoch(),unixepoch(),?12,?13,'launcher',unixepoch())",
+            params![session_id, bot, p.account_id, name, harness, folder, branch, room_id, room_name, hash(&token), hash(key), mode, minutes],
         )?;
+        finish(tx, room_id, room_name, Some(token))
+    }
+
+    pub(crate) fn social_session_wake(
+        &self,
+        key: &str,
+        id: &str,
+        update: Option<&Value>,
+    ) -> anyhow::Result<Value> {
+        let mut conn = self.conn.lock().unwrap();
+        // Reserve the write before checking the token or rate. An owner's
+        // slowdown or a token replacement must take effect for the next writer.
+        let tx = if update.is_some() {
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?
+        } else {
+            conn.transaction()?
+        };
+        let p = principal(&tx, key)?.ok_or_else(|| anyhow::anyhow!("unauthorized"))?;
+        let (mut wake, mut supported) = live_session_wake(&tx, id, &p.account_id)?;
+        let exact_session = p.session_id.as_deref() == Some(id);
+        anyhow::ensure!(p.agent_id.is_none() || exact_session, "forbidden");
+        if let Some(body) = update {
+            let (mode, minutes, rank) = wake_choice(body)?;
+            let setter = if exact_session {
+                anyhow::ensure!(
+                    rank <= wake_rank(&wake.mode, wake.roundup_minutes)?,
+                    "forbidden"
+                );
+                "session"
+            } else {
+                "owner"
+            };
+            tx.execute(
+                "UPDATE social_sessions SET wake_mode=?2,roundup_minutes=?3,wake_set_by=?4,wake_set_at=unixepoch() WHERE id=?1",
+                params![id, mode, minutes, setter],
+            )?;
+            (wake, supported) = live_session_wake(&tx, id, &p.account_id)?;
+        }
         tx.commit()?;
-        Ok(SessionRoom {
-            room_id,
-            room_name,
-            agent_name: name.to_owned(),
-            session_token: Some(token),
-        })
+        Ok(json!({"wake":wake,"supported":supported}))
     }
 
     pub fn social_touch_session(&self, key: &str, session_id: &str) -> anyhow::Result<()> {
+        self.social_session_heartbeat(key, session_id, false)
+    }
+
+    pub(crate) fn social_session_heartbeat(
+        &self,
+        key: &str,
+        session_id: &str,
+        wake_v1: bool,
+    ) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         let p = principal(&conn, key)?.ok_or_else(|| anyhow::anyhow!("invalid credential"))?;
         anyhow::ensure!(
@@ -965,8 +1135,10 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
             .agent_id
             .ok_or_else(|| anyhow::anyhow!("bot credential required"))?;
         let updated = conn.execute(
-            "UPDATE social_sessions SET last_seen=unixepoch() WHERE id=?1 AND bot_id=?2 AND owner_id=?3 AND ended_at IS NULL",
-            params![session_id, bot, p.account_id],
+            "UPDATE social_sessions SET last_seen=unixepoch(),\
+             wake_seen_at=CASE WHEN ?4 THEN unixepoch() ELSE wake_seen_at END \
+             WHERE id=?1 AND bot_id=?2 AND owner_id=?3 AND ended_at IS NULL AND token_digest=?5",
+            params![session_id, bot, p.account_id, wake_v1, hash(key)],
         )?;
         anyhow::ensure!(updated == 1, "session not found");
         Ok(())
@@ -1059,12 +1231,12 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
         drop(members);
         let mut people = Vec::new();
         for member in member_ids {
-            let mut sessions = conn.prepare(
+            let mut sessions = conn.prepare(&format!(
                 "SELECT s.id,s.folder,s.branch,s.state,s.started_at,s.room_id,s.room_name,\
-                 EXISTS(SELECT 1 FROM social_members m WHERE m.room_id=s.room_id AND m.account_id=?2) \
+                 EXISTS(SELECT 1 FROM social_members m WHERE m.room_id=s.room_id AND m.account_id=?2),{WAKE_COLUMNS} \
                  FROM social_sessions s JOIN social_agents b ON b.id=s.bot_id AND b.revoked=0 \
                  WHERE s.owner_id=?1 AND s.ended_at IS NULL ORDER BY s.started_at DESC,s.id LIMIT 100",
-            )?;
+            ))?;
             let rows = sessions
                 .query_map(params![member, viewer.account_id], |row| {
                     Ok((
@@ -1076,12 +1248,24 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, bool>(7)?,
+                        wake_from_row(row)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(sessions);
             let mut shown = Vec::new();
-            for (id, folder, branch, state, started_at, room_id, room_name, room_visible) in rows {
+            for (
+                id,
+                folder,
+                branch,
+                state,
+                started_at,
+                room_id,
+                room_name,
+                room_visible,
+                (wake, supported),
+            ) in rows
+            {
                 // The newest across the viewer's rooms. `seq` counts per room,
                 // so it can't order messages from different rooms.
                 let posted: Option<(String, String)> = conn.query_row(
@@ -1102,6 +1286,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     .map(str::to_owned);
                 shown.push(json!({
                     "id":id,"folder":folder,"branch":branch,"state":state,
+                    "wake":wake,"supported":supported,
                     "started_at":chrono::DateTime::from_timestamp(started_at,0).map(|time| time.to_rfc3339()),
                     "room":room_visible.then(|| json!({"room_id":room_id,"name":room_name})),
                     "pull_request":pull_request,
@@ -1219,7 +1404,8 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                 Ok(json!({"room_id":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,"kind":row.get::<_,String>(2)?,"admitted_seq":row.get::<_,Option<i64>>(3)?}))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(json!({"rooms":rooms}))
+        let (wake, supported) = live_session_wake(&conn, session_id, &principal.account_id)?;
+        Ok(json!({"rooms":rooms,"wake":wake,"supported":supported}))
     }
     pub fn social_session_name(&self, key: &str, session_id: &str) -> anyhow::Result<String> {
         let conn = self.conn.lock().unwrap();
@@ -2060,7 +2246,7 @@ INSERT OR IGNORE INTO persistent_rooms(room_id) SELECT s.room_id FROM social_roo
                     [room],
                     |r| r.get(0),
                 )?;
-                json!({"room_id":room,"name":room_name(&tx,room)?,"owner_id":owner,"history_policy":"full","encrypted":false,"slack_connected":false,"members":members(&tx,room)?,"agents":room_agents(&tx,room)?})
+                json!({"room_id":room,"name":room_name(&tx,room)?,"owner_id":owner,"history_policy":"full","encrypted":false,"slack_connected":false,"members":members(&tx,room)?,"agents":room_agents(&tx,room)?,"session_wakes":room_session_wakes(&tx,room)?})
             }
             ("POST", ["rooms", room, "invitations"]) => {
                 anyhow::ensure!(room_owner(&tx, room, key)? == Some(true), "not found");
@@ -2425,6 +2611,16 @@ impl Store {
             .unwrap()
             .execute(
                 "UPDATE social_sessions SET last_seen=unixepoch()-301 WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+    }
+    pub(crate) fn social_age_wake_for_test(&self, id: &str) {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE social_sessions SET wake_seen_at=unixepoch()-151 WHERE id=?1",
                 [id],
             )
             .unwrap();
@@ -4611,6 +4807,67 @@ mod tests {
             .social_action(&ak, "POST", "logout", &json!({}))
             .unwrap();
         assert!(store.social_oauth_claim("github", &state).is_err());
+    }
+
+    #[test]
+    fn existing_sessions_gain_wake_defaults_and_keep_their_first_edit_across_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("sessions.db");
+        let (owner, bot, session, shared) = {
+            let store = Store::open(&db).unwrap();
+            let fixture = restart_fixture(&store, "wake-migration");
+            // Leave the database as it was before the wake columns existed.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "ALTER TABLE social_sessions DROP COLUMN wake_mode;
+                     ALTER TABLE social_sessions DROP COLUMN roundup_minutes;
+                     ALTER TABLE social_sessions DROP COLUMN wake_set_by;
+                     ALTER TABLE social_sessions DROP COLUMN wake_set_at;
+                     ALTER TABLE social_sessions DROP COLUMN wake_seen_at;",
+                )
+                .unwrap();
+            fixture
+        };
+        for _ in 0..2 {
+            let store = Store::open(&db).unwrap();
+            let saved = store.social_session_wake(&owner, &session, None).unwrap();
+            assert_eq!(
+                saved,
+                json!({
+                    "wake":{"mode":"mentions","roundup_minutes":null,"set_by":null,"set_at":null},
+                    "supported":false
+                })
+            );
+        }
+        let store = Store::open(&db).unwrap();
+        let resumed = restart(&store, &bot, &session).unwrap();
+        let token = resumed.session_token.unwrap();
+        assert_eq!(store.social_room_access(&shared, &token), Some(true));
+        assert!(resumed.wake.set_by.is_none() && resumed.wake.set_at.is_none());
+        let choice = json!({"mode":"roundup","roundup_minutes":30});
+        let saved = store
+            .social_session_wake(&owner, &session, Some(&choice))
+            .unwrap();
+        assert_eq!(saved["wake"]["set_by"], "owner");
+        assert!(saved["wake"]["set_at"].is_string());
+        store
+            .social_session_heartbeat(&token, &session, true)
+            .unwrap();
+        assert_eq!(
+            store.social_session_wake(&token, &session, None).unwrap()["supported"],
+            true
+        );
+        drop(store);
+        let reopened = Store::open(&db).unwrap();
+        assert_eq!(
+            reopened
+                .social_session_wake(&token, &session, None)
+                .unwrap(),
+            saved
+        );
     }
 
     #[test]

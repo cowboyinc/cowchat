@@ -161,8 +161,14 @@ def prune(directory, keep):
             mapping.with_suffix(suffix).unlink(missing_ok=True)
 
 
+def cowchat_home():
+    """Cowchat's folder: COWCHAT_HOME when it is set and not empty, as the CLI
+    reads it, and otherwise ~/.cowchat."""
+    return Path(os.environ.get("COWCHAT_HOME") or Path.home() / ".cowchat")
+
+
 def cowchat_binary():
-    config = Path.home() / ".cowchat/app-cli-binary"
+    config = cowchat_home() / "app-cli-binary"
     if config.exists() or config.is_symlink():
         if config.is_symlink() or not config.is_file() or config.stat().st_uid != os.getuid() or config.stat().st_mode & 0o077:
             raise ValueError("Cowchat app CLI binding must be a private file owned by this user")
@@ -224,7 +230,7 @@ def parent_process():
 
 def hook_main(event, payload):
     identifier = str(uuid.UUID(payload["session_id"]))
-    home = Path.home() / ".cowchat"
+    home = cowchat_home()
     hosted = json.loads((home / "hosted-bot.json").read_text())
     url = hosted["url"]
     if not url.startswith("wss://") and not re.match(r"^ws://(127\.0\.0\.1|localhost|\[::1\])(?::|/)", url):

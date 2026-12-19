@@ -11,6 +11,7 @@ struct AccessibleActionOverlay: NSViewRepresentable {
     var value: String?
     /// Set for a switch, which reads as a switch that is on or off in place of a button with `value`.
     var switchIsOn: Bool?
+    var takesSpace = false
     var isEnabled = true
     /// Actions beside the press, which a screen reader lists by name.
     var namedActions: [MacNamedAction] = []
@@ -30,6 +31,8 @@ struct AccessibleActionOverlay: NSViewRepresentable {
         view.label = label
         view.accessibilityValueText = value
         view.switchIsOn = switchIsOn
+        view.takesSpace = takesSpace
+        view.focusRingType = takesSpace ? .exterior : .none
         view.actionIsEnabled = isEnabled
         view.action = action
         view.setAccessibilityCustomActions(namedActions.map { named in
@@ -43,7 +46,30 @@ struct AccessibleActionOverlay: NSViewRepresentable {
 
     final class ActionView: NSView {
         var label = ""
-        var accessibilityValueText: String?
+        var accessibilityValueText: String? {
+            didSet {
+                if takesSpace, oldValue != accessibilityValueText { postNotification(self, .valueChanged) }
+            }
+        }
+        // A row takes Space only as the first responder. The field beside it keeps its own keys.
+        var takesSpace = false
+        override var acceptsFirstResponder: Bool { takesSpace && actionIsEnabled }
+        override var focusRingMaskBounds: NSRect { bounds }
+        override func drawFocusRingMask() {
+            NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        }
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            scrollToVisible(bounds)
+            return true
+        }
+        override func keyDown(with event: NSEvent) {
+            guard takesSpace, event.keyCode == 49,
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else {
+                return super.keyDown(with: event)
+            }
+            if !event.isARepeat { _ = accessibilityPerformPress() }
+        }
         /// A switch's value. When it flips, whether at a press or later, as Team sharing's does once the server
         /// answers, the element tells VoiceOver its value changed.
         var switchIsOn: Bool? {
@@ -82,11 +108,12 @@ extension View {
     func macAccessibleAction(
         label: String,
         value: String? = nil,
+        takesSpace: Bool = false,
         isEnabled: Bool = true,
         namedActions: [MacNamedAction] = [],
         action: @escaping () -> Void
     ) -> some View {
-        macAccessibleElement(label: label, value: value, switchIsOn: nil, isEnabled: isEnabled,
+        macAccessibleElement(label: label, value: value, switchIsOn: nil, takesSpace: takesSpace, isEnabled: isEnabled,
                              namedActions: namedActions, action: action)
     }
 
@@ -101,6 +128,7 @@ extension View {
         label: String,
         value: String?,
         switchIsOn: Bool?,
+        takesSpace: Bool = false,
         isEnabled: Bool,
         namedActions: [MacNamedAction],
         action: @escaping () -> Void
@@ -111,6 +139,7 @@ extension View {
                     label: label,
                     value: value,
                     switchIsOn: switchIsOn,
+                    takesSpace: takesSpace,
                     isEnabled: isEnabled,
                     namedActions: namedActions,
                     action: action
