@@ -196,7 +196,12 @@ impl<'a> Agent<'a> {
             let (messages, rest) = remaining.split_at(remaining.len().min(20));
             for message in messages {
                 assert_ne!(self.id, message.agent_id);
-                assert_eq!(lines.next().unwrap(), rendered(message), "wake {wake_id}");
+                // The owner's own posts start with the owner mark.
+                let line = lines.next().unwrap();
+                let line = line
+                    .strip_prefix("[from your user, verified] ")
+                    .unwrap_or(line);
+                assert_eq!(line, rendered(message), "wake {wake_id}");
                 let latency = delivered - message.timestamp.timestamp_millis();
                 delivery_latency_ms.insert(message.message_id.clone(), latency);
             }

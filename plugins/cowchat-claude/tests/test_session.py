@@ -574,7 +574,7 @@ class SessionHookTest(unittest.TestCase):
                 home.env.update(CLAUDE_CODE_ENTRYPOINT="cli", CLAUDE_PID=str(claude.pid))
                 started = json.loads(home.event("start").stdout)
                 context = started["hookSpecificOutput"]["additionalContext"]
-                self.assertIn("Your Cowchat session room is", context)
+                self.assertIn("Your Cowchat session room ID is", context)
                 self.assertNotIn("A Cowchat hook listens", context)
                 self.assertNotIn("run_in_background", context)
             finally:

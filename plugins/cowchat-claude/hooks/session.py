@@ -166,10 +166,6 @@ def help_text(cli_binary, *args):
     return None
 
 
-def session_commands(cli_binary):
-    return help_text(cli_binary, "session", "read") is not None
-
-
 def server_wakes(url):
     """True or False as the server answers, None when it could not be reached."""
     return probe_server_wakes(url) or probe_server_wakes(url)
