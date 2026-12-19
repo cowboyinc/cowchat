@@ -442,10 +442,11 @@ async fn the_session_message_route_checks_the_key_before_reading_the_body() {
 }
 
 /// What a client sends to claim it is someone else: the fields the server
-/// stamps, set to another account and harness.
+/// stamps, set to another account and harness, and the mark of a brief row.
 fn forged(room_id: &str, content: &str, other_account: &str) -> Value {
     json!({"room_id":room_id,"content":content,"metadata":{
         "sender_kind":"person","sender_account_id":other_account,"sender_harness":"codex",
+        "too_large":true,
     }})
 }
 
@@ -525,6 +526,7 @@ async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
     assert_eq!(metadata["sender_kind"], "person");
     assert_eq!(metadata["sender_account_id"], chad_id.as_str());
     assert!(metadata.get("sender_harness").is_none(), "{metadata}");
+    assert!(metadata.get("too_large").is_none(), "{metadata}");
 
     // A bot: its owner's handle and its name, its owner, and no harness.
     let sent = send_as(

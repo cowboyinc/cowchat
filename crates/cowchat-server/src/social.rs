@@ -196,6 +196,8 @@ fn fail(error: anyhow::Error) -> Response {
         (StatusCode::NOT_FOUND, "not found")
     } else if msg == "unauthorized" {
         (StatusCode::UNAUTHORIZED, "unauthorized")
+    } else if msg == "forbidden" {
+        (StatusCode::FORBIDDEN, "forbidden")
     } else if msg == "human approval required" {
         (StatusCode::FORBIDDEN, "human approval required")
     } else if msg == "session cannot restart" {
@@ -223,7 +225,7 @@ async fn capabilities(State(state): State<AppState>) -> Json<Value> {
     // one it didn't stamp, which a server that only says `sender_stamps`
     // did once.
     Json(
-        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true,"sender_stamps_every_start":true}),
+        json!({"providers":providers,"cowboy_login":false,"setup_version":1,"handle_availability":true,"friend_links":true,"setup_handle":true,"sender_stamps":true,"sender_stamps_every_start":true,"session_wake":1}),
     )
 }
 fn escape_html(value: &str) -> String {
@@ -317,30 +319,29 @@ async fn action(
             .store
             .social_team(&key, query.get("team_id").map(String::as_str)),
         ("POST", ["sessions"]) => {
-            let field = |name: &str| {
-                data.get(name)
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("invalid {name}"))
+            let Some(id) = data["id"].as_str() else {
+                return fail(anyhow::anyhow!("invalid session ID"));
             };
-            match (field("id"), field("name"), field("harness"), field("folder"), field("branch")) {
-                (Ok(id), Ok(name), Ok(harness), Ok(folder), Ok(branch)) => state.store
-                    .social_start_session(&key, id, name, harness, folder, branch)
-                    .map(|room| {
-                        if let Ok(event) = state.store.social_session_state_by_id(id) {
-                            broadcast_session_state(&state.broker, &state.store, &event);
-                        }
-                        // The account that owns the session. Its messages carry
-                        // this server's `sender_account_id` stamp, so `session
-                        // read` can tell the owner's own messages from others'.
-                        let account_id = state.store.social_principal(&key).map(|p| p.account_id);
-                        json!({"session_id":id,"room_id":room.room_id,"room_name":room.room_name,"session_token":room.session_token,"account_id":account_id})
-                    }),
-                _ => Err(anyhow::anyhow!("invalid session fields")),
-            }
+            state.store.social_start_session_request(&key, id, &data).map(|room| {
+                if let Ok(event) = state.store.social_session_state_by_id(id) {
+                    broadcast_session_state(&state.broker, &state.store, &event);
+                }
+                // The account that owns the session. Its messages carry
+                // this server's `sender_account_id` stamp, so `session
+                // read` can tell the owner's own messages from others'.
+                let account_id = state.store.social_principal(&key).map(|p| p.account_id);
+                json!({
+                    "session_id":id,"room_id":room.room_id,"room_name":room.room_name,
+                    "session_token":room.session_token,"wake":room.wake,"supported":room.supported,
+                    "account_id":account_id
+                })
+            })
         }
+        ("GET", ["sessions", id, "wake"]) => state.store.social_session_wake(&key, id, None),
+        ("PUT", ["sessions", id, "wake"]) => state.store.social_session_wake(&key, id, Some(&data)),
         ("POST", ["sessions", id, "heartbeat"]) => state
             .store
-            .social_touch_session(&key, id)
+            .social_session_heartbeat(&key, id, data["wake_version"].as_u64() == Some(1))
             .map(|()| json!({"ok":true})),
         ("GET", ["sessions", id, "rooms"]) => state.store.social_session_rooms(&key, id),
         ("POST", ["sessions", id, "messages"]) => {
@@ -448,7 +449,11 @@ async fn action(
             if method != Method::GET
                 && !matches!(
                     parts.as_slice(),
-                    ["sessions", _, "heartbeat" | "messages" | "presence"]
+                    [
+                        "sessions",
+                        _,
+                        "heartbeat" | "messages" | "presence" | "wake"
+                    ]
                 )
             {
                 for entry in state.broker.agents.iter() {
@@ -1799,6 +1804,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(capabilities["setup_version"], 1);
+        assert_eq!(capabilities["session_wake"], 1);
         assert_eq!(
             call(&base, ak, "GET", "setup", json!({})).await,
             json!({"setup":null})

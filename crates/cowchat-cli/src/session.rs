@@ -1,5 +1,6 @@
-use super::{default_data_dir, hosted_restart_keys, load_key, Cli};
+use super::{default_data_dir, hosted_restart_keys, load_key, wake, Cli};
 use clap::Subcommand;
+use cowchat_core::ChatMessage;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::PathBuf};
 
@@ -50,6 +51,23 @@ impl std::error::Error for SessionOver {}
 pub(crate) fn over(error: &dyn std::fmt::Display) -> Box<dyn std::error::Error> {
     Box::new(SessionOver(error.to_string()))
 }
+
+/// The exit code of a session-wake command against a server without session
+/// wake, such as 0.9.16. A listener runs the mentions-only waiter instead.
+pub(crate) const NO_WAKE_EXIT_CODE: i32 = 5;
+
+/// The server answered, but as one without session wake. Trying again
+/// can't change that, so a waiter stops instead of backing off.
+#[derive(Debug)]
+pub(crate) struct NoSessionWake(pub &'static str);
+
+impl std::fmt::Display for NoSessionWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this server has no session wake: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoSessionWake {}
 
 /// A 401 or 404 from a session route means the server no longer knows this
 /// session's token.
@@ -129,11 +147,27 @@ pub(crate) enum SessionAction {
         folder: String,
         #[arg(long, default_value = "main")]
         branch: String,
+        /// Initial wake choice in shared rooms. Defaults to mentions.
+        #[arg(long)]
+        wake: Option<wake::Mode>,
+        /// Roundup interval in minutes (15, 30 or 60). Defaults to 60.
+        #[arg(long, requires = "wake")]
+        roundup_minutes: Option<u8>,
     },
     /// End a session and discard its local token.
     End { id: String },
     /// Renew a session while its agent is idle at a prompt.
-    Heartbeat { id: String },
+    Heartbeat {
+        id: String,
+        /// Renew the current token only. Stop if the server refused it.
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// Inspect the bound session's wake choice and unread batches, or lower its rate.
+    Wake {
+        #[command(subcommand)]
+        action: Option<wake::Action>,
+    },
     /// Read a room as the session its hook bound here. Takes no connection,
     /// key or identity flags.
     ///
@@ -143,12 +177,19 @@ pub(crate) enum SessionAction {
     /// person who owns this session.
     Read {
         /// Room ID or name
-        room: String,
+        #[arg(required_unless_present = "wake")]
+        room: Option<String>,
+        /// Read the next 20 messages from this wake.
+        #[arg(long, conflicts_with_all = ["room", "seq", "since_seq", "limit"])]
+        wake: Option<uuid::Uuid>,
+        /// Read only the message at this positive sequence
+        #[arg(long, conflicts_with_all = ["since_seq", "limit"], value_parser = clap::value_parser!(i64).range(1..))]
+        seq: Option<i64>,
         /// Only messages with a sequence above this one
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
         since_seq: Option<i64>,
         /// Number of messages
-        #[arg(long, default_value = "50")]
+        #[arg(long, default_value = "50", value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
     },
     /// Answer in a room as the session its hook bound here. Takes no
@@ -166,11 +207,14 @@ pub(crate) enum SessionAction {
 
 impl SessionAction {
     fn binding_only(&self) -> bool {
-        matches!(self, Self::Read { .. } | Self::Reply { .. })
+        matches!(
+            self,
+            Self::Read { .. } | Self::Reply { .. } | Self::Wake { .. }
+        )
     }
 }
 
-/// Refuses every global flag on `session read` or `session reply`, before any
+/// Refuses every global flag on a bound session command, before any
 /// of them is acted on. These commands take the server and the identity only
 /// from the session's own binding, so a woken agent can't point them at
 /// another server or credential. The flags come from the CLI's own
@@ -188,7 +232,7 @@ pub(crate) fn refuse_flags(
         if matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine) {
             let flag = arg.get_long().unwrap_or(id);
             return Err(format!(
-                "`session read` and `session reply` take no --{flag}; they act only as the session bound here"
+                "`session read`, `session reply` and `session wake` take no --{flag} because they use the session bound here"
             )
             .into());
         }
@@ -211,6 +255,15 @@ pub(crate) struct SessionRecord {
     /// `session start`. `session read` marks that person's own messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+}
+
+impl SessionRecord {
+    pub(crate) fn capabilities(&self) -> Vec<String> {
+        vec![format!(
+            "cowchat.session.v1:{}",
+            serde_json::json!({"harness":self.harness,"folder":self.folder,"branch":self.branch})
+        )]
+    }
 }
 
 fn validate_id(id: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -271,7 +324,7 @@ fn binding() -> Result<Option<Binding>, Box<dyn std::error::Error>> {
 /// The session its hook bound this process to, from `COWCHAT_SESSION_FILE` or
 /// the Codex thread's mapping alone. Flags and other environment variables
 /// play no part.
-fn bound_session() -> Result<SessionRecord, Box<dyn std::error::Error>> {
+pub(crate) fn bound_session() -> Result<SessionRecord, Box<dyn std::error::Error>> {
     let (path, codex_id) = binding()?.ok_or("no Cowchat session is bound here")?;
     let record = read_session_file(&path)?;
     validate_id(&record.id)?;
@@ -538,11 +591,27 @@ pub(crate) async fn run(
     action: &SessionAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match action {
+        SessionAction::Wake { action } => {
+            return wake::inspect(&bound_session()?, action.as_ref()).await
+        }
+        SessionAction::Read { wake: Some(id), .. } => {
+            return wake::read(&bound_session()?, *id).await
+        }
         SessionAction::Read {
             room,
+            seq,
             since_seq,
             limit,
-        } => return read(room, *since_seq, *limit).await,
+            ..
+        } => {
+            return read(
+                room.as_deref().ok_or("missing room")?,
+                *seq,
+                *since_seq,
+                *limit,
+            )
+            .await
+        }
         SessionAction::Reply {
             room,
             text,
@@ -551,7 +620,7 @@ pub(crate) async fn run(
             let record = bound_session()?;
             let metadata = serde_json::json!({"display_external": false});
             let message = post(&record, room, text, None, mentions, metadata).await?;
-            println!("{}", super::format_message(&message));
+            println!("{}", format_session_message(&message));
             return Ok(());
         }
         _ => {}
@@ -563,7 +632,12 @@ pub(crate) async fn run(
             harness,
             folder,
             branch,
+            wake,
+            roundup_minutes,
         } => {
+            let choice = wake
+                .map(|mode| wake::Choice::new(mode, *roundup_minutes))
+                .transpose()?;
             if cli.name == "cli" {
                 return Err("pass --name for the session".into());
             }
@@ -581,9 +655,12 @@ pub(crate) async fn run(
                     return Err("session ID already belongs to different metadata".into());
                 }
                 heartbeat(url, &saved).await?;
+                let info = session_rooms(&id, url, &saved.session_token)
+                    .await
+                    .unwrap_or_default();
                 println!(
                     "{}",
-                    serde_json::json!({"session_id":saved.id,"room_id":saved.room_id,"room_name":saved.room_name,"session_file":bound_path})
+                    serde_json::json!({"session_id":saved.id,"room_id":saved.room_id,"room_name":saved.room_name,"session_file":bound_path,"wake":info["wake"],"supported":info["supported"]})
                 );
                 return Ok(());
             }
@@ -600,12 +677,11 @@ pub(crate) async fn run(
             if keys[0].is_empty() {
                 return Err("hosted bot credential missing".into());
             }
-            let response = post_session(
-                url,
-                &keys,
-                &serde_json::json!({"id":id,"name":cli.name,"harness":harness,"folder":folder,"branch":branch}),
-            )
-            .await?;
+            let mut body = serde_json::json!({"id":id,"name":cli.name,"harness":harness,"folder":folder,"branch":branch});
+            if let Some(choice) = choice {
+                body["wake"] = serde_json::to_value(choice)?;
+            }
+            let response = post_session(url, &keys, &body).await?;
             if !response.status().is_success() {
                 return Err(format!("session creation failed: {}", response.status()).into());
             }
@@ -631,7 +707,7 @@ pub(crate) async fn run(
             let saved_path = save(&record)?;
             println!(
                 "{}",
-                serde_json::json!({"session_id":id,"room_id":record.room_id,"room_name":record.room_name,"session_file":saved_path})
+                serde_json::json!({"session_id":id,"room_id":record.room_id,"room_name":record.room_name,"session_file":saved_path,"wake":created["wake"],"supported":created["supported"]})
             );
         }
         SessionAction::End { id } => {
@@ -660,13 +736,165 @@ pub(crate) async fn run(
                 serde_json::json!({"ended":id,"room_id":record.room_id})
             );
         }
-        SessionAction::Heartbeat { id } => match renew(id, url).await {
-            Ok(true) => eprintln!("session {id} restarted after the server ended it"),
-            Ok(false) => {}
-            Err(error) if is_gone(error.as_ref()) => return Err(over(&error)),
-            Err(error) => return Err(error),
-        },
-        SessionAction::Read { .. } | SessionAction::Reply { .. } => {}
+        SessionAction::Heartbeat { id, no_restart } => {
+            let result = if *no_restart {
+                match load_bound(id, url) {
+                    Ok((record, _)) => heartbeat(url, &record).await.map(|()| false),
+                    Err(error) => Err(error),
+                }
+            } else {
+                renew(id, url).await
+            };
+            match result {
+                Ok(true) => eprintln!("session {id} restarted after the server ended it"),
+                Ok(false) => {}
+                Err(error) if is_gone(error.as_ref()) => return Err(over(&error)),
+                Err(error) => return Err(error),
+            }
+        }
+        SessionAction::Read { .. } | SessionAction::Reply { .. } | SessionAction::Wake { .. } => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn format_session_message(message: &ChatMessage) -> String {
+    format!("[{}] {}", message.room_id, super::format_message(message))
+}
+
+#[derive(Deserialize)]
+struct HistoryPage {
+    messages: Vec<ChatMessage>,
+    has_more: Option<bool>,
+}
+
+const HISTORY_PAGE_SIZE: usize = 100;
+
+/// Older servers ignore the query and send the latest 100 rows. A full
+/// window may have lost the start of a forward read or a longer tail.
+fn filter_legacy_history(
+    mut messages: Vec<ChatMessage>,
+    since: Option<i64>,
+    limit: usize,
+) -> Option<Vec<ChatMessage>> {
+    messages.sort_by_key(|message| message.seq);
+    if messages.len() == HISTORY_PAGE_SIZE {
+        let first = messages[0].seq;
+        let uncovered = match since {
+            Some(seq) => seq < first - 1,
+            None => limit > messages.len() && first > 1,
+        };
+        if uncovered {
+            return None;
+        }
+    }
+    if let Some(seq) = since {
+        messages.retain(|message| message.seq > seq);
+        messages.truncate(limit);
+    } else {
+        messages.drain(..messages.len().saturating_sub(limit));
+    }
+    Some(messages)
+}
+
+/// Page over HTTP without replacing the session's waiter. Only an ordinary
+/// read outside a legacy HTTP window needs the old WebSocket connection.
+pub(crate) async fn visit_history(
+    record: &SessionRecord,
+    room_id: &str,
+    since: Option<i64>,
+    limit: usize,
+    through: Option<i64>,
+    mut visit: impl FnMut(ChatMessage),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let client = crate::http::client(crate::http::FILES)?;
+    let mut endpoint = http_url(&record.url, "/api/rooms")?;
+    endpoint
+        .path_segments_mut()
+        .map_err(|_| "invalid history URL")?
+        .extend([room_id, "history"]);
+    let forward = since.is_some();
+    let mut cursor = since;
+    let mut seen = 0;
+    while seen < limit {
+        let mut count = (limit - seen).min(HISTORY_PAGE_SIZE);
+        if let (Some(tip), Some(after)) = (through, cursor) {
+            if after >= tip {
+                break;
+            }
+            count = count.min((tip - after) as usize);
+        }
+        let mut request = client
+            .get(endpoint.clone())
+            .header("x-cowchat-key", &record.session_token);
+        if let Some(seq) = cursor {
+            let bound = if forward { "since_seq" } else { "before_seq" };
+            request = request.query(&[(bound, seq)]);
+        }
+        let response = request.query(&[("limit", count)]).send().await?;
+        if !response.status().is_success() {
+            return Err(format!("room history failed: {}", response.status()).into());
+        }
+        let mut page: HistoryPage = response.json().await?;
+        if page
+            .messages
+            .iter()
+            .any(|m| m.room_id != room_id || m.seq <= 0)
+        {
+            return Err("invalid room or sequence in room history".into());
+        }
+        let Some(has_more) = page.has_more else {
+            if through.is_some() {
+                return Err(Box::new(NoSessionWake("room history is not paged")));
+            }
+            if seen != 0 {
+                return Err("server stopped supporting history pages during read".into());
+            }
+            let mut legacy = match filter_legacy_history(page.messages, since, limit) {
+                Some(messages) => messages,
+                None => {
+                    let client = cowchat_client::CowchatClient::connect_ws(
+                        &record.url,
+                        &record.session_token,
+                        &record.name,
+                        Some(&record.id),
+                        record.capabilities(),
+                    )
+                    .await?;
+                    client
+                        .get_history_filtered(room_id, limit.try_into()?, None, None, since)
+                        .await?
+                }
+            };
+            if !forward {
+                legacy.reverse();
+            }
+            legacy.into_iter().for_each(visit);
+            return Ok(());
+        };
+        if page.messages.len() > count || (has_more && page.messages.is_empty()) {
+            return Err("invalid room history page".into());
+        }
+        // Accumulate in the direction of travel. This also checks the
+        // boundary between pages, so a repeated page cannot loop forever.
+        if !forward {
+            page.messages.reverse();
+        }
+        for message in page.messages {
+            if through.is_some_and(|tip| message.seq > tip) {
+                return Ok(());
+            }
+            if let Some(previous) = cursor {
+                if (forward && message.seq <= previous) || (!forward && message.seq >= previous) {
+                    return Err("room history pagination did not advance".into());
+                }
+            }
+            cursor = Some(message.seq);
+            visit(message);
+            seen += 1;
+        }
+        if !has_more {
+            break;
+        }
     }
     Ok(())
 }
@@ -718,13 +946,13 @@ fn is_format(c: char) -> bool {
     )
 }
 
-/// One message as `history` prints it, on one line. Line breaks, tabs, other
+/// One message as `session read` prints it, on one line. Line breaks, tabs, other
 /// control characters and format characters are escaped, so no text in a
 /// message or a name can start a line of its own, or hide or reorder
 /// characters, and pass for the owner mark.
-fn session_line(message: &cowchat_core::ChatMessage, owner: Option<&str>) -> String {
+pub(crate) fn session_line(message: &cowchat_core::ChatMessage, owner: Option<&str>) -> String {
     let mut line = String::new();
-    for c in super::format_message(message).chars() {
+    for c in format_session_message(message).chars() {
         match c {
             '\n' => line.push_str("\\n"),
             '\r' => line.push_str("\\r"),
@@ -770,34 +998,36 @@ async fn stamps_senders(url: &str) -> bool {
         })
 }
 
-/// `session read`: the room's messages after `since_seq`, one line each, over
-/// a connection made only from the bound session.
+/// The session owner's account when the server stamps senders, so its
+/// person-stamped messages get the owner mark; otherwise none.
+pub(crate) async fn verified_owner(record: &SessionRecord) -> Option<&str> {
+    match record.account_id.as_deref() {
+        Some(account) if stamps_senders(&record.url).await => Some(account),
+        _ => None,
+    }
+}
+
 async fn read(
     room: &str,
+    seq: Option<i64>,
     since_seq: Option<i64>,
     limit: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let record = bound_session()?;
-    let capabilities = vec![format!(
-        "cowchat.session.v1:{}",
-        serde_json::json!({"harness":record.harness,"folder":record.folder,"branch":record.branch})
-    )];
-    let client = cowchat_client::CowchatClient::connect_ws(
-        &record.url,
-        &record.session_token,
-        &record.name,
-        Some(&record.id),
-        capabilities,
-    )
-    .await?;
-    let room_id = super::resolve_room_id(&client, room).await?;
-    let messages = client
-        .get_history_filtered(&room_id, limit, None, None, since_seq)
-        .await?;
-    let owner = match record.account_id.as_deref() {
-        Some(account) if stamps_senders(&record.url).await => Some(account),
-        _ => None,
-    };
+    let room_id = room_id(&record.id, &record.url, &record.session_token, room).await?;
+    let mut messages = Vec::new();
+    let since = seq.map(|n| n - 1).or(since_seq);
+    let count = if seq.is_some() { 1 } else { limit as usize };
+    visit_history(&record, &room_id, since, count, None, |m| messages.push(m)).await?;
+    if since.is_none() {
+        messages.reverse();
+    }
+    if let Some(seq) = seq {
+        if messages.first().map(|m| m.seq) != Some(seq) {
+            return Err(format!("message #{seq} not found in room {room_id}").into());
+        }
+    }
+    let owner = verified_owner(&record).await;
     for message in &messages {
         println!("{}", session_line(message, owner));
     }
@@ -808,11 +1038,19 @@ pub(crate) async fn heartbeat(
     url: &str,
     record: &SessionRecord,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    send_heartbeat(url, record, serde_json::json!({})).await
+}
+
+pub(crate) async fn send_heartbeat(
+    url: &str,
+    record: &SessionRecord,
+    body: serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = format!("/social/v1/sessions/{}/heartbeat", record.id);
     let response = crate::http::client(crate::http::SHORT)?
         .post(http_url(url, &endpoint)?)
         .header("x-cowchat-key", &record.session_token)
-        .json(&serde_json::json!({}))
+        .json(&body)
         .send()
         .await?;
     checked(response, "session heartbeat")?;
@@ -869,7 +1107,7 @@ pub(crate) async fn approved_rooms(
     Ok(rooms)
 }
 
-async fn session_rooms(
+pub(crate) async fn session_rooms(
     id: &str,
     url: &str,
     token: &str,
@@ -890,18 +1128,21 @@ pub(crate) async fn room_id(
     room: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let body = session_rooms(id, url, token).await?;
-    let matches = body["rooms"]
-        .as_array()
-        .ok_or("missing approved rooms")?
-        .iter()
-        .filter(|item| item["room_id"] == room || item["name"] == room)
-        .filter_map(|item| item["room_id"].as_str())
-        .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [only] => Ok((*only).to_owned()),
-        [] => Err("room is not approved for this session".into()),
-        _ => Err("room name is ambiguous; use its ID".into()),
+    let rooms = body["rooms"].as_array().ok_or("missing approved rooms")?;
+    if rooms.iter().any(|item| item["room_id"] == room) {
+        return Ok(room.to_owned());
     }
+    let mut matches = rooms.iter().filter(|item| item["name"] == room);
+    let first = matches
+        .next()
+        .ok_or("room is not approved for this session")?;
+    if matches.next().is_some() {
+        return Err("room name is ambiguous; use its ID".into());
+    }
+    Ok(first["room_id"]
+        .as_str()
+        .ok_or("missing room ID")?
+        .to_owned())
 }
 
 /// The bound session's record and the ID of one of its approved rooms, for
@@ -957,7 +1198,11 @@ async fn post(
         .header("x-cowchat-key", &record.session_token)
         .json(&serde_json::json!({"room_id":room_id,"content":content,"reply_to":reply_to,"mentions":mentions,"metadata":metadata}))
         .send().await?.error_for_status()?;
-    Ok(response.json().await?)
+    let message: ChatMessage = response.json().await?;
+    if message.room_id != room_id {
+        return Err("session reply returned the wrong room".into());
+    }
+    Ok(message)
 }
 
 pub(crate) async fn presence(

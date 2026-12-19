@@ -57,6 +57,7 @@ async fn cowchat(home: &Path, args: &[&str]) -> std::process::Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cowchat"));
     command.args(args).env("HOME", home);
     for var in [
+        "COWCHAT_HOME",
         "COWCHAT_URL",
         "COWCHAT_AGENT_ID",
         "COWCHAT_SESSION_FILE",

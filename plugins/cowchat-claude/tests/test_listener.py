@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import importlib.util
 import io
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -18,8 +20,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 # These tests run as an interactive Claude Code session would. A test run
-# started from `claude -p` would otherwise switch the listener off.
-for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID"):
+# started from `claude -p` would otherwise switch the listener off, and one
+# started from a live session's COWCHAT_HOME would use that session's files.
+for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "COWCHAT_HOME"):
     os.environ.pop(variable, None)
 LISTENER = ROOT / "hooks" / "listener.py"
 sys.path.insert(0, str(ROOT / "hooks"))
@@ -37,9 +40,9 @@ session = listener.session
 FAKE_CLI = (
     "#!/usr/bin/env python3\n"
     "import json,os,sys,time\n"
-    "if '--help' in sys.argv: sys.exit(int(os.getenv('HELP_CODE','0')))\n"
+    "if '--help' in sys.argv: print(os.getenv('HELP_FLAGS','')); sys.exit(int(os.getenv('HELP_CODE','0')))\n"
     "calls=os.environ['CALLS']\n"
-    "with open(calls,'a') as out: out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'pid':os.getpid(),'listener':os.getppid(),'at':time.time(),'argv0':sys.argv[0]})+'\\n')\n"
+    "with open(calls,'a') as out: out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'pid':os.getpid(),'listener':os.getppid(),'at':time.time(),'argv0':sys.argv[0],'wake':os.getenv('COWCHAT_WAKE_FILE')})+'\\n')\n"
     "if 'heartbeat' in sys.argv:\n"
     "  error=os.getenv('HEARTBEAT_ERROR')\n"
     "  if error: print(error,file=sys.stderr); sys.exit(int(os.getenv('HEARTBEAT_CODE','1')))\n"
@@ -49,7 +52,7 @@ FAKE_CLI = (
     "  error=os.getenv('START_ERROR')\n"
     "  if error: print(error,file=sys.stderr); sys.exit(1)\n"
     "  new=os.path.join(os.environ['HOME'],'renewed-token.json')\n"
-    "  open(new,'w').write('renewed')\n"
+    "  open(new,'w').write('renewed'); os.chmod(new,0o600)\n"
     "  ended=os.getenv('END_DURING_START')\n"
     "  if ended: os.replace(ended, os.environ['MAPPING'])\n"
     "  print(json.dumps({'session_file':new,'room_id':'r','room_name':'work','session_id':sys.argv[sys.argv.index('--id')+1]})); sys.exit(0)\n"
@@ -175,6 +178,412 @@ def message(**fields):
             "seq": 42}
     body.update(fields)
     return json.dumps(body) + "\n"
+
+
+class BatchListenerTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="wake test ")
+        self.addCleanup(folder.cleanup)
+        self.wake_id = str(uuid.uuid4())
+        self.output = json.dumps({"wake_id": self.wake_id, "kind": "roundup", "count": 60,
+                                  "content": HOSTILE, "room_name": HOSTILE, "agent_name": HOSTILE})
+        self.fixture = Fixture(folder.name, [{"stdout": self.output, "stderr": HOSTILE}])
+        self.fixture.env["HELP_FLAGS"] = "--session-wake --wake"
+        self.fixture.write_mapping(launch_id="first", name=HOSTILE)
+        self.saved = session.load(self.fixture.mapping)
+        self.url = "wss://chat.example/ws"
+
+    def run_listener(self, capable=True):
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", return_value=capable) as probe, \
+                patch.object(listener.Listener, "transfer") as transfer:
+            result = self.fixture.main()
+            probe.assert_called_once_with(self.url)
+            self.assertEqual(transfer.call_count, int(capable))
+            return result
+
+    def test_one_quoted_read_command_for_a_validated_batch(self):
+        code, line = self.run_listener()
+        self.assertEqual(code, 2)
+        self.assertEqual(line, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli))
+        self.assertNotIn(HOSTILE, line)
+        self.assertNotIn(ROOM, line)
+        self.assertEqual(shlex.split(line.split("`")[1]),
+                         [self.fixture.cli, "session", "read", "--wake", self.wake_id])
+        wait, = self.fixture.waits_run()
+        path = str(self.fixture.mapping.with_suffix(".wake.sqlite"))
+        self.assertEqual(wait["wake"], path)
+        self.assertEqual(wait["args"][4:], ["wait", ROOM, "--approved-rooms", "--session-wake",
+                                            "--loop", "--heartbeat-secs", "0", "--idle-timeout",
+                                            "3600", "--cursor-file", path])
+        self.assertFalse(Path(self.saved["cursor"]).exists())
+
+    def test_invalid_references_are_silent(self):
+        for field, bad in (("kind", HOSTILE), ("count", True), ("count", -1), ("count", 0),
+                           ("count", "1"), ("wake_id", HOSTILE), ("wake_id", self.wake_id.upper())):
+            data = json.loads(self.output)
+            data[field] = bad
+            self.assertIsNone(listener.batch_reference(json.dumps(data)))
+        self.assertIsNone(listener.batch_reference(self.output + "\n" + self.output))
+        self.assertIsNone(listener.batch_reference(message()))
+
+    def test_capability_failure_runs_the_plain_waiter(self):
+        self.fixture.waits.write_text(json.dumps([{"stdout": message()}]))
+        self.assertEqual(self.run_listener(False), (2, listener.wake_line(ROOM, 42, self.fixture.cli)))
+        wait, = self.fixture.waits_run()
+        self.assertIn("--mentions-only", wait["args"])
+        self.assertIn(self.saved["cursor"], wait["args"])
+        self.assertNotIn("--session-wake", wait["args"])
+
+    def test_a_waiter_that_exits_with_nothing_is_run_again_after_a_pause(self):
+        self.fixture.waits.write_text(json.dumps([{}, {"stdout": self.output}]))
+        self.assertEqual(self.run_listener()[0], 2)
+        first, second = self.fixture.waits_run()
+        self.assertIn("--session-wake", second["args"])
+        self.assertGreaterEqual(second["at"] - first["at"], 5)
+
+    def test_a_server_without_session_wake_falls_back_to_the_plain_waiter_at_once(self):
+        self.fixture.waits.write_text(json.dumps([{"code": 5, "stderr": "Error: this server has no session wake\n"},
+                                                  {"stdout": message()}]))
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", return_value=True) as probe, \
+                patch.object(listener.Listener, "transfer"):
+            started = time.time()
+            self.assertEqual(self.fixture.main(), (2, listener.wake_line(ROOM, 42, self.fixture.cli)))
+            self.assertLess(time.time() - started, 5)
+            self.assertEqual(probe.call_count, 2)
+        first, second = self.fixture.waits_run()
+        self.assertIn("--session-wake", first["args"])
+        self.assertIn("--mentions-only", second["args"])
+        self.assertIn(self.saved["cursor"], second["args"])
+
+    def test_an_unreachable_probe_is_repeated_on_a_short_backoff(self):
+        self.fixture.waits.write_text(json.dumps([{"code": 2, "sleep": 2.2}, {"stdout": self.output}]))
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=[None, True]), \
+                patch.object(listener.Listener, "transfer"):
+            self.assertEqual(self.fixture.main(REPROBE=2),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+        first, second = self.fixture.waits_run()
+        self.assertIn("--mentions-only", first["args"])
+        self.assertEqual(first["args"][first["args"].index("--idle-timeout") + 1], "2")
+        self.assertIn("--session-wake", second["args"])
+        self.assertEqual(second["args"][second["args"].index("--idle-timeout") + 1], "3600")
+        # It doubles while the server stays out of reach. An answer ends it.
+        waiter = listener.Listener(self.fixture.cli, self.url, self.fixture.mapping, self.saved, None, "session read")
+        with patch.object(session, "help_text", return_value="--session-wake --wake"), \
+                patch.object(session, "server_wakes", side_effect=[None, None, False, None]):
+            for expected in (60, 120, None, 60):
+                waiter.probe()
+                self.assertEqual(waiter.reprobe, expected)
+                self.assertFalse(waiter.batches)
+
+    def test_modern_plain_waiter_starts_without_an_own_room_only_cursor(self):
+        self.fixture.waits.write_text(json.dumps([{"code": 4}, {"stdout": message()}]))
+        self.assertEqual(self.run_listener(False), (0, ""))
+        wait, = self.fixture.waits_run()
+        self.assertIn("--mentions-only", wait["args"])
+        self.assertFalse(Path(self.saved["cursor"]).exists())
+
+    def test_idle_restart_upgrades_a_plain_waiter_without_stop(self):
+        self.fixture.waits.write_text(json.dumps([{"code": 2}, {"stdout": self.output}, {"code": 4}]))
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=[False, True]), \
+                patch.object(session, "help_text", wraps=session.help_text) as help_text, \
+                patch.object(listener.Listener, "transfer") as transfer:
+            self.assertEqual(self.fixture.main(WAIT_IDLE=0),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+            transfer.assert_called_once()
+        first, second = self.fixture.waits_run()
+        self.assertIn("--mentions-only", first["args"])
+        self.assertIn("--session-wake", second["args"])
+        for args in [("session", "read"), ("wait",)]:
+            self.assertEqual(sum(call.args[1:] == args for call in help_text.call_args_list), 2)
+
+    def test_quick_resume_registers_the_same_id_during_probes(self):
+        replacement = self.fixture.home / "resumed-token.json"
+        replacement.touch(mode=0o600)
+
+        def register(url):
+            self.fixture.write_mapping(launch_id="resumed", session_file=str(replacement))
+            return True
+
+        def hand_over(seconds):
+            request = session.takeover_request(self.fixture.mapping)
+            self.assertTrue(listener.live_request(request.read_text()))
+            fcntl.flock(previous, fcntl.LOCK_UN)
+
+        with session.listener_lock(self.fixture.mapping).open("w") as previous, \
+                patch.object(listener, "time", wraps=time) as clock, \
+                patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=register), \
+                patch.object(listener.Listener, "transfer"):
+            fcntl.flock(previous, fcntl.LOCK_EX)
+            clock.sleep.side_effect = hand_over
+            self.assertEqual(self.fixture.main(event="SessionStart"),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+            clock.sleep.assert_called_once()
+        wait, = self.fixture.waits_run()
+        self.assertIn(self.saved["id"], wait["args"])
+        self.assertEqual(wait["file"], str(replacement))
+        self.assertFalse(session.takeover_request(self.fixture.mapping).exists())
+
+    def test_session_start_between_timestamp_and_publication_waits_for_the_mapping(self):
+        replacement = self.fixture.home / "resumed-token.json"
+        replacement.touch(mode=0o600)
+        result = json.dumps({"session_file": str(replacement), "room_id": ROOM})
+        self.fixture.env["CLAUDE_ENV_FILE"] = str(self.fixture.home / "env")
+        stamped = threading.Event()
+        publish = threading.Event()
+        save = session.save
+
+        def before_publish(records, mapping, record):
+            self.assertGreater(record["started_at"], self.saved["started_at"])
+            stamped.set()
+            self.assertTrue(publish.wait(5))
+            save(records, mapping, record)
+
+        def finish_registration():
+            publish.set()
+            registration.result(timeout=5)
+
+        def probe(url):
+            # If the listener took the old mapping, publish while it probes.
+            finish_registration()
+            return True
+
+        with patch.dict(os.environ, self.fixture.env), patch("sys.stdout", new_callable=io.StringIO), \
+                patch.object(session, "run", return_value=subprocess.CompletedProcess([], 0, result)), \
+                patch.object(session, "save", side_effect=before_publish), \
+                patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=probe), \
+                patch.object(listener.Listener, "transfer"), \
+                patch.object(listener, "time", wraps=time) as clock, ThreadPoolExecutor(1) as pool:
+            registration = pool.submit(session.hook_main, "start", {"session_id": self.fixture.identifier})
+            self.assertTrue(stamped.wait(5))
+            self.assertEqual(session.load(self.fixture.mapping), self.saved)
+            clock.time.return_value = time.time() + 1
+            clock.sleep.side_effect = lambda seconds: finish_registration()
+            self.assertEqual(self.fixture.main(event="SessionStart"),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+            clock.sleep.assert_called_once()
+        wait, = self.fixture.waits_run()
+        self.assertEqual(wait["file"], str(replacement))
+
+    def test_incumbent_serves_a_resume_until_a_live_replacement_requests_the_lock(self):
+        with session.listener_lock(self.fixture.mapping).open("w") as lock, \
+                patch.object(session, "process_started", return_value="then"):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            incumbent = listener.Listener(self.fixture.cli, self.url, self.fixture.mapping,
+                                          self.saved, (os.getppid(), "then"), "session read",
+                                          True, lock.fileno())
+            self.fixture.write_mapping(launch_id="resumed")
+            self.assertIsNotNone(incumbent.current())
+            request = session.takeover_request(self.fixture.mapping)
+            request.write_text("123 stale")
+            os.utime(request, (time.time() + 1, time.time() + 1))
+            self.assertIsNotNone(incumbent.current())
+            request.write_text("123 then")
+            os.utime(request, (time.time() + 1, time.time() + 1))
+            self.assertIsNone(incumbent.current())
+
+    def test_refused_waiter_retries_the_file_published_after_spawn(self):
+        replacement = self.fixture.home / "resumed-token.json"
+        replacement.touch(mode=0o600)
+        refused, renewed = unittest.mock.Mock(returncode=4), unittest.mock.Mock(returncode=0)
+        renewed.communicate.return_value = (self.output, "")
+
+        def refuse(timeout):
+            if refused.communicate.call_count == 1:
+                self.fixture.write_mapping(launch_id="resumed", session_file=str(replacement))
+                # Let Python observe the new mapping while the child still
+                # has the environment passed to Popen.
+                raise subprocess.TimeoutExpired("wait", timeout)
+            return "", "session ended"
+
+        refused.communicate.side_effect = refuse
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "help_text", return_value="--session-wake --wake"), \
+                patch.object(session, "server_wakes", return_value=True), \
+                patch.object(listener, "wake_command", return_value=self.fixture.cli), \
+                patch.object(listener.Listener, "transfer"), \
+                patch.object(subprocess, "Popen", side_effect=[refused, renewed]) as spawn:
+            self.assertEqual(self.fixture.main(event="SessionStart"),
+                             (2, listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)))
+        self.assertEqual([call.kwargs["env"]["COWCHAT_SESSION_FILE"] for call in spawn.call_args_list],
+                         [self.saved["session_file"], str(replacement)])
+
+    def test_refusal_during_registration_waits_for_the_new_file_and_retries_only_once(self):
+        replacement = self.fixture.home / "resumed-token.json"
+        replacement.touch(mode=0o600)
+        with session.registration_lock(self.fixture.mapping).open("w") as registration, \
+                session.listener_lock(self.fixture.mapping).open("w") as lock, \
+                patch.object(listener, "time", wraps=time) as clock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waiter = listener.Listener(self.fixture.cli, self.url, self.fixture.mapping,
+                                       self.saved, (os.getppid(), "then"), "session read", True, lock.fileno())
+            attempted = []
+
+            def refuse(saved):
+                attempted.append(saved["session_file"])
+                if len(attempted) == 1:
+                    fcntl.flock(registration, fcntl.LOCK_EX)
+                self.assertLessEqual(len(attempted), 2)
+                return 4, "", "session ended", 0
+
+            def publish(seconds):
+                self.fixture.write_mapping(launch_id="resumed", session_file=str(replacement))
+                fcntl.flock(registration, fcntl.LOCK_UN)
+
+            clock.sleep.side_effect = publish
+            with patch.object(waiter, "wait", side_effect=refuse):
+                self.assertEqual(waiter.run(), 0)
+            self.assertEqual(attempted, [self.saved["session_file"], str(replacement)])
+
+    def test_refused_waiter_retries_an_atomic_token_replacement_at_the_same_path(self):
+        waiter = listener.Listener(self.fixture.cli, self.url, self.fixture.mapping,
+                                   self.saved, (os.getppid(), "then"), "session read", True)
+        replacement = self.fixture.home / "renewed-token.json"
+        replacement.touch(mode=0o600)
+
+        def refuse(saved):
+            self.assertLessEqual(wait.call_count, 2)
+            if replacement.exists():
+                os.replace(replacement, saved["session_file"])
+            return 4, "", "session ended", 0
+
+        with patch.object(waiter, "wait", side_effect=refuse) as wait:
+            self.assertEqual(waiter.run(), 0)
+            self.assertEqual(wait.call_count, 2)
+
+    def test_stale_stop_does_not_request_takeover_after_registration(self):
+        def register(url):
+            self.fixture.write_mapping(launch_id="resumed")
+            return True
+
+        with patch.object(session, "parent_process", return_value=(os.getppid(), "then")), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(session, "server_wakes", side_effect=register), \
+                patch.object(listener, "hold_lock", return_value=None) as takeover:
+            self.assertEqual(self.fixture.main(), (0, ""))
+            takeover.assert_not_called()
+
+    def test_replacement_retries_a_busy_fallback_cursor(self):
+        busy = {"code": 1, "stderr": "Error: another cowchat wait is using this cursor; file is locked"}
+        self.fixture.waits.write_text(json.dumps([busy, {"stdout": message()}]))
+        self.assertEqual(self.run_listener(False), (2, listener.wake_line(ROOM, 42, self.fixture.cli)))
+        self.assertEqual(len(self.fixture.waits_run()), 2)
+
+    def test_plain_mention_with_unicode_separators_is_one_json_record(self):
+        output = json.dumps({"room_id": ROOM, "seq": 42, "content": "a\u2028b\u0085c",
+                             "metadata": {"mentions": [self.saved["id"]]}}, ensure_ascii=False)
+        self.fixture.waits.write_text(json.dumps([{"stdout": output + "\n"}, {"code": 4}]))
+        self.assertEqual(self.run_listener(False), (2, listener.wake_line(ROOM, 42, self.fixture.cli)))
+
+    def test_kill_hook_at_stderr_boundaries_then_reissue_the_same_reference(self):
+        # The CLI fixture has one unread ID until a reader consumes it.
+        # Kill the actual hook process, including after main returns 2.
+        driver = """
+import json, os, signal, sys
+sys.path.insert(0,sys.argv[1])
+import listener
+listener.session.parent_process = lambda: (os.getppid(), "then")
+listener.session.process_started = lambda pid: "then"
+listener.session.server_wakes = lambda url: True
+listener.Listener.transfer = lambda self: None
+def stop(point):
+    if sys.argv[2] == point:
+        os.kill(os.getpid(),signal.SIGKILL)
+class Stderr:
+    def write(self, text):
+        self.line = text
+    def flush(self):
+        stop("before-flush")
+        sys.__stderr__.write(self.line)
+        sys.__stderr__.flush()
+        stop("after-flush")
+sys.stderr = Stderr()
+code = listener.main({"hook_event_name":"Stop","session_id":sys.argv[3]})
+assert code == 2
+stop("before-exit")
+"""
+        line = listener.batch_line(self.wake_id, "roundup", 60, self.fixture.cli)
+        for point in ("before-flush", "after-flush", "before-exit"):
+            child = subprocess.run([sys.executable, "-c", driver, str(LISTENER.parent), point,
+                                    self.fixture.identifier], env=self.fixture.env, timeout=10,
+                                   capture_output=True, text=True)
+            self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr)
+            self.assertEqual(child.stderr, "" if point == "before-flush" else line)
+            self.assertEqual(self.run_listener(), (2, line))
+
+    def helper(self, lock=None):
+        helper = listener.Listener(self.fixture.cli, self.url, self.fixture.mapping,
+                                   self.saved, (os.getpid(), "then"), "session read", True, lock)
+        helper.direct_parent = None
+        return helper
+
+    def test_missing_stop_renews_only_for_fifteen_minutes(self):
+        self.assertEqual(listener.TURN_LIMIT, 900)
+        clock = [0]
+        helper = self.helper()
+        with patch.object(listener.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(listener.time, "sleep", side_effect=lambda n: clock.__setitem__(0, clock[0] + n)), \
+                patch.object(session, "process_started", return_value="then"), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as beat:
+            helper.renew_turn(listener.TURN_LIMIT)
+        self.assertEqual(clock[0], 900)
+        self.assertEqual(beat.call_count, 14)
+        for call in beat.call_args_list:
+            self.assertEqual(call.args[0][-4:], ["session", "heartbeat", self.saved["id"], "--no-restart"])
+            self.assertEqual(call.kwargs["env"]["COWCHAT_SESSION_FILE"], str(self.fixture.session_file))
+
+    def test_turn_stops_on_parent_exit_refusal_same_id_resume_or_live_takeover(self):
+        helper = self.helper()
+        with patch.object(session, "process_started", return_value="new parent"):
+            self.assertIsNone(helper.current())
+        with patch.object(session, "process_started", return_value="then"), \
+                patch.multiple(listener, HEARTBEAT=0.01, POLL=0.01), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 4, "", "")) as beat:
+            helper.renew_turn(time.monotonic() + 1)
+            beat.assert_called_once()
+            request = session.takeover_request(self.fixture.mapping)
+            request.write_text("123 then")
+            os.utime(request, (time.time()+1, time.time()+1))
+            self.assertIsNone(helper.current())
+            request.unlink()
+            self.fixture.write_mapping(launch_id="same-id-resumed")
+            self.assertIsNone(helper.current())
+
+    def test_detached_helper_holds_lock_until_successful_takeover(self):
+        # This test needs real process start times from ps.
+        lock = listener.hold_lock(self.fixture.mapping)
+        helper = self.helper(lock)
+        helper.parent = (os.getpid(), session.process_started(os.getpid()))
+        self.assertTrue(helper.parent[1])
+        try:
+            with patch.dict(os.environ, self.fixture.env):
+                helper.transfer()
+        finally:
+            os.close(lock)
+        path = session.listener_lock(self.fixture.mapping)
+        time.sleep(0.3)
+        self.assertTrue(session.locked(path))
+        # A failed SessionStart cannot take the lock without a live mapping.
+        with patch.object(listener, "await_mapping", return_value=None):
+            self.assertEqual(self.fixture.main(event="SessionStart"), (0, ""))
+        self.assertTrue(session.locked(path))
+        with patch.object(listener, "TAKEOVER_WAIT", 8):
+            replacement = listener.hold_lock(self.fixture.mapping)
+        self.assertIsNotNone(replacement)
+        os.close(replacement)
+        self.assertFalse(session.locked(path))
 
 
 class ListenerTest(unittest.TestCase):
@@ -308,6 +717,15 @@ class ListenerTest(unittest.TestCase):
             code, _, err = fixture.run()
             self.assertEqual(code, 2)
             self.assertEqual(err, listener.wake_line(ROOM, 42, fixture.cli))
+            first, second = fixture.waits_run()
+            self.assertGreaterEqual(second["at"] - first["at"], 5)
+
+    def test_a_plain_waiter_that_exits_with_nothing_does_not_spin(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{}, {"stdout": message()}])
+            fixture.write_mapping()
+            code, _, err = fixture.run()
+            self.assertEqual(code, 2)
             first, second = fixture.waits_run()
             self.assertGreaterEqual(second["at"] - first["at"], 5)
 
@@ -607,6 +1025,17 @@ class ListenerTest(unittest.TestCase):
             process.communicate(timeout=15)
             self.assertEqual(process.returncode, 2)
             self.assertEqual(len(fixture.waits_run()), 1)
+
+    def test_a_failure_exits_0_and_names_itself_on_stderr(self):
+        with tempfile.TemporaryDirectory() as root:
+            fixture = Fixture(root, [{"stdout": message()}])
+            fixture.write_mapping()
+            (fixture.home / ".cowchat" / "hosted-bot.json").write_text("not JSON")
+            code, out, err = fixture.run()
+            self.assertEqual((code, out), (0, ""))
+            self.assertTrue(err.startswith("Cowchat listener: JSONDecodeError: "), err)
+            self.assertEqual(err.count("\n"), 1)
+            self.assertEqual(fixture.waits_run(), [])
 
     def test_no_mapping_means_no_listener(self):
         with tempfile.TemporaryDirectory() as root:

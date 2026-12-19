@@ -1,5 +1,7 @@
 import fcntl
+import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -16,8 +19,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 # These tests run as an interactive Claude Code session would. A test run
-# started from `claude -p` would otherwise switch the listener off.
-for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID"):
+# started from `claude -p` would otherwise switch the listener off, and one
+# started from a live session's COWCHAT_HOME would use that session's files.
+for variable in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "COWCHAT_HOME"):
     os.environ.pop(variable, None)
 spec = importlib.util.spec_from_file_location("cowchat_claude_hook", ROOT / "hooks/session.py")
 hook = importlib.util.module_from_spec(spec)
@@ -29,15 +33,22 @@ spec.loader.exec_module(hook)
 FAKE_CLI = (
     "#!/usr/bin/env python3\n"
     "import json,os,sys\n"
-    "if '--help' in sys.argv: sys.exit(0)\n"
+    "if '--help' in sys.argv: print(os.getenv('HELP_FLAGS','')); sys.exit(int(os.getenv('HELP_CODE','0')))\n"
     "with open(os.environ['CALLS'], 'a') as out:\n"
-    "  out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE')})+'\\n')\n"
+    "  out.write(json.dumps({'args':sys.argv[1:],'file':os.getenv('COWCHAT_SESSION_FILE'),'cli':sys.argv[0],"
+    "'wake_env':os.getenv('COWCHAT_WAKE'),'cowchat_home':os.getenv('COWCHAT_HOME'),"
+    "'orca':any(k.startswith('ORCA_') for k in os.environ)})+'\\n')\n"
     "error = os.getenv('START_ERROR')\n"
+    "if '--wake' in sys.argv and os.getenv('REFUSE_WAKE'):\n"
+    "  print('Error: session creation failed: 403 Forbidden',file=sys.stderr); sys.exit(1)\n"
     "if 'start' in sys.argv and error and not os.getenv('COWCHAT_SESSION_FILE'):\n"
     "  print(error, file=sys.stderr); sys.exit(1)\n"
     "if 'start' in sys.argv and os.getenv('COWCHAT_SESSION_FILE') and os.getenv('FAIL_RESUME'):\n"
     "  print('session heartbeat failed: 404 Not Found',file=sys.stderr); sys.exit(1)\n"
-    "if 'start' in sys.argv: print(json.dumps({'session_file':os.environ['MOCK_SESSION_FILE'],'room_id':'room-1','room_name':'work'}))\n"
+    "if 'start' in sys.argv and os.getenv('REFUSE') == sys.argv[sys.argv.index('--id')+1]:\n"
+    "  print('session creation failed: 409 Conflict',file=sys.stderr); sys.exit(1)\n"
+    "if 'start' in sys.argv: print(json.dumps({'session_file':os.environ['MOCK_SESSION_FILE'],'room_id':'room-1',"
+    "'room_name':'hostile room','wake':json.loads(os.getenv('SAVED_WAKE','null'))}))\n"
 )
 
 
@@ -68,6 +79,16 @@ class Home:
             text=True, capture_output=True, env=self.env, check=True,
         )
 
+    def start_with_terminal(self, variables):
+        # Supply a synthetic terminal handle to the hook in this process.
+        # No child process should inherit an Orca binding.
+        env = {k: v for k, v in self.env.items()
+               if not k.startswith("ORCA_") and k != "__CFBundleIdentifier"}
+        with patch.dict(os.environ, {**env, **variables}, clear=True), \
+                patch("sys.stdout", new_callable=io.StringIO) as output:
+            hook.hook_main("start", {"session_id": self.identifier, "cwd": str(self.home)})
+            return output.getvalue()
+
     def invocations(self):
         if not self.calls.exists():
             return []
@@ -86,6 +107,169 @@ class Home:
 
 def started_id(call):
     return call["args"][call["args"].index("--id") + 1]
+
+
+class WakeLaunchTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Home(temporary.name)
+        self.requests = []
+        requests = self.requests
+
+        class Capabilities(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("x-cowchat-key")))
+                self.send_response(self.server.status)
+                self.end_headers()
+                self.wfile.write(self.server.body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Capabilities)
+        server.body = b'{"session_wake":1}'
+        server.status = 200
+        self.server = server
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        (self.home.home / ".cowchat/hosted-bot.json").write_text(json.dumps({
+            "url": f"ws://127.0.0.1:{server.server_port}/ws", "api_key": "mint-secret"}))
+        self.home.env.update(HELP_FLAGS="--wake --roundup-minutes", COWCHAT_WAKE="roundup")
+
+    def start(self):
+        result = self.home.event("start")
+        self.assertEqual(result.stderr, "")
+        context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertNotIn("hostile room", context)
+        return context
+
+    def test_no_launch_request_leaves_the_default_to_the_server(self):
+        del self.home.env["COWCHAT_WAKE"]
+        self.assertNotIn("Couldn't", self.start())
+        call, = self.home.invocations()
+        self.assertNotIn("--wake", call["args"])
+        self.assertNotIn("--roundup-minutes", call["args"])
+
+    def test_forbidden_choice_retries_the_same_id_without_flags(self):
+        self.home.env.update(REFUSE_WAKE="1", COWCHAT_ROUNDUP_MINUTES="30")
+        self.assertIn("Couldn't save the requested roundup. Using mentions only.", self.start())
+        first, second = self.home.invocations()
+        self.assertEqual(first["args"][-4:], ["--wake", "roundup", "--roundup-minutes", "30"])
+        self.assertEqual(first["args"][:-4], second["args"])
+        self.assertEqual(self.home.mapping()[1]["id"], started_id(first))
+
+    def test_help_retries_one_timeout(self):
+        ready = subprocess.CompletedProcess([], 0, "--session-wake", "")
+        timeout = subprocess.TimeoutExpired("cowchat", 2)
+        with patch.object(subprocess, "run", side_effect=[timeout, ready]) as probe:
+            self.assertEqual(hook.help_text("cowchat", "wait"), ready.stdout)
+            self.assertEqual(probe.call_count, 2)
+        with patch.object(subprocess, "run", side_effect=timeout) as probe:
+            self.assertIsNone(hook.help_text("cowchat", "wait"))
+            self.assertEqual(probe.call_count, 2)
+
+    def test_capability_retries_one_timeout(self):
+        url = f"ws://127.0.0.1:{self.server.server_port}/ws"
+        connection = hook.http.client.HTTPConnection
+        with patch.object(hook.http.client, "HTTPConnection",
+                          side_effect=[TimeoutError(), connection("127.0.0.1", self.server.server_port)]) as probe:
+            self.assertTrue(hook.server_wakes(url))
+            self.assertEqual(probe.call_count, 2)
+        # No answer is None, so the listener asks again soon. A refusal is False.
+        with patch.object(hook.http.client, "HTTPConnection", side_effect=TimeoutError) as probe:
+            self.assertIsNone(hook.server_wakes(url))
+            self.assertEqual(probe.call_count, 2)
+        self.server.status = 503
+        self.assertIsNone(hook.server_wakes(url))
+        self.server.status = 404
+        self.assertIs(hook.server_wakes(url), False)
+        self.server.status, self.server.body = 200, b"{}"
+        self.assertIs(hook.server_wakes(url), False)
+
+    def test_machine_dispatch_only_applies_to_first_creation(self):
+        home = self.home
+        home.env.update(COWCHAT_ROUNDUP_MINUTES="30",
+                        SAVED_WAKE='{"mode":"roundup","roundup_minutes":30}')
+        self.assertNotIn("Couldn't", self.start())
+        first, = home.invocations()
+        self.assertEqual(first["args"][-4:], ["--wake", "roundup", "--roundup-minutes", "30"])
+        self.assertIsNone(first["wake_env"])
+        self.assertEqual(self.requests, [("/social/v1/capabilities", None)])
+        mapping, original = home.mapping()
+        self.assertEqual(original["wake_file"], str(mapping.with_suffix(".wake.sqlite")))
+        self.assertIn(f"export COWCHAT_WAKE_FILE={original['wake_file']}\n", home.env_file.read_text())
+        home.env.update(COWCHAT_WAKE="all", SAVED_WAKE='{"mode":"mentions"}')
+        del home.env["COWCHAT_ROUNDUP_MINUTES"]
+        self.start()
+        _, resumed = home.mapping()
+        self.assertNotEqual(resumed["launch_id"], original["launch_id"])
+        self.assertEqual(resumed["wake_file"], original["wake_file"])
+        home.env.update(FAIL_RESUME="1", REFUSE=original["id"])
+        self.start()
+        _, replacement = home.mapping()
+        for key in ("id", "cursor", "wake_file"):
+            self.assertNotEqual(replacement[key], original[key])
+        self.assertEqual(len(home.invocations()), 5)
+        for call in home.invocations()[1:]:
+            self.assertNotIn("--wake", call["args"])
+            self.assertNotIn("--roundup-minutes", call["args"])
+            self.assertIsNone(call["wake_env"])
+
+    def test_old_bundled_helper_still_registers(self):
+        home = self.home.home
+        app = home / "Older Cowchat.app/Contents/Helpers/cowchat"
+        app.parent.mkdir(parents=True)
+        app.write_text(FAKE_CLI.replace("os.getenv('HELP_FLAGS','')", "'--wake'"))
+        app.chmod(0o700)
+        binding = home / ".cowchat/app-cli-binary"
+        binding.write_text(str(app))
+        binding.chmod(0o600)
+        self.assertIn("Couldn't save the requested roundup. Using mentions only.", self.start())
+        call, = self.home.invocations()
+        self.assertEqual(call["cli"], str(app))
+        self.assertNotIn("--wake", call["args"])
+
+    def test_failed_capability_probe_names_the_requested_choice(self):
+        self.home.env["COWCHAT_WAKE"] = "all"
+        self.server.body = b'not JSON'
+        self.assertIn("Couldn't save the requested every-message setting. Using mentions only.", self.start())
+        self.assertNotIn("--wake", self.home.invocations()[0]["args"])
+
+    def test_failed_cli_probe_keeps_the_old_arguments(self):
+        self.home.env["HELP_CODE"] = "2"
+        self.assertIn("Couldn't save the requested roundup. Using mentions only.", self.start())
+        self.assertNotIn("--wake", self.home.invocations()[0]["args"])
+
+    def test_unconfirmed_choice_and_default_interval(self):
+        self.assertIn("Couldn't confirm whether the requested roundup was saved.", self.start())
+        self.assertEqual(self.home.invocations()[0]["args"][-2:], ["--roundup-minutes", "60"])
+        self.assertIn("Using mentions only", hook.check_choice(
+            ["--wake", "roundup", "--roundup-minutes", "60"], {"wake": {"mode": "mentions"}}))
+
+    def test_prune_respects_reader_lock_and_removes_sqlite_side_files(self):
+        self.start()
+        mapping, saved = self.home.mapping()
+        old = time.time() - hook.UNUSED_SECONDS - 1
+        os.utime(mapping, (old, old))
+        files = [Path(saved["wake_file"] + suffix) for suffix in
+                 ("", ".lock", ".use.lock", "-journal", "-wal", "-shm")]
+        for path in files:
+            path.touch(mode=0o600)
+        abandoned = mapping.parent / "previous.wake.sqlite-journal"
+        abandoned.touch(mode=0o600)
+        os.utime(abandoned, (old, old))
+        with files[2].open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            hook.prune(mapping.parent, None)
+            self.assertFalse(abandoned.exists())
+            self.assertTrue(all(p.exists() for p in files))
+            self.assertTrue(mapping.exists())
+        hook.prune(mapping.parent, None)
+        self.assertFalse(any(p.exists() for p in files))
 
 
 class SessionHookTest(unittest.TestCase):
@@ -123,6 +307,35 @@ class SessionHookTest(unittest.TestCase):
                     hook.cowchat_binary()
                 config.unlink()
                 self.assertEqual(hook.cowchat_binary(), "cowchat")
+
+    def test_cowchat_home_takes_the_place_of_the_home_folders_cowchat(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Home(temporary)
+            moved = home.home / "live" / ".cowchat"
+            moved.mkdir(parents=True)
+            (home.home / ".cowchat" / "hosted-bot.json").rename(moved / "hosted-bot.json")
+            home.env["COWCHAT_HOME"] = str(moved)
+            started = home.event("start")
+            self.assertIn("additionalContext", started.stdout)
+            (mapping,) = (moved / "claude-sessions").glob("*.json")
+            self.assertEqual(json.loads(mapping.read_text())["room_id"], "room-1")
+            self.assertEqual(list((home.home / ".cowchat").iterdir()), [])
+            # The CLI it runs reads the same folder.
+            self.assertEqual(home.invocations()[0]["cowchat_home"], str(moved))
+            cli = home.home / "Cowchat.app/Contents/Helpers/cowchat"
+            cli.parent.mkdir(parents=True)
+            cli.write_text("#!/bin/sh\n")
+            cli.chmod(0o700)
+            (moved / "app-cli-binary").write_text(str(cli))
+            (moved / "app-cli-binary").chmod(0o600)
+            with patch.object(hook.Path, "home", return_value=home.home):
+                with patch.dict(os.environ, {"COWCHAT_HOME": str(moved)}):
+                    self.assertEqual(hook.cowchat_binary(), str(cli))
+                with patch.dict(os.environ, {"COWCHAT_HOME": "live/.cowchat"}):
+                    self.assertEqual(hook.cowchat_home(), Path.cwd() / "live" / ".cowchat")
+                with patch.dict(os.environ, {"COWCHAT_HOME": ""}):
+                    self.assertEqual(hook.cowchat_home(), home.home / ".cowchat")
+                    self.assertEqual(hook.cowchat_binary(), "cowchat")
 
     def test_start_presence_end_and_resume_keep_one_session_id(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -194,24 +407,21 @@ class SessionHookTest(unittest.TestCase):
         for variables, expected in cases:
             with self.subTest(variables=variables), tempfile.TemporaryDirectory() as temporary:
                 home = Home(temporary)
-                for name in ("ORCA_TERMINAL_HANDLE", "__CFBundleIdentifier"):
-                    home.env.pop(name, None)
-                home.env.update(variables)
-                started = home.event("start")
+                started = home.start_with_terminal(variables)
                 path, record = home.mapping()
                 self.assertEqual(record["terminal"], expected)
                 self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
                 for value in filter(None, variables.values()):
-                    self.assertNotIn(value, started.stdout)
+                    self.assertNotIn(value, started)
                     for call in home.invocations():
+                        self.assertFalse(call["orca"])
                         self.assertNotIn(value, " ".join(call["args"]))
 
     def test_a_record_from_before_the_terminal_gains_it_at_the_next_start(self):
         with tempfile.TemporaryDirectory() as temporary:
             home = Home(temporary)
-            home.env["ORCA_TERMINAL_HANDLE"] = "term_abc-123"
-            home.env.pop("__CFBundleIdentifier", None)
-            home.event("start")
+            terminal = {"ORCA_TERMINAL_HANDLE": "term_abc-123"}
+            home.start_with_terminal(terminal)
             path, record = home.mapping()
             # The record as the hook before this change wrote it.
             del record["terminal"]
@@ -222,7 +432,7 @@ class SessionHookTest(unittest.TestCase):
             _, ended = home.mapping()
             self.assertNotIn("terminal", ended)
             self.assertTrue(ended["ended"])
-            home.event("start")
+            home.start_with_terminal(terminal)
             _, resumed = home.mapping()
             self.assertEqual(resumed["terminal"], {"orca_handle": "term_abc-123"})
             self.assertEqual(resumed["id"], record["id"])
@@ -391,6 +601,23 @@ class SessionHookTest(unittest.TestCase):
             self.assertIn("--cursor-file", text)
             self.assertNotIn("A Cowchat hook listens", text)
 
+    def test_failed_first_registration_leaves_no_permanent_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Home(temporary)
+            home.env["START_ERROR"] = "session creation failed: 503"
+            home.event("start")
+            records = home.home / ".cowchat/claude-sessions"
+            lock = hook.registration_lock(hook.private_mapping(records, home.identifier))
+            self.assertFalse(hook.locked(lock))
+            old = time.time() - 31 * 24 * 3600
+            os.utime(lock, (old, old))
+            with lock.open() as retry:
+                fcntl.flock(retry, fcntl.LOCK_EX)
+                hook.prune(records, None)
+                self.assertTrue(lock.exists())
+            hook.prune(records, None)
+            self.assertFalse(lock.exists())
+
     def test_mappings_unused_for_thirty_days_are_removed_unless_in_use(self):
         with tempfile.TemporaryDirectory() as temporary:
             records = Path(temporary)
@@ -404,6 +631,7 @@ class SessionHookTest(unittest.TestCase):
                 cursor.write_text("{}")
                 Path(f"{cursor}.lock").write_text("")
                 hook.listener_lock(mapping).write_text("")
+                hook.registration_lock(mapping).write_text("")
                 if name != "recent":
                     os.utime(mapping, (old, old))
                 (kept if name != "idle" else removed).append(mapping)

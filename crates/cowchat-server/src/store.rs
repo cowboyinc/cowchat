@@ -57,6 +57,21 @@ pub struct AppendResult {
     pub inserted: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HistoryRange {
+    /// The original history request, ordered by timestamp and insertion order.
+    LatestByTime,
+    LatestBySeq,
+    Since(i64),
+    Before(i64),
+}
+
+pub(crate) enum RoomHistory {
+    NotFound,
+    Private,
+    Messages(Vec<ChatMessage>),
+}
+
 impl MessageAppend<'_> {
     fn digest(&self) -> Result<Vec<u8>, StoreError> {
         // Display name is authenticated presentation state, not retry identity.
@@ -1049,6 +1064,29 @@ impl Store {
         Ok(seq)
     }
 
+    /// Check access and read the page under the same lock, including when
+    /// continuing a previous read. A failed access query is a storage error.
+    pub(crate) fn room_history(
+        &self,
+        room_id: &str,
+        key: &str,
+        range: HistoryRange,
+        limit: u32,
+    ) -> Result<RoomHistory, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let Some(room) = query_room_by_id(&conn, room_id)? else {
+            return Ok(RoomHistory::NotFound);
+        };
+        match social::room_access(&conn, room_id, key)? {
+            Some(false) => return Ok(RoomHistory::NotFound),
+            None if room.visibility != "public" => return Ok(RoomHistory::Private),
+            _ => {}
+        }
+        Ok(RoomHistory::Messages(query_history(
+            &conn, room_id, range, limit,
+        )?))
+    }
+
     /// Sequence cursor avoids losing messages with identical timestamps when
     /// transport-size limits split a backwards history page.
     pub fn get_history_before_seq(
@@ -1058,13 +1096,7 @@ impl Store {
         before_seq: i64,
     ) -> Result<Vec<ChatMessage>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT message_id,room_id,agent_id,agent_name,content,reply_to_message,metadata,created_at,seq
-            FROM messages WHERE room_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3")?;
-        let mut rows = stmt
-            .query_map(params![room, before_seq, limit], map_message_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.reverse();
-        Ok(rows)
+        query_history(&conn, room, HistoryRange::Before(before_seq), limit)
     }
 
     pub fn get_history(
@@ -1133,16 +1165,7 @@ impl Store {
         let mut messages = Vec::new();
 
         if let Some(seq_floor) = since_seq {
-            let mut stmt = conn.prepare(
-                "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
-                 FROM messages WHERE room_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![room_id, seq_floor, limit], map_message_row)?;
-            for row in rows {
-                messages.push(row?);
-            }
-            return Ok(messages);
+            return query_history(&conn, room_id, HistoryRange::Since(seq_floor), limit);
         }
 
         if let Some(since_id) = since {
@@ -1162,30 +1185,18 @@ impl Store {
             return Ok(messages);
         }
 
-        match before {
-            Some(before_ts) => {
-                let ts_str = before_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-                let mut stmt = conn.prepare(
-                    "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
-                     FROM messages WHERE room_id = ?1 AND created_at < ?2
-                     ORDER BY created_at DESC, rowid DESC LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![room_id, ts_str, limit], map_message_row)?;
-                for row in rows {
-                    messages.push(row?);
-                }
-            }
-            None => {
-                let mut stmt = conn.prepare(
-                    "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
-                     FROM messages WHERE room_id = ?1
-                     ORDER BY created_at DESC, rowid DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![room_id, limit], map_message_row)?;
-                for row in rows {
-                    messages.push(row?);
-                }
-            }
+        let Some(before_ts) = before else {
+            return query_history(&conn, room_id, HistoryRange::LatestByTime, limit);
+        };
+        let ts_str = before_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let mut stmt = conn.prepare(
+            "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
+             FROM messages WHERE room_id = ?1 AND created_at < ?2
+             ORDER BY created_at DESC, rowid DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![room_id, ts_str, limit], map_message_row)?;
+        for row in rows {
+            messages.push(row?);
         }
 
         // Return in chronological order
@@ -2751,12 +2762,39 @@ fn map_vote_meta_row(row: &rusqlite::Row) -> rusqlite::Result<VoteMeta> {
     })
 }
 
+fn query_history(
+    conn: &Connection,
+    room: &str,
+    range: HistoryRange,
+    limit: u32,
+) -> Result<Vec<ChatMessage>, StoreError> {
+    let (selection, bound) = match range {
+        HistoryRange::LatestByTime => ("ORDER BY created_at DESC, rowid DESC", None),
+        HistoryRange::LatestBySeq => ("ORDER BY seq DESC", None),
+        HistoryRange::Since(seq) => ("AND seq > ?3 ORDER BY seq ASC", Some(seq)),
+        HistoryRange::Before(seq) => ("AND seq < ?3 ORDER BY seq DESC", Some(seq)),
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
+         FROM messages WHERE room_id = ?1 {selection} LIMIT ?2"
+    ))?;
+    let rows = match bound {
+        Some(seq) => stmt.query_map(params![room, limit, seq], map_message_row)?,
+        None => stmt.query_map(params![room, limit], map_message_row)?,
+    };
+    let mut messages = rows.collect::<Result<Vec<_>, _>>()?;
+    if !matches!(range, HistoryRange::Since(_)) {
+        messages.reverse();
+    }
+    Ok(messages)
+}
+
 fn map_message_row(row: &rusqlite::Row) -> rusqlite::Result<ChatMessage> {
     let metadata_str: String = row.get(6)?;
     let metadata: serde_json::Value =
         serde_json::from_str(&metadata_str).unwrap_or(serde_json::json!({}));
     let ts_str: String = row.get(7)?;
-    let seq: i64 = row.get(8).unwrap_or(0);
+    let seq: i64 = row.get(8)?;
 
     Ok(ChatMessage {
         key_epoch: None,
