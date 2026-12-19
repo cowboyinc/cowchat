@@ -283,7 +283,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tcp_addr: if no_tcp { None } else { Some(tcp) },
                         http_addr: http.clone(),
                         db_path: db,
-                        auth_key_path: key_file,
+                        auth_key_path: key_file.clone(),
                         no_auth,
                         allow_keyless_local: !require_local_auth,
                         allow_private_webhooks,
@@ -308,8 +308,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if http.is_some() {
                             log::info!(
-                                "API key for remote HTTP/WebSocket clients: {}",
-                                server.api_key()
+                                "Remote HTTP/WebSocket clients need the API key in {}",
+                                key_file.display()
                             );
                         }
                     }
