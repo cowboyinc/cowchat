@@ -42,7 +42,7 @@ Branch `pmandia/mac-fixes`, worktree `mac-fixes`, on top of `pmandia/codex-wake`
 - `swift test` for CowchatMac and CowchatKit, with DEVELOPER_DIR set to Xcode.
 - New scenes in `scripts/mac-screens.py` (`:1427-1448, 1465-1481` today pick only the newest request and capture New bot at one size): the older request selected, a three-line draft, a Team branch with waiting and working sessions, the New bot warning wide and narrow, and an empty ordinary room beside an empty session room. Each in light and dark, with `-debugAppearance` and `caffeinate`, and no open menus.
 - One Fable and Astra review of the branch and its captures, then one fix round.
-- Off limits: the real `~/.cowchat`, `~/.claude`, `~/.codex`, the Keychain, the CowchatMac defaults domain and Patrick's Codex daemon. Launches drop every `ORCA_*` variable. Commits use `git -c user.name=Patrick -c user.email=pmandia@me.com`.
+- Off limits: the real `~/.cowchat`, `~/.claude`, `~/.codex`, the Keychain, the CowchatMac defaults domain and Patrick's Codex daemon. Launches drop every `ORCA_*` variable.
 
 ## Needs Patrick
 
