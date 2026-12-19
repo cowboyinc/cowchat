@@ -1430,6 +1430,13 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    /// Whether connecting to `url` means leaving the signed-in account, which belongs to another server.
+    func switchNeedsSignOut(url: String) -> Bool {
+        guard let session = social.savedSession,
+              let candidate = try? ConnectionProfile.cowchatCloud(urlString: url, apiKey: "-") else { return false }
+        return candidate.endpointURL != session.endpoint
+    }
+
     @discardableResult
     func saveGlobalConfiguration(url: String, apiKey: String) -> Bool {
         globalSetupError = nil
