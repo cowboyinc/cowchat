@@ -103,24 +103,66 @@ public struct SocialRoom: Decodable, Identifiable {
         }
     }
 
+    /// A teammate's conversation with one session (Google teams plan, T3): who asked, the session, with its full
+    /// `session:` prefix, and whether its owner has approved. Until then the server refuses messages in the room.
+    public struct Conversation: Decodable, Equatable {
+        public let requesterId: String
+        public let sessionId: String
+        /// `requested` or `approved`.
+        public let state: String
+        public let teamId: String?
+        /// The session's folder, branch and harness (`claude-code` or `codex`), from a server that sends them. An
+        /// older server sends none.
+        public let sessionFolder: String?
+        public let sessionBranch: String?
+        public let sessionHarness: String?
+        /// Whether the session has ended, after which the server refuses a message that mentions it. Missing reads as
+        /// false.
+        public let sessionEnded: Bool?
+
+        public init(requesterId: String, sessionId: String, state: String, teamId: String? = nil,
+                    sessionFolder: String? = nil, sessionBranch: String? = nil, sessionHarness: String? = nil,
+                    sessionEnded: Bool? = nil) {
+            self.requesterId = requesterId
+            self.sessionId = sessionId
+            self.state = state
+            self.teamId = teamId
+            self.sessionFolder = sessionFolder
+            self.sessionBranch = sessionBranch
+            self.sessionHarness = sessionHarness
+            self.sessionEnded = sessionEnded
+        }
+
+        public var isApproved: Bool { state == "approved" }
+        public var hasEnded: Bool { sessionEnded == true }
+    }
+
     public let roomId: String
     public let name: String
+    /// The room's owner. In a conversation room, the session's owner.
     public let ownerId: String
-    /// "session" or "company" (Chad's task 4), or nil for any other room.
+    /// "session", "company", "chat" or "conversation" (Chad's task 4; Google teams plan, T3), or nil for any other
+    /// room.
     public var kind: String?
     public var session: Session?
+    public var conversation: Conversation?
     public var id: String { roomId }
 
-    public init(roomId: String, name: String, ownerId: String, kind: String? = nil, session: Session? = nil) {
+    public init(roomId: String, name: String, ownerId: String, kind: String? = nil, session: Session? = nil,
+                conversation: Conversation? = nil) {
         self.roomId = roomId
         self.name = name
         self.ownerId = ownerId
         self.kind = kind
         self.session = session
+        self.conversation = conversation
     }
 
     /// Whether the room was made for one session, which is what makes an agent's marked message count in the Inbox.
     public var isSessionRoom: Bool { kind == "session" }
+
+    /// Whether the room is a teammate's conversation with one session, which both people can only leave.
+    public var isConversation: Bool { kind == "conversation" }
 }
 public struct SocialRoomInvitation: Decodable, Identifiable {
     public let id: String
@@ -154,7 +196,35 @@ public struct SocialRoomInvitation: Decodable, Identifiable {
         self.createdAt = createdAt
     }
 }
+/// The saved choice for shared rooms. Keep unfamiliar modes readable as strings.
+public struct SocialWake: Decodable, Equatable {
+    public let mode: String
+    public let roundupMinutes: Int?
+    /// Sessions created before the server recorded changes have neither field until the first edit.
+    public let setBy: String?
+    public let setAt: String?
+
+    public init(mode: String, roundupMinutes: Int? = nil, setBy: String? = nil, setAt: String? = nil) {
+        self.mode = mode
+        self.roundupMinutes = roundupMinutes
+        self.setBy = setBy
+        self.setAt = setAt
+    }
+}
 public struct SocialParticipants: Decodable {
+    public struct SessionWake: Decodable, Equatable {
+        public let harness: String
+        public let wake: SocialWake
+        /// A recent versioned heartbeat applies to the session across all rooms.
+        public let supported: Bool
+
+        public init(harness: String, wake: SocialWake, supported: Bool) {
+            self.harness = harness
+            self.wake = wake
+            self.supported = supported
+        }
+    }
+
     public let roomId: String
     public let name: String
     public let ownerId: String
@@ -162,9 +232,13 @@ public struct SocialParticipants: Decodable {
     public let encrypted: Bool
     public let slackConnected: Bool
     public let members: [SocialAccount]
-    public let agents: [SocialAgent]
+    public internal(set) var agents: [SocialAgent]
 
-    public init(roomId: String, name: String, ownerId: String, historyPolicy: String, encrypted: Bool, slackConnected: Bool, members: [SocialAccount], agents: [SocialAgent]) {
+    /// Keyed by admitted session ID. Older servers omit the map.
+    public internal(set) var sessionWakes: [String: SessionWake]?
+
+    public init(roomId: String, name: String, ownerId: String, historyPolicy: String, encrypted: Bool, slackConnected: Bool,
+                members: [SocialAccount], agents: [SocialAgent], sessionWakes: [String: SessionWake]? = nil) {
         self.roomId = roomId
         self.name = name
         self.ownerId = ownerId
@@ -173,10 +247,25 @@ public struct SocialParticipants: Decodable {
         self.slackConnected = slackConnected
         self.members = members
         self.agents = agents
+        self.sessionWakes = sessionWakes
     }
 }
 public struct SocialMe: Decodable {
-    public struct Identity: Decodable, Equatable { public let provider: String; public let subject: String; public let label: String }
+    public struct Identity: Decodable, Equatable {
+        public let provider: String
+        public let subject: String
+        public let label: String
+        /// The identity's email, from a server that records it (Google teams plan, T1), which tells two Google accounts
+        /// with the same name apart. Nil from an older server, and for an identity that hasn't signed in since.
+        public let email: String?
+
+        public init(provider: String, subject: String, label: String, email: String? = nil) {
+            self.provider = provider
+            self.subject = subject
+            self.label = label
+            self.email = email
+        }
+    }
     public let account: SocialAccount
     public let identities: [Identity]
 
@@ -194,15 +283,17 @@ public struct SocialCapabilities: Decodable {
     /// True when the server strips the `sender_account_id` and `sender_harness` a client sends with a message and
     /// stamps its own. A server from before it sends none, and may pass on what the client sent.
     public let senderStamps: Bool?
+    public let sessionWake: Int?
 
     public init(providers: [String], setupVersion: Int?, handleAvailability: Bool?, friendLinks: Bool?, setupHandle: Bool?,
-                senderStamps: Bool? = nil) {
+                senderStamps: Bool? = nil, sessionWake: Int? = nil) {
         self.providers = providers
         self.setupVersion = setupVersion
         self.handleAvailability = handleAvailability
         self.friendLinks = friendLinks
         self.setupHandle = setupHandle
         self.senderStamps = senderStamps
+        self.sessionWake = sessionWake
     }
 }
 public struct SocialHandleAvailability: Decodable { public let handle: String; public let available: Bool; public let valid: Bool; public init(handle: String, available: Bool, valid: Bool) { self.handle = handle; self.available = available; self.valid = valid } }

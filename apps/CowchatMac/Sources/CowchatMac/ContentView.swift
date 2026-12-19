@@ -26,7 +26,9 @@ struct ContentView: View {
             }
 
             Group {
-                switch MainArea.content(page: workspace.page, selectedRoom: store.selectedRoom) {
+                switch MainArea.content(page: workspace.page, selectedRoom: store.selectedRoom,
+                                        conversationEnded: store === workspace.accountGlobal
+                                            && workspace.endedConversationID != nil) {
                 case .page(.inbox):
                     InboxPage(inbox: workspace.inbox, sessions: workspace.liveSessions, social: workspace.social,
                               isSidebarVisible: $isSidebarVisible)
@@ -38,6 +40,8 @@ struct ContentView: View {
                 case .chat(let room):
                     ChatRoomView(room: room, isSidebarVisible: $isSidebarVisible)
                         .id(room.id)
+                case .ended:
+                    EndedConversationView()
                 case .empty:
                     EmptyChatView()
                 }
@@ -282,17 +286,35 @@ struct RoomReadyNotice: View {
     }
 }
 
-/// What the window's main area draws: a page chosen from the sidebar, the selected room's chat, or the empty state.
-/// The lobby is an ordinary room and opens as a chat (Patrick removed the Lobby page, 2 November).
+/// What the window's main area draws: a page chosen from the sidebar, the selected room's chat, the line saying the
+/// conversation that was open ended, or the empty state. The lobby is an ordinary room and opens as a chat (Patrick
+/// removed the Lobby page, 2 November).
 enum MainArea: Equatable {
     case page(WorkspaceStore.Page)
     case chat(Room)
+    case ended
     case empty
 
-    static func content(page: WorkspaceStore.Page?, selectedRoom: Room?) -> MainArea {
+    static func content(page: WorkspaceStore.Page?, selectedRoom: Room?, conversationEnded: Bool = false) -> MainArea {
         if let page { return .page(page) }
         if let selectedRoom { return .chat(selectedRoom) }
-        return .empty
+        return conversationEnded ? .ended : .empty
+    }
+}
+
+/// The place of a teammate's conversation that ended while it was open, until another room opens: the empty room's icon
+/// and its title, saying so. Its history went with it.
+struct EndedConversationView: View {
+    var body: some View {
+        VStack(spacing: 10) {
+            GallopIconView(icon: .message, fallbackSystemName: "bubble.left", size: 24)
+                .foregroundStyle(SemanticColor.iconTertiary)
+            Text(WorkspaceStore.conversationEndedLine)
+                .gallopText(.h5, color: SemanticColor.textPrimary)
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(SemanticColor.surface500)
     }
 }
 

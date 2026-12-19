@@ -18,6 +18,7 @@ use crate::connection::{matches_room_owner, LEGACY_UNOWNED_OWNER_KEY};
 
 pub struct Store {
     pub(crate) social_configuration: std::sync::OnceLock<Option<crate::social::Configuration>>,
+    pub(crate) ended_conversations: Mutex<Vec<social::EndedConversation>>,
     tag_extraction: std::sync::OnceLock<crate::tags::TagExtraction>,
     conn: Mutex<Connection>,
     pub(crate) artifact_changes: tokio::sync::watch::Sender<()>,
@@ -55,6 +56,21 @@ pub struct MessageAppend<'a> {
 pub struct AppendResult {
     pub message: ChatMessage,
     pub inserted: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HistoryRange {
+    /// The original history request, ordered by timestamp and insertion order.
+    LatestByTime,
+    LatestBySeq,
+    Since(i64),
+    Before(i64),
+}
+
+pub(crate) enum RoomHistory {
+    NotFound,
+    Private,
+    Messages(Vec<ChatMessage>),
 }
 
 impl MessageAppend<'_> {
@@ -162,6 +178,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             social_configuration: std::sync::OnceLock::new(),
+            ended_conversations: Mutex::new(Vec::new()),
             tag_extraction: std::sync::OnceLock::new(),
             artifact_changes: tokio::sync::watch::channel(()).0,
             grants: DashMap::new(),
@@ -203,6 +220,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             social_configuration: std::sync::OnceLock::new(),
+            ended_conversations: Mutex::new(Vec::new()),
             tag_extraction: std::sync::OnceLock::new(),
             artifact_changes: tokio::sync::watch::channel(()).0,
             grants: DashMap::new(),
@@ -950,6 +968,9 @@ impl Store {
                 inserted: false,
             });
         }
+        // Decisions and thinking pulses also append messages. Check the
+        // approval under the same lock that assigns the message sequence.
+        social::check_conversation_write(&tx, append.room_id)?;
         actor_work::validate_reply(&tx, append)?;
         // Pre-upgrade messages have no receipt or durable mentions. Never guess
         // their equality or let their IDs be reused while the row is retained.
@@ -1049,6 +1070,29 @@ impl Store {
         Ok(seq)
     }
 
+    /// Check access and read the page under the same lock, including when
+    /// continuing a previous read. A failed access query is a storage error.
+    pub(crate) fn room_history(
+        &self,
+        room_id: &str,
+        key: &str,
+        range: HistoryRange,
+        limit: u32,
+    ) -> Result<RoomHistory, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let Some(room) = query_room_by_id(&conn, room_id)? else {
+            return Ok(RoomHistory::NotFound);
+        };
+        match social::room_access(&conn, room_id, key)? {
+            Some(false) => return Ok(RoomHistory::NotFound),
+            None if room.visibility != "public" => return Ok(RoomHistory::Private),
+            _ => {}
+        }
+        Ok(RoomHistory::Messages(query_history(
+            &conn, room_id, range, limit,
+        )?))
+    }
+
     /// Sequence cursor avoids losing messages with identical timestamps when
     /// transport-size limits split a backwards history page.
     pub fn get_history_before_seq(
@@ -1058,13 +1102,7 @@ impl Store {
         before_seq: i64,
     ) -> Result<Vec<ChatMessage>, StoreError> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT message_id,room_id,agent_id,agent_name,content,reply_to_message,metadata,created_at,seq
-            FROM messages WHERE room_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3")?;
-        let mut rows = stmt
-            .query_map(params![room, before_seq, limit], map_message_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.reverse();
-        Ok(rows)
+        query_history(&conn, room, HistoryRange::Before(before_seq), limit)
     }
 
     pub fn get_history(
@@ -1133,16 +1171,7 @@ impl Store {
         let mut messages = Vec::new();
 
         if let Some(seq_floor) = since_seq {
-            let mut stmt = conn.prepare(
-                "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
-                 FROM messages WHERE room_id = ?1 AND seq > ?2
-                 ORDER BY seq ASC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![room_id, seq_floor, limit], map_message_row)?;
-            for row in rows {
-                messages.push(row?);
-            }
-            return Ok(messages);
+            return query_history(&conn, room_id, HistoryRange::Since(seq_floor), limit);
         }
 
         if let Some(since_id) = since {
@@ -1162,30 +1191,18 @@ impl Store {
             return Ok(messages);
         }
 
-        match before {
-            Some(before_ts) => {
-                let ts_str = before_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-                let mut stmt = conn.prepare(
-                    "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
-                     FROM messages WHERE room_id = ?1 AND created_at < ?2
-                     ORDER BY created_at DESC, rowid DESC LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![room_id, ts_str, limit], map_message_row)?;
-                for row in rows {
-                    messages.push(row?);
-                }
-            }
-            None => {
-                let mut stmt = conn.prepare(
-                    "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
-                     FROM messages WHERE room_id = ?1
-                     ORDER BY created_at DESC, rowid DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![room_id, limit], map_message_row)?;
-                for row in rows {
-                    messages.push(row?);
-                }
-            }
+        let Some(before_ts) = before else {
+            return query_history(&conn, room_id, HistoryRange::LatestByTime, limit);
+        };
+        let ts_str = before_ts.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let mut stmt = conn.prepare(
+            "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
+             FROM messages WHERE room_id = ?1 AND created_at < ?2
+             ORDER BY created_at DESC, rowid DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![room_id, ts_str, limit], map_message_row)?;
+        for row in rows {
+            messages.push(row?);
         }
 
         // Return in chronological order
@@ -1763,6 +1780,12 @@ impl Store {
 
     // --- Blob attachment operations ---
 
+    // Reject a pending request before looking up attachments or spending an
+    // upload slot. The write checks again under the store lock.
+    pub(crate) fn check_attachment_allowed(&self, room_id: &str) -> Result<(), StoreError> {
+        social::check_conversation_write(&self.conn.lock().unwrap(), room_id)
+    }
+
     /// Directory holding blob bytes (one file per blob_id). May not exist yet.
     pub fn blob_dir(&self) -> &Path {
         &self.blob_dir
@@ -1784,6 +1807,7 @@ impl Store {
         let blob_id = uuid::Uuid::new_v4().to_string();
         let sha256 = crate::auth::sha256_hex(bytes);
         let conn = self.conn.lock().unwrap();
+        social::check_conversation_write(&conn, room_id)?;
         let used: i64 = conn.query_row(
             "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE room_id = ?1",
             params![room_id],
@@ -2751,12 +2775,39 @@ fn map_vote_meta_row(row: &rusqlite::Row) -> rusqlite::Result<VoteMeta> {
     })
 }
 
+fn query_history(
+    conn: &Connection,
+    room: &str,
+    range: HistoryRange,
+    limit: u32,
+) -> Result<Vec<ChatMessage>, StoreError> {
+    let (selection, bound) = match range {
+        HistoryRange::LatestByTime => ("ORDER BY created_at DESC, rowid DESC", None),
+        HistoryRange::LatestBySeq => ("ORDER BY seq DESC", None),
+        HistoryRange::Since(seq) => ("AND seq > ?3 ORDER BY seq ASC", Some(seq)),
+        HistoryRange::Before(seq) => ("AND seq < ?3 ORDER BY seq DESC", Some(seq)),
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT message_id, room_id, agent_id, agent_name, content, reply_to_message, metadata, created_at, seq
+         FROM messages WHERE room_id = ?1 {selection} LIMIT ?2"
+    ))?;
+    let rows = match bound {
+        Some(seq) => stmt.query_map(params![room, limit, seq], map_message_row)?,
+        None => stmt.query_map(params![room, limit], map_message_row)?,
+    };
+    let mut messages = rows.collect::<Result<Vec<_>, _>>()?;
+    if !matches!(range, HistoryRange::Since(_)) {
+        messages.reverse();
+    }
+    Ok(messages)
+}
+
 fn map_message_row(row: &rusqlite::Row) -> rusqlite::Result<ChatMessage> {
     let metadata_str: String = row.get(6)?;
     let metadata: serde_json::Value =
         serde_json::from_str(&metadata_str).unwrap_or(serde_json::json!({}));
     let ts_str: String = row.get(7)?;
-    let seq: i64 = row.get(8).unwrap_or(0);
+    let seq: i64 = row.get(8)?;
 
     Ok(ChatMessage {
         key_epoch: None,
@@ -2796,41 +2847,55 @@ fn backfill_message_seq(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
-/// One-time migration: removes `sender_account_id` and `sender_harness` from
-/// the metadata of messages stored before the server stamped them, when a
-/// client could write either. A marker row stops it running again, because
-/// every message stored after it carries only the server's stamps.
+/// Removes `sender_account_id` and `sender_harness` from a stored message
+/// whose values aren't the ones this server stamped, which its receipt in
+/// `message_appends` keeps. A client could write either field into a message
+/// stored before this server stamped them, or into one stored by an older
+/// server while this one was rolled back, and neither has a receipt with the
+/// stamp. Runs at every start, so a rollback can't leave a forged stamp behind.
+/// A receipt outlives its message, so every message this server stored still
+/// has one.
 fn strip_client_sender_stamps(conn: &Connection) -> Result<(), rusqlite::Error> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);")?;
-    let first_run = tx.execute(
-        "INSERT OR IGNORE INTO store_migrations (name) VALUES ('strip-client-sender-stamps')",
-        [],
-    )? == 1;
-    if first_run {
-        // Stored metadata is serde_json's output, which never escapes these keys.
-        let rows = tx
-            .prepare(
-                "SELECT rowid, metadata FROM messages
-                 WHERE instr(metadata, 'sender_account_id') > 0 OR instr(metadata, 'sender_harness') > 0",
-            )?
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (rowid, text) in rows {
-            let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let Some(fields) = metadata.as_object_mut() else {
-                continue;
-            };
-            let account = fields.remove("sender_account_id").is_some();
-            let harness = fields.remove("sender_harness").is_some();
-            if account || harness {
-                tx.execute(
-                    "UPDATE messages SET metadata = ?2 WHERE rowid = ?1",
-                    params![rowid, metadata.to_string()],
-                )?;
+    // Stored metadata is serde_json's output, which never escapes these keys.
+    let rows = tx
+        .prepare(
+            "SELECT m.rowid, m.metadata, a.sender_account_id, a.sender_harness
+             FROM messages m LEFT JOIN message_appends a ON a.message_id = m.message_id
+             WHERE (instr(m.metadata, 'sender_account_id') > 0 OR instr(m.metadata, 'sender_harness') > 0)
+               AND json_valid(m.metadata)
+               AND (json_extract(m.metadata, '$.sender_account_id') IS NOT a.sender_account_id
+                    OR json_extract(m.metadata, '$.sender_harness') IS NOT a.sender_harness)",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                [
+                    ("sender_account_id", row.get::<_, Option<String>>(2)?),
+                    ("sender_harness", row.get::<_, Option<String>>(3)?),
+                ],
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (rowid, text, stamped) in rows {
+        let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(fields) = metadata.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        for (field, stamp) in stamped {
+            if fields.get(field).and_then(serde_json::Value::as_str) != stamp.as_deref() {
+                changed |= fields.remove(field).is_some();
             }
+        }
+        if changed {
+            tx.execute(
+                "UPDATE messages SET metadata = ?2 WHERE rowid = ?1",
+                params![rowid, metadata.to_string()],
+            )?;
         }
     }
     tx.commit()
@@ -2897,6 +2962,9 @@ pub enum StoreError {
 
     #[error("invalid actor work, duplicate subscription, or missing persisted reply")]
     InvalidActorWork,
+
+    #[error("conversation requires approval")]
+    ConversationNotApproved,
 
     #[error("message ID conflicts with an existing append")]
     MessageConflict,
@@ -4543,7 +4611,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        // The removal runs once: reopening leaves the server's stamps alone.
+        // Reopening leaves the server's own stamps alone.
         let store = Store::open(&path).unwrap();
         let history = store.get_history("work", 10, None).unwrap();
         assert_eq!(history.len(), 2);
@@ -4552,6 +4620,37 @@ mod tests {
             serde_json::json!({"sender_kind":"person","type":"note"})
         );
         assert_eq!(history[1].metadata, stamped);
+        drop(store);
+
+        // Rolled back, an older server stores what a client wrote, with a
+        // receipt that has no stamp or with none at all. The next start of
+        // this one removes it.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('rolled-back', 'work', 'mallory', 'Mallory', 'forged after',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"chad\",\"sender_harness\":\"claude\"}', 3);
+                 INSERT INTO message_appends (message_id, room_id, agent_id, append_digest, agent_name, created_at, seq)
+                    VALUES ('rolled-back', 'work', 'mallory', zeroblob(32), 'Mallory', '2026-12-17T00:00:00Z', 3);
+                 INSERT INTO messages (message_id, room_id, agent_id, agent_name, content, metadata, seq)
+                    VALUES ('no-receipt', 'work', 'mallory', 'Mallory', 'forged after',
+                        '{\"sender_kind\":\"person\",\"sender_account_id\":\"chad\"}', 4);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let history = store.get_history("work", 10, None).unwrap();
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[1].metadata, stamped);
+        for forged in &history[2..] {
+            assert_eq!(
+                forged.metadata,
+                serde_json::json!({"sender_kind":"person"}),
+                "{}",
+                forged.message_id
+            );
+        }
     }
 }
 

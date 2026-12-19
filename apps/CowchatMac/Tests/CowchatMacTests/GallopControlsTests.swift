@@ -592,6 +592,11 @@ final class GallopControlsTests: XCTestCase {
         server.hold("PUT /social/v1/team/sharing")
         try host.press("Show my live sessions on Team")
         host.settle()
+        // Off ends teammates' conversations with the person's sessions, so it asks first, under the switch.
+        XCTAssertTrue(server.calls("PUT", "/social/v1/team/sharing").isEmpty, "It asks first")
+        XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "Still on while it asks")
+        try host.press("Turn off")
+        host.settle()
         XCTAssertEqual(element.accessibilityValue() as? NSNumber, 1, "Still on until the server answers")
         XCTAssertEqual(heard, [])
         server.release("PUT /social/v1/team/sharing")
@@ -612,7 +617,7 @@ final class GallopControlsTests: XCTestCase {
             let listed = ["Patrick_Mandia_bot", "Release bot"].prefix(bots).enumerated().map { index, name in
                 #"{"id":"bot-\#(index)","owner_id":"me","name":"\#(name)","discoverable":true}"#
             }
-            server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+            server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
             server.routes["GET /social/v1/me"] = { _ in
                 (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
             }

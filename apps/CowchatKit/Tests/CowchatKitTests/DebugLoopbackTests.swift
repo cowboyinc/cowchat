@@ -137,6 +137,44 @@ final class DebugLoopbackTests: XCTestCase {
         XCTAssertEqual(settings.oauthSecret, "s3cret")
     }
 
+    /// The person this app signs in as comes from the same settings that name the server's default person, and goes
+    /// to the stand-in's page as its query, so apps on one server can sign in people on one domain and a personal
+    /// account.
+    func testThePersonToSignInAsIsReadFromTheEnvironment() {
+        var values = environment(server: "ws://127.0.0.1:19231/ws")
+        guard case .success(let none)? = DebugLoopback.Settings.from(environment: values, realHome: realHome) else {
+            return XCTFail("settings should load")
+        }
+        XCTAssertEqual(none.person, [], "Without them the server's default person signs in")
+
+        values[DebugLoopback.personKey] = "ryan:Ryan Chan"
+        values[DebugLoopback.emailKey] = "ryan+work@cowboy.inc"
+        values[DebugLoopback.emailVerifiedKey] = "true"
+        values[DebugLoopback.hostedDomainKey] = "cowboy.inc"
+        guard case .success(let work)? = DebugLoopback.Settings.from(environment: values, realHome: realHome) else {
+            return XCTFail("settings should load")
+        }
+        XCTAssertEqual(work.person, [URLQueryItem(name: "login", value: "ryan"), URLQueryItem(name: "name", value: "Ryan Chan"),
+                                     URLQueryItem(name: "email", value: "ryan+work@cowboy.inc"),
+                                     URLQueryItem(name: "email_verified", value: "true"),
+                                     URLQueryItem(name: "hd", value: "cowboy.inc")])
+
+        DebugLoopback.current = work
+        let page = URL(string: "http://127.0.0.1:19231/debug/oauth/authorize?client_id=cowchat-debug&scope=openid+email")!
+        XCTAssertEqual(DebugLoopback.page(page).absoluteString,
+                       "http://127.0.0.1:19231/debug/oauth/authorize?client_id=cowchat-debug&scope=openid+email"
+                       + "&login=ryan&name=Ryan%20Chan&email=ryan%2Bwork@cowboy.inc&email_verified=true&hd=cowboy.inc")
+        DebugLoopback.current = none
+        XCTAssertEqual(DebugLoopback.page(page), page)
+
+        for (key, value) in [(DebugLoopback.personKey, "ryan"), (DebugLoopback.personKey, ":Ryan"),
+                             (DebugLoopback.emailVerifiedKey, "yes")] {
+            var wrong = environment(server: "ws://127.0.0.1:19231/ws")
+            wrong[key] = value
+            XCTAssertEqual(DebugLoopback.Settings.from(environment: wrong, realHome: realHome), .failure(.person), value)
+        }
+    }
+
     func testOnlyTheServerGivenAtLaunchIsTheLaunchServer() {
         XCTAssertFalse(DebugLoopback.isLaunchServer(URL(string: "http://127.0.0.1:19231/debug/oauth/authorize")))
         turnOn()
@@ -148,12 +186,12 @@ final class DebugLoopbackTests: XCTestCase {
 
     func testTheDebugSignInFollowsLoopbackPagesOnly() {
         for page in ["http://127.0.0.1:19231/debug/oauth/authorize", "http://localhost:50123/cowchat/oauth?x=1",
-                     "http://[::1]:19231/auth/social/github/callback"] {
+                     "http://[::1]:19231/auth/social/google/callback"] {
             XCTAssertTrue(DebugLoopback.allowsSignInPage(URL(string: page)), page)
         }
         for page in ["https://127.0.0.1:19231/debug/oauth/authorize", "http://chat.example/debug/oauth/authorize",
-                     "http://10.0.0.5:19231/auth/social/github/callback", "http://user@127.0.0.1:19231/x",
-                     "https://github.com/login/oauth/authorize"] {
+                     "http://10.0.0.5:19231/auth/social/google/callback", "http://user@127.0.0.1:19231/x",
+                     "https://accounts.google.com/o/oauth2/v2/auth"] {
             XCTAssertFalse(DebugLoopback.allowsSignInPage(URL(string: page)), page)
         }
         XCTAssertFalse(DebugLoopback.allowsSignInPage(nil))

@@ -102,18 +102,18 @@ final class RoomSendersTests: XCTestCase {
     func testTheAccountServerSaysWhetherItStampsSenders() async throws {
         let server = AccountServer()
         defer { server.close() }
-        var capabilities = #"{"providers":["github"],"sender_stamps":true}"#
+        var capabilities = #"{"providers":["google"],"sender_stamps":true}"#
         server.routes["GET /social/v1/capabilities"] = { _ in (200, capabilities) }
         let social = SocialStore(endpoint: server.endpoint, credentials: AccountCredentials(), session: server.session,
                                  hostedCredentialFile: .temporary())
         XCTAssertFalse(social.senderStampsSupported, "Not before the server says so")
         await social.refresh()
         XCTAssertTrue(social.senderStampsSupported)
-        capabilities = #"{"providers":["github"]}"#
+        capabilities = #"{"providers":["google"]}"#
         await social.refresh()
         XCTAssertFalse(social.senderStampsSupported)
 
-        capabilities = #"{"providers":["github"],"sender_stamps":true}"#
+        capabilities = #"{"providers":["google"],"sender_stamps":true}"#
         await social.refresh()
         XCTAssertTrue(social.senderStampsSupported)
         server.routes["GET /social/v1/capabilities"] = nil
@@ -190,7 +190,7 @@ final class RoomSendersTests: XCTestCase {
     /// does.
     private func signedIn(rooms: String, connection: QuietConnection? = nil,
                           server: AccountServer) async throws -> WorkspaceStore {
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         server.routes["GET /social/v1/me"] = { _ in
             (200, #"{"account":{"id":"chad","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
         }

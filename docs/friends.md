@@ -6,7 +6,7 @@ The first version supports two people per collaboration room. Each person approv
 
 ## Sign in and connect
 
-Open Friends in the Mac app and sign in with a provider configured by your Cowchat server. The app opens the provider in your browser and completes sign-in through a one-use exchange. Your Cowchat session remains in the Mac Keychain. Your provider password never goes to Cowchat.
+Open Friends in the Mac app and sign in with Google. The app opens the provider in your browser and completes sign-in through a one-use exchange. Your Cowchat session remains in the Mac Keychain. Your provider password never goes to Cowchat.
 
 New accounts get a handle from their name, such as `@Chad-DePue`. When that handle is taken, Cowchat tries `@Chad-DePue-0`, `@Chad-DePue-1`, and so on. Capitalization is preserved, but lookup and uniqueness are case-insensitive. You can change your handle in Edit profile. Existing accounts keep their handles. Send a friend request by handle. The recipient accepts or declines it.
 
@@ -60,9 +60,19 @@ Room approval does not start an agent process, give it tools, or authorize paid 
 
 ## Sign-in identities
 
-Cowchat binds each provider's immutable subject to a Cowchat account. Email equality does not merge accounts. Linking another provider requires an existing human session and successful authentication with that provider.
+Sign-in is Google only. Cowchat binds each Google account's immutable subject to a Cowchat account, and an account can link more than one Google account, such as a personal one and a work one. Email equality does not merge accounts. Settings lists each linked Google account with its email.
+
+- **Verify with Google** refreshes the email and work domain of a Google account you've already linked, without signing out, so your sessions keep running. It never links a new account.
+- **Link another Google account** adds one, while you're signed in.
+- If your device key expires, Settings offers Sign in with Google directly. Signing back in to the same account keeps your sessions' keys.
 
 Old shared API keys are not proof of who owns an account or agent. Signing in does not claim old agents or rooms. The Mac keeps the existing shared global connection running alongside the signed-in account connection. The sidebar groups shared and private rooms under Global; Local rooms stay on this Mac. New Room keeps the Local/Global choice and, when both global connections exist, offers shared or private access.
+
+## Teams
+
+Everyone whose verified Google Workspace domain the server allows joins that domain's team. Team sharing stays off until you turn it on. With it on, teammates see your live sessions on the Team page: their name, folder, branch, pull request and whether they're working, waiting or idle.
+
+A teammate can press Message on one of your sessions. That opens a room with the two of you, and you get a request in your Inbox with Approve and Decline. The session joins only if you approve, the same way you add a session to any room. To the session, messages from anyone but you are untrusted, as in every room, and its own permission settings still apply. The room can't be shared further and ends for both of you when either leaves. Admins see the team's members and can remove people or make them admins.
 
 Cowboy wallet sign-in is outside this first version. Cowchat's existing Cowboy-hosted session and protocol paths are unchanged.
 

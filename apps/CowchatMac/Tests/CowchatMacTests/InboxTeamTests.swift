@@ -89,7 +89,8 @@ final class InboxTeamTests: XCTestCase {
         let invitation = items[0]
         XCTAssertTrue(invitation.isOpenInvitation)
         XCTAssertEqual(invitation.title { _ in nil }, "Patrick Mandia")
-        XCTAssertEqual(invitation.message, "Invited you to join.")
+        XCTAssertEqual(invitation.roomColumn(rooms: []), "")
+        XCTAssertEqual(invitation.message, "Invited you to unread-counts.")
         XCTAssertEqual(invitation.invitationID, "invitation-1")
 
         XCTAssertEqual(items[1].title { _ in nil }, "Theo Park")
@@ -255,10 +256,12 @@ final class InboxTeamTests: XCTestCase {
     // MARK: Team
 
     private func session(_ id: String, _ folder: String, _ branch: String, started: String, state: String = "idle",
-                         room: String? = nil, pullRequest: (Int, String, String)? = nil) -> String {
+                         room: String? = nil, pullRequest: (Int, String, String)? = nil,
+                         harness: String? = nil) -> String {
         var fields = [#""id":"\#(id)""#, #""folder":"\#(folder)""#, #""branch":"\#(branch)""#,
                       #""state":"\#(state)""#, #""started_at":"2026-11-01T\#(started):00.000Z""#]
         if let room { fields.append(#""room":{"room_id":"\#(room)","name":"\#(room)"}"#) }
+        if let harness { fields.append(#""harness":"\#(harness)""#) }
         if let (number, checks, at) = pullRequest {
             fields.append(#"""
             "pull_request":{"repository":"cowboyinc/\#(folder)","number":\#(number),"title":"Fee ledger \#(number)",
@@ -273,12 +276,14 @@ final class InboxTeamTests: XCTestCase {
         #"{"account":{"id":"\#(id)","handle":"\#(id)","display_name":"\#(name)"},"sessions":[\#(sessions.joined(separator: ","))]}"#
     }
 
+    /// Nico has Codex and Claude Code on fee-ledger, and six more sessions; Adrian has one, Patrick, the viewer, one,
+    /// and Martin none.
     private func reply(sharing: Bool = true) throws -> TeamReply {
         let nico = person("nico", "Nico", [
             session("n1", "dashboard", "nico/fee-ledger", started: "16:50", room: "fee-ledger",
-                    pullRequest: (1806, "running", "19:11")),
+                    pullRequest: (1806, "running", "19:11"), harness: "codex"),
             session("n2", "dashboard", "nico/fee-ledger", started: "18:10", state: "working",
-                    pullRequest: (1799, "passing", "17:00")),
+                    pullRequest: (1799, "passing", "17:00"), harness: "claude-code"),
             session("n3", "cowboy", "nico/store-feed", started: "18:40", state: "prompt"),
             session("n4", "cowboy", "main", started: "15:00"),
         ] + (0..<4).map { session("nx\($0)", "infra", "nico/extra-\($0)", started: "14:0\($0)") })
@@ -293,68 +298,62 @@ final class InboxTeamTests: XCTestCase {
                           #"{"sharing":\#(sharing),"people":[\#([patrick, nico, martin, adrian].joined(separator: ","))]}"#)
     }
 
-    /// Sessions on one branch are one row: working when any works, ordered by the latest start, with the newest pull
-    /// request and the newest session's room. Teammates come in order of name and the viewer last; people with no
-    /// live session are left out.
-    func testTeamGroupsByBranch() throws {
+    /// Each session keeps its own row, with its ID, harness, state, room and pull request, so Codex and Claude Code on
+    /// one branch are two rows (Google teams plan, T3). Rows go newest first by start. Teammates come in order of name
+    /// and the viewer last; people with no live session are left out.
+    func testEachSessionKeepsItsOwnRow() throws {
         let groups = TeamList.groups(from: try reply().people, viewer: "patrick")
         XCTAssertEqual(groups.map(\.person.id), ["adrian", "nico", "patrick"])
         let nico = groups[1]
-        XCTAssertEqual(nico.branches.map(\.name), ["store-feed", "fee-ledger", "cowboy", "extra-3", "extra-2",
-                                                   "extra-1", "extra-0"])
-        let ledger = nico.branches[1]
-        XCTAssertEqual(ledger.state, .working, "One of its sessions works")
-        XCTAssertEqual(ledger.pullRequest?.number, 1806, "The newest posted")
-        XCTAssertEqual(ledger.room?.roomId, "fee-ledger", "Only the older session is in a room")
-        XCTAssertEqual(ledger.repo, "dashboard")
-        XCTAssertEqual(nico.branches[0].state, .prompt, "Stopped at a prompt")
-        XCTAssertEqual(nico.branches[2].state, .idle)
-        XCTAssertEqual(nico.branches[2].repo, "", "On main the name is the folder")
+        XCTAssertEqual(nico.sessions.map(\.id), ["n3", "n2", "n1", "n4", "nx3", "nx2", "nx1", "nx0"])
+        XCTAssertEqual(nico.sessions.map(\.name), ["store-feed", "fee-ledger", "fee-ledger", "cowboy", "extra-3",
+                                                   "extra-2", "extra-1", "extra-0"])
+        let claude = nico.sessions[1], codex = nico.sessions[2]
+        XCTAssertEqual([claude.harness, codex.harness], [.claudeCode, .codex])
+        XCTAssertEqual([claude.state, codex.state], [.working, .idle], "Each its own state")
+        XCTAssertEqual([claude.pullRequest?.number, codex.pullRequest?.number], [1799, 1806], "Each its own")
+        XCTAssertEqual([claude.room?.roomId, codex.room?.roomId], [nil, "fee-ledger"], "Each its own room")
+        XCTAssertEqual(claude.repo, "dashboard")
+        XCTAssertEqual(nico.sessions[0].state, .prompt, "Stopped at a prompt")
+        XCTAssertEqual(nico.sessions[3].repo, "", "On main the name is the folder")
+        XCTAssertEqual(nico.sessions[0].harness, .claudeCode, "An older server sends no harness")
         XCTAssertTrue(groups[2].isViewer)
-    }
-
-    /// A branch is working when any session on it works, else waiting when any is at a prompt, else idle.
-    func testTeamBranchState() {
-        func live(_ state: LiveSession.State) -> LiveSession {
-            LiveSession(id: UUID().uuidString, harness: .claudeCode, folder: "cowchat", branch: "main", state: state,
-                         startedAt: .distantPast)
-        }
-        XCTAssertEqual(LiveSession.State(of: [live(.idle), live(.prompt), live(.working)]), .working)
-        XCTAssertEqual(LiveSession.State(of: [live(.idle), live(.prompt)]), .prompt)
-        XCTAssertEqual(LiveSession.State(of: [live(.idle)]), .idle)
-        XCTAssertEqual(TeamList.stateWord(.prompt), "Waiting")
     }
 
     /// The name links to the pull request, else to the branch in the repository with each segment encoded, or to the
     /// repository with no branch, else nowhere.
-    func testTeamBranchGitHubAddress() throws {
+    func testTeamRowGitHubAddress() throws {
         let people = try reply().people
         let nico = TeamList.groups(from: people, viewer: "patrick").first { $0.person.id == "nico" }
-        let ledger = try XCTUnwrap(nico?.branches.first { $0.branch == "nico/fee-ledger" })
+        let ledger = try XCTUnwrap(nico?.sessions.first { $0.id == "n1" })
         XCTAssertEqual(ledger.gitHubURL?.absoluteString, "https://github.com/cowboyinc/dashboard/pull/1806")
-        XCTAssertNil(nico?.branches.first { $0.branch == "nico/store-feed" }?.gitHubURL, "No repository was sent")
+        XCTAssertNil(nico?.sessions.first { $0.branch == "nico/store-feed" }?.gitHubURL, "No repository was sent")
 
-        func branch(_ name: String, repository: String?) -> TeamBranch {
-            TeamBranch(id: name, name: name, folder: "cowchat", branch: name, state: .idle, latestStart: .distantPast,
-                       room: nil, pullRequest: nil, repository: repository)
+        func row(_ name: String, repository: String?) -> TeamSessionRow {
+            TeamSessionRow(id: name, name: name, folder: "cowchat", branch: name, state: .idle, startedAt: .distantPast,
+                           room: nil, pullRequest: nil, repository: repository)
         }
-        XCTAssertEqual(branch("pmandia/unread #2", repository: "cowboyinc/cowchat").gitHubURL?.absoluteString,
+        XCTAssertEqual(row("pmandia/unread #2", repository: "cowboyinc/cowchat").gitHubURL?.absoluteString,
                        "https://github.com/cowboyinc/cowchat/tree/pmandia/unread%20%232")
-        XCTAssertEqual(branch("", repository: "cowboyinc/cowchat").gitHubURL?.absoluteString,
+        XCTAssertEqual(row("", repository: "cowboyinc/cowchat").gitHubURL?.absoluteString,
                        "https://github.com/cowboyinc/cowchat")
-        XCTAssertNil(branch("main", repository: nil).gitHubURL)
+        XCTAssertNil(row("main", repository: nil).gitHubURL)
         XCTAssertEqual(TeamList.gitHubHelp(for: ledger), "Open #1806 on GitHub")
-        XCTAssertEqual(TeamList.gitHubHelp(for: branch("main", repository: "cowboyinc/cowchat")),
+        XCTAssertEqual(TeamList.gitHubHelp(for: row("main", repository: "cowboyinc/cowchat")),
                        "Open main on GitHub")
     }
 
-    /// A row's accessible label names its columns.
+    /// A row's accessible label names its columns, with the harness that tells two sessions on one branch apart.
     func testTeamRowAccessibleLabel() throws {
         let nico = TeamList.groups(from: try reply().people, viewer: "patrick").first { $0.person.id == "nico" }
-        let rows = try XCTUnwrap(nico?.branches)
+        let rows = try XCTUnwrap(nico?.sessions)
         XCTAssertEqual(TeamList.accessibilityLabel(for: rows[1]),
-                       "fee-ledger, repo dashboard, pull request 1806, checks running, working")
-        XCTAssertEqual(TeamList.accessibilityLabel(for: rows[2]), "cowboy, idle", "On main the name is the folder")
+                       "fee-ledger, Claude Code, repo dashboard, pull request 1799, checks passed, working")
+        XCTAssertEqual(TeamList.accessibilityLabel(for: rows[2]),
+                       "fee-ledger, Codex, repo dashboard, pull request 1806, checks running, idle")
+        XCTAssertEqual(TeamList.accessibilityLabel(for: rows[3]), "cowboy, Claude Code, idle",
+                       "On main the name is the folder")
+        XCTAssertEqual(TeamList.stateWord(.prompt), "Waiting")
     }
 
     func testFiveAndTheMoreRow() throws {
@@ -363,11 +362,11 @@ final class InboxTeamTests: XCTestCase {
         team.receive(try reply())
         let nico = try XCTUnwrap(team.groups.first { $0.person.id == "nico" })
         XCTAssertEqual(team.rows(of: nico).count, 5)
-        XCTAssertEqual(team.hiddenCount(of: nico), 2)
-        XCTAssertEqual(team.moreTitle(of: nico), "Show 2 more")
+        XCTAssertEqual(team.hiddenCount(of: nico), 3)
+        XCTAssertEqual(team.moreTitle(of: nico), "Show 3 more")
         team.toggleMore(of: nico)
-        XCTAssertEqual(team.rows(of: nico).count, 7)
-        XCTAssertEqual(team.moreTitle(of: nico), "Hide 2")
+        XCTAssertEqual(team.rows(of: nico).count, 8)
+        XCTAssertEqual(team.moreTitle(of: nico), "Hide 3")
         team.use(accountID: "chad")
         XCTAssertEqual(team.expanded, [], "Not kept for another account")
     }
@@ -376,25 +375,25 @@ final class InboxTeamTests: XCTestCase {
         let team = TeamStore()
         team.use(accountID: "patrick")
         team.receive(try reply())
-        XCTAssertEqual(team.countLine, "9 branches")
+        XCTAssertEqual(team.countLine, "10 sessions")
         team.query = "fee-ledger"
-        XCTAssertEqual(team.shownGroups.flatMap(\.branches).map(\.name), ["fee-ledger"])
-        XCTAssertEqual(team.countLine, "1 of 9 branches")
+        XCTAssertEqual(team.shownGroups.flatMap(\.sessions).map(\.id), ["n2", "n1"])
+        XCTAssertEqual(team.countLine, "2 of 10 sessions")
         team.query = "#480"
         XCTAssertEqual(team.shownGroups.map(\.person.id), ["adrian"])
         team.query = "1806"
-        XCTAssertEqual(team.shownGroups.flatMap(\.branches).map(\.name), ["fee-ledger"])
+        XCTAssertEqual(team.shownGroups.flatMap(\.sessions).map(\.id), ["n1"])
         team.query = "Fee ledger 480"
-        XCTAssertEqual(team.shownGroups.flatMap(\.branches).map(\.name), ["onboarding"], "A pull request's title")
+        XCTAssertEqual(team.shownGroups.flatMap(\.sessions).map(\.name), ["onboarding"], "A pull request's title")
         team.query = "nico"
-        XCTAssertEqual(team.rows(of: try XCTUnwrap(team.shownGroups.first)).count, 7, "Every match, no more row")
+        XCTAssertEqual(team.rows(of: try XCTUnwrap(team.shownGroups.first)).count, 8, "Every match, no more row")
         XCTAssertEqual(team.hiddenCount(of: try XCTUnwrap(team.shownGroups.first)), 0)
         team.query = "infra"
-        XCTAssertEqual(team.countLine, "4 of 9 branches", "A repo")
+        XCTAssertEqual(team.countLine, "4 of 10 sessions", "A repo")
         team.query = "zzz"
         XCTAssertEqual(team.shownGroups.count, 0)
-        XCTAssertEqual(team.countLine, "0 of 9 branches")
-        XCTAssertEqual(TeamList.count(shown: 1, total: 1, narrowed: false), "1 branch")
+        XCTAssertEqual(team.countLine, "0 of 10 sessions")
+        XCTAssertEqual(TeamList.count(shown: 1, total: 1, narrowed: false), "1 session")
     }
 
     /// Switching teams keeps the typed search, so the caption counts the new team; another account starts with none.
@@ -408,19 +407,61 @@ final class InboxTeamTests: XCTestCase {
         XCTAssertEqual(team.query, "fee-ledger")
         XCTAssertFalse(team.isLoaded, "The new team's work is still to come")
         team.receive(try reply())
-        XCTAssertEqual(team.countLine, "1 of 9 branches")
+        XCTAssertEqual(team.countLine, "2 of 10 sessions")
         team.use(accountID: "chad")
         XCTAssertEqual(team.query, "", "Another account starts with no search")
     }
 
+    /// A row opens its own session's room when the person is in it, and a session with no room the person can enter
+    /// opens nothing, even beside a session on its branch that does.
     func testWhichRowsOpenARoomAndThePullRequestHelp() throws {
         let groups = TeamList.groups(from: try reply().people, viewer: "patrick")
-        let ledger = try XCTUnwrap(groups[1].branches.first { $0.name == "fee-ledger" })
-        XCTAssertTrue(TeamList.opensRoom(ledger, accountRoomIDs: ["fee-ledger"]))
-        XCTAssertFalse(TeamList.opensRoom(ledger, accountRoomIDs: ["session-p-site"]), "Not one of his rooms")
-        XCTAssertFalse(TeamList.opensRoom(groups[1].branches[0], accountRoomIDs: ["fee-ledger"]), "No room")
-        XCTAssertEqual(TeamList.help(for: try XCTUnwrap(ledger.pullRequest)),
+        let codex = try XCTUnwrap(groups[1].sessions.first { $0.id == "n1" })
+        let claude = try XCTUnwrap(groups[1].sessions.first { $0.id == "n2" })
+        XCTAssertTrue(TeamList.opensRoom(codex, accountRoomIDs: ["fee-ledger"]))
+        XCTAssertFalse(TeamList.opensRoom(codex, accountRoomIDs: ["session-p-site"]), "Not one of his rooms")
+        XCTAssertFalse(TeamList.opensRoom(claude, accountRoomIDs: ["fee-ledger"]), "Its own room, which it has none of")
+        XCTAssertEqual(TeamList.help(for: try XCTUnwrap(codex.pullRequest)),
                        "dashboard #1806, Fee ledger 1806, checks running")
+    }
+
+    /// One person's sessions, as the server sends them, made into rows.
+    private func rows(_ sessions: [String]) throws -> [TeamSessionRow] {
+        let people = try decode(TeamReply.self, #"{"sharing":true,"people":[\#(person("nico", "Nico", sessions))]}"#).people
+        return TeamList.rows(of: try XCTUnwrap(people.first).sessions)
+    }
+
+    /// A waiting session and a newer working one on one branch are two rows, each saying its own state and opening its
+    /// own room, where the person can enter it.
+    func testAWaitingAndAWorkingSessionOnOneBranchAreTwoRows() throws {
+        let rows = try rows([
+            session("s1", "cowchat", "nico/team-state", started: "16:00", state: "prompt", room: "waits"),
+            session("s2", "cowchat", "nico/team-state", started: "17:00", state: "working"),
+        ])
+        XCTAssertEqual(rows.map(\.id), ["s2", "s1"])
+        XCTAssertEqual(rows.map { TeamList.stateWord($0.state) }, ["Working", "Waiting"])
+        XCTAssertEqual(rows.map(\.room?.roomId), [nil, "waits"])
+        XCTAssertEqual(rows.map { TeamList.opensRoom($0, accountRoomIDs: ["waits"]) }, [false, true])
+    }
+
+    /// An older waiting session that would be sixth shows among the five, in its place by start, and the newest of the
+    /// rest moves under the more row.
+    func testAnOlderWaitingSessionCountsFirstUnderTheFive() throws {
+        let team = TeamStore()
+        team.use(accountID: "patrick")
+        let sessions = (0..<6).map { index in
+            session("s\(index)", "cowchat", "nico/branch-\(index)", started: "1\(index):00",
+                    state: index == 0 ? "prompt" : "working")
+        }
+        team.receive(try decode(TeamReply.self,
+                                #"{"sharing":true,"people":[\#(person("nico", "Nico", sessions))]}"#))
+        let nico = try XCTUnwrap(team.groups.first)
+        XCTAssertEqual(nico.sessions.map(\.name).last, "branch-0", "The oldest, sixth by start")
+        XCTAssertEqual(team.rows(of: nico).map(\.name), ["branch-5", "branch-4", "branch-3", "branch-2", "branch-0"])
+        XCTAssertEqual(team.hiddenCount(of: nico), 1)
+        team.toggleMore(of: nico)
+        XCTAssertEqual(team.rows(of: nico).map(\.name),
+                       ["branch-5", "branch-4", "branch-3", "branch-2", "branch-1", "branch-0"])
     }
 
     func testTheSharingSwitchComesFromTheServer() throws {

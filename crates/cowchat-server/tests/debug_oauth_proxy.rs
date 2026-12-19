@@ -1,5 +1,5 @@
 //! Debug builds only: the server's token exchange with its loopback stand-in
-//! for GitHub carries the run's secret, so it never goes through a proxy, even
+//! for Google carries the run's secret, so it never goes through a proxy, even
 //! with `HTTP_PROXY` set. The real server runs as a child process with the
 //! proxy in its environment, and a listener stands in for the proxy and counts
 //! the connections it gets.
@@ -47,6 +47,37 @@ fn pair(url: &url::Url, name: &str) -> String {
         .into_owned()
 }
 
+#[test]
+fn github_settings_warn_once_before_any_requests() {
+    let home = tempfile::tempdir().unwrap();
+    // EOF on the control pipe stops the server as soon as it starts.
+    let output = Command::new(env!("CARGO_BIN_EXE_cowchat-server"))
+        .args([
+            "serve",
+            "--app-control-stdin",
+            "--no-tcp",
+            "--http",
+            "127.0.0.1:0",
+        ])
+        .arg("--socket")
+        .arg(home.path().join("cowchat.sock"))
+        .arg("--db")
+        .arg(home.path().join("cowchat.db"))
+        .arg("--key-file")
+        .arg(home.path().join("auth.key"))
+        .env("HOME", home.path())
+        .env("RUST_LOG", "warn")
+        .env("COWCHAT_GITHUB_CLIENT_ID", "unused-id")
+        .env("COWCHAT_GITHUB_CLIENT_SECRET", "unused-secret")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(log.matches("Ignoring GitHub sign-in settings").count(), 1);
+    assert!(!log.contains("unused-secret"));
+}
+
 #[tokio::test]
 async fn the_stand_in_exchange_ignores_http_proxy() {
     // A listener that stands in for the proxy and counts who connects.
@@ -92,6 +123,9 @@ async fn the_stand_in_exchange_ignores_http_proxy() {
             )
             .env("COWCHAT_DEBUG_FAKE_OAUTH", "chad:Chad DePue")
             .env("COWCHAT_DEBUG_FAKE_OAUTH_SECRET", SECRET)
+            .env("COWCHAT_DEBUG_FAKE_OAUTH_EMAIL", "chad@work.test")
+            .env("COWCHAT_DEBUG_FAKE_OAUTH_EMAIL_VERIFIED", "true")
+            .env("COWCHAT_DEBUG_FAKE_OAUTH_HD", "work.test")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -106,11 +140,11 @@ async fn the_stand_in_exchange_ignores_http_proxy() {
             .await;
         if let Ok(response) = capabilities {
             let body: Value = response.json().await.unwrap_or_default();
-            if body["providers"] == json!(["github"]) {
+            if body["providers"] == json!(["google"]) {
                 break;
             }
         }
-        assert!(Instant::now() < deadline, "the server never offered GitHub");
+        assert!(Instant::now() < deadline, "the server never offered Google");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
@@ -119,7 +153,7 @@ async fn the_stand_in_exchange_ignores_http_proxy() {
         .encode(Sha256::digest(verifier.as_bytes()));
     let start: Value = client()
         .post(format!("{base}/auth/social/start"))
-        .json(&json!({"provider":"github","code_challenge":challenge,"callback_port":49233}))
+        .json(&json!({"provider":"google","code_challenge":challenge,"callback_port":49233}))
         .send()
         .await
         .unwrap()
@@ -153,4 +187,16 @@ async fn the_stand_in_exchange_ignores_http_proxy() {
         .unwrap();
     assert_eq!(exchanged["status"], "complete");
     assert_eq!(connections.load(Ordering::SeqCst), 0, "the proxy was used");
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join("cowchat.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let verified: bool = db.query_row(
+        "SELECT email='chad@work.test' AND hosted_domain='work.test' AND domain_verified_at IS NOT NULL
+         FROM social_identities WHERE provider='google'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(verified);
 }

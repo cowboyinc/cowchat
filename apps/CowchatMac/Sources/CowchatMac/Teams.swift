@@ -32,13 +32,22 @@ final class TeamChoice: ObservableObject {
     /// Whether the Team page draws its team field: with two or more teams, since with one there is nothing to switch.
     var hasChoice: Bool { teams.count > 1 }
 
-    /// Lists the signed-in account's teams and reads its stored choice. A server without the route lists none, and
-    /// the Team page then draws no team field.
-    func load(for session: SocialSession?) async {
+    /// Lists the signed-in account's teams and reads its stored choice, as the account signs in and at each poll, so a
+    /// team the person joins appears and one they leave goes. A server without the route lists none, and the Team page
+    /// then draws no team field. Any other failure keeps the list the account had. `api` is the account's, or one made
+    /// from the sign-in.
+    func load(for session: SocialSession?, using api: SocialAPI? = nil) async {
         struct Reply: Decodable { let teams: [SocialTeam] }
-        var reply: Reply?
+        var listed: [SocialTeam] = []
         if let session {
-            reply = try? await SocialAPI(endpoint: session.endpoint, key: session.deviceKey).social(["teams"])
+            do {
+                let api = try api ?? SocialAPI(endpoint: session.endpoint, key: session.deviceKey)
+                let reply: Reply = try await api.social(["teams"])
+                listed = reply.teams
+            } catch {
+                guard !Task.isCancelled else { return }
+                if SocialAPI.httpStatus(of: error) != 404, accountID == session.account.id { return }
+            }
             guard !Task.isCancelled else { return }
         }
         // Taken once the reply is in, so a load that answers after another one doesn't report its change again.
@@ -51,7 +60,7 @@ final class TeamChoice: ObservableObject {
             return
         }
         accountID = session.account.id
-        teams = reply?.teams ?? []
+        if listed != teams { teams = listed }
         chosenID = defaults.string(forKey: Self.key(for: session.account.id))
     }
 

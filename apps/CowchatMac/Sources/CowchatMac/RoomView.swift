@@ -7,6 +7,7 @@ struct ChatRoomView: View {
     @EnvironmentObject private var workspace: WorkspaceStore
     @EnvironmentObject private var sessions: LiveSessions
     @Environment(\.roomOffersPeople) private var roomOffersPeople
+    @Environment(\.roomSaysWhenItsMessageIsMissing) private var roomSaysWhenItsMessageIsMissing
     let room: Room
     @Binding var isSidebarVisible: Bool
     @State private var isRoomKeyPresented = false
@@ -23,7 +24,11 @@ struct ChatRoomView: View {
     /// The feed's width when `isMessageListNearBottom` was last judged.
     @State private var feedWidth: CGFloat?
     @State private var newMessageCount = 0
-    @State private var hasCopiedEmptyRoomPrompt = false
+    /// What the last copy of the connect prompt carried, which the line over the field names until the room changes,
+    /// a message arrives or a minute passes (`copyConfirmationLifetime`).
+    @State private var copiedAccess: ChatStore.CopiedAccess?
+    /// How many copies this view has made, so each starts the line's minute again.
+    @State private var copies = 0
     /// The list is revealed only after the initial bottom-anchor scroll, so a
     /// room switch never paints top-anchored content and animates it away.
     @State private var hasPositionedInitialScroll = false
@@ -31,6 +36,14 @@ struct ChatRoomView: View {
     @State private var actedOnArrival: MessageArrivalIdentity?
     /// The runs of hidden agent messages opened in place, by their first message.
     @State private var openRuns: Set<String> = []
+    /// The focused message's row, in the feed's visible area, while it is laid out.
+    @State private var focusFrame: FocusedRowFrame?
+    /// The run of hidden messages opened for the focused message, which stays open when a trim renames it.
+    @State private var focusRun: String?
+    /// The focus whose message the feed last told the workspace was on screen, so it tells it once.
+    @State private var shownFocusTicket: Int?
+    /// The focused message while its row is tinted, for a moment after the feed scrolls to it.
+    @State private var highlightedMessageID: String?
 
     /// The Destroy alert's line, naming what goes with the room: the server deletes its messages, files, tasks and
     /// votes with it (`delete_room_artifacts_in_transaction` in `crates/cowchat-server/src/store.rs`).
@@ -61,9 +74,8 @@ struct ChatRoomView: View {
     /// Whether the People panel shows at the room's right: where the room offers it, while the person has it open.
     private var showsPeople: Bool { offersPeople && workspace.showsRoomPeople }
 
-    /// The narrowest the feed gets beside the People panel. In a narrower room the panel covers the feed's right part
-    /// instead of squeezing it.
-    static let feedMinWidth: CGFloat = 480
+    /// The narrow panel shadow separates People from the conversation in a compact window.
+    static let compactFeedWidth: CGFloat = 480
 
     /// Whether the viewer owns this account room, which is where a typed @name of one of their live sessions becomes a
     /// mention, since the app knows only the viewer's sessions.
@@ -83,6 +95,28 @@ struct ChatRoomView: View {
     }
 
     private var offersConnectPrompt: Bool { workspace.offersConnectPrompt(roomID: room.id, on: workspace.activeServer) }
+
+    /// Whether this is a session's own room, which the server admits the session to as it makes the room, so its empty
+    /// state has no copy button. Its ⋯ menu keeps one.
+    private var isSessionRoom: Bool {
+        isAccountRoom && workspace.social.rooms.first { $0.roomId == room.id }?.session != nil
+    }
+
+    /// Whether this is a teammate's conversation with one session (Google teams plan, T3), which offers both people
+    /// Leave in People and none of a room's management.
+    private var isConversation: Bool { workspace.isConversation(room.id, on: workspace.activeServer) }
+
+    /// The line over the field while a conversation waits for its owner's approval, or once its session has ended,
+    /// when Send is off and the draft stays.
+    private var conversationLine: String? {
+        isAccountRoom ? workspace.conversationLine(roomID: room.id) : nil
+    }
+
+    /// Whether the account's room list names this room, so the Mac knows whether it is a conversation. Until then Send
+    /// is off. Other rooms are always known.
+    private var isKnownRoom: Bool {
+        !isAccountRoom || workspace.knowsAccountRoom(room.id)
+    }
 
     /// The @names this room's messages and composer draw in the accent. In an account room they are its participants,
     /// the names a mention can resolve to, once they have loaded; before that, and in other rooms, the live sessions
@@ -109,11 +143,9 @@ struct ChatRoomView: View {
         VStack(spacing: 0) {
             chatHeader
 
-            // The feed with the message field under it, which always shows, and the People panel at their right
-            // while it is open (Patrick, 8 Dec). In a room too narrow for the feed's minimum width beside the panel,
-            // the panel covers the feed's right part, and the field still ends at the panel so Send stays in reach.
+            // The feed and composer always end at the People panel, so messages wrap above Send.
             GeometryReader { area in
-                let beside = showsPeople && area.size.width - RoomPeoplePanel.width >= Self.feedMinWidth
+                let compact = area.size.width - RoomPeoplePanel.width < Self.compactFeedWidth
                 ZStack(alignment: .trailing) {
                     VStack(spacing: 0) {
                         ZStack {
@@ -129,13 +161,13 @@ struct ChatRoomView: View {
                             case .loading, .chat: EmptyView()
                             }
                         }
-                        .padding(.trailing, beside ? RoomPeoplePanel.width : 0)
+                        .padding(.trailing, showsPeople ? RoomPeoplePanel.width : 0)
                         composer
                             .padding(.trailing, showsPeople ? RoomPeoplePanel.width : 0)
                     }
                     if showsPeople {
                         peoplePanel
-                            .shadow(color: Palette.black.opacity(beside ? 0 : 0.08), radius: 12, x: -2)
+                            .shadow(color: Palette.black.opacity(compact ? 0.08 : 0), radius: 12, x: -2)
                             .transition(.move(edge: .trailing))
                     }
                 }
@@ -143,9 +175,23 @@ struct ChatRoomView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: showsPeople)
         .background(SemanticColor.surface500)
+        .onChange(of: room.id) { _ in copiedAccess = nil }
+        .onChange(of: store.messages.last?.id) { _ in copiedAccess = nil }
+        .task(id: copies) {
+            guard copiedAccess != nil else { return }
+            do { try await Task.sleep(for: Self.copyConfirmationLifetime) } catch { return }
+            copiedAccess = nil
+        }
         .task(id: room.id) {
             // The open account room's participants, for its mentions and their marks.
-            if isAccountRoom { await workspace.participants.load(room.id) }
+            if isAccountRoom {
+                // A room the connection listed before the account's list did may be a conversation: Send waits for the
+                // list to say.
+                if !workspace.knowsAccountRoom(room.id) { await workspace.social.refreshRooms() }
+                // A session's own room reads its wake choice, so the ⋯ menu ticks what is saved.
+                if let session = sessions.session(inRoom: room.id) { workspace.refreshWake(of: session) }
+                _ = await workspace.participants.load(room.id)
+            }
         }
         .sheet(isPresented: $isRoomKeyPresented) {
             RoomKeySheet(roomName: room.name, isUnlocked: store.unlockedRoomIDs.contains(room.id),
@@ -229,11 +275,11 @@ struct ChatRoomView: View {
                     Divider()
                     Button("Leases…") { isLeasesPresented = true }
                     if offersConnectPrompt {
-                        Button("Copy connect prompt") { copyConnectPrompt() }
+                        Button(store.copyPromptTitle) { copyConnectPrompt() }
                     }
                     if !store.isLocalConnection {
                         Button("Artifact…") { isArtifactPresented = true }
-                        if !isAccountRoom || ownsRoom {
+                        if !isAccountRoom || (ownsRoom && !isConversation) {
                             Button("Invites…") { isInvitesPresented = true }
                         }
                         if !store.connectionProfile.apiKey.hasPrefix("csoc_") {
@@ -244,18 +290,23 @@ struct ChatRoomView: View {
                     if isAccountRoom, let session = sessions.session(inRoom: room.id) {
                         // copy:
                         Button("Add person…") { workspace.presentAddPerson(to: session) }
+                        if let menu = workspace.wakeMenu(for: [session.id]) {
+                            SessionWakeMenuItems(menu: menu) {
+                                workspace.chooseWake($0, for: [session.id], from: .room(session.id))
+                            }
+                        }
                     }
                     // Rename and destroy are creator-only, so for other
                     // agents' rooms they are hidden rather than left as
                     // permanently disabled clutter.
-                    if store.canRename(room) {
+                    if store.canRename(room) && !isConversation {
                         Button("Rename room") { store.presentRename(room) }
                     }
                     Button("Archive room") { Task { await store.archive(room) } }
                     if !store.connectionStatus.isConnected {
                         Button("Reconnect") { store.start() }
                     }
-                    if store.canDestroy(room) {
+                    if store.canDestroy(room) && !isConversation {
                         Divider()
                         Button("Destroy room…", role: .destructive) {
                             isDestroyConfirmationPresented = true
@@ -293,6 +344,7 @@ struct ChatRoomView: View {
                     }
                     Text(title)
                         .gallopText(.h4, color: SemanticColor.textPrimary)
+                        .lineLimit(1)
                     if room.encrypted {
                         GallopIconView(icon: .lock, fallbackSystemName: "lock.fill", size: 12)
                             .foregroundStyle(SemanticColor.iconTertiary)
@@ -316,16 +368,20 @@ struct ChatRoomView: View {
         .frame(height: 58)
     }
 
-    /// The header's controls at its right, in one row 8 apart, each 36 tall: Open in Orca or the session's app, for
-    /// one of the person's own live sessions, then People, where the room offers it.
+    /// For the person's own live sessions, the wake pop-up and Open in Orca or the session's app come before People.
+    /// Controls are 36 points tall with 12 points between them.
     private var headerControls: some View {
-        HStack(spacing: 8) {
-            SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil)
+        HStack(spacing: 0) {
+            if isAccountRoom, let session = sessions.session(inRoom: room.id) {
+                SessionWakeHeaderControl(session: session, workspace: workspace)
+            }
+            SessionTerminalButton(session: isAccountRoom ? sessions.session(inRoom: room.id) : nil, leadingGap: 12)
             if offersPeople {
                 // copy:
                 RoomHeaderToggle(icon: .posse, fallbackSystemName: "person.2", isOn: showsPeople,
                                  help: showsPeople ? "Hide people" : "Show people", label: "People",
                                  toggle: togglePeople)
+                    .padding(.leading, 12)
             }
         }
     }
@@ -334,24 +390,30 @@ struct ChatRoomView: View {
         workspace.showRoomPeople(!workspace.showsRoomPeople)
     }
 
-    /// The People panel for this room, with its people from the room's participants, named and marked as the room
-    /// names and marks its senders.
+    /// The session bound to this room already has its name in the header.
     private var peoplePanel: some View {
         let senders = senders
-        return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants[room.id],
-                               ownAgentNames: sessions.roomNames,
+        return RoomPeoplePanel(social: workspace.social, roomID: room.id, participants: workspace.participants,
+                               sessions: sessions.sessions, ownAgentNames: sessions.roomNames,
+                               roomSessionID: workspace.roomSession(of: room.id)?.id,
                                harnesses: RoomPeopleList.harnesses(senders: senders, messages: store.messages),
-                               reload: { await workspace.participants.refresh($0) })
+                               wakes: workspace.sessionWakes, isConversation: isConversation)
     }
+
+    /// Where the copy action puts its text: the system's pasteboard, or a test's own.
+    static var pasteboard = NSPasteboard.general
+    /// How long the line confirming a copy stays, unless the room changes or a message arrives first.
+    static var copyConfirmationLifetime: Duration = .seconds(60)
 
     private func copyConnectPrompt() {
         Task {
             do {
-                let prompt = try await store.copyableConnectPrompt(for: room)
-                let pasteboard = NSPasteboard.general
+                let copied = try await store.copyableConnectPrompt(for: room)
+                let pasteboard = Self.pasteboard
                 pasteboard.clearContents()
-                pasteboard.setString(prompt, forType: .string)
-                hasCopiedEmptyRoomPrompt = true
+                pasteboard.setString(copied.text, forType: .string)
+                copiedAccess = copied.access
+                copies += 1
             } catch is CancellationError {
                 return
             } catch {
@@ -373,11 +435,122 @@ struct ChatRoomView: View {
     /// Whether the feed draws the message as its own row, outside a closed fold.
     private func isOwnRow(_ message: ChatMessage) -> Bool {
         MessageFeed.items(store.messages, showsAll: store.showsAllMessages(in: room.id), openRuns: openRuns,
-                          tag: store.tagFilter(in: room.id))
+                          tag: tagFilter)
             .contains { if case .message(let shown, _) = $0 { return shown.id == message.id } else { return false } }
     }
 
+    // MARK: The message an Inbox item opens at
+
+    /// The store's focus when it is this room's (`ChatStore.MessageFocus`).
+    private var focus: ChatStore.MessageFocus? {
+        store.focus.flatMap { $0.roomID == room.id ? $0 : nil }
+    }
+
+    /// The room's tag filter, set aside while the focused message is one it would hide. A filter chosen while the room
+    /// is focused ends a focus it hides (`ChatStore.setTagFilter`), so it applies.
+    private var tagFilter: String? {
+        guard let tag = store.tagFilter(in: room.id) else { return nil }
+        guard let focus, let message = store.messages.first(where: { $0.id == focus.messageID }),
+              !message.metadata.tags.contains(where: { $0.matches(tag) }) else { return tag }
+        return nil
+    }
+
+    /// The line over the field when the focused message can't be shown, in a room that says so.
+    private var focusProblem: (text: String, icon: GallopIcon, fallback: String)? {
+        guard roomSaysWhenItsMessageIsMissing, let focus else { return nil }
+        switch focus.state {
+        // copy:
+        case .missing: return ("Can't find this message in this room.", .search, "magnifyingglass")
+        // copy:
+        case .failed: return ("Can't load this message.", .warning, "exclamationmark.triangle")
+        case .searching, .found: return nil
+        }
+    }
+
+    private var feedItems: [MessageFeedItem] {
+        MessageFeed.items(store.messages, showsAll: store.showsAllMessages(in: room.id), openRuns: openRuns,
+                          tag: tagFilter)
+    }
+
+    /// Opens the run of hidden messages holding the focused message, so its row is drawn, and remembers it.
+    private func openFocusedRun() {
+        guard let focus, focus.state == .found else { return }
+        focusRun = nil
+        for case .run(let run) in feedItems where run.messages.contains(where: { $0.id == focus.messageID }) {
+            openRuns.insert(run.id)
+            focusRun = run.id
+        }
+    }
+
+    /// A trim that takes the first messages of the run opened for the focused message names the run by the next one,
+    /// which would close it again. It opens under its new name.
+    private func keepFocusedRunOpen() {
+        guard let opened = focusRun else { return }
+        let stillNamed = feedItems.contains { if case .run(let run) = $0 { return run.id == opened } else { return false } }
+        if !stillNamed { openFocusedRun() }
+    }
+
+    /// The feed's first place, while it is still hidden: at the focused message, at its end with no focus, one that
+    /// wasn't found or one whose message a trim has taken since, or nowhere yet while earlier pages are read for the
+    /// focus. Then the feed shows.
+    private func positionFeed(_ proxy: ScrollViewProxy, viewportHeight: CGFloat) {
+        if let focus, focus.state == .searching { return }
+        if let focus, focus.state == .found, store.messages.contains(where: { $0.id == focus.messageID }) {
+            openFocusedRun()
+            DispatchQueue.main.async {
+                proxy.scrollTo(focus.messageID, anchor: .center)
+                hasPositionedInitialScroll = true
+                highlight(focus.messageID)
+                reportFocusShown(viewportHeight: viewportHeight)
+            }
+            return
+        }
+        proxy.scrollTo("message-list-bottom", anchor: .bottom)
+        hasPositionedInitialScroll = true
+    }
+
+    /// A focus that changed under a feed already shown: the feed scrolls to its message, and whether it is on screen
+    /// is checked then, since a feed already at the message doesn't move. One that can't be shown takes the feed to its
+    /// end, where opening the room puts it, rather than where the pages read for it pushed it. One that arrives before
+    /// the feed has a place gives it one.
+    private func follow(_ focus: ChatStore.MessageFocus?, _ proxy: ScrollViewProxy, viewportHeight: CGFloat) {
+        guard let focus, focus.state != .searching else { return }
+        guard hasPositionedInitialScroll else {
+            if !store.messages.isEmpty { positionFeed(proxy, viewportHeight: viewportHeight) }
+            return
+        }
+        guard focus.state == .found else {
+            DispatchQueue.main.async { proxy.scrollTo("message-list-bottom", anchor: .bottom) }
+            return
+        }
+        openFocusedRun()
+        DispatchQueue.main.async {
+            proxy.scrollTo(focus.messageID, anchor: .center)
+            highlight(focus.messageID)
+            reportFocusShown(viewportHeight: viewportHeight)
+        }
+    }
+
+    private func highlight(_ messageID: String) {
+        highlightedMessageID = messageID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            guard highlightedMessageID == messageID else { return }
+            withAnimation(.easeOut(duration: 0.4)) { highlightedMessageID = nil }
+        }
+    }
+
+    /// Tells the workspace the focused message is on screen, once a shown feed has some of its row in view.
+    private func reportFocusShown(viewportHeight: CGFloat) {
+        guard let focus, focus.state == .found, hasPositionedInitialScroll, shownFocusTicket != focus.ticket,
+              let row = focusFrame, row.messageID == focus.messageID, row.frame.maxY > 0,
+              row.frame.minY < viewportHeight else { return }
+        shownFocusTicket = focus.ticket
+        workspace.focusedMessageShown(focus, in: store)
+    }
+
     private func toggleRun(_ run: HiddenMessageRun) {
+        // A run the person opens or closes is theirs from then on.
+        if run.id == focusRun { focusRun = nil }
         withAnimation(.easeInOut(duration: 0.16)) { openRuns.formSymmetricDifference([run.id]) }
     }
 
@@ -438,7 +611,7 @@ struct ChatRoomView: View {
                             store.messages,
                             showsAll: store.showsAllMessages(in: room.id),
                             openRuns: openRuns,
-                            tag: store.tagFilter(in: room.id)
+                            tag: tagFilter
                         )
 
                         ForEach(feed) { item in
@@ -461,6 +634,24 @@ struct ChatRoomView: View {
                                         id: \.agentID
                                     ) { pulse in
                                         ThinkingPulsePill(pulse: pulse)
+                                    }
+                                }
+                                .background {
+                                    if message.id == focus?.messageID {
+                                        GeometryReader { row in
+                                            Color.clear.preference(
+                                                key: FocusedRowFrameKey.self,
+                                                value: FocusedRowFrame(messageID: message.id,
+                                                                       frame: row.frame(in: .named("cowchatFeed"))))
+                                        }
+                                    }
+                                }
+                                .background {
+                                    if highlightedMessageID == message.id {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(SemanticColor.buttonGhostPressed)
+                                            .padding(.horizontal, -10)
+                                            .padding(.vertical, -6)
                                     }
                                 }
                                 .id(message.id)
@@ -511,6 +702,10 @@ struct ChatRoomView: View {
                         .padding(.bottom, 12)
                     }
                     .coordinateSpace(name: "cowchatFeed")
+                    .onPreferenceChange(FocusedRowFrameKey.self) { frame in
+                        focusFrame = frame
+                        reportFocusShown(viewportHeight: viewport.size.height)
+                    }
                     .onPreferenceChange(FeedBottomOffsetKey.self) { marker in
                         // A new width rewraps every row, which can push the end out of view before anything else
                         // runs. A feed that was at its end, as judged at the old width, goes back to it.
@@ -567,12 +762,10 @@ struct ChatRoomView: View {
                                               isOwnRow: { isOwnRow(latest) }) {
                     case .position:
                         // First population after a room switch: jump to the
-                        // bottom unanimated while the list is still hidden,
-                        // then fade it in already in place.
-                        DispatchQueue.main.async {
-                            proxy.scrollTo("message-list-bottom", anchor: .bottom)
-                            hasPositionedInitialScroll = true
-                        }
+                        // bottom, or to the focused message, unanimated while
+                        // the list is still hidden, then fade it in already in
+                        // place.
+                        DispatchQueue.main.async { positionFeed(proxy, viewportHeight: viewport.size.height) }
                     case .follow:
                         newMessageCount = 0
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -598,11 +791,16 @@ struct ChatRoomView: View {
                         hasPositionedInitialScroll = true
                     }
                 }
+                .onChange(of: focus) { follow($0, proxy, viewportHeight: viewport.size.height) }
+                .onChange(of: store.messages.first?.id) { _ in keepFocusedRunOpen() }
+                // Whether the focused message is on screen is judged only once the feed shows.
+                .onChange(of: hasPositionedInitialScroll) { _ in
+                    reportFocusShown(viewportHeight: viewport.size.height)
+                }
                 .onAppear {
                     actedOnArrival = MessageArrivalIdentity.latest(in: store.messages)
                     if !store.messages.isEmpty {
-                        proxy.scrollTo("message-list-bottom", anchor: .bottom)
-                        hasPositionedInitialScroll = true
+                        positionFeed(proxy, viewportHeight: viewport.size.height)
                     } else if !store.isLoadingMessages {
                         hasPositionedInitialScroll = true
                     }
@@ -613,14 +811,14 @@ struct ChatRoomView: View {
     }
 
     /// A connected room with no messages: one quiet line, "No messages yet" in Body S and Text/Tertiary with no glyph
-    /// (Patrick, 8 Dec), centred in the feed above the field, with Copy connect prompt below it as the secondary pill,
-    /// so the button is no louder than the line.
+    /// (Patrick, 8 Dec), centred in the feed above the field, with the copy action below it as the secondary pill, so
+    /// the button is no louder than the line. A session's own room has no pill.
     private var emptyRoom: some View {
         VStack(spacing: 0) {
             // copy:
             Text("No messages yet")
                 .gallopText(.bodyS, color: SemanticColor.textTertiary)
-            if offersConnectPrompt {
+            if offersConnectPrompt && !isSessionRoom {
                 emptyRoomPromptButton
                     .padding(.top, 16)
             }
@@ -635,13 +833,13 @@ struct ChatRoomView: View {
         } label: {
             // Reserve the wider label's width, so the pill does not resize when its label turns to Copied.
             ZStack {
+                Text(store.copyPromptTitle).hidden()
                 // copy:
-                Text("Copy connect prompt").hidden()
-                Text(hasCopiedEmptyRoomPrompt ? "Copied" : "Copy connect prompt")
+                Text(copiedAccess != nil ? "Copied" : store.copyPromptTitle)
             }
         }
         .buttonStyle(CowchatPillButtonStyle())
-        .macAccessibleAction(label: "Copy connect prompt") {
+        .macAccessibleAction(label: store.copyPromptTitle) {
             copyConnectPrompt()
         }
     }
@@ -669,10 +867,29 @@ struct ChatRoomView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The message field and Send, under the feed, with the room key's or the connection's line above them when the
-    /// room needs one.
+    /// The message field and Send, under the feed, with the line saying the Inbox's message can't be shown, the line
+    /// confirming a copy of the connect prompt, and the room key's or the connection's line, above them when the room
+    /// needs one.
     private var composer: some View {
         VStack(spacing: 0) {
+            if let focusProblem {
+                Label {
+                    Text(focusProblem.text)
+                } icon: {
+                    GallopIconView(icon: focusProblem.icon, fallbackSystemName: focusProblem.fallback, size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
+            }
+            if let copiedAccess {
+                Label {
+                    Text(copiedAccess.confirmation)
+                } icon: {
+                    GallopIconView(icon: .copy, fallbackSystemName: "doc.on.doc", size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
+            }
             if room.encrypted {
                 Button {
                     roomKeyDraft = ""
@@ -694,13 +911,25 @@ struct ChatRoomView: View {
                 }
                 .gallopText(.caption, color: SemanticColor.textTertiary)
                 .padding(.bottom, 8)
+            } else if let conversationLine {
+                let ended = workspace.conversation(inRoom: room.id)?.hasEnded == true
+                Label {
+                    Text(conversationLine)
+                } icon: {
+                    GallopIconView(icon: ended ? .circleX : .thinking,
+                                   fallbackSystemName: ended ? "xmark.circle" : "clock", size: 12)
+                }
+                .gallopText(.caption, color: SemanticColor.textTertiary)
+                .padding(.bottom, 8)
             }
 
             ComposerInputRow(
                 composer: store.composer,
                 placeholder: "Message \(title)",
                 isEnabled: isRoomWritable,
-                isSendable: store.connectionStatus.isConnected && isRoomWritable,
+                // A conversation's draft stays in the field until its owner approves, and once its session ends.
+                isSendable: store.connectionStatus.isConnected && isRoomWritable && isKnownRoom
+                    && conversationLine == nil,
                 mentionMarks: mentionMarks,
                 onSubmit: sendDraft
             )
@@ -712,9 +941,18 @@ struct ChatRoomView: View {
     }
 
     /// Sends the draft. In an account room, its @ words become mentions of the room's people, sessions and bots
-    /// (`WorkspaceStore.sendAccountDraft`).
+    /// (`WorkspaceStore.sendAccountDraft`). A conversation's draft mentions its session, and stays until its owner
+    /// approves (`WorkspaceStore.sendConversationDraft`). A room the account's list doesn't name yet waits for it.
     private func sendDraft() {
-        guard isAccountRoom, store.draft.contains("@") else {
+        guard isAccountRoom else {
+            store.sendDraft()
+            return
+        }
+        if isConversation {
+            workspace.sendConversationDraft(in: store, roomID: room.id)
+            return
+        }
+        guard !isKnownRoom || store.draft.contains("@") else {
             store.sendDraft()
             return
         }
@@ -743,7 +981,8 @@ private struct ComposerInputRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        // A draft of several lines grows the field upward; Send stays level with its last line.
+        HStack(alignment: .bottom, spacing: 8) {
             ComposerTextField(
                 text: $composer.text,
                 placeholder: placeholder,
@@ -751,9 +990,8 @@ private struct ComposerInputRow: View {
                 onSubmit: onSubmit,
                 mentionMarks: mentionMarks
             )
-            .frame(height: ComposerTextField.naturalHeight)
             .padding(.horizontal, 16)
-            .frame(height: 44)
+            .padding(.vertical, (44 - ComposerTextField.naturalHeight) / 2)
             .background(
                 isFieldHovering ? SemanticColor.textfieldHover : SemanticColor.textfieldDefault,
                 in: RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -774,6 +1012,7 @@ private struct ComposerInputRow: View {
             .buttonStyle(.plain)
             .disabled(!canSend)
             .opacity(canSend ? 1 : 0.4)
+            .padding(.bottom, 4)
             .macAccessibleAction(
                 label: "Send message",
                 isEnabled: canSend,
@@ -788,6 +1027,20 @@ private struct ComposerInputRow: View {
 private struct FeedBottomMarker: Equatable {
     var minY: CGFloat = .infinity
     var width: CGFloat = 0
+}
+
+/// The focused message's row in the feed's visible area, while it is laid out, with the message it belongs to, so a
+/// row laid out for an earlier focus never counts for the next.
+private struct FocusedRowFrame: Equatable {
+    let messageID: String
+    let frame: CGRect
+}
+
+private struct FocusedRowFrameKey: PreferenceKey {
+    static var defaultValue: FocusedRowFrame?
+    static func reduce(value: inout FocusedRowFrame?, nextValue: () -> FocusedRowFrame?) {
+        value = nextValue() ?? value
+    }
 }
 
 private struct FeedBottomOffsetKey: PreferenceKey {
@@ -962,22 +1215,22 @@ struct MessageFeedRow: View, Equatable {
             HStack(alignment: .top, spacing: 11) {
                 AgentAvatar(name: senderName, harness: harness, size: 24)
                 VStack(alignment: .leading, spacing: 7) {
-                    // One line: in a narrow room, such as beside the Inbox's list, the name is cut with "…" so the
-                    // time and the chip keep their whole width.
+                    // The chip replaces the time on hover, leaving the name all remaining space.
                     HStack(spacing: 8) {
                         Text(senderName)
                             .gallopText(.bodyMStrong, color: SemanticColor.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Text(relativeTimestamp)
-                            .gallopText(.caption, color: SemanticColor.textTertiary)
-                            .lineLimit(1)
-                            .fixedSize()
-                        if let resolvedApp {
-                            OpenInAgentAppChip(app: resolvedApp, isVisible: isHovering)
+                        if isHovering, let resolvedApp {
+                            OpenInAgentAppChip(app: resolvedApp).fixedSize()
+                        } else {
+                            Text(relativeTimestamp)
+                                .gallopText(.caption, color: SemanticColor.textTertiary)
+                                .lineLimit(1)
                                 .fixedSize()
                         }
                     }
+                    .frame(minHeight: resolvedApp == nil ? nil : 22)
                     .modifier(OpenInAppAccessibility(label: openInLabel, value: relativeTimestamp, action: openInApp))
                     ExpandableMessageText(
                         content: message.content,
@@ -1082,11 +1335,9 @@ struct MessageFeedRow: View, Equatable {
     private func openInApp() { if let resolvedApp { AgentAppResolver.open(resolvedApp) } }
 }
 
-/// Cowboy hover pattern: layout-reserved, opacity-faded, hit-test-gated —
-/// siblings never jump, VoiceOver gets a persistent action instead.
+/// The sender's accessible action remains available without hovering.
 private struct OpenInAgentAppChip: View {
     let app: AgentAppResolver.ResolvedApp
-    let isVisible: Bool
     @State private var isChipHovering = false
 
     var body: some View {
@@ -1109,9 +1360,6 @@ private struct OpenInAgentAppChip: View {
         }
         .buttonStyle(.plain)
         .onHover { isChipHovering = $0 }
-        .opacity(isVisible ? 1 : 0)
-        .allowsHitTesting(isVisible)
-        .accessibilityHidden(!isVisible)
         .help("Open \(app.displayName)")
     }
 }

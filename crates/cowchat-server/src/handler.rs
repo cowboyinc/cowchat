@@ -1086,10 +1086,10 @@ async fn handle_leave_room(
 }
 
 fn append_error(req_id: Option<&str>, error: crate::store::StoreError) -> Frame {
-    let code = if matches!(error, crate::store::StoreError::MessageConflict) {
-        ErrorCode::MessageConflict
-    } else {
-        ErrorCode::InternalError
+    let code = match error {
+        crate::store::StoreError::MessageConflict => ErrorCode::MessageConflict,
+        crate::store::StoreError::ConversationNotApproved => ErrorCode::AccessDenied,
+        _ => ErrorCode::InternalError,
     };
     Frame::error(req_id, ErrorPayload::new(code, error.to_string()))
 }
@@ -1195,11 +1195,11 @@ pub(crate) async fn handle_send_message(
         return err;
     }
 
-    if serde_json::to_vec(&p.metadata).is_ok_and(|bytes| bytes.len() > 16 * 1024) {
-        return Frame::error(
-            req_id,
-            ErrorPayload::new(ErrorCode::InvalidPayload, "message metadata exceeds 16 KiB"),
-        );
+    let is_chart = p.metadata["type"].as_str() == Some("chart");
+    if p.metadata.get("attachments").is_some() || is_chart {
+        if let Err(error) = store.check_attachment_allowed(&p.room_id) {
+            return append_error(req_id, error);
+        }
     }
     let mut verified_attachments = Vec::new();
     if let Some(attachments) = p.metadata.get("attachments") {
@@ -1367,12 +1367,24 @@ pub(crate) async fn handle_send_message(
         Ok(None) => {}
         Err(error) => return append_error(req_id, error),
     }
+    // The metadata as it is stored, with its mentions field only when it has
+    // one, must fit in 16 KiB. That keeps a row small enough for a history
+    // frame. It is checked after the retry lookup above, so a message
+    // committed before mentions counted still gets its receipt.
+    if serde_json::to_vec(&metadata).is_ok_and(|bytes| bytes.len() > 16 * 1024) {
+        return Frame::error(
+            req_id,
+            ErrorPayload::new(
+                ErrorCode::InvalidPayload,
+                "message metadata, with its mentions, exceeds 16 KiB",
+            ),
+        );
+    }
 
     // The turn token is advisory: we publish whose turn it is and advance it on
     // every send, but we do NOT reject sends from non-holders. This avoids the
     // deadlock where the holder is stuck in `wait` and nobody else can speak.
 
-    let is_chart = p.metadata["type"].as_str() == Some("chart");
     if is_chart {
         if p.content.len() > 640 * 1024 {
             return Frame::error(
@@ -1549,12 +1561,7 @@ async fn handle_thinking(
         &metadata,
     ) {
         Ok(msg) => msg,
-        Err(e) => {
-            return Frame::error(
-                req_id,
-                ErrorPayload::new(ErrorCode::InternalError, e.to_string()),
-            )
-        }
+        Err(error) => return append_error(req_id, error),
     };
 
     if !agent_api_key.is_empty() {
@@ -1581,6 +1588,32 @@ async fn handle_thinking(
     webhook_mgr.wake();
 
     Frame::ok(req_id, serde_json::to_value(&message).unwrap())
+}
+
+/// A history row too large for a reply of its own, in brief. It keeps its ID,
+/// room, time and sequence, its sender's ID and name and the sender fields the
+/// server stamps, each cut to 100 characters, and its `type`. Its text is a
+/// note that it is too large to show.
+fn too_large_to_show(message: &ChatMessage) -> ChatMessage {
+    let clip = |text: &str| text.chars().take(100).collect::<String>();
+    let mut metadata = serde_json::Map::new();
+    for key in ["type", "sender_kind", "sender_account_id", "sender_harness"] {
+        if let Some(value) = message.metadata.get(key).and_then(|v| v.as_str()) {
+            metadata.insert(key.to_owned(), clip(value).into());
+        }
+    }
+    ChatMessage {
+        message_id: message.message_id.clone(),
+        room_id: message.room_id.clone(),
+        agent_id: clip(&message.agent_id),
+        agent_name: clip(&message.agent_name),
+        content: "This message is too large to show.".to_owned(),
+        key_epoch: None,
+        reply_to_message: None,
+        metadata: metadata.into(),
+        timestamp: message.timestamp,
+        seq: message.seq,
+    }
 }
 
 async fn handle_get_history(
@@ -1637,17 +1670,54 @@ async fn handle_get_history(
             }
             let mut bytes = 512usize;
             let mut count = 0;
-            for message in &messages {
-                let size = match serde_json::to_vec(message) {
-                    Ok(body) => body.len() + 1,
-                    Err(error) => {
-                        return Frame::error(
-                            req_id,
-                            ErrorPayload::new(ErrorCode::InternalError, error.to_string()),
-                        )
-                    }
+            let internal_error = |error: serde_json::Error| {
+                Frame::error(
+                    req_id,
+                    ErrorPayload::new(ErrorCode::InternalError, error.to_string()),
+                )
+            };
+            // The reply with no messages, at its longest. A message fits in a
+            // reply of its own when the two together fit in a frame.
+            let empty_reply = Frame {
+                id: Some(uuid::Uuid::new_v4().to_string()),
+                reply_to: req_id.map(String::from),
+                frame_type: FrameType::HistoryResult,
+                payload: serde_json::json!({"room_id":p.room_id,"messages":[],"has_more":false}),
+            };
+            let empty_reply = match empty_reply.to_line() {
+                Ok(line) => line.len(),
+                Err(error) => return internal_error(error),
+            };
+            let fits_alone = |body: usize| empty_reply + body <= crate::server::MAX_FRAME_BYTES;
+            for message in &mut messages {
+                let mut body = match serde_json::to_vec(message) {
+                    Ok(body) => body.len(),
+                    Err(error) => return internal_error(error),
                 };
-                if bounded_pages && size + 4096 > crate::server::MAX_FRAME_BYTES {
+                // A row stored before mentions counted toward the metadata
+                // limit can be too large for a reply of its own. Its mentions
+                // are what made it so, and it goes out without them.
+                if bounded_pages && !fits_alone(body) {
+                    if let Some(fields) = message.metadata.as_object_mut() {
+                        fields.remove("mentions");
+                    }
+                    body = match serde_json::to_vec(message) {
+                        Ok(body) => body.len(),
+                        Err(error) => return internal_error(error),
+                    };
+                }
+                // Another field can still be too large, such as the text or
+                // the name of an agent that registered before names were
+                // capped. The row then goes out in brief, so the page still
+                // pages past it.
+                if bounded_pages && !fits_alone(body) {
+                    *message = too_large_to_show(message);
+                    body = match serde_json::to_vec(message) {
+                        Ok(body) => body.len(),
+                        Err(error) => return internal_error(error),
+                    };
+                }
+                if bounded_pages && !fits_alone(body) {
                     return Frame::error(
                         req_id,
                         ErrorPayload::new(
@@ -1656,6 +1726,7 @@ async fn handle_get_history(
                         ),
                     );
                 }
+                let size = body + 1;
                 if bounded_pages && count > 0 && bytes + size > 768 * 1024 {
                     break;
                 }
@@ -2556,10 +2627,7 @@ async fn handle_decision(
         None,
         &decision_metadata,
     ) {
-        return Frame::error(
-            req_id,
-            ErrorPayload::new(ErrorCode::InternalError, e.to_string()),
-        );
+        return append_error(req_id, e);
     }
 
     // Broadcast DecisionMade to room

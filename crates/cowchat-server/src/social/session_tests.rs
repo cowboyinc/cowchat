@@ -9,8 +9,8 @@ fn key(login: &Value) -> &str {
 #[tokio::test]
 async fn a_guest_stays_connected_while_another_account_writes() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8101", None).await;
-    let other = login(&base, "github", "8102", None).await;
+    let owner = login(&base, "google", "8101", None).await;
+    let other = login(&base, "google", "8102", None).await;
     let room = call(
         &base,
         key(&owner),
@@ -61,7 +61,7 @@ async fn a_guest_stays_connected_while_another_account_writes() {
 #[tokio::test]
 async fn session_rooms_do_not_count_toward_the_room_limit() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8201", None).await;
+    let owner = login(&base, "google", "8201", None).await;
     let account = owner["account"]["id"].as_str().unwrap();
     // As in today's databases: each session room is a `chat` social room.
     state.store.social_add_session_rooms_for_test(account, 100);
@@ -161,7 +161,7 @@ fn owner_state(rooms: &Value, room_id: &str) -> Value {
 #[tokio::test]
 async fn a_session_ended_while_connected_restarts_idle_and_reconnects_at_once() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8301", None).await;
+    let owner = login(&base, "google", "8301", None).await;
     let mint = mint_bot(&base, key(&owner)).await;
     let id = format!("session:{}", uuid::Uuid::new_v4());
     let (first_token, room_id) = start(&base, &mint, &id).await;
@@ -203,7 +203,7 @@ async fn a_session_ended_while_connected_restarts_idle_and_reconnects_at_once() 
 #[tokio::test]
 async fn a_restarted_session_reclaims_its_stash_and_siblings_cannot() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8401", None).await;
+    let owner = login(&base, "google", "8401", None).await;
     let mint = mint_bot(&base, key(&owner)).await;
     let id = format!("session:{}", uuid::Uuid::new_v4());
     let sibling = format!("session:{}", uuid::Uuid::new_v4());
@@ -242,7 +242,7 @@ async fn a_restarted_session_reclaims_its_stash_and_siblings_cannot() {
 #[tokio::test]
 async fn ending_or_expiring_a_session_clears_its_stash() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8501", None).await;
+    let owner = login(&base, "google", "8501", None).await;
     let mint = mint_bot(&base, key(&owner)).await;
     for expire in [false, true] {
         let id = format!("session:{}", uuid::Uuid::new_v4());
@@ -254,7 +254,7 @@ async fn ending_or_expiring_a_session_clears_its_stash() {
         assert!(state.reconnect_mgr.is_stashed(&id));
         if expire {
             state.store.social_age_session_for_test(&id);
-            sweep_sessions(&state.store, &state.broker, &state.reconnect_mgr);
+            sweep_sessions(&state);
         } else {
             call(
                 &base,
@@ -275,7 +275,7 @@ async fn ending_or_expiring_a_session_clears_its_stash() {
 #[tokio::test]
 async fn a_session_takes_over_its_own_connection_at_the_connection_limit() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8601", None).await;
+    let owner = login(&base, "google", "8601", None).await;
     let bot = call(
         &base,
         key(&owner),
@@ -311,7 +311,7 @@ async fn a_session_takes_over_its_own_connection_at_the_connection_limit() {
 #[tokio::test]
 async fn presence_sends_one_session_state_and_both_endpoints_refresh_last_seen() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8701", None).await;
+    let owner = login(&base, "google", "8701", None).await;
     let ws_url = format!("{}/ws", base.replacen("http", "ws", 1));
     let human =
         cowchat_client::CowchatClient::connect_ws(&ws_url, key(&owner), "Owner", None, vec![])
@@ -369,7 +369,7 @@ async fn presence_sends_one_session_state_and_both_endpoints_refresh_last_seen()
 #[tokio::test]
 async fn the_same_large_chart_goes_over_websocket_and_session_http() {
     let (_state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8801", None).await;
+    let owner = login(&base, "google", "8801", None).await;
     let mint = mint_bot(&base, key(&owner)).await;
     let id = format!("session:{}", uuid::Uuid::new_v4());
     let (token, room_id) = start(&base, &mint, &id).await;
@@ -412,7 +412,7 @@ async fn the_same_large_chart_goes_over_websocket_and_session_http() {
 #[tokio::test]
 async fn the_session_message_route_checks_the_key_before_reading_the_body() {
     let (_state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "8811", None).await;
+    let owner = login(&base, "google", "8811", None).await;
     let mint = mint_bot(&base, key(&owner)).await;
     let id = format!("session:{}", uuid::Uuid::new_v4());
     let (token, _) = start(&base, &mint, &id).await;
@@ -485,8 +485,8 @@ async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
         .await
         .unwrap();
     assert_eq!(capabilities["sender_stamps"], true, "{capabilities}");
-    let chad = login(&base, "github", "9001", None).await;
-    let ryan = login(&base, "github", "9002", None).await;
+    let chad = login(&base, "google", "9001", None).await;
+    let ryan = login(&base, "google", "9002", None).await;
     let chad_id = name(&base, &chad, "chad", "Chad DePue").await;
     let ryan_id = name(&base, &ryan, "ryan", "Ryan Chan").await;
 
@@ -548,6 +548,9 @@ async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
         json!({"id":id,"name":"Claude · cowchat","harness":"claude","folder":"cowchat","branch":"inbox-badges"}),
     )
     .await;
+    // The session learns which account owns it, to tell that person's own
+    // messages from everyone else's.
+    assert_eq!(session["account_id"], chad_id.as_str());
     let token = session["session_token"].as_str().unwrap();
     let session_room = session["room_id"].as_str().unwrap();
     let expected = format!("@chad/{}", session["room_name"].as_str().unwrap());
@@ -613,7 +616,7 @@ async fn people_bots_and_sessions_are_named_and_stamped_by_the_server() {
 #[tokio::test]
 async fn guest_and_api_key_messages_carry_no_sender_whatever_they_send() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "9101", None).await;
+    let owner = login(&base, "google", "9101", None).await;
     let owner_id = owner["account"]["id"].as_str().unwrap();
     let room = call(
         &base,
@@ -666,7 +669,7 @@ async fn guest_and_api_key_messages_carry_no_sender_whatever_they_send() {
 #[tokio::test]
 async fn a_display_name_starting_with_at_is_refused() {
     let (_state, base, tasks) = fixture().await;
-    let person = login(&base, "github", "9201", None).await;
+    let person = login(&base, "google", "9201", None).await;
     let refused = |path: &'static str, method: &'static str, body: Value| {
         reqwest::Client::new()
             .request(method.parse().unwrap(), format!("{base}/social/v1/{path}"))
@@ -709,7 +712,7 @@ async fn a_display_name_starting_with_at_is_refused() {
 #[tokio::test]
 async fn a_receipt_from_before_the_sender_stamps_replays_to_its_first_sequence() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "9301", None).await;
+    let owner = login(&base, "google", "9301", None).await;
     let mint = mint_bot(&base, key(&owner)).await;
     let id = format!("session:{}", uuid::Uuid::new_v4());
     let (token, room_id) = start(&base, &mint, &id).await;
@@ -750,7 +753,7 @@ async fn a_receipt_from_before_the_sender_stamps_replays_to_its_first_sequence()
 #[tokio::test]
 async fn a_session_keeps_the_harness_it_first_registered_with() {
     let (state, base, tasks) = fixture().await;
-    let owner = login(&base, "github", "9401", None).await;
+    let owner = login(&base, "google", "9401", None).await;
     let mint = mint_bot(&base, key(&owner)).await;
     let id = format!("session:{}", uuid::Uuid::new_v4());
     let (token, room_id) = start(&base, &mint, &id).await;

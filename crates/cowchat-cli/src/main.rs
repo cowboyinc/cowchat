@@ -5,6 +5,7 @@ mod chart;
 mod http;
 mod session;
 mod telegram;
+mod wake;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use cowchat_client::{ClientError, CowchatClient};
@@ -132,7 +133,13 @@ mod binding_only_tests {
             if arg.get_action().takes_values() {
                 flag.push("value".into());
             }
-            for subcommand in [vec!["read", "ROOM"], vec!["reply", "ROOM", "text"]] {
+            for subcommand in [
+                vec!["read", "ROOM"],
+                vec!["reply", "ROOM", "text"],
+                vec!["wake"],
+                vec!["wake", "set", "mentions"],
+                vec!["read", "--wake", "00000000-0000-4000-8000-000000000001"],
+            ] {
                 let after: Vec<String> = ["cowchat", "session"]
                     .iter()
                     .map(|part| part.to_string())
@@ -231,7 +238,14 @@ fn file_message_tag(msg: &ChatMessage) -> Option<String> {
     Some(tag)
 }
 
+/// The text of a message line, with any copy of `session read`'s owner mark
+/// in a name or a message changed, so no command prints the mark that a
+/// message wrote itself.
 fn format_message(msg: &ChatMessage) -> String {
+    format_message_raw(msg).replace(session::OWNER_MARK, "[copied mark]")
+}
+
+fn format_message_raw(msg: &ChatMessage) -> String {
     let ts = msg.timestamp.format("%H:%M:%S");
     let is_system = msg.metadata.get("type").and_then(|v| v.as_str()) == Some("system");
     if is_system {
@@ -482,6 +496,12 @@ enum Commands {
         /// Add every room currently approved for this hosted session and join new approvals live.
         #[arg(long)]
         approved_rooms: bool,
+        /// Wait in the bound session's own room and return one durable wake ID.
+        #[arg(long, requires_all = ["approved_rooms", "cursor_file"],
+            conflicts_with_all = ["mentions_only", "drain", "follow", "output", "text",
+                "since_seq", "only_from", "not_from", "only_kind", "not_kind", "only_tags",
+                "show_thinking", "key", "key_file", "room_key", "tcp", "socket"])]
+        session_wake: bool,
         /// Skip messages from this `--name` (in addition to your own).
         #[arg(long)]
         not_from: Option<String>,
@@ -1528,7 +1548,13 @@ enum ExportFormat {
     Txt,
 }
 
+/// Cowchat's folder: `COWCHAT_HOME` when it is set and not empty, which the
+/// Claude Code and Codex hooks read too, and otherwise `.cowchat` in the home
+/// folder.
 fn default_data_dir() -> PathBuf {
+    if let Some(folder) = std::env::var_os("COWCHAT_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(folder);
+    }
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1755,9 +1781,9 @@ fn env_non_empty(key: &str) -> Option<String> {
 fn url_from_env(cli: &mut Cli, socket_given: bool, env_url: Option<String>) {
     if cli.url.is_none() && cli.tcp.is_none() && !socket_given {
         cli.url = env_url.or_else(|| {
-            session::codex_binding().and_then(|(_, path)| {
+            session::codex_binding().and_then(|mapping| {
                 let record: session::SessionRecord =
-                    serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+                    serde_json::from_slice(&std::fs::read(mapping.session_file).ok()?).ok()?;
                 Some(record.url)
             })
         });
@@ -1787,7 +1813,7 @@ fn resolve_agent_id(cli: &Cli) -> Option<String> {
         .clone()
         .filter(|value| !value.is_empty())
         .or_else(|| env_non_empty("COWCHAT_AGENT_ID"))
-        .or_else(|| session::codex_binding().map(|(id, _)| id))
+        .or_else(|| session::codex_binding().map(|mapping| mapping.id))
 }
 
 fn external_display_flag(flag: Option<bool>, agent_id: Option<&str>) -> Option<bool> {
@@ -1937,12 +1963,9 @@ async fn connect(cli: &Cli) -> Result<CowchatClient, Box<dyn std::error::Error>>
         .as_ref()
         .filter(|_| cli.name == "cli")
         .map_or(cli.name.as_str(), |s| s.name.as_str());
-    let capabilities = saved_session.as_ref().map_or_else(Vec::new, |s| {
-        vec![format!(
-            "cowchat.session.v1:{}",
-            serde_json::json!({"harness":s.harness,"folder":s.folder,"branch":s.branch})
-        )]
-    });
+    let capabilities = saved_session
+        .as_ref()
+        .map_or_else(Vec::new, session::SessionRecord::capabilities);
     let agent_id = agent_id.as_deref();
     let mut client = if let Some(url) = &cli.url {
         CowchatClient::connect_ws(url, &key, name, agent_id, capabilities).await?
@@ -2078,7 +2101,9 @@ fn check_attachments(paths: &[PathBuf]) -> Result<(), Box<dyn std::error::Error>
             .as_ref()
             .is_some_and(|dir| canonical.starts_with(dir))
             || home.as_ref().is_some_and(|home| {
+                // `.cowchat` stays protected when COWCHAT_HOME moves the data folder.
                 [
+                    ".cowchat",
                     ".ssh",
                     ".claude",
                     ".codex",
@@ -2299,7 +2324,7 @@ fn lock_cursor(path: &std::path::Path) -> Result<std::fs::File, Box<dyn std::err
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(&lock_path)?;
     #[cfg(unix)]
@@ -2388,10 +2413,45 @@ struct MultiWait {
 struct Seeding<'a> {
     since_seq: Option<&'a str>,
     own_id: Option<&'a str>,
+    listener_room: Option<&'a str>,
     mentions_only: bool,
+    cursor_file: &'a std::path::Path,
+    checkpoint: Option<&'a std::path::Path>,
 }
 
 impl Seeding<'_> {
+    fn save(
+        &self,
+        cursors: &std::collections::HashMap<String, i64>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = serde_json::to_vec(cursors)?;
+        // The Codex listener stages a printed mention until the queue accepts
+        // it. Discoveries and filtered messages are safe to keep immediately.
+        if let Some(path) = self.checkpoint {
+            write_cursor_bytes_atomic(path, &bytes)?;
+        }
+        write_cursor_bytes_atomic(self.cursor_file, &bytes)?;
+        Ok(())
+    }
+
+    async fn seed_approved(
+        &self,
+        client: &CowchatClient,
+        room_id: &str,
+        admitted: session::Admitted,
+        newly_approved: bool,
+        cursors: &mut std::collections::HashMap<String, i64>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if cursors.contains_key(room_id) {
+            return Ok(());
+        }
+        let seed = self
+            .approved(client, room_id, admitted, newly_approved)
+            .await?;
+        cursors.insert(room_id.to_owned(), seed);
+        Ok(())
+    }
+
     /// A room named on the command line starts at `--since-seq`, or at the
     /// beginning.
     async fn named(
@@ -2401,7 +2461,14 @@ impl Seeding<'_> {
     ) -> Result<i64, Box<dyn std::error::Error>> {
         Ok(match self.since_seq {
             Some(s) if s.eq_ignore_ascii_case("tip") || s.eq_ignore_ascii_case("auto") => {
-                client.room_tip(room_id).await?
+                // Both hooks pass tip. The server creates the session's own
+                // room empty at registration and auto-joins it on connect.
+                // A later tip can already include messages for the listener.
+                if self.listener_room == Some(room_id) {
+                    0
+                } else {
+                    client.room_tip(room_id).await?
+                }
             }
             Some(s) => s.parse::<i64>()?,
             None => 0,
@@ -2493,21 +2560,24 @@ async fn open_multi_wait(
         if room_ids.contains(&id) {
             continue;
         }
-        // A named room's seed is read before joining, so a message sent once
-        // the waiter is visible in the room is never below it.
+        // Resolve named rooms before the explicit join. A session is already
+        // visible in its own room by the time connect returns.
         if approved.is_none() && !cursors.contains_key(&id) {
             let seed = seeding.named(&client, &id).await?;
             cursors.insert(id.clone(), seed);
         }
         client.join_room(&id).await?;
-        if let (Some(admitted), false) = (approved, cursors.contains_key(&id)) {
-            let seed = seeding
-                .approved(&client, &id, admitted, newly_approved)
+        if let Some(admitted) = approved {
+            seeding
+                .seed_approved(&client, &id, admitted, newly_approved, cursors)
                 .await?;
-            cursors.insert(id.clone(), seed);
         }
         room_ids.push(id);
     }
+    // A partial first cursor makes the next waiter mistake unseeded legacy
+    // rooms for new approvals and replay their old mentions. Keep sampled
+    // tips across retries, but publish all of them together before listening.
+    seeding.save(cursors)?;
     let _ = client.set_presence("waiting", None, None).await;
     Ok(MultiWait {
         client,
@@ -2524,19 +2594,20 @@ async fn add_approved_rooms(
     seeding: &Seeding<'_>,
     cursors: &mut std::collections::HashMap<String, i64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let previous = cursors.len();
     for room in approved {
         if wait.room_ids.contains(&room.room_id) {
             continue;
         }
         wait.client.join_room(&room.room_id).await?;
-        if !cursors.contains_key(&room.room_id) {
-            // Approved while this wait ran, so after its cursor began.
-            let seed = seeding
-                .approved(&wait.client, &room.room_id, room.admitted, true)
-                .await?;
-            cursors.insert(room.room_id.clone(), seed);
-        }
+        seeding
+            .seed_approved(&wait.client, &room.room_id, room.admitted, true, cursors)
+            .await?;
         wait.room_ids.push(room.room_id);
+    }
+    // An upgrade can import these positions before any message arrives.
+    if cursors.len() != previous {
+        seeding.save(cursors)?;
     }
     Ok(())
 }
@@ -2611,10 +2682,35 @@ async fn run_wait_multiple(
     let not_kinds_spec = not_kind.map(str::to_owned);
     let only_kinds = parse_kinds(only_kinds_spec.as_ref());
     let not_kinds = parse_kinds(not_kinds_spec.as_ref());
+    let listener_room = own_session_room.as_deref().filter(|_| {
+        approved_rooms && mentions_only && env_non_empty("COWCHAT_LISTENER_PID").is_some()
+    });
+    // Only a Codex listener's private working copy may checkpoint its
+    // namesake one directory up. Claude and ordinary waits use one file.
+    let checkpoint = std::env::var_os("COWCHAT_FALLBACK_CURSOR")
+        .map(PathBuf::from)
+        .filter(|path| {
+            listener_room.is_some()
+                && path.parent() == cursor_file.parent().and_then(|p| p.parent())
+                && path.file_name() == cursor_file.file_name()
+                && wake::other_codex_cursor(path).is_some()
+        });
+    let _checkpoint_lock = checkpoint.as_deref().map(lock_cursor).transpose()?;
+    let other = wake::other_codex_cursor(checkpoint.as_deref().unwrap_or(cursor_file));
+    for path in checkpoint.iter().chain(&other) {
+        for (room, value) in wake::fallback_positions(path)?.unwrap_or_default() {
+            let seq = value.as_i64().ok_or("invalid Codex room cursor")?;
+            let position = cursors.entry(room).or_default();
+            *position = (*position).max(seq);
+        }
+    }
     let seeding = Seeding {
         since_seq,
         own_id: own_id.as_deref(),
+        listener_room,
         mentions_only,
+        cursor_file,
+        checkpoint: checkpoint.as_deref(),
     };
     // A cursor that names no room has not followed this session before. Once
     // this wait has read its rooms, any room it hasn't seen is a new approval.
@@ -2664,12 +2760,6 @@ async fn run_wait_multiple(
         {
             Ok(wait) => {
                 newly_approved = true;
-                // A new cursor file starts with the positions this wait read,
-                // so a waiter that replaces this one before any message
-                // arrives resumes from them instead of from the tip.
-                if !cursor_file.exists() {
-                    write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
-                }
                 wait
             }
             Err(error) => {
@@ -2860,7 +2950,7 @@ async fn run_wait_multiple(
             }
             if batch.is_empty() {
                 cursors = next_cursors;
-                write_cursor_bytes_atomic(cursor_file, &serde_json::to_vec(&cursors)?)?;
+                seeding.save(&cursors)?;
                 continue;
             }
             batch.sort_by(|a, b| {
@@ -3963,6 +4053,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             only_from,
             mentions_only,
             approved_rooms,
+            session_wake,
             not_from,
             only_kind,
             not_kind,
@@ -3972,9 +4063,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             drain,
             cursor_file,
         } => {
+            if *session_wake {
+                return wake::wait(
+                    &cli,
+                    room,
+                    cursor_file.as_deref().expect("required by clap"),
+                    *loop_,
+                    *timeout,
+                    *idle_timeout,
+                )
+                .await;
+            }
             parse_tags(only_tags)?;
             if room.len() > 1 || *approved_rooms {
-                return run_wait_multiple(
+                let wait = run_wait_multiple(
                     &cli,
                     room,
                     *timeout,
@@ -3994,8 +4096,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     since_seq.as_deref(),
                     output.as_ref(),
                     cursor_file.as_ref(),
-                )
-                .await;
+                );
+                return tokio::select! {
+                    _ = wake::listener_exited(), if *approved_rooms && *mentions_only => Ok(()),
+                    result = wait => result,
+                };
             }
             let room = &room[0];
             if *follow {

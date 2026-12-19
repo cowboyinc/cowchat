@@ -138,8 +138,15 @@ public final class LiveSessions: ObservableObject {
     public func update(from rooms: [SocialRoom], viewerID: String?) {
         self.viewerID = viewerID
         listed = rooms.filter { $0.session != nil && $0.ownerId == viewerID && viewerID != nil }
-        for session in listed.compactMap(\.session) where states[session.agentId] == .ended {
-            guard session.endedAt == nil, session.state != "ended", let started = session.startedAt.cowchatDate,
+        for session in listed.compactMap(\.session) {
+            // A reconnect can miss the end. Forget any earlier presence, but let a subsequent resume
+            // event bring the session back before the next list arrives.
+            if session.endedAt != nil || session.state == "ended" {
+                if states[session.agentId] != .ended { states[session.agentId] = nil }
+                waitingSince[session.agentId] = nil
+                continue
+            }
+            guard states[session.agentId] == .ended, let started = session.startedAt.cowchatDate,
                   let ended = endedRuns[session.agentId], started > ended else { continue }
             states[session.agentId] = nil
             endedRuns[session.agentId] = nil
@@ -194,9 +201,8 @@ public final class LiveSessions: ObservableObject {
         }
     }
 
-    /// Whether a room's session has ended. A `session_state` heard since launch is usually newer than the rooms list,
-    /// which refreshes every 30 seconds, so it wins: a session that ended says so at once, and a resumed one is live
-    /// again before its room's `ended_at` clears. `update` drops an ended state that a newer list contradicts.
+    /// A resume event can bring a session back before its room's `ended_at` clears. Each refresh drops older
+    /// presence for ended sessions and recognizes a new run by its later start.
     public func hasEnded(_ session: SocialRoom.Session) -> Bool {
         if let state = states[session.agentId] { return state == .ended }
         return session.endedAt != nil || session.state == "ended"

@@ -77,7 +77,8 @@ final class ConnectPromptTests: XCTestCase {
 
         // Copying consumes and re-mints.
         let copied = try await store.copyableConnectPrompt(for: room)
-        XCTAssertTrue(copied.contains("cinv_first"))
+        XCTAssertTrue(copied.text.contains("cinv_first"))
+        XCTAssertEqual(copied.access, .invite, "The cached invite")
         while store.promptInviteTokens[room.id] == nil { await Task.yield() }
         XCTAssertEqual(store.promptInviteTokens[room.id], "cinv_second")
     }
@@ -95,18 +96,20 @@ final class ConnectPromptTests: XCTestCase {
 
         // No ensurePromptInvite ran; the copy must still carry an invite.
         let first = try await store.copyableConnectPrompt(for: room)
-        XCTAssertTrue(first.contains("cinv_a"), "first copy should mint inline")
+        XCTAssertTrue(first.text.contains("cinv_a"), "first copy should mint inline")
+        XCTAssertEqual(first.access, .invite)
 
         // Two rapid copies produce two distinct invites.
         while store.promptInviteTokens[room.id] == nil { await Task.yield() }
         let second = try await store.copyableConnectPrompt(for: room)
         let third = try await store.copyableConnectPrompt(for: room)
         let tokens = [first, second, third].compactMap { prompt in
-            ["cinv_a", "cinv_b", "cinv_c", "cinv_d"].first { prompt.contains($0) }
+            ["cinv_a", "cinv_b", "cinv_c", "cinv_d"].first { prompt.text.contains($0) }
         }
         XCTAssertEqual(tokens.count, 3)
         XCTAssertEqual(Set(tokens).count, 3, "each copy must carry a distinct invite")
-        XCTAssertFalse(third.contains("/api/keys"), "no self-serve fallback while minting works")
+        XCTAssertFalse(third.text.contains("/api/keys"), "no self-serve fallback while minting works")
+        XCTAssertEqual([second.access, third.access], [.invite, .invite])
     }
 
     @MainActor
@@ -118,9 +121,10 @@ final class ConnectPromptTests: XCTestCase {
         let room = makeRoom(id: "room-3", name: "account chat")
 
         let prompt = try await store.copyableConnectPrompt(for: room)
-        XCTAssertTrue(prompt.contains("cguest_invite_fixture"))
-        XCTAssertTrue(prompt.contains("room_id"))
-        XCTAssertFalse(prompt.contains("/api/keys"))
+        XCTAssertTrue(prompt.text.contains("cguest_invite_fixture"))
+        XCTAssertTrue(prompt.text.contains("room_id"))
+        XCTAssertFalse(prompt.text.contains("/api/keys"))
+        XCTAssertEqual(prompt.access, .accountInvite)
         do {
             _ = try await store.copyableConnectPrompt(for: room)
             XCTFail("A refused account invite must not copy an unusable signup prompt")
@@ -147,6 +151,52 @@ final class ConnectPromptTests: XCTestCase {
             store.agentConnectionInstruction(inviteToken: nil),
             "connect to the local server"
         )
+    }
+
+    /// A failed mint, or a room that is offline, copies sign-up instructions and says no access was included.
+    @MainActor
+    func testACopyWithoutAnInviteIsInstructions() async throws {
+        let connection = PromptInviteStubConnection()
+        let store = try makeGlobalStore(connection: connection)
+        store.connectionStatus = .connected
+        let room = makeRoom(id: "room-4", name: "ops")
+
+        let failed = try await store.copyableConnectPrompt(for: room)
+        XCTAssertTrue(connection.didMint)
+        XCTAssertTrue(failed.text.contains("/api/keys"))
+        XCTAssertEqual(failed.access, .instructions)
+
+        store.connectionStatus = .disconnected
+        let offline = try await store.copyableConnectPrompt(for: room)
+        XCTAssertEqual(offline.access, .instructions)
+
+        let local = ChatStore(connection: PromptInviteStubConnection(),
+                              defaults: UserDefaults(suiteName: "ConnectPromptTests.\(UUID().uuidString)")!,
+                              connectionProfile: .local)
+        local.connectionStatus = .connected
+        let onThisMac = try await local.copyableConnectPrompt(for: room)
+        XCTAssertTrue(onThisMac.text.contains("connect to the local server"))
+        XCTAssertEqual(onThisMac.access, .instructions)
+    }
+
+    /// A room that can copy an invite names the action for it; a room on this Mac, which can't, keeps the old name.
+    @MainActor
+    func testTheCopyActionsNameSaysWhetherItCarriesAnInvite() throws {
+        XCTAssertEqual(try makeGlobalStore().copyPromptTitle, "Copy invite for an agent")
+        XCTAssertEqual(try makeGlobalStore(key: "csoc_fixture").copyPromptTitle, "Copy invite for an agent")
+        let local = ChatStore(connection: PromptInviteStubConnection(),
+                              defaults: UserDefaults(suiteName: "ConnectPromptTests.\(UUID().uuidString)")!,
+                              connectionProfile: .local)
+        XCTAssertEqual(local.copyPromptTitle, "Copy connect prompt")
+    }
+
+    /// Each copy's confirmation names what was copied: an account room's invite with its two time limits (`invite_expires`
+    /// 900 seconds, `guest_expires` 86400 in `store/social.rs`), a room's single-use invite, or no access.
+    func testEachCopysConfirmation() {
+        XCTAssertEqual(ChatStore.CopiedAccess.accountInvite.confirmation,
+                       "Invite copied. It works once within 15 minutes and gives access to this room for up to 24 hours.")
+        XCTAssertEqual(ChatStore.CopiedAccess.invite.confirmation, "Invite copied. It can be redeemed once.")
+        XCTAssertEqual(ChatStore.CopiedAccess.instructions.confirmation, "Instructions copied. No access was included.")
     }
 
     private func makeRoom(id: String, name: String) -> Room {

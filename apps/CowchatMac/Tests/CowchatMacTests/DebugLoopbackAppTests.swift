@@ -10,7 +10,7 @@ private final class MemoryCredentials: CowchatCredentialStore {
 }
 
 /// The app's side of the debug-only allowance for servers on this Mac (`DebugLoopback`): sign-in takes the server's
-/// own loopback stand-in for GitHub only while it is on, and the hooks' key file takes a loopback `ws://` address only
+/// own loopback stand-in for Google only while it is on, and the hooks' key file takes a loopback `ws://` address only
 /// then. While it is off, both judge as a release build does.
 final class DebugLoopbackAppTests: XCTestCase {
     private var saved: DebugLoopback.Settings?
@@ -41,36 +41,33 @@ final class DebugLoopbackAppTests: XCTestCase {
     @MainActor
     func testSignInTakesTheLoopbackStandInOnlyWhileOn() {
         let standIn = URL(string: "http://127.0.0.1:19231/debug/oauth/authorize?client_id=cowchat-debug")!
+        let google = URL(string: "https://accounts.google.com/o/oauth2/v2/auth?client_id=x")!
         let github = URL(string: "https://github.com/login/oauth/authorize?client_id=x")!
 
         let release = store(endpoint: "wss://chat.example/ws")
-        XCTAssertTrue(release.isProviderPage(github, provider: "github"))
-        XCTAssertFalse(release.isProviderPage(standIn, provider: "github"))
-        XCTAssertFalse(release.isProviderPage(URL(string: "http://github.com/login/oauth/authorize")!, provider: "github"))
-        XCTAssertFalse(release.isProviderPage(github, provider: "google"))
+        XCTAssertTrue(release.isProviderPage(google))
+        XCTAssertFalse(release.isProviderPage(github), "GitHub's page is no sign-in of the app's")
+        XCTAssertFalse(release.isProviderPage(standIn))
+        XCTAssertFalse(release.isProviderPage(URL(string: "http://accounts.google.com/o/oauth2/v2/auth")!))
 
         turnOn()
         let loopback = store(endpoint: "ws://127.0.0.1:19231/ws")
-        XCTAssertTrue(loopback.isProviderPage(standIn, provider: "github"))
-        XCTAssertTrue(loopback.isProviderPage(github, provider: "github"))
-        XCTAssertFalse(loopback.isProviderPage(standIn, provider: "google"))
-        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!,
-                                               provider: "github"))
-        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://10.0.0.5:19231/debug/oauth/authorize")!,
-                                               provider: "github"))
-        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19231/elsewhere")!, provider: "github"))
+        XCTAssertTrue(loopback.isProviderPage(standIn))
+        XCTAssertTrue(loopback.isProviderPage(google))
+        XCTAssertFalse(loopback.isProviderPage(github))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://10.0.0.5:19231/debug/oauth/authorize")!))
+        XCTAssertFalse(loopback.isProviderPage(URL(string: "http://127.0.0.1:19231/elsewhere")!))
 
         // Signed out, Settings can point the store at another server. Its plain http page is never the stand-in's.
         let remote = store(endpoint: "wss://chat.example:19231/ws")
-        XCTAssertFalse(remote.isProviderPage(URL(string: "http://chat.example:19231/debug/oauth/authorize")!,
-                                             provider: "github"))
-        XCTAssertTrue(remote.isProviderPage(github, provider: "github"))
+        XCTAssertFalse(remote.isProviderPage(URL(string: "http://chat.example:19231/debug/oauth/authorize")!))
+        XCTAssertTrue(remote.isProviderPage(google))
 
         // Nor is a second server on this Mac chosen in Settings: only the one given at launch gets the secret.
         let other = store(endpoint: "ws://127.0.0.1:19999/ws")
-        XCTAssertFalse(other.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!,
-                                            provider: "github"))
-        XCTAssertTrue(other.isProviderPage(standIn, provider: "github"))
+        XCTAssertFalse(other.isProviderPage(URL(string: "http://127.0.0.1:19999/debug/oauth/authorize")!))
+        XCTAssertTrue(other.isProviderPage(standIn))
     }
 
     func testCaptureArgumentsNeedTheTestHome() {
@@ -108,23 +105,24 @@ final class DebugLoopbackAppTests: XCTestCase {
                                  newRequest: request) { followed = $0 }
             return followed
         }
-        let callback = follow("http://127.0.0.1:19231/auth/social/github/callback?state=s&code=c")
+        let callback = follow("http://127.0.0.1:19231/auth/social/google/callback?state=s&code=c")
         XCTAssertNotNil(callback)
         XCTAssertNil(callback?.value(forHTTPHeaderField: DebugLoopback.oauthSecretHeader))
         XCTAssertNil(follow("http://attacker.example/steal"))
-        XCTAssertNil(follow("https://github.com/login/oauth/authorize"))
+        XCTAssertNil(follow("https://accounts.google.com/o/oauth2/v2/auth"))
     }
 
     @MainActor
     func testWhileOnNothingRealIsLaunched() async throws {
         XCTAssertNotNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: []))
-        XCTAssertNil(SystemAgentHookInstaller.childEnvironment(["CLAUDE_CONFIG_DIR": "/Users/someone/.claude"]))
+        let folders = ["CLAUDE_CONFIG_DIR": "/Users/someone/.claude", "CODEX_HOME": "/Users/someone/.codex"]
+        XCTAssertEqual(SystemAgentHookInstaller.childEnvironment(folders), folders)
 
         turnOn()
         XCTAssertNil(WorkspaceStore.localServerSupervisor(devFallbackServerPaths: ["/opt/homebrew/bin/cowchat-server"]))
         let environment = SystemAgentHookInstaller.childEnvironment(
             ["CLAUDE_CONFIG_DIR": "/Users/someone/.claude", "CODEX_HOME": "/Users/someone/.codex",
-             "HOME": home.path, "PATH": "/usr/bin"])
+             "COWCHAT_HOME": "/Users/someone/.cowchat", "HOME": home.path, "PATH": "/usr/bin"])
         XCTAssertEqual(environment, ["HOME": home.path, "PATH": "/usr/bin"])
 
         // A system folder that holds `claude` is not searched; only the test home's own helpers count.
@@ -204,8 +202,58 @@ final class DebugLoopbackAppTests: XCTestCase {
         XCTAssertEqual(DebugScreens.inboxItem(inRoom: "mac-launch", among: items)?.id, "message.newest",
                        "A message before the room's open invitation, and the newest, not the first listed")
         XCTAssertEqual(DebugScreens.inboxItem(inRoom: "pricing-page", among: items)?.id, "invitation.open")
+        XCTAssertEqual(DebugScreens.inboxItem(inRoom: "mac-launch", among: items, invitationOnly: true)?.id,
+                       "invitation.launch")
         XCTAssertNil(DebugScreens.inboxItem(inRoom: "standup", among: items), "An answered invitation isn't picked")
         XCTAssertNil(DebugScreens.inboxItem(inRoom: "nowhere", among: items))
+    }
+
+    func testFeedScenesRecreateTheirOwnSelectionOnEveryLaunch() {
+        let sessions = (0..<30).map { index in
+            LiveSession(id: "id-\(index)", harness: .codex, folder: index < 3 ? "billing" : "cowchat",
+                        branch: "chad/fix-\(index)", startedAt: .distantPast)
+        }
+        let ended = SocialRoom(roomId: "old", name: "mail-drafts", ownerId: "me", kind: "session",
+                               session: .init(agentId: "expired", harness: "codex", folder: "cowchat",
+                                              branch: "mail-drafts", startedAt: "", endedAt: "2026-12-14T04:00:00Z"))
+        XCTAssertEqual(DebugScreens.FeedScene.allCases.filter(\.pending), [.joinNone, .joinMany, .joinError])
+        XCTAssertEqual(DebugScreens.FeedScene.allCases.count, 24)
+        let choosing = DebugScreens.FeedScene.allCases.filter { $0.wakeChoice != nil }
+        XCTAssertEqual(choosing.map { "\($0.rawValue):\($0.room)" },
+                       ["wake-mentions:inbox-badges", "wake-roundup:inbox-badges", "wake-all:inbox-badges",
+                        "wake-error:inbox-badges", "wake-team-error:team", "wake-team-partial:team",
+                        "wake-paused-pick:changelog", "wake-sidebar-error:inbox-badges", "wake-longest:mac-launch"])
+        XCTAssertEqual(choosing.map(\.wakeChoice), [.mentions, .roundup(.thirty), .all] + Array(repeating: .roundup(.thirty), count: 6))
+        XCTAssertEqual(DebugScreens.FeedScene.codex.room, "fix-reconnect")
+        XCTAssertEqual(DebugScreens.FeedScene.paused.room, "changelog")
+        XCTAssertEqual(DebugScreens.FeedScene.orca.room, "tokens-sync", "The session whose record names Orca")
+        XCTAssertTrue(DebugScreens.FeedScene.orca.showsPeople)
+        XCTAssertFalse(DebugScreens.FeedScene.header.showsPeople)
+        var selection = SessionSelection()
+        for _ in 0..<2 {
+            for scene in DebugScreens.FeedScene.allCases {
+                let args = ["CowchatMac", "-debugScreen", "\(scene.rawValue):\(scene.room)"]
+                XCTAssertNil(DebugScreens.screen(in: args, loopbackIsOn: false))
+                let live = scene == .joinNone ? [] : sessions
+                scene.prepare(&selection, sessions: live, names: [:], rooms: [ended])
+                switch scene {
+                case .joinError, .error:
+                    XCTAssertTrue(scene.hasEndedPick(selection, among: live))
+                    selection.reconcile(live: Set(live.map(\.id)))
+                    XCTAssertEqual(selection.endedMessage, "mail-drafts ended.")
+                    XCTAssertEqual(selection.ids.count, 3)
+                case .filtered:
+                    XCTAssertEqual(selection.rows(live, names: [:]).count, 3)
+                    XCTAssertEqual(selection.ids.count, 4)
+                case .many, .joinMany:
+                    XCTAssertEqual(selection.ids, ["id-0", "id-2", "id-4"])
+                    XCTAssertEqual(selection.query, "")
+                default:
+                    XCTAssertTrue(selection.ids.isEmpty)
+                    XCTAssertNil(selection.endedMessage)
+                }
+            }
+        }
     }
 
     func testScreenArgumentsAreRead() {

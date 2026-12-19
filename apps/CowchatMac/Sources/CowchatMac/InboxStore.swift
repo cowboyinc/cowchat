@@ -32,9 +32,44 @@ struct InboxItem: Identifiable, Equatable {
     /// keeps nothing for, whose marks stay on this Mac: an invitation, a community room's mention, and every item from
     /// a server older than read and done.
     var readOnServer: Bool?
+    /// The message's own ID, as its room's feed knows it, which the item's `id` prefixes: `message.<id>` on the account,
+    /// `community.<room>.<id>` on the API key. Nil for an invitation.
+    var messageID: String?
+    /// A teammate's request to talk to one of the person's sessions (Google teams plan, T3), which waits for Approve or
+    /// Decline: the session, with its full `session:` prefix, and its name. The server lists it until it is answered,
+    /// and leaves it out while the session has ended.
+    var conversationRequest: ConversationRequest?
+    /// The person's own request to talk to a teammate's session, which its owner declined. Its room no longer exists.
+    var isDeclineNotice = false
+
+    struct ConversationRequest: Equatable {
+        let sessionID: String
+        let sessionName: String
+        /// The session's place, from a server that sends it: the hooks name every session after its folder alone, so
+        /// two in one folder are told apart by their branch and harness.
+        var place: LiveSession?
+
+        // copy:
+        /// The session as the Team page names it, "fee-ledger", or the server's name for it from an older server.
+        var name: String { place?.baseName ?? sessionName }
+
+        // copy:
+        /// The session's harness, folder and branch, "Codex · dashboard · nico/fee-ledger", or nil from an older
+        /// server.
+        var detail: String? {
+            guard let place else { return nil }
+            return [place.harness.appName, place.folder, place.branch].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
 
     var isInvitation: Bool { invitationID != nil }
     var isOpenInvitation: Bool { isInvitation && isOpen }
+    /// Whether the item waits for the person's answer: an open invitation or a conversation request. It counts as unread
+    /// and has no Done until it is answered.
+    var awaitsAnswer: Bool { isOpenInvitation || conversationRequest != nil }
+    /// Whether selecting the item shows its room: a message or an answered invitation, and not an item that waits for
+    /// an answer, nor a decline notice, whose room is gone.
+    var opensRoom: Bool { !awaitsAnswer && !isDeclineNotice }
 
     // copy:
     /// The row's title: who sent it. `ownSessionName` gives the name of one of the person's sessions, which is its
@@ -51,6 +86,8 @@ struct InboxItem: Identifiable, Equatable {
     /// The Room column: the room's name, or nothing when the item came from the session the room was made for, since
     /// the title already says that name (navigation note, section 4.5).
     func roomColumn(rooms: [SocialRoom]) -> String {
+        // An invitation names the room on the second line, and a conversation's request or decline names the session.
+        if isInvitation || conversationRequest != nil || isDeclineNotice { return "" }
         guard server == .accountGlobal, let senderAgentID,
               rooms.first(where: { $0.roomId == roomID })?.session?.agentId == senderAgentID else { return roomName }
         return ""
@@ -59,15 +96,44 @@ struct InboxItem: Identifiable, Equatable {
 
 extension InboxItem {
     // copy:
-    static let invitationLine = "Invited you to join."
+    static let invitationPrefix = "Invited you to "
+    static func invitationLine(for room: String) -> String { "\(invitationPrefix)\(room)." }
 
-    /// An item from the server, or nil for one this app does not show, such as a declined invitation.
+    /// An item from the server, or nil for one this app does not show, such as a declined invitation, or a request
+    /// for a session that has ended, which has nothing left to decide.
     init?(wire: InboxWireItem, viewer: SocialAccount) {
         guard let at = wire.at.cowchatDate else { return nil }
+        if wire.kind == Self.conversationRequestKind || wire.kind == Self.conversationDeclinedKind {
+            guard let sender = wire.sender, let sessionID = wire.sessionId else { return nil }
+            let isRequest = wire.kind == Self.conversationRequestKind
+            if isRequest, wire.sessionEnded == true { return nil }
+            let session = wire.sessionName ?? ""
+            let handle = sender.account?.handle ?? sender.name
+            var request = ConversationRequest(sessionID: sessionID, sessionName: session)
+            if isRequest, let folder = wire.sessionFolder,
+               let harness = wire.sessionHarness.flatMap(LiveSession.Harness.init(rawValue:)) {
+                request.place = LiveSession(id: sessionID, harness: harness, folder: folder,
+                                            branch: wire.sessionBranch ?? "", startedAt: .distantPast)
+            }
+            // copy: a request that names its session's place says it, "Wants to talk to fee-ledger in Codex", the name
+            // first so a narrow row keeps it, since the server's line names the session as the hooks do, after its
+            // folder alone. The row's title says who asks. Otherwise the server's own line, "@nico wants to talk to
+            // fee-ledger", or the same made here without one.
+            let line = request.place.map { "Wants to talk to \($0.baseName) in \($0.harness.appName)" }
+                ?? wire.content
+                ?? (isRequest ? "@\(handle) wants to talk to \(session)"
+                              : "@\(handle) declined your request to talk to \(session)")
+            self.init(id: wire.id, sender: .person(sender.account?.displayName ?? sender.name), roomID: wire.roomId,
+                      roomName: wire.roomName, server: .accountGlobal, at: at, message: line,
+                      readOnServer: isRequest ? nil : wire.read,
+                      conversationRequest: isRequest ? request : nil,
+                      isDeclineNotice: !isRequest)
+            return
+        }
         if wire.kind == "invitation" {
             guard let invitation = wire.invitation, invitation.status != "declined" else { return nil }
             self.init(id: wire.id, sender: .person(invitation.from.displayName), roomID: wire.roomId,
-                      roomName: wire.roomName, server: .accountGlobal, at: at, message: Self.invitationLine,
+                      roomName: wire.roomName, server: .accountGlobal, at: at, message: Self.invitationLine(for: wire.roomName),
                       invitationID: invitation.id, isOpen: invitation.status == "pending")
             return
         }
@@ -84,13 +150,27 @@ extension InboxItem {
         }
         self.init(id: wire.id, sender: from, roomID: wire.roomId, roomName: wire.roomName, server: .accountGlobal,
                   at: at, message: Self.line(for: content, viewer: viewer),
-                  senderAgentID: sender.kind == "agent" ? sender.agentId : nil, readOnServer: wire.read)
+                  senderAgentID: sender.kind == "agent" ? sender.agentId : nil, readOnServer: wire.read,
+                  messageID: wire.id.hasPrefix(Self.messagePrefix)
+                      ? String(wire.id.dropFirst(Self.messagePrefix.count)) : nil)
     }
 
-    /// The Inbox's order: open invitations first, newest first, then every other item, newest first.
+    /// The prefix of a message item's ID on the account (`store/social.rs`, `message.{message_id}`).
+    static let messagePrefix = "message."
+    static let conversationRequestKind = "conversation_request"
+    static let conversationDeclinedKind = "conversation_declined"
+
+    /// Whether the server keeps read and done for the item with this ID: a message, and a conversation's decline
+    /// notice (`conversation_declined.<room id>`).
+    static func serverKeepsMarks(of id: String) -> Bool {
+        id.hasPrefix(messagePrefix) || id.hasPrefix(conversationDeclinedKind + ".")
+    }
+
+    /// The Inbox's order: what waits for an answer first, open invitations and conversation requests, newest first, then
+    /// every other item, newest first.
     static func ordered(_ items: [InboxItem]) -> [InboxItem] {
         items.sorted { lhs, rhs in
-            if lhs.isOpenInvitation != rhs.isOpenInvitation { return lhs.isOpenInvitation }
+            if lhs.awaitsAnswer != rhs.awaitsAnswer { return lhs.awaitsAnswer }
             if lhs.at != rhs.at { return lhs.at > rhs.at }
             return lhs.id < rhs.id
         }
@@ -251,18 +331,18 @@ final class InboxStore: ObservableObject {
 
     // MARK: Read and done
 
-    /// Whether an item shows and counts as unread. An open invitation always does until it is answered, whatever read
-    /// mark this Mac holds for it.
+    /// Whether an item shows and counts as unread. An open invitation or a conversation request always does until it is
+    /// answered, whatever read mark this Mac holds for it.
     func isUnread(_ item: InboxItem) -> Bool {
-        if item.isOpenInvitation || unreadIDs.contains(item.id) { return true }
+        if item.awaitsAnswer || unreadIDs.contains(item.id) { return true }
         return !readIDs.contains(item.id) && item.readOnServer != true
     }
 
     /// Every unread item that is not done, open invitations included, which the sidebar and the Dock show.
     var unreadCount: Int { items.filter(isUnread).count }
 
-    /// Whether Clear all has anything to do: an item that is not an open invitation, which waits for an answer.
-    var hasClearable: Bool { items.contains { !$0.isOpenInvitation } }
+    /// Whether Clear all has anything to do: an item that doesn't wait for an answer.
+    var hasClearable: Bool { items.contains { !$0.awaitsAnswer } }
 
     func markRead(_ item: InboxItem) { markRead([item]) }
 
@@ -282,9 +362,9 @@ final class InboxStore: ObservableObject {
     }
 
     /// Marks messages done, which takes them out of the list, and offers Undo for them in place of the last Done. An
-    /// open invitation has no Done; it waits for an answer.
+    /// open invitation or a conversation request has no Done; it waits for an answer.
     func markDone(_ targets: [InboxItem]) {
-        let ids = Set(targets.filter { !$0.isOpenInvitation }.map(\.id))
+        let ids = Set(targets.filter { !$0.awaitsAnswer }.map(\.id))
         guard !ids.isEmpty else { return }
         offerUndo(items.filter { ids.contains($0.id) })
         setUnread(unreadIDs.subtracting(ids))
@@ -345,7 +425,7 @@ final class InboxStore: ObservableObject {
     /// The item to select once `targets` are done, when the selected one is among them: the item after it that stays,
     /// or the one before it at the end. Nil when the selection stays as it is or nothing is left.
     func selection(afterDone targets: [InboxItem]) -> InboxItem? {
-        let ids = Set(targets.filter { !$0.isOpenInvitation }.map(\.id))
+        let ids = Set(targets.filter { !$0.awaitsAnswer }.map(\.id))
         guard let selectedID, ids.contains(selectedID),
               let index = items.firstIndex(where: { $0.id == selectedID }) else { return nil }
         return items[(index + 1)...].first { !ids.contains($0.id) } ?? items[..<index].last { !ids.contains($0.id) }
@@ -497,7 +577,7 @@ final class InboxStore: ObservableObject {
     private func dropSettledMarks(listed: [String: InboxItem], complete: Bool) {
         guard complete, !serverLacksMarks, listed.values.contains(where: { $0.readOnServer != nil }) else { return }
         func confirms(_ id: String, read: Bool?) -> Bool {
-            guard id.hasPrefix("message."), !inFlight.contains(id), !undoneIDs.contains(id) else { return false }
+            guard InboxItem.serverKeepsMarks(of: id), !inFlight.contains(id), !undoneIDs.contains(id) else { return false }
             guard let item = listed[id] else { return true }
             return read.map { item.readOnServer == $0 } ?? false
         }
@@ -607,7 +687,8 @@ final class InboxStore: ObservableObject {
         let at = invitation.createdAt.flatMap(Self.sentAt) ?? invitationSeenAt[id] ?? Date()
         invitationSeenAt[id] = at
         return InboxItem(id: id, sender: .person(invitation.from.displayName), roomID: invitation.roomId,
-                         roomName: invitation.roomName, server: .accountGlobal, at: at, message: InboxItem.invitationLine,
+                         roomName: invitation.roomName, server: .accountGlobal, at: at,
+                         message: InboxItem.invitationLine(for: invitation.roomName),
                          invitationID: invitation.id, isOpen: true)
     }
 
@@ -658,7 +739,7 @@ final class InboxStore: ObservableObject {
                                  sender: Self.communitySender(of: message, agents: agents, people: people,
                                                               viewer: viewer, owner: owner),
                                  roomID: room.id, roomName: room.name, server: .global, at: at,
-                                 message: InboxItem.line(for: message.content, viewer: viewer))
+                                 message: InboxItem.line(for: message.content, viewer: viewer), messageID: message.id)
             }
             communityMentions[room.id] = (activity, items)
             found += items

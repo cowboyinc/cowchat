@@ -74,7 +74,7 @@ final class CowchatOnboardingTests: XCTestCase {
         let server = AccountServer()
         defer { server.close() }
         let bot = #"{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true}"#
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"],"setup_version":1}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"],"setup_version":1}"#) }
         server.routes["GET /social/v1/setup"] = { _ in
             (200, #"{"setup":{"agent_id":"bot","agent_name":"Chad_DePue_bot","agent":\#(bot),"bot_admitted":false}}"#)
         }
@@ -141,7 +141,7 @@ final class CowchatOnboardingTests: XCTestCase {
         let server = AccountServer()
         addTeardownBlock { server.close() }
         let bot = #"{"id":"bot","owner_id":"me","name":"Chad_DePue_bot","discoverable":true}"#
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"],"setup_version":1}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"],"setup_version":1}"#) }
         server.routes["GET /social/v1/setup"] = { _ in
             (200, #"{"setup":{"agent_id":"bot","agent_name":"Chad_DePue_bot","agent":\#(bot),"bot_admitted":false}}"#)
         }

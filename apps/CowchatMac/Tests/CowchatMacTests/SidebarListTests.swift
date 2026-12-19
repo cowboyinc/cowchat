@@ -151,7 +151,7 @@ final class SidebarListTests: XCTestCase {
         let server = AccountServer()
         defer { server.close() }
         let me = SocialAccount(id: "me", handle: "chad", displayName: "Chad DePue")
-        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["github"]}"#) }
+        server.routes["GET /social/v1/capabilities"] = { _ in (200, #"{"providers":["google"]}"#) }
         server.routes["GET /social/v1/me"] = { _ in
             (200, #"{"account":{"id":"me","handle":"chad","display_name":"Chad DePue"},"identities":[]}"#)
         }

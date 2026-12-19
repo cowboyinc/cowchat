@@ -40,6 +40,7 @@ fn cowchat() -> Command {
     let mut command = Command::new(bin());
     command.env("HOME", tmpdir("home"));
     for var in [
+        "COWCHAT_HOME",
         "COWCHAT_URL",
         "COWCHAT_AGENT_ID",
         "COWCHAT_SESSION_FILE",
@@ -949,6 +950,77 @@ fn keyless_redeem_defaults_to_a_key_for_that_server() {
     assert_eq!(fs::read_to_string(&key_path).unwrap().trim(), MINTED_KEY);
     assert_eq!(mode(&key_path), 0o600);
     assert_eq!(mode(&servers[0].path()), 0o700);
+}
+
+/// `COWCHAT_HOME` takes the place of `~/.cowchat`: the same redeem stores its
+/// key under it and leaves the home folder alone. An empty value is ignored.
+#[cfg(unix)]
+#[test]
+fn cowchat_home_replaces_the_home_folders_cowchat() {
+    let home = tmpdir("cowchathome");
+    let moved = home.join("live").join(".cowchat");
+    let tok = home.join("tok");
+    fs::write(&tok, "cinv_cowchat_home\n").unwrap();
+    for (value, folder) in [
+        (moved.as_os_str(), moved.clone()),
+        (std::ffi::OsStr::new(""), home.join(".cowchat")),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let server = serve_one(
+            listener,
+            "201 Created",
+            r#"{"api_key":"1e2d3c4b5a69788796a5b4c3d2e1f0091e2d3c4b5a69788796a5b4c3d2e1f009"}"#,
+        );
+        let out = cowchat()
+            .env("HOME", &home)
+            .env("COWCHAT_HOME", value)
+            .args(["--url", &url, "invites", "redeem", "--token-file"])
+            .arg(&tok)
+            .output()
+            .expect("run cowchat");
+        server.join().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "redeem failed: {stderr}");
+        let servers: Vec<_> = fs::read_dir(folder.join("servers"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(servers.len(), 1, "{}", folder.display());
+        assert_eq!(
+            fs::read_to_string(servers[0].path().join("api.key"))
+                .unwrap()
+                .trim(),
+            MINTED_KEY
+        );
+        if folder == moved {
+            assert!(!home.join(".cowchat").exists());
+        }
+    }
+}
+
+/// With `COWCHAT_HOME` elsewhere, files in it and in the home folder's own
+/// `.cowchat` are both refused as attachments, before any server is reached.
+#[cfg(unix)]
+#[test]
+fn cowchat_home_and_the_home_folders_cowchat_are_never_attached() {
+    let home = tmpdir("cowchathomeattach");
+    let moved = home.join("live").join(".cowchat");
+    for folder in [home.join(".cowchat"), moved.clone()] {
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("notes.txt");
+        fs::write(&file, "private").unwrap();
+        let out = cowchat()
+            .env("HOME", &home)
+            .env("COWCHAT_HOME", &moved)
+            .args(["--url", "ws://127.0.0.1:9/ws", "send-file", "room"])
+            .arg(&file)
+            .output()
+            .expect("run cowchat");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{}", file.display());
+        assert!(stderr.contains("cannot be attached"), "{stderr}");
+    }
 }
 
 /// A machine that already has a key grants the room to it over the WebSocket

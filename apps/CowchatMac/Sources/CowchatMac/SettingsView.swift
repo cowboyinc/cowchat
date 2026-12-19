@@ -145,6 +145,10 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack(spacing: 0) {
+                    // The Account page's acts on the whole sign-in stay in sight however many sign-ins it lists.
+                    if selectedPage == .account {
+                        AccountSettingsActions(social: workspace.social, signOut: signOut)
+                    }
                     Spacer(minLength: 0)
                     SheetDoneButton(prominent: false) { isPresented = false }
                 }
@@ -169,16 +173,18 @@ struct SettingsView: View {
     @ViewBuilder private var page: some View {
         switch selectedPage {
         case .account:
-            AccountSettings(social: workspace.social) {
-                isPresented = false
-                Task { await workspace.signOut() }
-            }
+            AccountSettings(social: workspace.social)
         case .connection: connectionSettings
         case .agents: agentSettings
         case .theme: themeSettings
         case .notifications: SocialNotificationSettings(notifications: workspace.notifications)
         case .updates: updateSettings
         }
+    }
+
+    private func signOut() {
+        isPresented = false
+        Task { await workspace.signOut() }
     }
 
     private var isSignedIn: Bool { workspace.social.phase == .signedIn }

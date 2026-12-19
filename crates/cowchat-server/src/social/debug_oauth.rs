@@ -1,4 +1,4 @@
-//! Debug builds only: a stand-in GitHub on loopback, so a debug build of the
+//! Debug builds only: a stand-in Google on loopback, so a debug build of the
 //! Mac app can sign in to a server on this Mac through its real sign-in code.
 //!
 //! It turns on only when all of these hold:
@@ -15,13 +15,16 @@
 //!   calls to the stand-in therefore reach this server and no other, and they
 //!   never go through a proxy.
 //!
-//! The server then offers GitHub sign-in whose authorize, token and user
-//! endpoints are the routes below, on the server itself. They, and
-//! `/auth/social/start` while the stand-in is on, answer only callers on
-//! loopback whose request no proxy forwarded. Authorize signs in the configured
-//! person at once, or the person named by the `login` and `name` query
-//! parameters, which a seed script appends. A release build compiles none of
-//! this.
+//! The default person has a verified `<login>@example.test` email and no
+//! Workspace domain. Set COWCHAT_DEBUG_FAKE_OAUTH_EMAIL,
+//! COWCHAT_DEBUG_FAKE_OAUTH_EMAIL_VERIFIED (true or false) and
+//! COWCHAT_DEBUG_FAKE_OAUTH_HD to change those claims.
+//!
+//! The Google endpoints below and both start routes answer only callers on
+//! loopback whose request no proxy forwarded. A seed script can append
+//! `login`, `name`, `email`, `email_verified` and `hd` to the authorize URL.
+//! A new login gets its own defaults. Only the login determines the subject.
+//! A release build compiles none of this.
 
 use super::{Configuration, Provider};
 use crate::web::AppState;
@@ -64,6 +67,9 @@ pub(crate) struct StandIn {
 pub(crate) struct Person {
     login: String,
     name: String,
+    email: String,
+    email_verified: bool,
+    hd: Option<String>,
 }
 
 impl Person {
@@ -76,10 +82,13 @@ impl Person {
         (valid_login && !name.is_empty() && name.chars().count() <= 100).then(|| Self {
             login: login.into(),
             name: name.into(),
+            email: format!("{login}@example.test"),
+            email_verified: true,
+            hd: None,
         })
     }
 
-    /// GitHub's numeric user id, stable for a login.
+    /// Keep the same subject when a person's email or display name changes.
     fn id(&self) -> u64 {
         let digest = Sha256::digest(self.login.to_ascii_lowercase().as_bytes());
         digest[..6]
@@ -114,7 +123,8 @@ impl Person {
             .decode(body)
             .ok()?;
         let person: Self = serde_json::from_slice(&bytes).ok()?;
-        Self::new(&person.login, &person.name)
+        Self::new(&person.login, &person.name)?;
+        Some(person)
     }
 }
 
@@ -128,15 +138,29 @@ pub(super) fn configuration(var: &dyn Fn(&str) -> Option<String>) -> Option<Conf
     let identity = var(ENVIRONMENT).filter(|v| !v.is_empty())?;
     let origin = var("COWCHAT_SOCIAL_PUBLIC_ORIGIN").unwrap_or_default();
     let secret = var(SECRET_ENVIRONMENT).unwrap_or_default();
-    let config = configuration_for(&origin, &identity, &secret, HTTP_LISTENER.get().copied());
-    if config.is_none() {
+    let Some(mut config) =
+        configuration_for(&origin, &identity, &secret, HTTP_LISTENER.get().copied())
+    else {
         log::error!(
             "{ENVIRONMENT} needs <login>:<name>, {SECRET_ENVIRONMENT} of at least 32 characters, \
              COWCHAT_SOCIAL_PUBLIC_ORIGIN on loopback http such as http://127.0.0.1:19231/, \
              and --http bound to loopback; the stand-in sign-in is off"
         );
+        return None;
+    };
+    let person = &mut config.debug_stand_in.as_mut()?.person;
+    if let Some(email) = var("COWCHAT_DEBUG_FAKE_OAUTH_EMAIL") {
+        person.email = email;
     }
-    config
+    if let Some(verified) = var("COWCHAT_DEBUG_FAKE_OAUTH_EMAIL_VERIFIED") {
+        let Ok(verified) = verified.parse() else {
+            log::error!("COWCHAT_DEBUG_FAKE_OAUTH_EMAIL_VERIFIED must be true or false");
+            return None;
+        };
+        person.email_verified = verified;
+    }
+    person.hd = var("COWCHAT_DEBUG_FAKE_OAUTH_HD").filter(|hd| !hd.is_empty());
+    Some(config)
 }
 
 pub(super) fn configuration_for(
@@ -175,11 +199,12 @@ pub(super) fn configuration_for(
         authorize: format!("{origin}/debug/oauth/authorize"),
         token: format!("{origin}/debug/oauth/token"),
         user: format!("{origin}/debug/oauth/user"),
-        tokeninfo: None,
+        tokeninfo: format!("{origin}/debug/oauth/tokeninfo"),
     };
     Some(Configuration {
         origin,
-        providers: HashMap::from([("github".to_owned(), provider)]),
+        providers: HashMap::from([("google".to_owned(), provider)]),
+        team_domains: Vec::new(),
         debug_stand_in: Some(StandIn {
             person,
             secret: secret.into(),
@@ -199,6 +224,7 @@ pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/debug/oauth/authorize", get(authorize))
         .route("/debug/oauth/token", post(token))
+        .route("/debug/oauth/tokeninfo", get(tokeninfo))
         .route("/debug/oauth/user", get(user))
 }
 
@@ -224,9 +250,12 @@ struct Authorize {
     state: String,
     login: Option<String>,
     name: Option<String>,
+    email: Option<String>,
+    email_verified: Option<bool>,
+    hd: Option<String>,
 }
 
-/// GitHub's consent page, answered at once for a request that carries the
+/// Google's consent page, answered at once for a request that carries the
 /// run's secret: back to the server's callback with a signed code that names
 /// the person.
 async fn authorize(
@@ -244,17 +273,26 @@ async fn authorize(
         return (StatusCode::UNAUTHORIZED, "missing or wrong secret").into_response();
     }
     if query.client_id != CLIENT_ID
-        || query.redirect_uri != format!("{}/auth/social/github/callback", config.origin)
+        || query.redirect_uri != format!("{}/auth/social/google/callback", config.origin)
     {
         return (StatusCode::BAD_REQUEST, "unknown client or redirect").into_response();
     }
-    let person = match &query.login {
+    let mut person = match &query.login {
         Some(login) => match Person::new(login, query.name.as_deref().unwrap_or(login)) {
             Some(person) => person,
             None => return (StatusCode::BAD_REQUEST, "invalid login or name").into_response(),
         },
         None => stand_in.person,
     };
+    if let Some(email) = query.email {
+        person.email = email;
+    }
+    if let Some(verified) = query.email_verified {
+        person.email_verified = verified;
+    }
+    if let Some(hd) = query.hd {
+        person.hd = (!hd.is_empty()).then_some(hd);
+    }
     let mut target = url::Url::parse(&query.redirect_uri).expect("checked redirect");
     target
         .query_pairs_mut()
@@ -293,6 +331,22 @@ async fn token(
     Json(json!({"access_token":form.code,"token_type":"bearer"})).into_response()
 }
 
+#[derive(Deserialize)]
+struct TokenInfo {
+    access_token: String,
+}
+
+async fn tokeninfo(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<TokenInfo>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let (_, stand_in) = running(&state, peer, &headers)?;
+    Person::from_code(&query.access_token, &stand_in.secret).ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(Json(json!({"aud":CLIENT_ID,"expires_in":600})))
+}
+
 async fn user(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -309,7 +363,14 @@ async fn user(
         .and_then(|code| Person::from_code(code, &stand_in.secret));
     match person {
         Some(person) => {
-            Json(json!({"id":person.id(),"login":person.login,"name":person.name})).into_response()
+            let mut user = json!({
+                "sub":person.id().to_string(), "name":person.name,
+                "email":person.email, "email_verified":person.email_verified
+            });
+            if let Some(hd) = person.hd {
+                user["hd"] = json!(hd);
+            }
+            Json(user).into_response()
         }
         None => StatusCode::UNAUTHORIZED.into_response(),
     }
@@ -338,9 +399,9 @@ mod tests {
                 configuration_for(origin, "chad:Chad DePue", SECRET, listener.parse().ok())
                     .unwrap_or_else(|| panic!("{origin} should be allowed"));
             assert_eq!(config.origin, origin.trim_end_matches('/'));
-            let github = &config.providers["github"];
+            let google = &config.providers["google"];
             assert_eq!(
-                github.authorize,
+                google.authorize,
                 format!("{}/debug/oauth/authorize", config.origin)
             );
             assert_eq!(config.providers.len(), 1);
@@ -467,7 +528,7 @@ mod tests {
                     ENVIRONMENT => Some("chad:Chad DePue".into()),
                     SECRET_ENVIRONMENT => Some(SECRET.into()),
                     "COWCHAT_SOCIAL_PUBLIC_ORIGIN" => Some(origin.into()),
-                    "COWCHAT_GITHUB_CLIENT_ID" | "COWCHAT_GITHUB_CLIENT_SECRET" => {
+                    "COWCHAT_GOOGLE_CLIENT_ID" | "COWCHAT_GOOGLE_CLIENT_SECRET" => {
                         Some("real".into())
                     }
                     _ => None,
@@ -485,19 +546,20 @@ mod tests {
 }
 
 #[cfg(test)]
-mod flow_tests {
+pub(super) mod flow_tests {
     use super::*;
+    use crate::store::social::OAuthIntent;
     use axum::http::StatusCode;
     use serde_json::Value;
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
-    async fn serve(stand_in: bool) -> (String, AppState) {
+    pub(in crate::social) async fn serve(stand_in: bool) -> (String, AppState) {
         let state = super::super::tests::state();
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = socket.local_addr().unwrap();
         let base = format!("http://{address}");
-        let config = stand_in
+        let mut config = stand_in
             .then(|| {
                 configuration_for(
                     &format!("{base}/"),
@@ -507,6 +569,9 @@ mod flow_tests {
                 )
             })
             .flatten();
+        if let Some(config) = &mut config {
+            config.team_domains = vec!["example.test".into(), "work.test".into()];
+        }
         state.store.social_configuration.set(config).ok().unwrap();
         let app = crate::web::router(state.clone());
         tokio::spawn(async move {
@@ -542,12 +607,24 @@ mod flow_tests {
     /// Starts a sign-in as the app does and returns the verifier, the request
     /// id and the stand-in's authorize URL.
     async fn start(base: &str) -> (String, Value, url::Url) {
+        start_with(base, OAuthIntent::SignIn).await
+    }
+
+    async fn start_with(base: &str, intent: OAuthIntent<'_>) -> (String, Value, url::Url) {
         let verifier = "v".repeat(64);
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(Sha256::digest(verifier.as_bytes()));
-        let start: Value = client()
-            .post(format!("{base}/auth/social/start"))
-            .json(&json!({"provider":"github","code_challenge":challenge,"callback_port":49233}))
+        let request = match intent {
+            OAuthIntent::SignIn => client().post(format!("{base}/auth/social/start")),
+            OAuthIntent::Link(key) => client()
+                .post(format!("{base}/auth/social/start"))
+                .header("x-cowchat-key", key),
+            OAuthIntent::Verify(key) => client()
+                .post(format!("{base}/auth/social/verify/start"))
+                .header("x-cowchat-key", key),
+        };
+        let start: Value = request
+            .json(&json!({"provider":"google","code_challenge":challenge,"callback_port":49233}))
             .send()
             .await
             .unwrap()
@@ -560,18 +637,24 @@ mod flow_tests {
 
     /// Signs in as the app does, with the browser's part done by following
     /// the redirects, and returns the exchange's reply.
-    async fn sign_in(base: &str, person: Option<(&str, &str)>) -> Value {
-        let (verifier, start, mut authorize) = start(base).await;
+    pub(in crate::social) async fn sign_in(base: &str, claims: &[(&str, &str)]) -> Value {
+        exchange(base, OAuthIntent::SignIn, claims).await
+    }
+
+    pub(in crate::social) async fn exchange(
+        base: &str,
+        intent: OAuthIntent<'_>,
+        claims: &[(&str, &str)],
+    ) -> Value {
+        let (verifier, start, mut authorize) = start_with(base, intent).await;
         assert_eq!(
             authorize.as_str().split('?').next().unwrap(),
             format!("{base}/debug/oauth/authorize")
         );
-        if let Some((login, name)) = person {
-            authorize
-                .query_pairs_mut()
-                .append_pair("login", login)
-                .append_pair("name", name);
-        }
+        assert_eq!(pair(&authorize, "scope"), "openid email profile");
+        authorize
+            .query_pairs_mut()
+            .extend_pairs(claims.iter().copied());
         let consent = client()
             .get(authorize)
             .header(SECRET_HEADER, SECRET)
@@ -582,7 +665,7 @@ mod flow_tests {
         let callback = location(&consent);
         assert!(callback
             .as_str()
-            .starts_with(&format!("{base}/auth/social/github/callback?")));
+            .starts_with(&format!("{base}/auth/social/google/callback?")));
         let back = client().get(callback).send().await.unwrap();
         assert_eq!(back.status(), StatusCode::SEE_OTHER);
         let app = location(&back);
@@ -611,18 +694,46 @@ mod flow_tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(capabilities["providers"], json!(["github"]));
+        assert_eq!(capabilities["providers"], json!(["google"]));
 
-        let chad = sign_in(&base, None).await;
+        let chad = sign_in(&base, &[]).await;
         assert_eq!(chad["status"], "complete");
         assert!(chad["device_key"].as_str().unwrap().starts_with("csoc_"));
         assert_eq!(chad["account"]["display_name"], "Chad DePue");
-        let again = sign_in(&base, None).await;
+        let again = sign_in(&base, &[]).await;
         assert_eq!(again["account"]["id"], chad["account"]["id"]);
 
-        let ryan = sign_in(&base, Some(("ryan", "Ryan Chan"))).await;
+        let ryan = sign_in(&base, &[("login", "ryan"), ("name", "Ryan Chan")]).await;
         assert_eq!(ryan["account"]["display_name"], "Ryan Chan");
         assert_ne!(ryan["account"]["id"], chad["account"]["id"]);
+    }
+
+    #[tokio::test]
+    async fn the_stand_in_signs_the_claims_for_each_google_account() {
+        let (base, state) = serve(true).await;
+        for (login, verified, hd, domain) in [
+            ("chad", "true", Some("Work.test"), Some("work.test")),
+            ("ryan", "true", Some("work.test"), Some("work.test")),
+            ("sam", "true", None, None),
+            ("ryan", "false", Some("work.test"), None),
+        ] {
+            let email = format!("{login}@work.test");
+            let mut claims = vec![
+                ("login", login),
+                ("email", &email),
+                ("email_verified", verified),
+            ];
+            if let Some(hd) = hd {
+                claims.push(("hd", hd));
+            }
+            let reply = sign_in(&base, &claims).await;
+            let subject = Person::new(login, login).unwrap().id().to_string();
+            let saved = state.store.social_google_identity_for_test(&subject);
+            assert_eq!(saved["account_id"], reply["account"]["id"]);
+            assert_eq!(saved["email"], email);
+            assert_eq!(saved["hosted_domain"], json!(domain));
+            assert_eq!(saved["domain_verified_at"].is_i64(), domain.is_some());
+        }
     }
 
     #[tokio::test]
@@ -647,8 +758,15 @@ mod flow_tests {
         let forged = Person::new("ryan", "Ryan Chan")
             .unwrap()
             .code("someone else's secret of 32 chars!");
+        let info = client()
+            .get(format!("{base}/debug/oauth/tokeninfo"))
+            .query(&[("access_token", &forged)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(info.status(), StatusCode::UNAUTHORIZED);
         let callback = client()
-            .get(format!("{base}/auth/social/github/callback"))
+            .get(format!("{base}/auth/social/google/callback"))
             .query(&[("state", pair(&authorize, "state")), ("code", forged)])
             .send()
             .await
@@ -672,12 +790,23 @@ mod flow_tests {
             .post(format!("{base}/auth/social/start"))
             .header("x-forwarded-for", "203.0.113.9")
             .json(
-                &json!({"provider":"github","code_challenge":"x".repeat(43),"callback_port":49233}),
+                &json!({"provider":"google","code_challenge":"x".repeat(43),"callback_port":49233}),
             )
             .send()
             .await
             .unwrap();
         assert_eq!(start.status(), StatusCode::FORBIDDEN);
+        let verify = client()
+            .post(format!("{base}/auth/social/verify/start"))
+            .header("x-cowchat-key", "csoc_test")
+            .header("forwarded", "for=203.0.113.9")
+            .json(
+                &json!({"provider":"google","code_challenge":"A".repeat(43),"callback_port":49233}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verify.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -699,6 +828,16 @@ mod flow_tests {
             .await
             .unwrap();
         assert_eq!(user.status(), StatusCode::NOT_FOUND);
+        let info = client()
+            .get(format!("{base}/debug/oauth/tokeninfo"))
+            .query(&[(
+                "access_token",
+                Person::new("chad", "Chad").unwrap().code(SECRET),
+            )])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(info.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -711,7 +850,7 @@ mod flow_tests {
                 ("client_id", "cowchat-debug"),
                 (
                     "redirect_uri",
-                    "https://attacker.example/auth/social/github/callback",
+                    "https://attacker.example/auth/social/google/callback",
                 ),
                 ("state", "s"),
             ])

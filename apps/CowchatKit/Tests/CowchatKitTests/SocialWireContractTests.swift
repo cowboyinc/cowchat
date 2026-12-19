@@ -167,12 +167,32 @@ final class SocialWireContractTests: XCTestCase {
         """#)
         XCTAssertEqual(contract.agents.map(\.name), ["Renzo_bot", "fix"])
         XCTAssertEqual(contract.agents.last?.discoverable, false)
+        XCTAssertNil(contract.sessionWakes)
         let today = try decode(SocialParticipants.self, #"""
         {"room_id":"r-live","name":"session-0b6f","owner_id":"renzo","history_policy":"full","encrypted":false,
          "slack_connected":false,"members":[\#(me),\#(renzo)],
          "agents":[{"id":"bot","owner_id":"renzo","name":"Renzo_bot","discoverable":true}]}
         """#)
         XCTAssertEqual(today.members.count, 2)
+        XCTAssertNil(today.sessionWakes)
+    }
+
+    func testParticipantsPreserveUnattributedAndUnrecognizedWakeChoices() throws {
+        let reply = try decode(SocialParticipants.self, #"""
+        {"room_id":"shared","name":"shared","owner_id":"me","history_policy":"full","encrypted":false,
+         "slack_connected":false,"members":[\#(me)],"agents":[
+           {"id":"session:old","owner_id":"me","name":"old","discoverable":false},
+           {"id":"session:new","owner_id":"me","name":"new","discoverable":false}],
+         "session_wakes":{
+           "session:old":{"harness":"claude","supported":false,
+             "wake":{"mode":"mentions","roundup_minutes":null,"set_by":null,"set_at":null}},
+           "session:new":{"harness":"codex","supported":true,"wake":{"mode":"future"}}}}
+        """#)
+        let wakes = try XCTUnwrap(reply.sessionWakes)
+        XCTAssertEqual(wakes["session:old"]?.wake, SocialWake(mode: "mentions"))
+        XCTAssertEqual(wakes["session:old"]?.supported, false)
+        XCTAssertEqual(wakes["session:new"]?.wake.mode, "future")
+        XCTAssertEqual(wakes["session:new"]?.supported, true)
     }
 
     // MARK: GET /social/v1/inbox
@@ -220,9 +240,9 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertEqual(try decode(InboxMarkReply.self, #"{"ids":[]}"#).ids, [])
     }
 
-    // MARK: GET /social/v1/team and /social/v1/setup, unchanged by the contract
+    // MARK: GET /social/v1/team and /social/v1/setup
 
-    func testTeamAsTheServerSendsIt() throws {
+    func testTeamBeforeSessionWakes() throws {
         let reply = try decode(TeamReply.self, #"""
         {"sharing":true,"people":[{"account":\#(renzo),"sessions":[
           {"id":"s-theirs","folder":"api","branch":"renzo/limits","state":"working",
@@ -237,6 +257,133 @@ final class SocialWireContractTests: XCTestCase {
         XCTAssertEqual(reply.people.first?.sessions.first?.room?.name, "limits")
         XCTAssertEqual(reply.people.first?.sessions.first?.repository, "cowboyinc/api")
         XCTAssertNotNil(reply.people.first?.sessions.first?.startedAt.cowchatDate)
+        let sessions = try XCTUnwrap(reply.people.first?.sessions)
+        XCTAssertTrue(sessions.allSatisfy { $0.wake == nil && $0.supported == nil })
+        XCTAssertTrue(sessions.allSatisfy { $0.harness == nil && $0.readsAdmittedSeq == nil }, "An older server")
+        XCTAssertNil(reply.team)
+        XCTAssertNil(reply.members)
+    }
+
+    /// The Team page with Workspace teams (Google teams plan, T2 and T3a reports): the team shown, each session's
+    /// harness and whether a teammate may ask to talk to it, and every member for an admin.
+    func testTeamWithItsTeamSessionsAndAdminMembers() throws {
+        let reply = try decode(TeamReply.self, #"""
+        {"team":{"id":"team-id","name":"Cowboy","domain":"example.test","role":"admin"},"sharing":false,
+         "people":[{"account":\#(renzo),"sessions":[
+          {"id":"session:11111111-1111-4111-8111-111111111111","harness":"codex","reads_admitted_seq":true,
+           "folder":"Demo Project","branch":"main","state":"idle",
+           "wake":{"mode":"mentions","roundup_minutes":null,"set_by":"launcher","set_at":"2026-12-18T15:00:00Z"},
+           "supported":false,"started_at":"2026-12-18T15:00:00+00:00","room":null,"pull_request":null,
+           "pull_request_at":null,"repository":null},
+          {"id":"session:22222222-2222-4222-8222-222222222222","harness":"claude-code","folder":"Demo Project",
+           "branch":"main","state":"working","started_at":"2026-12-18T15:01:00+00:00","room":null,"pull_request":null,
+           "pull_request_at":null,"repository":null}]}],
+         "members":[{"account":\#(me),"role":"admin"},{"account":\#(renzo),"role":"member"}],
+         "removed":[]}
+        """#)
+        XCTAssertEqual(reply.team, TeamReply.Team(id: "team-id", name: "Cowboy", domain: "example.test", role: "admin"))
+        let sessions = try XCTUnwrap(reply.people.first?.sessions)
+        XCTAssertEqual(sessions.map(\.harness), ["codex", "claude-code"])
+        XCTAssertEqual(sessions.map(\.readsAdmittedSeq), [true, nil], "Missing reads as false")
+        XCTAssertEqual(reply.members?.map(\.id), ["me", "renzo"])
+        XCTAssertEqual(reply.members?.map(\.isAdmin), [true, false])
+        XCTAssertNil(try decode(TeamReply.self, #"{"team":null,"sharing":false,"people":[]}"#).team, "On no team")
+    }
+
+    // MARK: Conversations with a teammate's session (Google teams plan, T3a report)
+
+    func testAConversationRoomAndItsInboxItems() throws {
+        let rooms = try decode(SocialRooms.self, #"""
+        {"rooms":[{"room_id":"room-id","name":"@requester with Build agent","owner_id":"owner-id",
+          "kind":"conversation","session":null,
+          "conversation":{"requester_id":"requester-id","session_id":"session:11111111-1111-4111-8111-111111111111",
+            "state":"requested","team_id":"team-id"}},
+          {"room_id":"r-chat","name":"design","owner_id":"renzo","kind":"chat","session":null}]}
+        """#).rooms
+        XCTAssertTrue(rooms[0].isConversation)
+        XCTAssertEqual(rooms[0].conversation, SocialRoom.Conversation(
+            requesterId: "requester-id", sessionId: "session:11111111-1111-4111-8111-111111111111",
+            state: "requested", teamId: "team-id"))
+        XCTAssertFalse(try XCTUnwrap(rooms[0].conversation).isApproved)
+        XCTAssertFalse(rooms[1].isConversation)
+        XCTAssertNil(rooms[1].conversation)
+
+        let person = { (id: String, handle: String) in
+            #"{"kind":"person","account":{"id":"\#(id)","handle":"\#(handle)","display_name":"\#(handle.capitalized)"},"agent_id":null,"name":"\#(handle.capitalized)"}"#
+        }
+        let inbox = try decode(InboxReply.self, #"""
+        {"items":[
+          {"id":"conversation_request.room-id","kind":"conversation_request","room_id":"room-id",
+           "room_name":"@requester with Build agent","at":"2026-12-18T15:01:00Z",
+           "session_id":"session:11111111-1111-4111-8111-111111111111","session_name":"Build agent",
+           "content":"@requester wants to talk to Build agent","sender":\#(person("requester-id", "requester")),
+           "invitation":null},
+          {"id":"conversation_declined.room-id","kind":"conversation_declined","room_id":"room-id",
+           "room_name":"@requester with Build agent","at":"2026-12-18T15:02:00Z",
+           "session_id":"session:11111111-1111-4111-8111-111111111111","session_name":"Build agent",
+           "content":"@owner declined your request to talk to Build agent","sender":\#(person("owner-id", "owner")),
+           "invitation":null,"read":false}
+        ],"next_cursor":null}
+        """#)
+        XCTAssertEqual(inbox.items.map(\.kind), ["conversation_request", "conversation_declined"])
+        XCTAssertEqual(inbox.items.map(\.sessionId), Array(repeating: "session:11111111-1111-4111-8111-111111111111",
+                                                             count: 2))
+        XCTAssertEqual(inbox.items.map(\.sessionName), ["Build agent", "Build agent"])
+        XCTAssertEqual(inbox.items.map(\.read), [nil, false], "A pending request has no read")
+        XCTAssertTrue(inbox.items.allSatisfy { $0.sessionFolder == nil && $0.sessionEnded == nil }, "An older server")
+        XCTAssertFalse(try XCTUnwrap(rooms[0].conversation).hasEnded)
+    }
+
+    /// Fix round 1's fields: the request and the conversation name the session's folder, branch and harness, since the
+    /// hooks name every session after its folder alone, and say whether it has ended. An admin's Team reply lists the
+    /// people removed, and a server with teams sends `team` even when it is null.
+    func testTheRequestAndTheConversationNameTheSessionExactly() throws {
+        let place = #""session_folder":"dashboard","session_branch":"nico/fee-ledger","session_harness":"codex""#
+        let rooms = try decode(SocialRooms.self, #"""
+        {"rooms":[{"room_id":"room-id","name":"@patrick with Codex · dashboard","owner_id":"nico",
+          "kind":"conversation","session":null,
+          "conversation":{"requester_id":"patrick","session_id":"session:codex","state":"approved",
+            "team_id":"team-id",\#(place),"session_ended":true}}]}
+        """#).rooms
+        XCTAssertEqual(rooms[0].conversation, SocialRoom.Conversation(
+            requesterId: "patrick", sessionId: "session:codex", state: "approved", teamId: "team-id",
+            sessionFolder: "dashboard", sessionBranch: "nico/fee-ledger", sessionHarness: "codex", sessionEnded: true))
+        XCTAssertTrue(try XCTUnwrap(rooms[0].conversation).hasEnded)
+
+        let inbox = try decode(InboxReply.self, #"""
+        {"items":[{"id":"conversation_request.room-id","kind":"conversation_request","room_id":"room-id",
+          "room_name":"@patrick with Codex · dashboard","at":"2026-12-18T15:01:00Z","session_id":"session:codex",
+          "session_name":"Codex · dashboard",\#(place),"session_ended":false,
+          "content":"@patrick wants to talk to Codex · dashboard","sender":null,"invitation":null}],"next_cursor":null}
+        """#)
+        let item = try XCTUnwrap(inbox.items.first)
+        XCTAssertEqual([item.sessionFolder, item.sessionBranch, item.sessionHarness],
+                       ["dashboard", "nico/fee-ledger", "codex"])
+        XCTAssertEqual(item.sessionEnded, false)
+
+        let admin = try decode(TeamReply.self, #"""
+        {"team":{"id":"team-id","name":"Cowboy","domain":"example.test","role":"admin"},"sharing":false,"people":[],
+         "members":[{"account":\#(me),"role":"admin"}],"removed":[\#(renzo)]}
+        """#)
+        XCTAssertEqual(admin.removed?.map(\.id), ["renzo"])
+        XCTAssertTrue(admin.hasTeams)
+        XCTAssertTrue(try decode(TeamReply.self, #"{"team":null,"sharing":false,"people":[]}"#).hasTeams, "On no team")
+        let older = try decode(TeamReply.self, #"{"sharing":true,"people":[]}"#)
+        XCTAssertFalse(older.hasTeams)
+        XCTAssertNil(older.removed)
+    }
+
+    /// The account's own identities carry each one's email, so Settings can tell same-named Google accounts apart. An
+    /// identity that hasn't signed in since sends null.
+    func testIdentityEmails() throws {
+        let me = try decode(SocialMe.self, #"""
+        {"account":\#(me),"identities":[
+          {"provider":"google","subject":"g-1","label":"Chad DePue","email":null,"hosted_domain":null},
+          {"provider":"google","subject":"g-2","label":"Chad DePue","email":"chad@cowboy.example",
+           "hosted_domain":"cowboy.example"},
+          {"provider":"google","subject":"g-3","label":"Chad DePue"}]}
+        """#)
+        XCTAssertEqual(me.identities.map(\.email), [nil, "chad@cowboy.example", nil])
     }
 
     func testSetupAsTheServerSendsIt() throws {
@@ -251,12 +398,17 @@ final class SocialWireContractTests: XCTestCase {
 
     // MARK: GET /social/v1/capabilities
 
+    func testSessionWakeCapabilityIsOptional() throws {
+        XCTAssertEqual(try decode(SocialCapabilities.self, #"{"providers":[],"session_wake":1}"#).sessionWake, 1)
+        XCTAssertNil(try decode(SocialCapabilities.self, #"{"providers":[]}"#).sessionWake)
+    }
+
     /// `sender_stamps`: the server strips the `sender_account_id` and `sender_harness` a client sends and stamps its
     /// own. A server from before it sends none.
     func testCapabilitiesSayWhetherTheServerStampsSenders() throws {
-        let stamping = try decode(SocialCapabilities.self, #"{"providers":["github"],"setup_version":1,"sender_stamps":true}"#)
+        let stamping = try decode(SocialCapabilities.self, #"{"providers":["google"],"setup_version":1,"sender_stamps":true}"#)
         XCTAssertEqual(stamping.senderStamps, true)
-        XCTAssertNil(try decode(SocialCapabilities.self, #"{"providers":["github"],"setup_version":1}"#).senderStamps)
+        XCTAssertNil(try decode(SocialCapabilities.self, #"{"providers":["google"],"setup_version":1}"#).senderStamps)
     }
 
     // MARK: Replies the real server wrote
@@ -282,7 +434,18 @@ final class SocialWireContractTests: XCTestCase {
             XCTAssertNotNil(session.startedAt.cowchatDate, session.startedAt)
             XCTAssertTrue(session.endedAt.map { $0.cowchatDate != nil } ?? true)
         }
-        _ = try fixture("participants.json", as: SocialParticipants.self)
+        let participants = try fixture("participants.json", as: SocialParticipants.self)
+        let live = try XCTUnwrap(sessions.first { $0.endedAt == nil })
+        let entry = try XCTUnwrap(participants.sessionWakes?[live.agentId])
+        XCTAssertEqual(participants.sessionWakes?.count, 1)
+        XCTAssertTrue(participants.agents.contains { $0.id == live.agentId })
+        XCTAssertEqual(entry.harness, "claude", "Participants include the registered harness")
+        XCTAssertEqual(LiveSession.Harness(rawValue: entry.harness), LiveSession.Harness(rawValue: live.harness))
+        XCTAssertTrue(entry.supported)
+        XCTAssertEqual(entry.wake.mode, "roundup")
+        XCTAssertEqual(entry.wake.roundupMinutes, 60)
+        XCTAssertEqual(entry.wake.setBy, "owner")
+        XCTAssertNotNil(entry.wake.setAt?.cowchatDate)
         _ = try fixture("invitation-create.json", as: SocialRoomInvitation.self)
         XCTAssertTrue(try fixture("invitation-create.json", as: SocialAcknowledgement.self).ok)
         let inbox = try fixture("inbox.json", as: InboxReply.self)
@@ -299,7 +462,12 @@ final class SocialWireContractTests: XCTestCase {
         // `inbox/done` with `done: false`, Undo's request, answers with the same shape.
         XCTAssertEqual(try fixture("inbox-undone.json", as: InboxMarkReply.self).ids,
                        try fixture("inbox-done.json", as: InboxMarkReply.self).ids)
-        _ = try fixture("team.json", as: TeamReply.self)
+        let team = try fixture("team.json", as: TeamReply.self)
+        let session = try XCTUnwrap(team.people.first?.sessions.first)
+        XCTAssertEqual(session.id, live.agentId)
+        XCTAssertEqual(session.wake, entry.wake)
+        XCTAssertEqual(session.supported, entry.supported)
+        XCTAssertEqual(session.pullRequest?.number, 91)
         _ = try fixture("setup.json", as: SocialSetupReply.self)
         let credential = try fixture("credential-create.json", as: SocialCreatedAgent.self)
         XCTAssertNotNil(credential.expiresAt?.cowchatDate)

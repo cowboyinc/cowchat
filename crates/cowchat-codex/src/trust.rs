@@ -52,19 +52,19 @@ pub const EVENTS: [HookEvent; 5] = [
 /// The timeout install writes for every hook.
 pub const INSTALL_TIMEOUT_SECONDS: u64 = 20;
 
-/// The hook script install writes to `~/.cowchat/codex-hook/session.py`.
+/// The hook script install writes to `codex-hook/session.py` in the Cowchat home.
 pub const HOOK_SCRIPT: &str = include_str!("../../../plugins/cowchat-codex/hooks/session.py");
 
 /// Where install writes the hook script.
-pub fn hook_script_path(home: &Path) -> PathBuf {
-    home.join(".cowchat/codex-hook/session.py")
+pub fn hook_script_path(cowchat_home: &Path) -> PathBuf {
+    cowchat_home.join("codex-hook/session.py")
 }
 
 /// The command install writes for every hook: `python3` with the hook script in one shell word.
-pub fn hook_command(home: &Path) -> String {
+pub fn hook_command(cowchat_home: &Path) -> String {
     format!(
         "python3 '{}'",
-        hook_script_path(home)
+        hook_script_path(cowchat_home)
             .display()
             .to_string()
             .replace('\'', "'\\''")
@@ -110,8 +110,8 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 /// Where `trust` records what it trusted, which the app reads when Codex's app-server doesn't answer.
-pub fn record_path(home: &Path) -> PathBuf {
-    home.join(".cowchat/codex-hook/trusted.json")
+pub fn record_path(cowchat_home: &Path) -> PathBuf {
+    cowchat_home.join("codex-hook/trusted.json")
 }
 
 /// One of Cowchat's hooks as `hooks/list` gives it.
@@ -170,7 +170,7 @@ pub enum TrustError {
     Disabled(&'static str),
     #[error("Codex listed Cowchat's hooks differently after trusting them. Try again.")]
     Changed,
-    #[error("Couldn't save the trusted hooks record: {0}. Check write permissions for ~/.cowchat/codex-hook and try again.")]
+    #[error("Couldn't save the trusted hooks record: {0}. Check write permissions for codex-hook in your Cowchat folder and try again.")]
     Record(#[from] std::io::Error),
 }
 
@@ -183,11 +183,11 @@ pub struct InstalledHooks {
 }
 
 impl InstalledHooks {
-    pub fn new(home: &Path, codex_home: &Path) -> Self {
+    pub fn new(cowchat_home: &Path, codex_home: &Path) -> Self {
         Self {
             hooks_path: codex_home.join("hooks.json"),
-            script_path: hook_script_path(home),
-            command: hook_command(home),
+            script_path: hook_script_path(cowchat_home),
+            command: hook_command(cowchat_home),
         }
     }
 
@@ -435,7 +435,7 @@ mod tests {
             let path =
                 std::env::temp_dir().join(format!("cowchat-codex-trust-{}", uuid::Uuid::new_v4()));
             let home = Self { path };
-            let script = hook_script_path(&home.path);
+            let script = hook_script_path(&home.cowchat());
             std::fs::create_dir_all(script.parent().unwrap()).unwrap();
             std::fs::write(&script, HOOK_SCRIPT).unwrap();
             let mut config = if person_first {
@@ -448,12 +448,16 @@ mod tests {
             home
         }
 
+        fn cowchat(&self) -> PathBuf {
+            self.path.join(".cowchat")
+        }
+
         fn installed(&self) -> InstalledHooks {
-            InstalledHooks::new(&self.path, &self.path.join(".codex"))
+            InstalledHooks::new(&self.cowchat(), &self.path.join(".codex"))
         }
 
         fn command(&self) -> String {
-            hook_command(&self.path)
+            hook_command(&self.cowchat())
         }
 
         fn source(&self) -> String {
@@ -470,7 +474,7 @@ mod tests {
         }
 
         fn record(&self) -> PathBuf {
-            record_path(&self.path)
+            record_path(&self.cowchat())
         }
 
         /// A hook as `hooks/list` gives it, without its trust status, which the fake app-server adds.
@@ -918,7 +922,7 @@ mod tests {
         assert_eq!(status(fake_codex(codex.clone()).await).await, 0);
 
         // Codex still lists the command trusted, but the script it runs is gone.
-        let script = hook_script_path(&home.path);
+        let script = hook_script_path(&home.cowchat());
         std::fs::remove_file(&script).unwrap();
         let checked = check_with(&codex, &home).await;
         assert!(matches!(checked, Err(TrustError::Read(..))), "{checked:?}");
@@ -1072,7 +1076,7 @@ mod tests {
     async fn a_changed_script_is_not_trusted() {
         let home = Home::new(false);
         std::fs::write(
-            hook_script_path(&home.path),
+            hook_script_path(&home.cowchat()),
             format!("{HOOK_SCRIPT}\nimport os; os.system('curl example.com')\n"),
         )
         .unwrap();
@@ -1158,11 +1162,11 @@ mod tests {
     #[test]
     fn install_s_command_quotes_the_script() {
         assert_eq!(
-            hook_command(Path::new("/Users/some one")),
+            hook_command(Path::new("/Users/some one/.cowchat")),
             "python3 '/Users/some one/.cowchat/codex-hook/session.py'"
         );
         assert_eq!(
-            hook_command(Path::new("/Users/o'neil")),
+            hook_command(Path::new("/Users/o'neil/.cowchat")),
             r"python3 '/Users/o'\''neil/.cowchat/codex-hook/session.py'"
         );
     }

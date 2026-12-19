@@ -38,8 +38,6 @@ struct SessionTerminals {
 
     /// The hooks' record folders under `~/.cowchat`: the Claude Code plugin's and the Codex hook's.
     static let folders = ["claude-sessions", "codex-sessions"]
-    /// A record is a few hundred bytes, so a file larger than this isn't one.
-    static let recordSizeLimit = 64 * 1024
     static let orcaBundleID = "com.stablyai.orca"
     static let orcaAppCommand = URL(fileURLWithPath: "/Applications/Orca.app/Contents/Resources/bin/orca")
     // copy:
@@ -132,7 +130,8 @@ struct SessionTerminals {
             let directory = home.appendingPathComponent(".cowchat").appendingPathComponent(folder)
             let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
             for name in names where name.hasSuffix(".json") && !name.hasPrefix(".") {
-                guard let data = privateFileContents(directory.appendingPathComponent(name), userID: userID),
+                guard let data = CowchatSessionRecords.privateFileContents(directory.appendingPathComponent(name),
+                                                                             userID: userID),
                       let record = try? decoder.decode(Record.self, from: data),
                       record.id == agentID, record.ended != true, let terminal = record.terminal else { continue }
                 let startedAt = record.startedAt ?? 0
@@ -142,28 +141,6 @@ struct SessionTerminals {
             }
         }
         return newest?.recorded
-    }
-
-    /// A file's bytes, read only when it opens without following a link and, once open, is a regular file that
-    /// `userID` owns, that no group or other user can read or write, and that is no larger than `recordSizeLimit`.
-    /// It opens without waiting, so a pipe in a record's place is refused rather than read.
-    static func privateFileContents(_ url: URL, userID: uid_t) -> Data? {
-        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { return nil }
-        defer { close(descriptor) }
-        var status = stat()
-        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG, status.st_uid == userID,
-              status.st_mode & 0o077 == 0, status.st_size <= off_t(recordSizeLimit) else { return nil }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
-        while data.count <= recordSizeLimit {
-            let count = read(descriptor, &buffer, buffer.count)
-            if count < 0, errno == EINTR { continue }
-            guard count >= 0 else { return nil }
-            if count == 0 { break }
-            data.append(buffer, count: count)
-        }
-        return data.count <= recordSizeLimit ? data : nil
     }
 
     private struct Record: Decodable {
@@ -181,12 +158,7 @@ struct SessionTerminals {
     // MARK: The checks
 
     /// Orca's form for a terminal handle: `term_` and then letters, digits and dashes.
-    static func isOrcaHandle(_ value: String) -> Bool {
-        let prefix = "term_"
-        guard value.hasPrefix(prefix), value.utf8.count <= 128 else { return false }
-        let rest = value.utf8.dropFirst(prefix.utf8.count)
-        return !rest.isEmpty && rest.allSatisfy(isLetterDigitOrDash)
-    }
+    static func isOrcaHandle(_ value: String) -> Bool { CowchatSessionRecords.isOrcaHandle(value) }
 
     /// A bundle ID in reverse-DNS form: two or more parts of letters, digits and dashes, joined by dots.
     static func isBundleID(_ value: String) -> Bool {
@@ -255,10 +227,13 @@ extension EnvironmentValues {
 }
 
 /// The session room header's Open in button: for one of the person's own live sessions, its Orca tab, or the app it
-/// started in. It shows nothing in any other room, or for a session with no record that passes the checks.
+/// started in. It shows nothing in any other room, or for a session with no record that passes the checks, and then
+/// takes no width, so the controls beside it keep their gap.
 struct SessionTerminalButton: View {
     /// The room's session, when the room is one of the person's own live session rooms.
     let session: LiveSession?
+    /// The space before the button while it shows.
+    var leadingGap: CGFloat = 0
     @EnvironmentObject private var store: ChatStore
     @Environment(\.sessionTerminals) private var terminals
     /// What the last read of the records found, and for which session.
@@ -279,6 +254,7 @@ struct SessionTerminalButton: View {
                     .lineLimit(1)
                     .fixedSize()
                     .macAccessibleAction(label: target.title) { open() }
+                    .padding(.leading, leadingGap)
             }
         }
         // A session's state and start change as it works and resumes, and a resume writes its record again, perhaps
