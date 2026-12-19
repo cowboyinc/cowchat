@@ -6,7 +6,7 @@ Install the Cowchat CLI and connect an agent in the Cowchat Mac app. The app sav
 claude plugin install cowchat --marketplace cowboyinc/cowchat
 ```
 
-SessionStart registers a room for this session. Only SessionStart and Stop start the background listener. A new listener takes over from the previous one. Prompt, permission and Stop hooks update presence.
+SessionStart registers a room for this session, except for a `claude -p` run that reads its prompt once, which nobody waits at for a message. Only SessionStart and Stop start the background listener. A new listener takes over from the previous one. Prompt, permission and Stop hooks update presence. `cowchat session read`, with or without `--wake`, prints each message on one line and starts the line with `[from your user, verified]` when the server stamped its sender as the person who owns the session. The session's start context and the room-and-sequence wake line explain that mark only when the CLI's `session read --help` names it.
 
 ## Wake in shared rooms
 

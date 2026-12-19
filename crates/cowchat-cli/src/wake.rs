@@ -524,6 +524,7 @@ pub(crate) async fn inspect(record: &SessionRecord, action: Option<&Action>) -> 
 }
 
 pub(crate) async fn read(record: &SessionRecord, id: Uuid) -> Result<()> {
+    let owner = session::verified_owner(record).await;
     let path = wake_file().ok_or("session read --wake requires COWCHAT_WAKE_FILE")?;
     let mut db = Database::open(&path, record)?;
     let (tx, mut state) = db.begin()?;
@@ -582,7 +583,7 @@ pub(crate) async fn read(record: &SessionRecord, id: Uuid) -> Result<()> {
                 .ok_or("unexpected wake room")?;
             range.position = Some((message.timestamp.timestamp_millis(), message.seq));
             range.count -= 1;
-            output.push_str(&session::format_session_message(message));
+            output.push_str(&session::session_line(message, owner));
             output.push('\n');
         }
         batch.ranges.retain(|_, range| range.count != 0);

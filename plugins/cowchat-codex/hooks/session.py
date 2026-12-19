@@ -228,7 +228,31 @@ def parent_process():
     raise ValueError("Codex parent process not found")
 
 
+def non_interactive(payload):
+    """Whether this thread is starting as a `codex exec` run, or a subagent
+    one started. Nobody waits at it for a message, so it gets no Cowchat
+    session. Codex writes how the thread started in the first line of its
+    transcript before SessionStart: `codex exec` as originator `codex_exec`
+    and source `exec`. A resumed thread's first line says how it first
+    started, not how it runs now, so a resume counts as interactive, as does
+    a transcript that can't be read."""
+    if payload.get("source") == "resume":
+        return False
+    try:
+        with open(payload["transcript_path"], "rb") as stream:
+            first = json.loads(stream.readline(1 << 20))
+        meta = first["payload"] if first.get("type") == "session_meta" else {}
+    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+        return False
+    return isinstance(meta, dict) and (meta.get("originator") == "codex_exec"
+                                       or meta.get("source") == "exec")
+
+
 def hook_main(event, payload):
+    # Only at the start: a session that registered always gets its later
+    # events, so it can end.
+    if event == "start" and non_interactive(payload):
+        return
     identifier = str(uuid.UUID(payload["session_id"]))
     home = cowchat_home()
     hosted = json.loads((home / "hosted-bot.json").read_text())
@@ -281,7 +305,8 @@ def hook_main(event, payload):
                 result = start(agent_id)
         save(directory, mapping, {
             "thread_id": identifier, "id": agent_id, "name": name, "folder": folder,
-            "branch": branch, "session_file": result["session_file"], "parent_pid": parent_pid,
+            "branch": branch, "session_file": result["session_file"], "room_id": result["room_id"],
+            "parent_pid": parent_pid,
             "parent_started": parent_started, "started_at": time.time(), "ended": False,
             "terminal": terminal(),
         })
