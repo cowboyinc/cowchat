@@ -1,110 +1,88 @@
-/* Cowchat's marketing page (CowchatSite.tsx, site/README.md). The column, the line, the section head and the command row
-   are cowboy.inc's home page's own, and the page's frame is Marshal's site's (the .ss-, .sf- and .ms- rules, copied into
-   shared.css from the prototype where all three are designed), so cowboy.inc, Marshal and Cowchat read as one family.
-   This file holds what is Cowchat's own: the 1080 column, the icon, the bar's row, the shots' frame, the sections'
-   forms (words beside a shot, a heading over one, the Works with card, the install rows, the repository and the close)
-   and the owners line. Every colour is a Gallop token. */
+/* cowchat.cowboy.inc (CowchatSite.tsx, Chat.tsx). Every colour is a Gallop token. */
 
-.cs .ss-wrap { max-width: calc(1080px + 2 * var(--sp-5)); }
-.cs-section { scroll-margin-top: 72px; }
-/* Install is a link to #install, so the browser moves the keyboard's next Tab into the section. The page scrolls there
-   smoothly where motion is allowed, as the prototype's scroll did; globals.css's reduced-motion rule keeps it instant. */
-@media (prefers-reduced-motion: no-preference) { html:has(.cs) { scroll-behavior: smooth; } }
+/* ---- The page: the words and the chat side by side in one screen, with the footer at its foot. ---- */
+.cs { display: flex; flex-direction: column; box-sizing: border-box; min-height: 100svh; padding-inline: var(--sp-5); background: var(--color-surface-400); }
+.cs-main { display: grid; flex: 1; grid-template-columns: minmax(0, 520px) minmax(0, 592px); align-items: center; justify-content: center; gap: var(--sp-8); padding-block: var(--sp-3); }
 
-/* The app's icon, rounded as macOS masks it. */
-.cs-icon { display: block; flex: none; border-radius: 22.5%; }
-.cs-hero-icon { margin-bottom: var(--sp-4); box-shadow: var(--shadow-raised); }
+.cs-brand { display: flex; align-items: center; gap: var(--sp-15); font-family: var(--font-display); font-size: var(--type-h3-size); line-height: var(--type-h3-lh); font-weight: var(--type-h4-wght); }
+/* The Mac app's icon, rounded as macOS masks it. */
+.cs-brand img { border-radius: 22.5%; box-shadow: var(--shadow-raised); }
+.cs-words h1 { margin-top: var(--sp-3); font-family: var(--font-display); font-size: var(--type-title-size); line-height: var(--type-title-lh); font-weight: var(--type-title-wght); letter-spacing: -0.01em; text-wrap: balance; }
+.cs-line { margin-top: var(--sp-2); color: var(--color-text-secondary); font-size: var(--text-size-6); line-height: var(--line-height-3); text-wrap: balance; }
+.cs-agent { color: var(--color-text-primary); white-space: nowrap; }
+.cs-agent .cc-mark { display: inline-flex; width: 22px; height: 22px; margin-right: 6px; vertical-align: -4px; }
+.cs-agent .cc-mark[data-agent='codex'] { background: var(--color-surface-600); }
+.cs-actions { display: flex; flex-wrap: wrap; gap: var(--sp-15); margin-top: var(--sp-4); }
+.cs-actions a { white-space: nowrap; }
 
-/* The bar's row in the page's column: the brand at the left, GitHub and Download for Mac at the right, no section links. */
-.cs-bar-in { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); padding-block: var(--sp-2); }
+.cs-command { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); box-sizing: border-box; max-width: 480px; margin-top: var(--sp-3); padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-2); border-radius: var(--r-lg); background: var(--color-surface-600); box-shadow: var(--shadow-raised); }
+.cs-command code { min-width: 0; font-family: var(--font-mono); font-size: var(--text-size-2); line-height: var(--line-height-1); letter-spacing: 0; overflow-wrap: anywhere; }
+.cs-command button { flex: none; }
+.cs-copy { display: inline-grid; }
+.cs-copy > span { grid-area: 1 / 1; visibility: hidden; }
+.cs-copy > span[data-on] { visibility: visible; }
 
-/* ---- A product shot: Marshal's frame (.ms-shot) around a drawn recreation of the Mac app (shots/). The frame is
-   the pane's own edge, cut to each shot's own height: the story whole, the pane off the bottom. ---- */
-.cs-shot { height: 480px; background: var(--color-surface-600); }
-.cs-shot[data-cs-shot="1"] { height: 480px; }
-.cs-shot[data-cs-shot="3"] { height: 440px; }
-.cs-hero-shot { position: relative; }
-.cs-open-link { margin-top: var(--sp-3); }
+.cs-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--sp-1) var(--sp-4); padding-block: var(--sp-3); color: var(--color-text-tertiary); font-size: var(--type-body-s-size); line-height: var(--type-body-s-lh); }
+.cs-foot nav { display: flex; flex-wrap: wrap; gap: 0 var(--sp-3); }
 
-/* ---- Words beside a shot: section 3 has the words at the left, section 5 the shot. ---- */
-.cs-split { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); gap: var(--sp-8); align-items: center; }
-.cs-split-flip { grid-template-columns: minmax(0, 8fr) minmax(0, 4fr); }
-.cs-split-words { display: flex; flex-direction: column; }
-.cs-split-words .cs-h2, .cs-open-words .cs-h2 { font-size: var(--type-h2-size); line-height: var(--type-h2-lh); }
+/* ---- The chat: the app's room pane, its 12 corners, 24 discs and 11 gaps. ---- */
+.cc { margin: 0; padding: var(--sp-25) var(--sp-3) var(--sp-3); border: 1px solid var(--color-border-default); border-radius: var(--r-lg); background: var(--color-surface-600); box-shadow: var(--shadow-raised), 0 32px 64px -40px color-mix(in srgb, var(--color-bison-950) 40%, transparent); }
+.cc-room { font-family: var(--font-display); font-size: var(--type-h4-size); line-height: var(--type-h4-lh); font-weight: var(--type-h4-wght); }
+.cc-status { color: var(--color-text-tertiary); font-size: var(--type-caption-size); line-height: var(--type-caption-lh); }
+.cc-feed { display: flex; flex-direction: column; gap: var(--sp-25); margin-top: var(--sp-25); }
+.cc-turn { position: relative; }
+.cc-message { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 11px; }
+.cc-mark { display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 24px; height: 24px; overflow: hidden; border: 1px solid var(--color-border-default); border-radius: 7px; font-size: 10px; line-height: 1; font-weight: var(--type-weight-strong); }
+.cc-mark[data-agent='claude-code'] { border: 0; }
+.cc-mark[data-agent='codex'] img { width: 34px; max-width: none; height: 34px; }
+.cc-mark[data-person] { background: var(--color-surface-glass-on-default); color: var(--color-surface-glass-on-text-default); }
+.cc-mark [data-scheme='dark'], .dark .cc-mark [data-scheme='light'] { display: none; }
+.dark .cc-mark [data-scheme='dark'] { display: block; }
+.cc-from { display: flex; align-items: baseline; gap: var(--sp-1); line-height: 24px; }
+.cc-from span { color: var(--color-text-tertiary); font-size: var(--type-caption-size); }
+.cc-words { margin-top: 2px; color: var(--color-text-secondary); font-size: var(--type-body-l-size); line-height: var(--type-body-l-lh); text-wrap: pretty; }
+.cc-mention { color: var(--color-surface-glass-on-text-default); }
 
-/* ---- A heading over a wide shot: section 4. ---- */
-.cs-wide { margin-top: var(--sp-6); }
+.cc-pr { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-05) var(--sp-1); width: fit-content; box-sizing: border-box; margin-top: var(--sp-125); padding: var(--sp-1) var(--sp-15); border: 1px solid var(--color-border-default); border-radius: 12px; }
+.cc-pr svg { width: 16px; height: 16px; }
+.cc-pr-mark { fill: none; stroke: var(--color-icon-secondary); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.cc-pr-name { font-weight: var(--type-weight-strong); }
+.cc-pr-title { color: var(--color-text-secondary); }
+.cc-pr-status { display: inline-flex; align-items: center; gap: var(--sp-05); margin-left: var(--sp-05); font-size: var(--type-body-s-size); font-variant-numeric: tabular-nums; }
+.cc-pr-status svg { margin-right: var(--sp-05); color: var(--color-notification-success-icon-primary); }
+.cc-pr-adds { color: var(--color-notification-success-text-default); }
+.cc-pr-dels { color: var(--color-notification-error-text-default); }
 
-/* ---- Works with: one card, three rows under hairlines, each with its marks or glyph at the left. ---- */
-.cs-works { display: flex; flex-direction: column; max-width: 760px; margin: var(--sp-6) auto 0; padding: var(--sp-1) var(--sp-4); list-style: none; border-radius: var(--r-lg); background: var(--color-surface-600); box-shadow: var(--shadow-raised); }
-.cs-join { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: var(--sp-3); align-items: center; padding: var(--sp-3) 0; }
-.cs-join + .cs-join { border-top: 1px solid var(--color-border-default); }
-.cs-join h3 { margin: 0; font-family: var(--font-display); font-size: var(--type-h5-size); line-height: var(--type-h5-lh); font-weight: var(--type-h5-wght); }
-.cs-join p { margin: var(--sp-05) 0 0; color: var(--color-text-secondary); font-size: var(--type-body-m-size); line-height: var(--type-body-m-lh); text-wrap: pretty; }
-.cs-join-marks { display: flex; gap: var(--sp-1); }
-.cs-join-glyph { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: var(--r-md); background: var(--color-surface-400); color: var(--color-icon-secondary); }
-.cs-join-glyph svg { width: 20px; height: 20px; }
-/* An agent's mark on the glyphs' tile, the owner's file at its own colours, with the owner's dark file in the dark theme.
-   OpenAI's Blossom file keeps a clear space of about a quarter of its box on each side, so it fills the tile. On the
-   install rows, which sit on the bare page, the tile takes the card's surface so it still reads as a tile. */
-.cs-mark { display: flex; flex: none; align-items: center; justify-content: center; box-sizing: border-box; width: 40px; height: 40px; border-radius: var(--r-md); background: var(--color-surface-400); }
-.cs-mark img { display: block; width: 60%; height: 60%; }
-.cs-mark[data-cs-mark='codex'] img { width: 100%; height: 100%; }
-.cs-mark img[data-cs-theme='dark'], .dark .cs-mark img[data-cs-theme='light'] { display: none; }
-.dark .cs-mark img[data-cs-theme='dark'] { display: block; }
+/* The thinking pill sits where the message it turns into will land. Without motion it never shows. */
+.cc-thinking { position: absolute; top: 0; left: 35px; display: flex; align-items: center; gap: var(--sp-1); visibility: hidden; padding: 6px var(--sp-15); border: 1px solid var(--color-border-default); border-radius: 12px; color: var(--color-text-secondary); font-size: var(--type-body-s-size); line-height: var(--type-body-s-lh); }
+.cc-thinking span { width: 7px; height: 7px; border-radius: 50%; background: var(--color-button-primary-default); }
 
-/* ---- Install: one row per piece across the column, the piece at the left and its command row at the right. ---- */
-.cs-install { display: flex; flex-direction: column; gap: var(--sp-2); margin: var(--sp-6) 0 0; padding: 0; list-style: none; }
-.cs-install-row { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); gap: var(--sp-4); align-items: center; padding: var(--sp-2) 0; }
-.cs-install-row + .cs-install-row { border-top: 1px solid var(--color-border-default); }
-.cs-install-head { display: flex; align-items: center; gap: var(--sp-2); }
-.cs-install-head h3 { margin: 0; font-size: var(--type-body-m-size); line-height: var(--type-body-m-lh); font-weight: var(--type-weight-strong); }
-.cs-install-head p { margin: var(--sp-025) 0 0; color: var(--color-text-secondary); font-size: var(--type-body-s-size); line-height: var(--type-body-s-lh); text-wrap: pretty; }
-.cs-install-head .cs-mark { width: 32px; height: 32px; background: var(--color-surface-600); }
-.cs-install-guide { display: inline-block; margin-top: var(--sp-025); }
-.cs .cs-code { max-width: none; margin: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .cc-lands { animation: cc-land 350ms var(--ease-out) var(--lands) backwards; }
+  .cc-thinking { animation: cc-think calc(var(--lands) - var(--thinks)) linear var(--thinks); }
+  .cc-thinking span { animation: cc-pulse 700ms ease-in-out infinite alternate; }
+}
+@keyframes cc-land { from { opacity: 0; transform: translateY(8px); } }
+@keyframes cc-think { from { visibility: visible; opacity: 0; } 12%, 90% { visibility: visible; opacity: 1; } to { visibility: visible; opacity: 0; } }
+@keyframes cc-pulse { to { opacity: 0.35; } }
 
-/* ---- Open source: on Marshal's band, the words at the left and the repository at the right. ---- */
-.cs-open { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: var(--sp-8); align-items: center; }
-.cs-repo { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-05); padding: var(--sp-3); border-radius: var(--r-lg); background: var(--color-surface-600); box-shadow: var(--shadow-raised); }
-.cs-repo-name { margin: 0; font-family: var(--font-mono); font-size: var(--type-code-size); line-height: var(--type-code-lh); }
-.cs-repo-license { margin: 0 0 var(--sp-2); color: var(--color-text-secondary); font-size: var(--type-body-s-size); line-height: var(--type-body-s-lh); }
-.cs-repo :is(button, a) { flex: none; white-space: nowrap; }
-
-/* ---- The close: the icon, one line and the hero's two actions, centred on the page's ground. ---- */
-.cs-start { padding: var(--sp-10) 0; }
-.cs-start-in { display: flex; flex-direction: column; align-items: center; gap: var(--sp-3); text-align: center; }
-.cs-start-in .cs-h2 { max-width: 16em; }
-.cs-start-in .ms-actions { margin-top: var(--sp-1); }
-
-/* ---- The owners line under the footer's groups (msgblast's). ---- */
-.cs-foot-owners { margin: var(--sp-6) 0 0; color: var(--color-text-tertiary); font-size: var(--type-body-s-size); line-height: var(--type-body-s-lh); }
-
+/* ---- Narrow windows: the chat goes under the words, and both take one centred column. ---- */
 @media (max-width: 1080px) {
-  .cs-split, .cs-split-flip, .cs-open { grid-template-columns: minmax(0, 1fr); gap: var(--sp-5); }
-  .cs-split-flip .cs-split-words { order: -1; }
+  .cs-main { grid-template-columns: minmax(0, 592px); gap: var(--sp-6); }
 }
-
-/* The phone keeps the icon, the name and GitHub in the bar (plan, The page). Each shot takes its phone crop at its own
-   height (shots/shots.css, the phone). */
 @media (max-width: 720px) {
-  .cs-bar-download { display: none; }
-  .cs-split-words .cs-h2, .cs-open-words .cs-h2 { font-size: var(--type-h3-size); line-height: var(--type-h3-lh); }
-  .cs-hero-icon { width: 72px; height: 72px; margin-bottom: var(--sp-3); }
-  .cs-shot { height: 420px; }
-  .cs-shot[data-cs-shot="1"] { height: 480px; }
-  .cs-shot[data-cs-shot="3"] { height: 480px; }
-  .cs-shot[data-cs-shot="4"] { height: 470px; }
-  .cs-wide { margin-top: var(--sp-5); }
-  .cs-works { margin-top: var(--sp-5); padding: 0 var(--sp-2); }
-  .cs-join { grid-template-columns: minmax(0, 1fr); gap: var(--sp-15); }
-  .cs-install { margin-top: var(--sp-5); }
-  .cs-install-row { grid-template-columns: minmax(0, 1fr); gap: var(--sp-15); }
-  .cs-start { padding: var(--sp-8) 0; }
+  .cs { padding-inline: var(--sp-25); }
+  .cs-main { padding-block: var(--sp-4); gap: var(--sp-5); }
+  .cs-words h1 { margin-top: var(--sp-25); font-size: 40px; line-height: 46px; }
+  .cs-line { font-size: var(--type-h5-size); line-height: var(--type-h5-lh); }
+  .cs-actions { margin-top: var(--sp-3); }
+  .cc { padding: var(--sp-2); }
+  .cc-pr-title { order: 1; flex-basis: 100%; }
 }
 
-/* On a phone's coarse pointer the bar's brand and GitHub reach a 44px target, as every product's small button does
-   (the prototype's src/components/ui/btn.css). */
-@media (max-width: 640px) and (pointer: coarse) {
-  .cs-bar .cs-brand, .cs-bar [data-cs-github] { min-height: 44px; }
-}
+/* ---- The link preview: /#preview at 1200 by 630 is the picture in app/opengraph-image.png (site/README.md). ---- */
+.cs:target { height: 630px; min-height: 0; overflow: hidden; }
+.cs:target .cs-main { grid-template-columns: 480px 560px; gap: var(--sp-6); padding: 0; }
+.cs:target :is(.cs-actions, .cs-command, .cs-foot, .cc-turn:nth-child(n + 4)) { display: none; }
+.cs:target .cs-words h1 { margin-top: var(--sp-4); font-size: 64px; line-height: 70px; }
+.cs:target .cs-line { margin-top: var(--sp-3); font-size: 24px; line-height: 34px; }

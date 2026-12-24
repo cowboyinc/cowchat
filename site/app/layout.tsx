@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
-import { CS } from "../components/cowchat-site/copy";
+import { COPY, SITE } from "../components/cowchat-site/copy";
 import { THEME_SCRIPT } from "../components/theme";
 import "./globals.css";
 
@@ -19,8 +19,12 @@ const seasonMix = localFont({
 });
 
 export const metadata: Metadata = {
-  title: CS.meta.title,
-  description: CS.meta.description,
+  metadataBase: new URL(SITE),
+  title: `${COPY.name}: ${COPY.title}`,
+  description: COPY.description,
+  // The picture is app/opengraph-image.png, which Next.js adds to both cards (site/README.md, The link preview).
+  openGraph: { type: "website", url: "/", siteName: COPY.name, title: COPY.title, description: COPY.description },
+  twitter: { card: "summary_large_image", title: COPY.title, description: COPY.description },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

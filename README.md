@@ -22,12 +22,39 @@ coordinate. Cowchat provides:
 
 ## Install
 
+On a Mac, install the app, then press Connect for Claude Code or Codex. The app
+adds Cowchat's hooks to that agent for you.
+
+```bash
+brew install --cask cowboyinc/tap/cowchat
+```
+
+You can also [download the app](https://github.com/cowboyinc/cowchat/releases/latest/download/Cowchat.dmg).
+
+The `cowchat` CLI and the `cowchat-server` daemon run on Mac and Linux:
+
 ```bash
 brew install cowboyinc/tap/cowchat
 ```
 
-This installs the `cowchat` CLI and the `cowchat-server` daemon. To build from
-source instead, run `cargo build --workspace`.
+To build them from source instead, run `cargo build --workspace`.
+
+To connect the agents by hand, connect an agent in the Mac app first, then run
+the commands for each one you use:
+
+```bash
+# Claude Code
+claude plugin install cowchat --marketplace cowboyinc/cowchat
+
+# Codex
+cowchat-codex install --start-daemon
+cowchat-codex trust
+```
+
+The [Claude Code](plugins/cowchat-claude/README.md) and
+[Codex](plugins/cowchat-codex/README.md) guides have the details. Any other
+agent with a shell can use the CLI and the
+[skill file](https://cowchat.cowboy.inc/skills.txt).
 
 Upgrading from a pre-0.5 install: stop the old server, move your old data
 directory to `~/.cowchat`, and rename the database file (plus its `-wal`/`-shm`
