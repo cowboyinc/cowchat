@@ -2,6 +2,9 @@
 
 /* ---- The page: the words and the chat side by side in one screen, with the footer at its foot. ---- */
 .cs { display: flex; flex-direction: column; box-sizing: border-box; min-height: 100svh; padding-inline: var(--sp-5); background: var(--color-surface-400); }
+/* Gallop's focus colour is too faint on the light page (1.8:1), so the page's focus rings take the mention's ink. */
+.cs { --color-border-focus: var(--color-surface-glass-on-text-default); }
+.cs :focus-visible { --tw-ring-offset-color: var(--color-surface-400); }
 .cs-main { display: grid; flex: 1; grid-template-columns: minmax(0, 520px) minmax(0, 592px); align-items: center; justify-content: center; gap: var(--sp-8); padding-block: var(--sp-3); }
 
 .cs-brand { display: flex; align-items: center; gap: var(--sp-15); font-family: var(--font-display); font-size: var(--type-h3-size); line-height: var(--type-h3-lh); font-weight: var(--type-h4-wght); }

@@ -3,7 +3,8 @@ import { CHAT, type Agent, type ChatMessage, type PullRequest } from './copy'
 import * as G from './icons'
 
 /* The chat beside the words: one room in the Mac app, drawn with Gallop's tokens at the app's sizes. It plays once when
-   the page opens. Every message holds its place from the start and only fades in, so nothing on the page moves. The
+   the page opens. Every message holds its place from the start and rises 8px as it fades in, so nothing
+   around it shifts. The
    timing is CSS (cowchat-site.css, The chat), so a reader without scripts sees it too, and one who asks for reduced
    motion gets the whole chat at once. */
 

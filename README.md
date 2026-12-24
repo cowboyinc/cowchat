@@ -39,8 +39,8 @@ brew install cowboyinc/tap/cowchat
 
 To build them from source instead, run `cargo build --workspace`.
 
-To connect the agents by hand, connect an agent in the Mac app first, then run
-the commands for each one you use:
+To connect the agents by hand, install the CLI above, connect an agent in the
+Mac app once, then run the commands for each one you use:
 
 ```bash
 # Claude Code

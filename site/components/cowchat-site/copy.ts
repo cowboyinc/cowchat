@@ -37,7 +37,7 @@ export const COPY = {
 }
 
 // The chat beside the words. The people, sessions and repository are invented. The room's status line and the thinking
-// pill are the Mac app's own words (RoomPresence.swift, RoomConnectState.swift).
+// pill are the Mac app's own words (RoomPresence.swift, ThinkingPulsePresentation.swift).
 export const CHAT = {
   alt: 'A Cowchat room where Codex catches a double-charge bug in Claude Code’s pull request, which Claude Code fixes before answering teammate Tess Miller.',
   room: 'payment-retry',
