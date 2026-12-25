@@ -1,13 +1,13 @@
 import type { AnchorHTMLAttributes, ButtonHTMLAttributes, ReactNode } from 'react'
 import './button-link.css'
 
-/* Gallop's Button and Spinner as @cowboyinc/gallop-components 0.7.0 renders them (dist/index.mjs), since the site
-   cannot install the package from Cowboy's private registry. Each draws the package's own Tailwind classes on Gallop's
+/* Gallop's Button as @cowboyinc/gallop-components 0.7.0 renders it (dist/index.mjs), since the site
+   cannot install the package from Cowboy's private registry. It draws the package's own Tailwind classes on Gallop's
    tokens (gallop.css), so it looks and behaves as the package's does. Only what the page uses is here: the primary and
-   secondary Button at sizes s and m with an icon before the label, and the default Spinner.
+   secondary Button at sizes s and m with an icon before the label.
 
-   ButtonLink is the same Button drawn as a link, for an action that goes to an address: Download for Mac, GitHub and
-   Install. The package's Button is a <button> only. A link is never disabled, so the link's classes drop the package's
+   ButtonLink is the same Button drawn as a link, for an action that goes to an address: Download for Mac and
+   GitHub. The package's Button is a <button> only. A link is never disabled, so the link's classes drop the package's
    enabled: and disabled: prefixes, and button-link.css gives a link the hover and pressed states that gallop.css's
    button utilities key on :enabled. */
 
@@ -65,16 +65,5 @@ export function ButtonLink({ variant = 'primary', size = 'm', iconBefore, classN
       {iconBefore && <span className={join('shrink-0', ICON_SIZE[size], ICON_BEFORE_NUDGE[size], ICON_TONE[variant])}>{iconBefore}</span>}
       {children}
     </a>
-  )
-}
-
-// The package's default Spinner: a turning arc in Nugget/500, which a caller recolours.
-export function Spinner({ className, label = 'Loading' }: { className?: string; label?: string }) {
-  return (
-    <span role="status" aria-label={label} className={join('inline-block size-3 text-nugget-500', className)}>
-      <svg viewBox="0 0 12 12" fill="none" className="size-full animate-spin">
-        <path d="M11 6C11 8.76142 8.76142 11 6 11C3.23858 11 1 8.76142 1 6C1 3.23858 3.23858 1 6 1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-      </svg>
-    </span>
   )
 }
