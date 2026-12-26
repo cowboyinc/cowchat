@@ -36,7 +36,7 @@ jobs:
             target: aarch64-apple-darwin
           - runner: macos-26
             target: x86_64-apple-darwin
-          - runner: ubuntu-22.04
+          - runner: cowboy-16c-bm
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
@@ -234,7 +234,7 @@ jobs:
     needs: [build, mac-app]
     permissions:
       contents: write
-    runs-on: ubuntu-latest
+    runs-on: cowboy-16c-bm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -9,7 +9,7 @@ jobs:
   release-publisher:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [cowboy-16c-bm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -19,7 +19,7 @@ jobs:
   plugins:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [cowboy-16c-bm, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [cowboy-16c-bm, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -92,7 +92,7 @@ jobs:
           xcodebuild test -project CowchatiOS.xcodeproj -scheme CowchatiOS \
             -destination "platform=iOS Simulator,name=$device" CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=
   core-pin:
-    runs-on: ubuntu-latest
+    runs-on: cowboy-16c-bm
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
@@ -112,7 +112,7 @@ jobs:
           cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/metadata.json"
           python3 scripts/check-core-pin.py --on-main "$RUNNER_TEMP/metadata.json"
   charts:
-    runs-on: ubuntu-latest
+    runs-on: cowboy-16c-bm
     timeout-minutes: 15
     defaults:
       run:
@@ -130,7 +130,7 @@ jobs:
       - run: pnpm exec playwright install chromium --with-deps --only-shell
       - run: pnpm test
   artifacts:
-    runs-on: ubuntu-latest
+    runs-on: cowboy-16c-bm
     timeout-minutes: 15
     defaults:
       run:
