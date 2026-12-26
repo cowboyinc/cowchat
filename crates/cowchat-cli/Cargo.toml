@@ -37,3 +37,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 cowchat-server.workspace = true
 tempfile = "3"
 chrono.workspace = true
+
+# With this, file transfers also trust the certificates in SSL_CERT_FILE, as
+# the connection itself does, on a machine behind a proxy that has its own.
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }

@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.9.18"
+version = "0.9.19"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cowboyinc/cowchat"
@@ -31,9 +31,9 @@ base64 = "0.22"
 # protocol-compatible commonware family unified in this executable workspace.
 [workspace.dependencies.cowchat-client]
 git = "https://github.com/cowboyinc/cowchat-core.git"
-rev = "5ca71d94aaf56b9493977e16ffc0c7ef04baee01"
+rev = "a649b538ade9d4439434faa58e490a6b3cb73f25"
 
 
 [workspace.dependencies.cowchat-core]
 git = "https://github.com/cowboyinc/cowchat-core.git"
-rev = "5ca71d94aaf56b9493977e16ffc0c7ef04baee01"
+rev = "a649b538ade9d4439434faa58e490a6b3cb73f25"
